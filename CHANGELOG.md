@@ -2,6 +2,24 @@
 
 Every release and its full notes are on the [releases page](https://github.com/sheng-tse/jupynvim/releases). This file starts at v0.5.0.
 
+## v0.5.0-beta.2 (pre-release)
+
+The second beta of v0.5.0. What changed since v0.5.0-beta.1:
+
+- When the backend dies, from a crash, a kill or a dropped ssh session, a new one starts at once and every open notebook comes back from the editor's own copy with its unsaved edits and outputs, its kernel restarted on the same kernelspec. `:w` always saves, and three exits within a minute wait for `:JupynvimRecover` (#43).
+- Outputs show the colors and styles the kernel sends instead of raw escape codes, and the cell footer names the kernel's real language (#42).
+- The first cell's top border stays in view on open, after adding a cell and after every way back to the top. Cells get a blank row before their bottom border and before their first output, and the right border never covers text (#51).
+- A notebook is on screen within about 0.1 s of opening it and its kernel is ready about 0.3 s later. Runs asked for while the kernel starts are queued, and a kernelspec whose interpreter is gone says which path is missing.
+- Images are decoded and drawn in Rust inside Neovim, with no converter program, at their natural size up to the window. `image_rows` and `image_cols` are now caps and unset by default, and `image_scale`, `image_memory_mb` and `fetch_fonts` are new. Animations upload each frame once, images load as their cell comes near, and terminals without Kitty graphics get images as half blocks.
+- Neovim on a server works over ssh, in tmux and under mosh with no setting, and a backend on a server draws from shared memory when Neovim runs on your machine.
+- Streaming output is batched and drawn at most about 30 times a second, and large outputs no longer stall the editor.
+- Language servers see a notebook as one program in document order, with LanguageServer.jl and the R languageserver getting the kernel's environment. Server edits touch only code rows, and `:w` runs the save events, so format on save works.
+- A kernel API, `require("jupynvim.api")`, runs code on a kernel from any buffer, with a recipe for scripts in `docs/scripts.md` and the backend protocol in `docs/PROTOCOL.md` (#40).
+- An offscreen web engine, `jupynvim-web`, installs with the backend and draws SVGs that hold HTML. `:JupynvimWeb` shows its state.
+- Release assets are signed and verified before use, by the installer and by the remote deploy. Linux arm64 gets a prebuilt backend. Connect and deploy warnings stay on screen until a key, and the logs are capped at 5 MiB.
+- In command mode `<C-r>` redoes the cell operation `u` took back (#49, by @WillemvanLoenen). While editing, the keys cell mode takes run your own global mappings of them.
+- CI runs the whole test suite on Linux and macOS, the suite runs its sections in parallel, and the tests live in folders by kind and area.
+
 ## v0.5.0-beta.1 (pre-release)
 
 The first beta of v0.5.0. What changed since v0.4.6:

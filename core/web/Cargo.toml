@@ -2,7 +2,7 @@
 name = "jupynvim-web"
 # Always equal to core/Cargo.toml's version: the library sends that version
 # in its hello and the helper refuses any other (a test checks the two).
-version = "0.5.0-beta.1"
+version = "0.5.0-beta.2"
 edition = "2021"
 description = "Offscreen web engine helper for jupynvim: renders HTML to pixels for the editor"
 license = "MIT"

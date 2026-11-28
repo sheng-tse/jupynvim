@@ -1,6 +1,6 @@
 [package]
 name = "jupynvim-imghead"
-version = "0.5.0-beta.1"
+version = "0.5.0-beta.2"
 edition = "2021"
 description = "The size of an image from its first bytes, for the jupynvim backend and its library alike"
 license = "MIT"
