@@ -284,9 +284,11 @@
 #      start, a stop, a restart, a death and a closed notebook release it
 #      with no message of their own)
 #      + release_version_spec.lua (pre-release versions such as v0.5.0-beta.1
-#      through every reader of a version: the installer and its downloads,
-#      the binary and library checks, :checkhealth, the deploy check, the
-#      kernel language server and the release workflow's tag check)
+#      through every reader of a version: the installer and its downloads of
+#      the core, the library and the web helper, the binary, library and
+#      helper checks, :checkhealth, the deploy check, the kernel language
+#      server, the release workflow's tag check, and one version in every
+#      manifest of this tree and its Cargo.lock)
 #      + native_spec.lua (the in-process library libjupynvim from Lua: its
 #      discovery and checks, jobs, the pump, the budgets of what each may cost
 #      the UI thread, shutdown and the path without it)

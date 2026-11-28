@@ -1,10 +1,12 @@
 -- Pre-release versions (v0.5.0-beta.1, v0.5.0-rc.1) through everything
 -- that reads a version: the installer and its download of the release
--- assets, the check between the plugin and the binary it runs, the deploy's
--- check of the cross-built binary, the library's loader, :checkhealth, the
--- kernel language server's serverInfo and the release workflow (the tags it
--- runs for, the tag check, the pre-release flag and the version the library
--- check reads).
+-- assets (the core, the library and the web engine's helper), the check
+-- between the plugin and the binary it runs, the deploy's check of the
+-- cross-built binary, the library's loader, :checkhealth (the core, the
+-- library and the helper), the kernel language server's serverInfo, the
+-- release workflow (the tags it runs for, the tag check, the pre-release
+-- flag and the version the library and helper checks read) and this tree's
+-- own manifests, which must all name one version.
 --
 -- Every case uses a copy of the plugin whose core/Cargo.toml names a fixed
 -- pre-release, so the checks hold whatever version this tree is at. Nothing
@@ -79,7 +81,8 @@ local ALLOWED = (function()
   out[#out + 1] = "jupynvim-release " .. kind .. " " .. key .. " jnv-test"
   return table.concat(out, "\n") .. "\n"
 end)()
--- A copy of the plugin (its Lua, both manifests and its signers) at `version`.
+-- A copy of the plugin (its Lua, the manifests of the core, the library and
+-- the web helper, and its signers) at `version`.
 local function plugin(name, version)
   local dir = tmp .. "/" .. name
   vim.fn.mkdir(dir .. "/core/native", "p")
@@ -87,11 +90,22 @@ local function plugin(name, version)
   assert(cp.code == 0, "cp: " .. tostring(cp.stderr))
   write_file(dir .. "/core/Cargo.toml", manifest("jupynvim-core", version))
   write_file(dir .. "/core/native/Cargo.toml", manifest("libjupynvim", version))
+  write_file(dir .. "/core/web/Cargo.toml", manifest("jupynvim-web", version))
   write_file(dir .. "/keys/allowed_signers", ALLOWED)
   return dir
 end
 local function fake_core(path, version)
   write_file(path, "#!/bin/sh\necho 'jupynvim-core " .. version .. "'\n")
+  vim.fn.setfperm(path, "rwxr-xr-x")
+end
+-- The web helper's --version answer, and an exit 2 for anything else (its
+-- probe), as a helper that cannot run an engine here would give.
+local function web_script(version)
+  return "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'jupynvim-web " .. version .. "'; exit 0; fi\n"
+    .. "echo 'jupynvim-web: not a real helper' >&2\nexit 2\n"
+end
+local function fake_web(path, version)
+  write_file(path, web_script(version))
   vim.fn.setfperm(path, "rwxr-xr-x")
 end
 
@@ -255,6 +269,56 @@ case("R4", function()
       ok3 == false and has(why3, "failed its signature check") and vim.uv.fs_stat(final) == nil, tostring(why3))
 end)
 
+-- ── R10 the web engine's helper from a pre-release ───────────────────────
+-- jupynvim-web is the third asset the installer fetches, signed like the
+-- others; it must report the plugin's version, suffix and all, and the
+-- stamp it is recorded with keeps the suffix too.
+case("R10", function()
+  local b, r = tmp .. "/v/web-beta", tmp .. "/v/web-rc"
+  fake_web(b, BETA); fake_web(r, RC)
+  chk("R10 the helper's --version is read with its pre-release suffix", Install._probe_web(b).version == BETA,
+      vim.inspect(Install._probe_web(b)))
+  chk("R10 also a release candidate's", Install._probe_web(r).version == RC, vim.inspect(Install._probe_web(r)))
+  local t = Install._web_target()
+  if not t then
+    io.write("  skip R10 download: no web helper prebuilt is made for this platform\n")
+    return
+  end
+  local P = plugin("web-beta", BETA)
+  local asset = Install._web_asset(t)
+  vim.env.JUPYNVIM_RELEASE_BASE = release(tmp .. "/rel-web", BETA_TAG, { [asset] = web_script(BETA) })
+  local final = Install.web_path(P)
+  vim.fn.mkdir(vim.fn.fnamemodify(final, ":h"), "p")
+  notes = {}
+  local ok, why = Install._fetch_web(BETA_TAG, t, final, BETA, P)
+  vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
+  chk("R10 a plugin at a beta installs the helper of the beta's release", ok == true and read_file(final) == web_script(BETA),
+      tostring(why) .. " / " .. notes_text())
+  chk("R10 its download names the pre-release tag", has(notes_text(), "downloading jupynvim-web " .. BETA_TAG), notes_text())
+  chk("R10 and records it at the beta", Install.web_installed_version(P) == BETA, tostring(Install.web_installed_version(P)))
+  local need = Install.web_needs_install(P, BETA)
+  chk("R10 which then needs no install", need == false, tostring(need))
+  local need2, why2 = Install.web_needs_install(P, "0.5.0")
+  chk("R10 a plugin at 0.5.0 with that helper installs again, naming both", need2 == true
+      and why2 == "is v0.5.0-beta.1, the plugin is v0.5.0", tostring(why2))
+
+  -- the final release's helper is not the beta's
+  os.remove(final)
+  vim.env.JUPYNVIM_RELEASE_BASE = release(tmp .. "/rel-web-wrong", BETA_TAG, { [asset] = web_script("0.5.0") })
+  local ok3, why3 = Install._fetch_web(BETA_TAG, t, final, BETA, P)
+  vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
+  chk("R10 a helper that reports 0.5.0 is refused for a plugin at 0.5.0-beta.1, naming both",
+      ok3 == false and why3 == "it is v0.5.0, not v0.5.0-beta.1" and vim.uv.fs_stat(final) == nil, tostring(why3))
+
+  -- the namespace is the whole tag here too
+  vim.env.JUPYNVIM_RELEASE_BASE = release(tmp .. "/rel-web-ns", BETA_TAG, { [asset] = web_script(BETA) },
+    "jupynvim-release-v0.5.0")
+  local ok4, why4 = Install._fetch_web(BETA_TAG, t, final, BETA, P)
+  vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
+  chk("R10 a helper of the beta's release signed for v0.5.0, the final's namespace, is refused for a plugin at 0.5.0-beta.1",
+      ok4 == false and has(why4, "failed its signature check") and vim.uv.fs_stat(final) == nil, tostring(why4))
+end)
+
 -- ── R5 the plugin's check of the binary it runs ──────────────────────────
 case("R5", function()
   local real_root, real_run, real_bg = J._plugin_root, Install.run, Install.run_lib_background
@@ -377,12 +441,14 @@ case("R8", function()
   vim.fn.mkdir(rel, "p")
   if okffi and vim.uv.fs_stat(REAL_LIB) then vim.uv.fs_copyfile(REAL_LIB, rel .. "/libjupynvim." .. EXT) end
   fake_core(rel .. "/jupynvim-core", RC7)
+  fake_web(rel .. "/jupynvim-web", RC7)
   local j, text = health(P)
   chk("R8 :checkhealth ran with a plugin at " .. RC7, j ~= nil, text)
   if not j then return end
   chk("R8 :checkhealth names the plugin's version, suffix and all",
       line_with(text, "jupynvim v" .. RC7 .. " at ") ~= nil, text)
   chk("R8 and the core at that version, OK", has(line_with(text, "jupynvim-core v" .. RC7 .. " at "), "OK"), text)
+  chk("R8 and the web helper at that version, OK", has(line_with(text, "jupynvim-web v" .. RC7 .. " at "), "OK"), text)
   if okffi and vim.uv.fs_stat(REAL_LIB) then
     -- the library is at this tree's version, never 0.5.0-rc.7: the loader
     -- compares the whole pre-release
@@ -392,9 +458,12 @@ case("R8", function()
   end
 
   fake_core(rel .. "/jupynvim-core", "0.5.0")
+  fake_web(rel .. "/jupynvim-web", "0.5.0")
   j, text = health(P)
   chk("R8 a core at 0.5.0 for a plugin at " .. RC7 .. ": a WARNING naming both", j ~= nil
       and has(line_with(text, "jupynvim-core is v0.5.0 but the plugin is v" .. RC7), "WARNING"), text)
+  chk("R8 so is a web helper at 0.5.0", j ~= nil
+      and has(line_with(text, "jupynvim-web is v0.5.0 but the plugin is v" .. RC7), "WARNING"), text)
 
   os.remove(rel .. "/jupynvim-core")
   j, text = health(P)
@@ -521,6 +590,11 @@ case("R9", function()
   local code, out = sh(vim.trim(vline) .. '\nprintf "%s" "$version"', P_BETA)
   chk("R9 build-lib reads the beta from core/Cargo.toml for the library check", code == 0 and out == BETA,
       vline .. " => " .. out)
+  local web = job("build-web")
+  local wline = code_line(web, "version=$(") or ""
+  local wcode, wout = sh(vim.trim(wline) .. '\nprintf "%s" "$version"', P_BETA)
+  chk("R9 build-web reads the beta from core/Cargo.toml for the helper check", wcode == 0 and wout == BETA,
+      wline .. " => " .. wout)
 
   -- the tag check, before anything is built
   local vjob = job("version")
@@ -528,8 +602,10 @@ case("R9", function()
   chk("R9 a job checks the tag against core/Cargo.toml", script ~= nil and has(script, "core/Cargo.toml"),
       table.concat(vjob, "\n"))
   local bneeds, lneeds = code_line(job("build"), "needs:") or "", code_line(lib, "needs:") or ""
-  chk("R9 and the core and library builds wait for it", bneeds:match("needs:.*%f[%w]version%f[^%w]") ~= nil
-      and lneeds:match("needs:.*%f[%w]version%f[^%w]") ~= nil, bneeds .. " / " .. lneeds)
+  local wneeds = code_line(web, "needs:") or ""
+  chk("R9 and the core, library and helper builds wait for it", bneeds:match("needs:.*%f[%w]version%f[^%w]") ~= nil
+      and lneeds:match("needs:.*%f[%w]version%f[^%w]") ~= nil and wneeds:match("needs:.*%f[%w]version%f[^%w]") ~= nil,
+      bneeds .. " / " .. lneeds .. " / " .. wneeds)
   local env_tag = code_line(vjob, "TAG:") or ""
   chk("R9 the check gets the tag from the pushed ref", env_tag:match("TAG:%s*%${{%s*github%.ref_name%s*}}") ~= nil,
       env_tag)
@@ -545,6 +621,44 @@ case("R9", function()
     write_file(P2 .. "/core/native/Cargo.toml", manifest("libjupynvim", "0.4.6"))
     local c4, o4 = sh(script, P2, { TAG = BETA_TAG })
     chk("R9 and a library manifest at another version fails it", c4 ~= 0 and has(o4, "0.4.6"), o4)
+    local P3 = plugin("tag-web", BETA)
+    write_file(P3 .. "/core/web/Cargo.toml", manifest("jupynvim-web", "0.5.0-beta.0"))
+    local c5, o5 = sh(script, P3, { TAG = BETA_TAG })
+    chk("R9 and so does a web helper manifest at another version", c5 ~= 0 and has(o5, "0.5.0-beta.0"), o5)
+  end
+end)
+
+-- ── R11 this tree names one version ──────────────────────────────────────
+-- The plugin reads core/Cargo.toml, the library reports core/native's and
+-- the web helper core/web's (and refuses a plugin of any other), so a
+-- release bump that misses one manifest ships assets that refuse each
+-- other. Cargo.lock records the same, and the release workflow's tag check
+-- passes for v<that version> on this very tree.
+case("R11", function()
+  local function first_version(path)
+    for l in ((read_file(path) or "") .. "\n"):gmatch("([^\n]*)\n") do
+      local v = l:match('^version%s*=%s*"([^"]+)"')
+      if v then return v end
+    end
+  end
+  local V = Install.source_version(REPO)
+  chk("R11 core/Cargo.toml names a version", type(V) == "string" and V ~= "", tostring(V))
+  if not V then return end
+  for _, m in ipairs({ "core/native/Cargo.toml", "core/web/Cargo.toml", "core/imghead/Cargo.toml" }) do
+    local v = first_version(REPO .. "/" .. m)
+    chk("R11 " .. m .. " names v" .. V .. " as core/Cargo.toml does", v == V, tostring(v))
+  end
+  local lock, locked = read_file(REPO .. "/core/Cargo.lock") or "", {}
+  for name, v in lock:gmatch('%[%[package%]%]\nname = "([^"]+)"\nversion = "([^"]+)"') do locked[name] = v end
+  for _, name in ipairs({ "jupynvim-core", "libjupynvim", "jupynvim-web", "jupynvim-imghead" }) do
+    chk("R11 Cargo.lock has " .. name .. " at v" .. V, locked[name] == V, tostring(locked[name]))
+  end
+  local script = run_block(job("version"))
+  if script then
+    local c, o = sh(script, REPO, { TAG = "v" .. V })
+    chk("R11 the release workflow's tag check passes for v" .. V .. " on this tree", c == 0, o)
+  else
+    chk("R11 the release workflow has its tag check", false, WF)
   end
 end)
 

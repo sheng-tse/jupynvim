@@ -63,6 +63,27 @@ fn p03_wrong_want_is_refused_with_exit_5() {
     assert_eq!(st.code(), Some(5), "{}", exit_desc(st));
 }
 
+/// The hello compares the whole version, a pre-release suffix included:
+/// a plugin at this release without its suffix (0.5.0 for a helper at
+/// 0.5.0-beta.2), or at a longer one that starts with it (0.5.0-beta.20),
+/// is refused like any other.
+#[test]
+fn p03b_hello_wants_the_whole_version() {
+    let v = core_version();
+    let mut wants = vec![format!("{v}0")];
+    if let Some((base, _)) = v.split_once('-') {
+        wants.push(base.to_string());
+    }
+    for want in wants {
+        let mut h = RawHelper::spawn();
+        let r = h.hello(&json!({ "want": want, "engine": "fake" }));
+        let e = assert_error(&r, "version");
+        assert!(e["error"].as_str().unwrap().contains(&format!("{want:?}")), "{want}: {e}");
+        let st = h.wait_exit(T).expect("exits");
+        assert_eq!(st.code(), Some(5), "{want}: {}", exit_desc(st));
+    }
+}
+
 #[test]
 fn p04_first_message_must_be_hello() {
     let mut h = RawHelper::spawn();
