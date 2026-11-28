@@ -30,6 +30,11 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   text, errors, PNGs, and animated GIFs. Notebooks pinned to a specific
   kernel version still open when only a related version is installed, via
   prefix and language fallback.
+- Outputs show their terminal colors: the 16 colors from your terminal's own
+  palette, 256 colors, truecolor, bold, dim, italic, underline styles,
+  strikethrough, and reverse, in results, displayed text, streams, errors, and
+  tracebacks. Other escape sequences are removed. The cell footer names the
+  kernel's language (Julia, R, Python, and so on).
 - Inline images using the Kitty graphics protocol. Native PNG placement, not
   ASCII art, unless you ask for it. Animated GIFs loop at native speed via
   ImageMagick frame extraction.
@@ -684,6 +689,41 @@ The palette is derived again when you change the colorscheme or `background`.
 canvas came from, and any setting that was ignored. The palette needs the
 in-process library (see Requirements); without it, colors stay as they are.
 
+### Terminal colors in outputs
+
+Kernels color their output with escape codes: IPython tracebacks, `printstyled`
+in Julia, the cli package in R, rich and tqdm in Python. jupynvim draws those
+colors and removes every other escape sequence (cursor movements, window
+titles, hyperlinks), so no `^[` shows. Bold does not turn a color into its
+bright form. A backspace takes the character before it, which is what a spinner
+or a counter means by it, and other control characters such as a bell are
+removed, so `!pip install` and `!7z` read as they do in a terminal.
+
+The 16 colors (0 to 7 and their bright forms 8 to 15) are your terminal's own,
+so an output looks as it does in the terminal. For each of the 16, the first of
+these that has a color is used:
+
+1. Your own definition of the group: `:hi JupynvimAnsi1 guifg=#ff5555` sets
+   color 1 (red), and the outputs on screen follow at once; the groups are
+   `JupynvimAnsi0` to `JupynvimAnsi15`. A colorscheme that clears highlights
+   clears this one too, so set it in a `ColorScheme` autocommand if you change
+   colorschemes. Without `termguicolors` the outputs take the nearest terminal
+   color, or the `ctermfg` you set.
+2. The terminal's answer to OSC 4. jupynvim asks for each of the 16 colors once
+   Neovim has started, and only with `termguicolors` on, in a terminal UI. A
+   terminal that does not answer a question within 200 ms leaves that color to
+   the next step. Inside tmux, tmux answers only for the colors set with its
+   `pane-colours` option.
+3. The colorscheme's terminal colors (`g:terminal_color_0` to
+   `g:terminal_color_15`).
+4. VS Code's default terminal colors for a dark or a light background.
+
+Colors 16 to 255 are the standard 256-color values, and 24-bit colors are drawn
+as they are. Without `termguicolors`, the terminal draws the 16 colors itself,
+the other colors come out as the nearest color the terminal has, and dim is not
+shown. Output colors need the in-process library (see Requirements); without
+it the escape codes are removed and the text is plain.
+
 ## How the LSP integration works
 
 Two non-obvious tricks make basedpyright behave on `.ipynb`.
@@ -929,6 +969,9 @@ Images inside an Output widget show above the widget's text, not in place.
 Remote LSP is partial. Kernel-driven completion and hover work over SSH, but
 running a full editor language server on the remote and relaying it is still
 in progress; editor-side LSP features are most complete on local notebooks.
+
+Past about a thousand distinct 24-bit colors in a session, further colors in
+outputs are drawn with the nearest of 512.
 
 A Neovim built without LuaJIT, or one linked against musl as on Alpine,
 cannot load the prebuilt `libjupynvim`, and jupynvim runs without it.

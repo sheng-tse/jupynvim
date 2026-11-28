@@ -21,6 +21,8 @@
 #       caption has a rule of its own beside the table's style attribute: every
 #       value stays in its column, no attribute text shows, the caption is the
 #       first line.
+#   s6  a saved Styler over colored log text: an escape sequence in a cell reads
+#       as a browser shows it, and the columns after the cell stay in line.
 #
 #   bash tests/screen/outputs/styler_screen.sh [case numbers...]
 set -u
@@ -264,6 +266,19 @@ case_5() {
   holds "s5: a caption rule beats the table's caption-side: the caption is the first line" \
     'golden_in_order "$WORK/golden_caprule"'
   holds "s5: the repr of a Styler is not on the screen" 'no_repr'
+}
+
+case_6() {
+  cat > "$WORK/golden_ansi" <<'GOLD'
+                   log    n
+0           [31mred[0m    1
+1  a longer plain cell  333
+GOLD
+  stop_session; make_saved_many styler_ansi_cell; rm -rf "$WORK/state"; launch_nb
+  holds "s6: a cell's escape sequence leaves the columns after it in line" \
+    'wait_pane "plain cell\\s+333\\s*$" 30 && golden_in_order "$WORK/golden_ansi"'
+  holds "s6: no ^[ shows" '! pane_has "\\^\\["'
+  holds "s6: the repr of the Styler is not on the screen" 'no_repr'
 }
 
 run_cases "$@"

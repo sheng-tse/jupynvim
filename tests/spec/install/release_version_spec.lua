@@ -9,7 +9,8 @@
 -- Every case uses a copy of the plugin whose core/Cargo.toml names a fixed
 -- pre-release, so the checks hold whatever version this tree is at. Nothing
 -- touches the network: releases are directories (file://) and the binaries
--- are shell scripts that answer --version.
+-- are shell scripts that answer --version. Releases are signed with a
+-- throwaway key that the plugin copies list in keys/allowed_signers.
 
 local fails = 0
 local function chk(name, cond, detail)
@@ -27,6 +28,21 @@ vim.opt.runtimepath:prepend(REPO)
 package.path = REPO .. "/lua/?.lua;" .. REPO .. "/lua/?/init.lua;" .. package.path
 local tmp = vim.fn.tempname()
 vim.fn.mkdir(tmp, "p")
+
+-- The real ssh-keygen signs here and verifies in the installer; an agent
+-- must not be asked for the throwaway key.
+vim.env.SSH_AUTH_SOCK = nil
+local KEYGEN = vim.fn.exepath("ssh-keygen")
+if KEYGEN == "" then
+  io.write("\nFAIL ssh-keygen must be on PATH: this spec signs with the real one\n")
+  vim.cmd("cquit 1")
+end
+vim.fn.mkdir(tmp .. "/keys", "p")
+local KEY = tmp .. "/keys/release"
+do
+  local r = vim.system({ KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "jnv-test", "-f", KEY }, { text = true }):wait(30000)
+  assert(r.code == 0, "ssh-keygen could not make a key: " .. tostring(r.stderr))
+end
 
 local BETA, RC = "0.5.0-beta.1", "0.5.0-rc.1"
 local BETA_TAG = "v" .. BETA
@@ -51,7 +67,19 @@ local function manifest(name, version)
   return ('[package]\nname = "%s"\nversion = "%s"\nedition = "2021"\n\n[dependencies]\n'
     .. 'serde = { version = "1", features = ["derive"] }\n'):format(name, version)
 end
--- A copy of the plugin (its Lua and both manifests) at `version`.
+-- What a plugin copy's keys/allowed_signers says: the plugin's own comment
+-- lines, then the throwaway release key.
+local ALLOWED = (function()
+  local out = {}
+  for line in ((read_file(REPO .. "/keys/allowed_signers") or "") .. "\n"):gmatch("([^\n]*)\n") do
+    if line:sub(1, 1) == "#" then out[#out + 1] = line end
+  end
+  local kind, key = (read_file(KEY .. ".pub") or ""):match("^(%S+)%s+(%S+)")
+  assert(kind and key, "no public key at " .. KEY .. ".pub")
+  out[#out + 1] = "jupynvim-release " .. kind .. " " .. key .. " jnv-test"
+  return table.concat(out, "\n") .. "\n"
+end)()
+-- A copy of the plugin (its Lua, both manifests and its signers) at `version`.
 local function plugin(name, version)
   local dir = tmp .. "/" .. name
   vim.fn.mkdir(dir .. "/core/native", "p")
@@ -59,6 +87,7 @@ local function plugin(name, version)
   assert(cp.code == 0, "cp: " .. tostring(cp.stderr))
   write_file(dir .. "/core/Cargo.toml", manifest("jupynvim-core", version))
   write_file(dir .. "/core/native/Cargo.toml", manifest("libjupynvim", version))
+  write_file(dir .. "/keys/allowed_signers", ALLOWED)
   return dir
 end
 local function fake_core(path, version)
@@ -120,17 +149,29 @@ case("R2", function()
 end)
 
 -- ── R3 the core's download from a pre-release ────────────────────────────
--- A release laid out like GitHub's downloads: <base>/<tag>/<asset> and its
--- SHA256SUMS, with real curl and the real checksum check.
-local function release(dir, tag, assets)
+-- A release laid out like GitHub's downloads: <base>/<tag>/<asset>, each
+-- with its <asset>.sig, and SHA256SUMS with its own, with real curl and the
+-- real signature check. `ns` is the namespace signed for, the tag's own
+-- unless given.
+local function sign(p, ns)
+  local r = vim.system({ "/bin/sh", "-c", 'exec "$1" -q -Y sign -f "$2" -n "$3" < "$4"', "sh", KEYGEN, KEY, ns, p },
+    { text = true }):wait(30000)
+  assert(r.code == 0 and has(r.stdout, "-----BEGIN SSH SIGNATURE-----"), "ssh-keygen could not sign: " .. tostring(r.stderr))
+  write_file(p .. ".sig", r.stdout)
+end
+local function release(dir, tag, assets, ns)
+  ns = ns or ("jupynvim-release-" .. tag)
   local sums = {}
   for name, body in pairs(assets) do
     local p = dir .. "/" .. tag .. "/" .. name
     write_file(p, body)
+    sign(p, ns)
     sums[#sums + 1] = sha256(p) .. "  " .. name
   end
   table.sort(sums)
-  write_file(dir .. "/" .. tag .. "/SHA256SUMS", table.concat(sums, "\n") .. "\n")
+  local sums_path = dir .. "/" .. tag .. "/SHA256SUMS"
+  write_file(sums_path, table.concat(sums, "\n") .. "\n")
+  sign(sums_path, ns)
   return "file://" .. dir
 end
 local function core_script(version) return "#!/bin/sh\necho 'jupynvim-core " .. version .. "'\n" end
@@ -151,7 +192,7 @@ case("R3", function()
       tostring(res) .. " / " .. notes_text())
   chk("R3 and the installed core reports the beta", Install._run_version(final).version == BETA,
       vim.inspect(Install._run_version(final)))
-  chk("R3 its checksum was verified", has(notes_text(), "checksum verified"), notes_text())
+  chk("R3 its signature was verified", has(notes_text(), "signature verified"), notes_text())
 
   -- the final release's binary is not the beta's, nor the other way round
   local wrong = {}
@@ -159,10 +200,17 @@ case("R3", function()
   vim.env.JUPYNVIM_RELEASE_BASE = release(tmp .. "/rel-wrong", BETA_TAG, wrong)
   local dest = tmp .. "/wrong/jupynvim-core"
   vim.fn.mkdir(tmp .. "/wrong", "p")
-  local okf, why = Install._fetch(BETA_TAG, targets[1], dest, BETA)
+  local okf, why = Install._fetch(BETA_TAG, targets[1], dest, BETA, P_BETA)
   vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
   chk("R3 a core that reports 0.5.0 is refused for a plugin at 0.5.0-beta.1, naming both",
       okf == false and why == "it is v0.5.0, not v0.5.0-beta.1" and vim.uv.fs_stat(dest) == nil, tostring(why))
+
+  -- the namespace is the whole tag: the final's does not stand in for the beta's
+  vim.env.JUPYNVIM_RELEASE_BASE = release(tmp .. "/rel-ns", BETA_TAG, assets, "jupynvim-release-v0.5.0")
+  local okn, whyn = Install._fetch(BETA_TAG, targets[1], dest, BETA, P_BETA)
+  vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
+  chk("R3 a core of the beta's release signed for v0.5.0, the final's namespace, is refused for a plugin at 0.5.0-beta.1",
+      okn == false and has(whyn, "failed its signature check") and vim.uv.fs_stat(dest) == nil, tostring(whyn))
 end)
 
 -- ── R4 the library's download from a pre-release ─────────────────────────
@@ -196,6 +244,15 @@ case("R4", function()
   vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
   chk("R4 a library that reports 0.5.0 is refused for a plugin at 0.5.0-beta.1, naming both",
       ok2 == false and why2 == "it is v0.5.0, not v0.5.0-beta.1" and vim.uv.fs_stat(final) == nil, tostring(why2))
+
+  -- a library that would load is refused all the same when the signature
+  -- is for the final's namespace
+  probe_says(P, BETA)
+  vim.env.JUPYNVIM_RELEASE_BASE = release(tmp .. "/rel-lib-ns", BETA_TAG, { [asset] = "a library\n" }, "jupynvim-release-v0.5.0")
+  local ok3, why3 = Install._fetch_lib(BETA_TAG, t, final, BETA, P)
+  vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
+  chk("R4 a library of the beta's release signed for v0.5.0, the final's namespace, is refused for a plugin at 0.5.0-beta.1",
+      ok3 == false and has(why3, "failed its signature check") and vim.uv.fs_stat(final) == nil, tostring(why3))
 end)
 
 -- ── R5 the plugin's check of the binary it runs ──────────────────────────
@@ -221,9 +278,15 @@ case("R5", function()
     fake_core(cand, "0.5.0")
     J.config.auto_install = false
     notes = {}
+    local Log = require("jupynvim.log")
+    local log0 = #(read_file(Log.path()) or "")
     got = J._locate_core()
-    chk("R5 a core at 0.5.0 for a plugin at 0.5.0-beta.1 is a mismatch, and the notice names both", got == cand
-        and #runs == 0 and has(notes_text(), "jupynvim-core is v0.5.0 but the plugin is v0.5.0-beta.1"), notes_text())
+    local logged = (read_file(Log.path()) or ""):sub(log0 + 1)
+    chk("R5 a core at 0.5.0 for a plugin at 0.5.0-beta.1 is a mismatch: one WARN that fits the message line, and its"
+        .. " whole line, naming both, in the log", got == cand and #runs == 0 and #notes == 1
+        and notes[1].level == vim.log.levels.WARN and vim.fn.strdisplaywidth(notes[1].msg) <= vim.v.echospace
+        and has(logged, "jupynvim-core is v0.5.0 but the plugin is v0.5.0-beta.1"),
+        notes_text() .. " / log: " .. logged:sub(-300))
 
     J.config.auto_install = true
     J._reset_install_tried()

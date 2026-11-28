@@ -25,6 +25,9 @@
 -- at load time.
 
 local log = require("jupynvim.log")
+-- the records of an output's text (rows and their colors); the module needs neither
+-- the notebook module nor the library at load
+local OT = require("jupynvim.notebook.outtext")
 
 local W = {}
 
@@ -462,18 +465,26 @@ local function empty() return { lines = {}, spans = {} } end
 -- one). A row that holds a data URI becomes the cell's marker for it (init.lua
 -- _text_row) here, at the leaf, so no box ever lines its columns up to the URI's
 -- width. Every block of text is made here, so none can slip one through (a
--- progress bar's one row takes the same rule).
-local function lines_block(lines)
+-- progress bar's one row takes the same rule). refs: optional, refs[k] the record
+-- reference of line k (below).
+local function lines_block(lines, refs)
   local text_row = notebook()._text_row
-  local rows = {}
-  for _, l in ipairs(lines) do
+  local rows, spans = {}, {}
+  for k, l in ipairs(lines) do
     if l:find("\n", 1, true) then
       for _, part in ipairs(vim.split(l, "\n", { plain = true })) do rows[#rows + 1] = (text_row(part)) end
     else
-      rows[#rows + 1] = (text_row(l))
+      local row, marker = text_row(l)
+      rows[#rows + 1] = row
+      -- A row that is a record's row (refs[k] = { rec, i }, from the output builder)
+      -- has the colors of that record: a span over the whole row whose 4th field is
+      -- the reference instead of a group name. The boxes move it with the text and cut
+      -- it where they cut the row; the cell resolves it (init.lua build, _resolve).
+      local ref = refs and refs[k]
+      if ref and not marker and #l > 0 then spans[#spans + 1] = { #rows, 0, #l, ref } end
     end
   end
-  return { lines = rows, spans = {} }
+  return { lines = rows, spans = spans }
 end
 local function leaf(s) return lines_block({ s }) end
 
@@ -1209,6 +1220,15 @@ local function collect_images(ctx, id, j, o)
   end
 end
 
+-- Every row of a record appended to rows, and its reference to refs.
+local function record_rows(rec, rows, refs)
+  for i = 1, rec:n() do
+    rows[#rows + 1] = rec:row(i)
+    refs[#rows] = { rec = rec, i = i }
+  end
+  return rows, refs
+end
+
 local function output_block(ctx, id, e, depth)
   local outs = nn(e.state.outputs)
   if type(outs) ~= "table" then return empty() end
@@ -1222,10 +1242,10 @@ local function output_block(ctx, id, e, depth)
       if kind == "stream" and not ctx.images_only then
         -- cut the way a cell's stream is cut, before the text passes (init.lua
         -- _stream_rows): the marker row carries its hidden count to the cell's count
-        local rows, mark, hidden = nbm._stream_rows(as_str(o.text), ctx.cap,
-          function() return nbm._more_after(outs, j) end)
+        local rows, mark, hidden, refs = nbm._stream_rows(as_str(o.text), ctx.cap,
+          function() return nbm._more_after(outs, j) end, o)
         if not (#rows == 1 and rows[1] == "" and not mark) then
-          local part = lines_block(rows)
+          local part = lines_block(rows, refs)
           if mark then part.hides = { [mark] = hidden } end
           parts[#parts + 1] = part
         end
@@ -1238,20 +1258,26 @@ local function output_block(ctx, id, e, depth)
           parts[#parts + 1] = nested
         elseif not ctx.images_only then
           local txt = nbm._result_text(o)
-          if txt ~= "" then parts[#parts + 1] = lines_block(vim.split(txt, "\n", { plain = true })) end
+          if txt ~= "" then
+            -- a widget shows every row of its text (no window): a full record
+            local rows, refs = record_rows(OT.get(o, "r", txt), {}, {})
+            parts[#parts + 1] = lines_block(rows, refs)
+          end
         end
         if ctx.images then collect_images(ctx, id, j, o) end
       elseif kind == "error" and not ctx.images_only then
-        local lines = {}
-        -- an evalue may span lines: lines_block gives each line its own row
+        local rows, refs = {}, {}
+        -- an evalue may span lines: the record gives each line its own row
         local msg = as_str(o.ename) .. ": " .. as_str(o.evalue)
-        if msg ~= ": " then lines[#lines + 1] = msg end
-        for _, tb in ipairs(list_of(o.traceback)) do
-          for _, l in ipairs(vim.split(nbm._strip_ansi(as_str(tb)), "\n", { plain = true })) do
-            lines[#lines + 1] = l
-          end
+        if msg ~= ": " then record_rows(OT.get(o, "m", msg), rows, refs) end
+        local tb = list_of(o.traceback)
+        if #tb > 0 then
+          -- the entries are one text, so a color that an entry leaves on goes on into the next
+          local entries = {}
+          for k, entry in ipairs(tb) do entries[k] = as_str(entry) end
+          record_rows(OT.get(o, "t", table.concat(entries, "\n")), rows, refs)
         end
-        if #lines > 0 then parts[#parts + 1] = lines_block(lines) end
+        if #rows > 0 then parts[#parts + 1] = lines_block(rows, refs) end
       end
     end
   end

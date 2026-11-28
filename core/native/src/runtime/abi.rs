@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// ABI major version: a loader requires an equal major.
 pub const ABI_MAJOR: u32 = 1;
 /// ABI minor version: a loader requires at least the minor it was built for.
-pub const ABI_MINOR: u32 = 1;
+pub const ABI_MINOR: u32 = 2;
 
 // Status codes (`int32_t`), returned by functions and in `jnv_done.status`.
 /// Success.
@@ -41,8 +41,9 @@ pub const FLAG_COPY: u32 = 256;
 /// The bits of the flags that hold the priority (not part of the header).
 pub const PRIO_MASK: u32 = 3;
 
-// Job kinds. 0x0001 to 0x00ff are the diagnostics in `jobs`, 0x0800 to
-// 0x08ff the palette's (ABI 1.1).
+// Job kinds. 0x0001 to 0x00ff are the diagnostics in `jobs`, 0x0600 and
+// 0x0601 the output text builder's (ABI 1.2), 0x0800 to 0x08ff the
+// palette's (ABI 1.1).
 /// No work, no result.
 pub const KIND_NOP: u32 = 1;
 /// A copy of the input.
@@ -57,6 +58,15 @@ pub const KIND_SLEEP: u32 = 5;
 pub const KIND_PANIC: u32 = 6;
 /// n bytes (u64 little endian input) where byte i is i % 251.
 pub const KIND_FILL: u32 = 7;
+/// Output text: text in, the doc of `outtext` out (rows with their color
+/// spans, escape sequences and carriage returns resolved).
+pub const KIND_OUTTEXT: u32 = 1536;
+/// Output text, only the rows a capped output shows: a request that points
+/// at the caller's text in, the window doc of `outtext::window` out. The text
+/// stays with the caller while the job can read it (a call: until it
+/// returns; a submit, with or without `JNV_FLAG_COPY`, which copies the
+/// request only: until the completion is polled).
+pub const KIND_OUTTEXT_WINDOW: u32 = 1537;
 /// Derive the palette's color tokens from a colorscheme's highlight groups
 /// (text in, text out; see `palette::wire`).
 pub const KIND_PALETTE: u32 = 2048;
@@ -93,6 +103,8 @@ pub const C_CONSTANTS: &[(&str, i64)] = &[
     ("JNV_KIND_SLEEP", KIND_SLEEP as i64),
     ("JNV_KIND_PANIC", KIND_PANIC as i64),
     ("JNV_KIND_FILL", KIND_FILL as i64),
+    ("JNV_KIND_OUTTEXT", KIND_OUTTEXT as i64),
+    ("JNV_KIND_OUTTEXT_WINDOW", KIND_OUTTEXT_WINDOW as i64),
     ("JNV_KIND_PALETTE", KIND_PALETTE as i64),
     ("JNV_KIND_PALETTE_SCHEMA", KIND_PALETTE_SCHEMA as i64),
     ("JNV_KIND_PALETTE_READABLE", KIND_PALETTE_READABLE as i64),
@@ -193,9 +205,9 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_one_one() {
+    fn abi_version_is_one_two() {
         assert_eq!(ABI_MAJOR, 1);
-        assert_eq!(ABI_MINOR, 1);
+        assert_eq!(ABI_MINOR, 2);
     }
 
     #[test]
@@ -220,6 +232,8 @@ mod tests {
             ("JNV_KIND_SLEEP", KIND_SLEEP as i64),
             ("JNV_KIND_PANIC", KIND_PANIC as i64),
             ("JNV_KIND_FILL", KIND_FILL as i64),
+            ("JNV_KIND_OUTTEXT", KIND_OUTTEXT as i64),
+            ("JNV_KIND_OUTTEXT_WINDOW", KIND_OUTTEXT_WINDOW as i64),
             ("JNV_KIND_PALETTE", KIND_PALETTE as i64),
             ("JNV_KIND_PALETTE_SCHEMA", KIND_PALETTE_SCHEMA as i64),
             ("JNV_KIND_PALETTE_READABLE", KIND_PALETTE_READABLE as i64),
@@ -231,7 +245,7 @@ mod tests {
         let values: Vec<i64> = C_CONSTANTS.iter().map(|c| c.1).collect();
         assert_eq!(
             values,
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 256, 1, 2, 3, 4, 5, 6, 7, 2048, 2049, 2050, 1, 2]
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 256, 1, 2, 3, 4, 5, 6, 7, 1536, 1537, 2048, 2049, 2050, 1, 2]
         );
         let mut names: Vec<&str> = C_CONSTANTS.iter().map(|c| c.0).collect();
         names.sort_unstable();

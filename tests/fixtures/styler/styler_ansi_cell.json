@@ -1,0 +1,7 @@
+{
+ "pandas": "3.0.0",
+ "data": {
+  "text/plain": "<pandas.io.formats.style.Styler object at 0x10b5c6e40>",
+  "text/html": "<style type=\"text/css\">\n</style>\n<table id=\"T_0f717\">\n  <thead>\n    <tr>\n      <th class=\"blank level0\" >&nbsp;</th>\n      <th id=\"T_0f717_level0_col0\" class=\"col_heading level0 col0\" >log</th>\n      <th id=\"T_0f717_level0_col1\" class=\"col_heading level0 col1\" >n</th>\n    </tr>\n  </thead>\n  <tbody>\n    <tr>\n      <th id=\"T_0f717_level0_row0\" class=\"row_heading level0 row0\" >0</th>\n      <td id=\"T_0f717_row0_col0\" class=\"data row0 col0\" >\u001b[31mred\u001b[0m</td>\n      <td id=\"T_0f717_row0_col1\" class=\"data row0 col1\" >1</td>\n    </tr>\n    <tr>\n      <th id=\"T_0f717_level0_row1\" class=\"row_heading level0 row1\" >1</th>\n      <td id=\"T_0f717_row1_col0\" class=\"data row1 col0\" >a longer plain cell</td>\n      <td id=\"T_0f717_row1_col1\" class=\"data row1 col1\" >333</td>\n    </tr>\n  </tbody>\n</table>\n"
+ }
+}

@@ -302,7 +302,13 @@ do
   chk("a number of lines in one copy leaves the other as it was",
       #NB.output_lines(cell(ba, "long")) == 106 and #NB.output_lines(cell(bb, "long")) == long_rows)
   -- the images too: owned by the cell id alone, hiding the plot in one copy
-  -- freed the other copy's
+  -- freed the other copy's. Both copies in a window: an image no window shows
+  -- or nears is not sent (and the open draws its first frame before it asks
+  -- for its pictures, so a copy hidden right after its open never sent one).
+  vim.cmd("split")
+  vim.api.nvim_set_current_buf(bb)
+  vim.cmd("wincmd p")
+  Render.refresh_sync(NB.get(bb), vim.fn.bufwinid(bb))
   chk("the other copy's plot is in the terminal", plot_sent(true, bb))
   hide(ba, "plot")
   Render.refresh_sync(NB.get(ba), vim.fn.bufwinid(ba))
@@ -311,6 +317,7 @@ do
       Image._placements[plot_key(bb)] ~= nil and plot_rows(bb) == ROWS, plot_rows(bb) .. " rows")
   pcall(vim.api.nvim_buf_delete, ba, { force = true })
   pcall(vim.api.nvim_buf_delete, bb, { force = true })
+  vim.cmd("silent! only")
   Image.clear_all()
 end
 

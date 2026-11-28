@@ -69,7 +69,8 @@ local function child(case, env, cwd, repo)
   end
   local ok, j = pcall(vim.json.decode, line or "")
   if not ok or type(j) ~= "table" then
-    return nil, ("exit %s, stdout %q, stderr %q"):format(tostring(r.code), r.stdout or "", r.stderr or "")
+    return nil, ("exit %s, signal %s, stdout %q, stderr %q"):format(tostring(r.code), tostring(r.signal), r.stdout or "",
+      r.stderr or "")
   end
   j.notes = type(j.notes) == "table" and j.notes or {}
   j.status = type(j.status) == "table" and j.status or {}
@@ -94,6 +95,9 @@ if not okreq or type(N) ~= "table" then finish() return end
 local S = debug.getregistry().jupynvim_native
 chk("A1 the state lives in the Lua registry", type(S) == "table")
 chk("A1 the require loads nothing (state unloaded)", N.status().state == "unloaded", N.status().state)
+local okw, rw = pcall(function() return N.await({ [1] = true }, 5) end)
+chk("A1 await with no library is true and loads nothing",
+    okw and rw == true and N.status().state == "unloaded", tostring(rw) .. " " .. N.status().state)
 
 -- A load happens once per process, so a value over budget is measured again
 -- in up to two fresh processes; the first one under budget passes.
@@ -125,7 +129,7 @@ io.write(("  status: state=%s version=%s abi=%s path=%s workers=%s load_ms=%.3f 
   tonumber(st.load_ms) or -1, tostring(st.reason), tostring(st.fix)))
 chk("A3 state is ok", st.state == "ok", st.state)
 chk("A3 version equals core/Cargo.toml (v" .. tostring(VERSION) .. ")", st.version == VERSION, st.version)
-chk("A3 ABI is 1.1", st.abi == "1.1", st.abi)
+chk("A3 ABI is 1.2", st.abi == "1.2", st.abi)
 chk("A3 path is the build next to jupynvim-core", st.path == LIB, st.path)
 chk("A3 and it came from the plugin's own place (source plugin)", st.source == "plugin", tostring(st.source))
 chk("A3 1 to 4 worker threads", type(st.workers) == "number" and st.workers >= 1 and st.workers <= 4,
@@ -163,10 +167,10 @@ for name, val in (block or ""):gmatch("JNV_([%w_]+)%s*=%s*(%d+)") do
   chk(("A5 JNV_%s = %d in ffi.C and in native.lua"):format(name, val),
       okc and cval == val and lua == val, ("ffi %s, lua %s"):format(tostring(cval), tostring(lua)))
 end
-chk("A5 the header declares all 24 constants", consts == 24, consts)
+chk("A5 the header declares all 26 constants", consts == 26, consts)
 local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
 chk("A5 native.lua has no constant the header lacks",
-    count(N.KIND) == 10 and count(N.STATUS) == 8 and count(N.PRIO) == 3)
+    count(N.KIND) == 12 and count(N.STATUS) == 8 and count(N.PRIO) == 3)
 local lib = N.lib()
 chk("A6 lib() gives the loaded library", lib ~= nil and lib == S.lib)
 local kinds_ok = true
@@ -179,8 +183,700 @@ chk("A6 jnv_kind_supported is 1 for the palette kinds 2048 to 2050",
     and N.KIND.PALETTE == 2048 and N.KIND.PALETTE_SCHEMA == 2049 and N.KIND.PALETTE_READABLE == 2050)
 chk("A6 and 0 for 2047 and 2051",
     lib.jnv_kind_supported(2047) == 0 and lib.jnv_kind_supported(2051) == 0)
-chk("A6 has_abi(0) is true, has_abi(1) is true, has_abi(2) is false",
-    N.has_abi(0) == true and N.has_abi(1) == true and N.has_abi(2) == false)
+chk("A6 jnv_kind_supported is 1 for the output text kind 1536 and 0 for 1535 and 1538",
+    lib.jnv_kind_supported(1536) == 1 and lib.jnv_kind_supported(1535) == 0 and lib.jnv_kind_supported(1538) == 0
+    and N.KIND.OUTTEXT == 1536)
+chk("A6 jnv_kind_supported is 1 for the output text window kind 1537",
+    lib.jnv_kind_supported(1537) == 1 and N.KIND.OUTTEXT_WINDOW == 1537)
+chk("A6 has_abi(0), has_abi(1) and has_abi(2) are true, has_abi(3) is false",
+    N.has_abi(0) == true and N.has_abi(1) == true and N.has_abi(2) == true and N.has_abi(3) == false)
+-- A6b. Kind 1537 takes a request that holds the address of the caller's
+-- text. Only call_raw_ptr and submit_ptr send one; every entry that takes a
+-- Lua string refuses it without calling the library, so text from a kernel
+-- is never read as a request, and the refusal names the entry to use.
+do
+  chk("A6b sizeof(jnv_outtext_req) is 24", ffi.sizeof("jnv_outtext_req") == 24, ffi.sizeof("jnv_outtext_req"))
+  chk("A6b PTR_KINDS names exactly kind 1537",
+      N.PTR_KINDS[1537] == true and count(N.PTR_KINDS) == 1 and not N.PTR_KINDS[1536])
+  -- a request string with text 0 and len 1: the library would answer it with
+  -- an error (status 1) without reading any address, so a missing refusal
+  -- fails this check cleanly instead of crashing
+  local R = ffi.string(ffi.new("uint64_t[2]", 0, 1), 16) .. ffi.string(ffi.new("uint32_t[2]", 0, 0), 8)
+  chk("A6b the request string is 24 bytes", #R == 24)
+  local want = "libjupynvim: kind 1537 takes a request pointer (call_raw_ptr)"
+  local want_submit = "libjupynvim: kind 1537 takes a request pointer (submit_ptr)"
+  local pend0 = S.ctx:pending_count()
+  local ok1, msg1, st1 = N.call(1537, "x")
+  chk("A6b call(1537, string) is refused: false, the message, status 4", ok1 == false and msg1 == want and st1 == 4,
+      ("%s %s %s"):format(tostring(ok1), tostring(msg1), tostring(st1)))
+  local sraw, braw = N.call_raw(1537, R)
+  chk("A6b call_raw(1537, string) gives status 4 and no buffer", sraw == 4 and braw == nil,
+      ("%s %s"):format(tostring(sraw), tostring(braw)))
+  local jid, jmsg, jst = N.submit(1537, R, nil, function() end)
+  chk("A6b submit(1537, string) is refused: nil, the message naming submit_ptr, status 4",
+      jid == nil and jmsg == want_submit and jst == 4,
+      ("%s %s %s"):format(tostring(jid), tostring(jmsg), tostring(jst)))
+  local jid2, jmsg2, jst2 = N.submit(1537, R, { raw = true, copy = true }, function() end)
+  chk("A6b submit(1537, string, raw and copy) is refused too", jid2 == nil and jmsg2 == want_submit and jst2 == 4)
+  chk("A6b nothing was queued by the refused submits", S.ctx:pending_count() == pend0, S.ctx:pending_count())
+  -- the kind as the FFI would convert it: a float, a float string, a cdata
+  local odd = { 1537.0, 1537.5, "1537", ffi.new("uint32_t", 1537), ffi.new("int64_t", 1537), 1537 + 4294967296,
+    -4294965759 }
+  local all_refused = true
+  for i, k in ipairs(odd) do
+    local okk, mk, sk = N.call(k, "x")
+    local sr, br = N.call_raw(k, R)
+    local jk, jm = N.submit(k, R, nil, function() end)
+    if okk ~= false or sk ~= 4 or mk ~= want or sr ~= 4 or br ~= nil or jk ~= nil or jm ~= want_submit then
+      all_refused = false
+      io.write(("    odd kind %d (%s) was not refused: %s %s %s %s\n"):format(i, tostring(k), tostring(okk), tostring(sk),
+        tostring(sr), tostring(jk)))
+    end
+  end
+  chk("A6b call, call_raw and submit refuse kind 1537 however the number is written", all_refused)
+  -- and a private context refuses the same
+  local pc = N._new_context({ workers = 1 })
+  chk("A6b a private context refuses 1537 the same way",
+      pc ~= nil and select(3, pc:call(1537, "x")) == 4 and select(1, pc:call_raw(1537, R)) == 4
+      and select(3, pc:submit(1537, R)) == 4 and select(2, pc:call(1537, "x")) == want
+      and select(2, pc:submit(1537, R)) == want_submit)
+  if pc then pc:close() end
+  -- call_raw_ptr raises on anything but a cdata pointer and a number
+  local okp = pcall(N.call_raw_ptr, 1537, "a string", 24)
+  chk("A6b call_raw_ptr(1537, string, 24) raises", okp == false)
+  chk("A6b call_raw_ptr raises on nil and on a number", pcall(N.call_raw_ptr, 1537, nil, 24) == false
+      and pcall(N.call_raw_ptr, 1537, 5, 24) == false)
+  chk("A6b call_raw_ptr raises on a length that is not a number",
+      pcall(N.call_raw_ptr, 1537, ffi.cast("const char *", R), "24") == false
+      and pcall(N.call_raw_ptr, 1537, ffi.cast("const char *", R), -1) == false)
+  -- a request over "a\nb\nc" with head 1 and tail 1
+  local text = "a\nb\nc"
+  local REQ = ffi.new("jnv_outtext_req[1]")
+  REQ[0].text = ffi.cast("uintptr_t", ffi.cast("const char *", text))
+  REQ[0].len = #text
+  REQ[0].head = 1
+  REQ[0].tail = 1
+  local before = N.lib().jnv_live_buffers()
+  local st, buf = N.call_raw_ptr(1537, ffi.cast("const char *", REQ), 24)
+  chk("A6b call_raw_ptr(1537, request, 24) gives status 0 and a buffer", st == 0 and buf ~= nil,
+      ("%s %s"):format(tostring(st), tostring(buf)))
+  if st == 0 and buf ~= nil then
+    local u = ffi.cast("const uint32_t *", buf.ptr)
+    chk("A6b the buffer is a JNOW doc of 74 bytes: magic JNOW", ffi.string(buf.ptr, 4) == "JNOW" and tonumber(buf.len) == 74,
+        ("%s %s"):format(ffi.string(buf.ptr, 4), tostring(tonumber(buf.len))))
+    chk("A6b npieces 3, head_rows 1, tail_first 3, last 3, nrows 2",
+        u[6] == 3 and u[7] == 1 and u[8] == 3 and u[9] == 3 and u[1] == 2,
+        ("%d %d %d %d %d"):format(u[6], u[7], u[8], u[9], u[1]))
+    chk("A6b the text of the two entries is a and c", ffi.string(ffi.cast("const uint8_t *", buf.ptr) + 72, 2) == "ac")
+    chk("A6b the buffer is 4-byte aligned", tonumber(ffi.cast("uintptr_t", buf.ptr)) % 4 == 0)
+    N.free(buf)
+  end
+  chk("A6b the buffer was freed", N.lib().jnv_live_buffers() == before)
+  -- a request the library refuses gives its message, not a crash
+  local bad = ffi.new("jnv_outtext_req[1]")
+  bad[0].text = 0
+  bad[0].len = 5
+  local stb, bufb = N.call_raw_ptr(1537, ffi.cast("const char *", bad), 24)
+  chk("A6b a request with a null text and a length is an ERR with a message", stb == 1 and bufb ~= nil
+      and ffi.string(bufb.ptr, tonumber(bufb.len)):find("outtext", 1, true) ~= nil,
+      ("%s %s"):format(tostring(stb), tostring(bufb)))
+  if bufb ~= nil then N.free(bufb) end
+  local stl = N.call_raw_ptr(1537, ffi.cast("const char *", bad), 23)
+  chk("A6b a request of 23 bytes is an ERR", stl == 1)
+  -- the same request through a jnv_submit directly (past native.lua's guard)
+  -- runs on a worker and gives the doc a call gives (the text stays alive
+  -- in this scope until the completion is read)
+  local lib2 = N.lib()
+  local ctx2 = lib2.jnv_open(1, ffi.new("jnv_buf*[1]"))
+  local job = ffi.new("uint64_t[1]")
+  local sst = lib2.jnv_submit(ctx2, 1537, 1, ffi.cast("const char *", REQ), 24, job)
+  chk("A6b a raw jnv_submit of 1537 is queued", sst == 0, sst)
+  local done = ffi.new("jnv_done[4]")
+  local got, deadline = 0, vim.uv.hrtime() + 5e9
+  local status
+  while got == 0 and vim.uv.hrtime() < deadline do
+    got = tonumber(lib2.jnv_poll(ctx2, done, 4))
+    if got == 0 then vim.wait(2) end
+  end
+  if got > 0 then
+    status = done[0].status
+    local res = done[0].result
+    chk("A6b and it completes with JNV_OK and a JNOW doc of 74 bytes",
+        status == 0 and res ~= nil and tonumber(res.len) == 74 and ffi.string(res.ptr, 4) == "JNOW",
+        ("%s %s"):format(tostring(status), res ~= nil and ffi.string(res.ptr, math.min(tonumber(res.len), 80)) or "no result"))
+    if res ~= nil then lib2.jnv_buf_free(res) end
+  else
+    chk("A6b and it completes with JNV_OK and a JNOW doc of 74 bytes", false, "no completion")
+  end
+  lib2.jnv_close(ctx2)
+end
+-- A6c to A6h. A kind 1537 request points at the caller's text, so a job of
+-- it is submitted with submit_ptr, which keeps the text (the anchor) until
+-- the completion is dispatched; await waits for chosen jobs on the main
+-- thread and leaves every other completion to the pump, which dispatches
+-- what await stashed in poll order over as many ticks as it takes; close
+-- keeps only the entries a worker may still read; the call counters say
+-- what ran synchronously. An error inside is a failed check, so the
+-- sections after it still run.
+local ok6, err6 = pcall(function()
+  -- the rows of a JNOW doc without spans: its text, its row count and its magic
+  local function jnow_text(buf)
+    local u = ffi.cast("const uint32_t *", buf.ptr)
+    local nrows = tonumber(u[1])
+    local off = 40 + 16 * nrows
+    return ffi.string(ffi.cast("const uint8_t *", buf.ptr) + off, tonumber(buf.len) - off), nrows, ffi.string(buf.ptr, 4)
+  end
+  -- A window job over a fresh text that only the anchor holds: the function
+  -- returns, and with it every local that named the text and the request.
+  local function window_job(ctx, salt, opts, cb)
+    local text = "head " .. salt .. "\nmid one\nmid two\nmid three\ntail " .. salt
+    local req = ffi.new("jnv_outtext_req[1]")
+    req[0].text = ffi.cast("uintptr_t", ffi.cast("const char *", text))
+    req[0].len = #text
+    req[0].head = 1
+    req[0].tail = 1
+    local id, why, st = ctx:submit_ptr(1537, ffi.cast("const char *", req), 24, text, opts, cb)
+    return id, #text, why, st
+  end
+  local function wait_for(cond, ms) return vim.wait(ms or 3000, cond, 2) end
+
+  -- A6c. the anchors and the garbage collector
+  local pc = N._new_context({ workers = 1 })
+  chk("A6c a private context with one worker", pc ~= nil and pc.workers == 1)
+  if pc then
+    chk("A6c Ctx:submit_ptr and M.submit_ptr exist", type(pc.submit_ptr) == "function" and type(N.submit_ptr) == "function")
+    chk("A6c Ctx:await and M.await exist", type(pc.await) == "function" and type(N.await) == "function")
+    -- the one worker is busy while the window job waits in the queue, so its
+    -- text is dropped and the collector runs before the job reads it
+    local slept = false
+    local sid = pc:submit(N.KIND.SLEEP, N.u32(300), nil, function() slept = true end)
+    chk("A6c a 300 ms sleep job is queued", sid ~= nil)
+    local salt = ("%d.%d"):format(vim.uv.hrtime() % 1000000007, math.random(1, 1000000))
+    local result
+    local id, textlen = window_job(pc, salt, { priority = "visible", raw = true, inline = true },
+      function(ok, buf) result = { ok = ok, buf = buf } end)
+    chk("A6c submit_ptr returns a job id", type(id) == "number", tostring(id))
+    local e = id and pc.pending[id]
+    chk("A6c the pending entry holds the request and the text",
+        e ~= nil and type(e.data) == "table" and type(e.data[1]) == "cdata" and type(e.data[2]) == "string"
+        and #e.data[2] == textlen and e.data[2]:sub(1, 5) == "head ", e and type(e.data))
+    chk("A6c the entry is inline and raw", e ~= nil and e.inline == true and e.raw == true)
+    for _ = 1, 20 do collectgarbage("collect") end
+    local junk = {}
+    local filler = ("Z"):rep(textlen)
+    for i = 1, 2000 do
+      local tail = tostring(i)
+      junk[i] = filler:sub(1, textlen - #tail) .. tail
+    end
+    chk("A6c the same-length strings were made", #junk == 2000 and #junk[2000] == textlen)
+    local ok = id ~= nil and pc:await({ [id] = true }, 3000)
+    chk("A6c await returns true once the job completed", ok == true, tostring(ok))
+    chk("A6c the inline callback ran inside await, with the doc", result ~= nil and result.ok == true and result.buf ~= nil)
+    if result and result.ok and result.buf ~= nil then
+      local rows_text, nrows, magic = jnow_text(result.buf)
+      chk("A6c the rows are the head and the tail of the text the job read",
+          magic == "JNOW" and nrows == 2 and rows_text == "head " .. salt .. "tail " .. salt,
+          ("%s %d %q"):format(magic, nrows, rows_text))
+      N.free(result.buf)
+    else
+      chk("A6c the rows are the head and the tail of the text the job read", false, "no doc")
+    end
+    chk("A6c the entry is gone once dispatched", id ~= nil and pc.pending[id] == nil)
+    -- a request that is not a cdata pointer is a programming error
+    local anchor_text = "x"
+    chk("A6c submit_ptr raises on a string request",
+        pcall(pc.submit_ptr, pc, 1537, "a string", 24, anchor_text, {}, function() end) == false)
+    chk("A6c submit_ptr raises on nil and on a number request",
+        pcall(pc.submit_ptr, pc, 1537, nil, 24, anchor_text, {}, function() end) == false
+        and pcall(pc.submit_ptr, pc, 1537, 5, 24, anchor_text, {}, function() end) == false)
+    chk("A6c submit_ptr raises on a length that is not a number",
+        pcall(pc.submit_ptr, pc, 1537, ffi.cast("const char *", "x"), "24", anchor_text, {}, function() end) == false
+        and pcall(pc.submit_ptr, pc, 1537, ffi.cast("const char *", "x"), -1, anchor_text, {}, function() end) == false)
+    chk("A6c M.submit_ptr raises on a string request too",
+        pcall(N.submit_ptr, 1537, "a string", 24, anchor_text, {}, function() end) == false)
+    chk("A6c a string request queued nothing", pc:pending_count() == 1, pc:pending_count())
+    pc:cancel(sid)
+    chk("A6c the stashed sleep job's callback runs from the pump", wait_for(function() return slept end))
+    pc:close()
+  end
+
+  -- A6c2. the 24-byte request is copied by the library (unless opts.copy is
+  -- false), so a request built in a local needs no anchor: the caller's
+  -- request memory is overwritten right after the submit, while the one
+  -- worker is still asleep, and the job still answers for the request it
+  -- was given. Read in place (copy = false) it would see the overwrite.
+  local pq = N._new_context({ workers = 1 })
+  chk("A6c2 a private context with one worker", pq ~= nil)
+  if pq then
+    local function overwritten(opts)
+      pq:submit(N.KIND.SLEEP, N.u32(150), nil, function() end)
+      local text = "one\ntwo\nthree\nfour"
+      local req = ffi.new("jnv_outtext_req[1]")
+      req[0].text = ffi.cast("uintptr_t", ffi.cast("const char *", text))
+      req[0].len = #text
+      req[0].head = 1
+      req[0].tail = 1
+      local res
+      local o = { priority = "visible", raw = true, inline = true }
+      for k, v in pairs(opts) do o[k] = v end
+      local id = pq:submit_ptr(1537, ffi.cast("const char *", req), 24, text, o, function(ok, a, b) res = { ok = ok, a = a, b = b } end)
+      ffi.fill(req, 24, 0xaa)
+      local got = id ~= nil and pq:await({ [id] = true }, 3000)
+      return got, res
+    end
+    local got, res = overwritten({})
+    chk("A6c2 by default the request was copied: the job ran for the request it was given",
+        got == true and res ~= nil and res.ok == true and res.a ~= nil
+        and select(1, jnow_text(res.a)) == "onefour", res and tostring(res.a))
+    if res and res.ok and res.a ~= nil then N.free(res.a) end
+    local got2, res2 = overwritten({ copy = false })
+    chk("A6c2 with copy = false the request is read in place (the overwrite is seen: an error)",
+        got2 == true and res2 ~= nil and res2.ok == false and tostring(res2.a):find("outtext", 1, true) ~= nil,
+        res2 and (tostring(res2.ok) .. " " .. tostring(res2.a)))
+    wait_for(function() return pq:pending_count() == 0 end)
+    pq:close()
+  end
+
+  -- A6d. await finishes inline jobs and leaves the others to the pump
+  local pd = N._new_context({ workers = 2 })
+  chk("A6d a private context with two workers", pd ~= nil)
+  if pd then
+    local order = {}
+    local function note(name) return function() order[#order + 1] = name end end
+    local sid = pd:submit(N.KIND.SLEEP, N.u32(30), nil, note("sleep"))
+    local wresult
+    local wid = window_job(pd, "d", { priority = "visible", raw = true, inline = true },
+      function(ok, buf) order[#order + 1] = "window"; wresult = { ok = ok, buf = buf } end)
+    -- the loop does not run here: both jobs complete and nothing is dispatched
+    vim.uv.sleep(150)
+    chk("A6d nothing was dispatched while the loop was blocked", #order == 0, table.concat(order, ","))
+    local ok = pd:await({ [wid] = true }, 2000)
+    chk("A6d await on the window job returns true", ok == true, tostring(ok))
+    chk("A6d the window callback ran and the sleep callback did not", #order == 1 and order[1] == "window",
+        table.concat(order, ","))
+    chk("A6d the sleep completion is stashed, not lost", #pd.stash == 1 and pd.pending[sid] ~= nil, #pd.stash)
+    chk("A6d the stash schedules the pump", pd.scheduled == true)
+    if wresult and wresult.buf ~= nil then N.free(wresult.buf) end
+    -- a job that completes after the await: the pump drains the stash first
+    pd:submit(N.KIND.ECHO, "x", nil, note("echo"))
+    chk("A6d the stash and the later job are dispatched, the stash first",
+        wait_for(function() return #order >= 3 end), table.concat(order, ","))
+    chk("A6d in poll order: window, sleep, echo", table.concat(order, ",") == "window,sleep,echo", table.concat(order, ","))
+    chk("A6d each callback ran once, the stash is empty and nothing is pending",
+        #order == 3 and #pd.stash == 0 and pd:pending_count() == 0, ("%d %d %d"):format(#order, #pd.stash, pd:pending_count()))
+    -- a job that is not inline and is awaited: its completion counts as arrived, its callback waits for the pump
+    local o2 = {}
+    local eid = pd:submit(N.KIND.ECHO, "y", nil, function() o2[#o2 + 1] = "echo2" end)
+    chk("A6d await on a plain job returns true", pd:await({ [eid] = true }, 2000) == true)
+    chk("A6d its callback has not run and its completion is stashed", #o2 == 0 and #pd.stash == 1)
+    local t2 = now()
+    chk("A6d a second await on the stashed job is true at once (it has arrived)",
+        pd:await({ [eid] = true }, 2000) == true and ms_since(t2) < 50 and #pd.stash == 1, ms_since(t2))
+    chk("A6d it runs once from the pump", wait_for(function() return #o2 >= 1 end) and #o2 == 1 and #pd.stash == 0)
+    chk("A6d await on an id that is not pending returns true at once",
+        pd:await({ [eid] = true }, 2000) == true and pd:await({ [987654321] = true }, 2000) == true and pd:await({}, 2000) == true)
+    pd:close()
+    chk("A6d await on a closed context is true", pd:await({ [1] = true }, 10) == true)
+  end
+  -- an inline job nobody awaits that the await polls (before or after the
+  -- awaited one, in the same poll) is finished inside the await, in poll
+  -- order: its callback has run when the await returns, not later from the
+  -- pump. One worker, so the two jobs run, and are polled, in submit order.
+  for _, first in ipairs({ "unawaited", "awaited" }) do
+    local pi = N._new_context({ workers = 1 })
+    local seen = {}
+    local function mark(name) return function() seen[#seen + 1] = name end end
+    local jx, jy
+    if first == "unawaited" then
+      jy = pi:submit(N.KIND.ECHO, "y", { inline = true }, mark("y"))
+      jx = pi:submit(N.KIND.ECHO, "x", { inline = true }, mark("x"))
+    else
+      jx = pi:submit(N.KIND.ECHO, "x", { inline = true }, mark("x"))
+      jy = pi:submit(N.KIND.ECHO, "y", { inline = true }, mark("y"))
+    end
+    vim.uv.sleep(150) -- both complete, neither is dispatched
+    local rx = pi:await({ [jx] = true }, 2000)
+    local at = table.concat(seen, ",")
+    local want_order = first == "unawaited" and "y,x" or "x,y"
+    chk("A6d (" .. first .. " first) the await returns true and the unawaited inline job it polled ran inside it, in poll order",
+      jx ~= nil and jy ~= nil and rx == true and at == want_order,
+      ("await %s, at its return %q, wanted %q"):format(tostring(rx), at, want_order))
+    vim.wait(50)
+    chk("A6d (" .. first .. " first) nothing ran again after the await, and nothing is pending or stashed",
+      table.concat(seen, ",") == want_order and pi:pending_count() == 0 and #pi.stash == 0,
+      ("%q, %d pending, %d stashed"):format(table.concat(seen, ","), pi:pending_count(), #pi.stash))
+    pi:close()
+  end
+
+  -- A6e. the budget
+  local pe = N._new_context({ workers = 1 })
+  chk("A6e a private context with one worker", pe ~= nil)
+  if pe then
+    local ran = false
+    local jid = pe:submit(N.KIND.SLEEP, N.u32(300), { inline = true }, function() ran = true end)
+    local best, last
+    local r
+    for _ = 1, 3 do
+      local t0 = now()
+      r = pe:await({ [jid] = true }, 20)
+      last = ms_since(t0)
+      if r ~= false then break end
+      if not best or last < best then best = last end
+      if last >= 20 and last <= 40 then break end
+    end
+    chk("A6e await with 20 ms on a 300 ms job returns false", r == false, tostring(r))
+    chk("A6e after 20 to 40 ms", best ~= nil and best >= 19.9 and best <= 40, tostring(best or last))
+    -- an await sleeps 100 microseconds between empty polls, so 20 ms are
+    -- at most a few hundred polls (a loop that never sleeps makes tens of
+    -- thousands, and takes the pool's completion lock every time)
+    local pw0 = pe.stats.polls
+    local tw = now()
+    local rw = pe:await({ [jid] = true }, 20)
+    local pw = type(pw0) == "number" and type(pe.stats.polls) == "number" and pe.stats.polls - pw0 or nil
+    chk("A6e an await of 20 ms on a 300 ms job polls between 1 and 400 times (stats.polls)",
+      rw == false and pw ~= nil and pw >= 1 and pw <= 400,
+      ("returned %s after %.1f ms, %s polls"):format(tostring(rw), ms_since(tw), tostring(pw)))
+    local t0 = now()
+    local polls0 = pe.stats.polls
+    chk("A6e a budget of 0 polls once and returns false", pe:await({ [jid] = true }, 0) == false and ms_since(t0) < 5, ms_since(t0))
+    chk("A6e and that is exactly one poll in stats.polls", type(polls0) == "number" and pe.stats.polls == polls0 + 1,
+      ("%s then %s"):format(tostring(polls0), tostring(pe.stats.polls)))
+    chk("A6e the job is still pending", pe.pending[jid] ~= nil and not ran)
+    pe:cancel(jid)
+    chk("A6e cancelled, the job's callback runs from the pump", wait_for(function() return ran end))
+    pe:close()
+  end
+  chk("A6e M.await with no pending job is true", N.await({ [999999999] = true }, 5) == true and N.await({}, 5) == true)
+
+  -- A6f. the call counters
+  local calls = S.ctx.stats.calls
+  chk("A6f stats.calls is a table", type(calls) == "table")
+  local b0, b1, b2 = calls[1536] or 0, calls[1537] or 0, calls[2] or 0
+  local stc, bufc = N.call_raw(1536, "plain")
+  chk("A6f call_raw(1536) works", stc == 0 and bufc ~= nil)
+  if bufc ~= nil then N.free(bufc) end
+  chk("A6f call_raw(1536) counts one under 1536", (calls[1536] or 0) == b0 + 1, tostring(calls[1536]))
+  local creq = ffi.new("jnv_outtext_req[1]")
+  local ctext = "a\nb\nc"
+  creq[0].text = ffi.cast("uintptr_t", ffi.cast("const char *", ctext))
+  creq[0].len = #ctext
+  creq[0].head = 1
+  creq[0].tail = 1
+  local stw, bufw = N.call_raw_ptr(1537, ffi.cast("const char *", creq), 24)
+  chk("A6f call_raw_ptr(1537) works", stw == 0 and bufw ~= nil)
+  if bufw ~= nil then N.free(bufw) end
+  chk("A6f call_raw_ptr(1537) counts one under 1537", (calls[1537] or 0) == b1 + 1, tostring(calls[1537]))
+  N.call(N.KIND.ECHO, "abc")
+  chk("A6f call(ECHO) counts one under 2", (calls[2] or 0) == b2 + 1, tostring(calls[2]))
+  local stb, bufb = N.call_raw(N.KIND.ECHO, "abc")
+  if bufb ~= nil then N.free(bufb) end
+  chk("A6f call_raw(ECHO) counts one more under 2", (calls[2] or 0) == b2 + 2 and stb == 0, tostring(calls[2]))
+  -- what never reached the library is not counted: a refused call, a submit
+  N.call(1537, "x")
+  N.call_raw(1537, "x")
+  N.submit(N.KIND.ECHO, "z", nil, function() end)
+  chk("A6f a refused call and a submit count nothing", (calls[1537] or 0) == b1 + 1 and (calls[2] or 0) == b2 + 2,
+      ("%s %s"):format(tostring(calls[1537]), tostring(calls[2])))
+  chk("A6f the counters are not shared between contexts", (function()
+    local px = N._new_context({ workers = 1 })
+    if not px then return false end
+    local rs, rb = px:call_raw(1536, "q")
+    if rb ~= nil then N.free(rb) end
+    local mine = px.stats.calls
+    local good = rs == 0 and mine ~= calls and mine[1536] == 1 and (calls[1536] or 0) == b0 + 1
+    px:close()
+    return good
+  end)())
+  -- a closed context answers for itself, before the library is reached
+  local pz = N._new_context({ workers = 1 })
+  chk("A6f a private context to close", pz ~= nil)
+  if pz then
+    pz:close()
+    local zreq = ffi.new("jnv_outtext_req[1]")
+    local zid, zwhy = pz:submit_ptr(1537, ffi.cast("const char *", zreq), 24, "text", nil, function() end)
+    chk('A6f submit_ptr on a closed context gives nil, "closed"', zid == nil and zwhy == "closed",
+      ("%s, %s"):format(tostring(zid), tostring(zwhy)))
+    local zst, zmsg = pz:call_raw_ptr(1537, ffi.cast("const char *", zreq), 24)
+    chk('A6f call_raw_ptr on a closed context gives nil, "closed"', zst == nil and zmsg == "closed",
+      ("%s, %s"):format(tostring(zst), tostring(zmsg)))
+    chk("A6f and neither is counted", next(pz.stats.calls) == nil)
+  end
+
+  -- A6g. a stash longer than one pump tick (2 ms) is dispatched over
+  -- several ticks: each completion once, in poll order, all of them ahead of
+  -- a job that completes later. Each stashed callback notes the pump it ran
+  -- in (stats.pumps, which a pump counts as it starts), so the split is seen
+  -- in the callbacks themselves, not in pumps the wakes start
+  local function busy(ms)
+    local t = vim.uv.hrtime() + ms * 1e6
+    while vim.uv.hrtime() < t do end
+  end
+  local pg = N._new_context({ workers = 1 })
+  chk("A6g a private context with one worker", pg ~= nil)
+  if pg then
+    local ran, count, pump_of = {}, {}, {}
+    for i = 1, 50 do
+      pg:submit(N.KIND.ECHO, tostring(i), nil, function()
+        busy(0.2)
+        ran[#ran + 1] = i
+        count[i] = (count[i] or 0) + 1
+        pump_of[i] = pg.stats.pumps
+      end)
+    end
+    local inl = pg:submit(N.KIND.ECHO, "inline", { inline = true }, function() end)
+    vim.uv.sleep(150) -- the loop is blocked: all 51 complete, none is dispatched
+    chk("A6g await on the inline job returns true", pg:await({ [inl] = true }, 2000) == true)
+    chk("A6g the 50 earlier completions are stashed", #pg.stash == 50, #pg.stash)
+    pg:submit(N.KIND.ECHO, "late", nil, function() ran[#ran + 1] = "late" end)
+    wait_for(function() return #ran >= 51 end)
+    vim.wait(50)
+    local once = #ran == 51
+    for i = 1, 50 do if count[i] ~= 1 then once = false end end
+    chk("A6g each stashed callback ran exactly once", once, #ran)
+    local inorder = true
+    for i = 1, 50 do if ran[i] ~= i then inorder = false end end
+    chk("A6g the stash was dispatched in poll order", inorder)
+    chk("A6g the later job ran after every stashed one", ran[51] == "late", tostring(ran[51]))
+    -- a pump stops the stash once its tick passed 2 ms; each callback takes
+    -- at least 0.2 ms, so no pump runs more than 11 of them
+    local per_pump, npumps, most = {}, 0, 0
+    for i = 1, 50 do
+      local p = pump_of[i]
+      if p then
+        if not per_pump[p] then npumps = npumps + 1 end
+        per_pump[p] = (per_pump[p] or 0) + 1
+        if per_pump[p] > most then most = per_pump[p] end
+      end
+    end
+    chk("A6g the 50 stashed callbacks ran over more than one pump, at most 11 in one (the tick budget held)",
+      npumps > 1 and most <= 11,
+      ("%d pumps, at most %d callbacks in one, max tick %.2f ms"):format(npumps, most, pg.stats.max_tick_ns / 1e6))
+    chk("A6g nothing is pending and the stash is empty", pg:pending_count() == 0 and #pg.stash == 0)
+    pg:close()
+  end
+
+  -- A6g, what stash callbacks stash. A stashed callback that awaits puts new
+  -- completions in the stash while the drain still holds the rest of its
+  -- pass. Here the tick ends inside that callback: the rest of the pass goes
+  -- first, what the callback stashed follows it, each once, in poll order,
+  -- and nothing stays pending.
+  local psp = N._new_context({ workers = 1 })
+  chk("A6g (split) a private context with one worker", psp ~= nil)
+  if psp then
+    local ran, zs = {}, {}
+    for i = 1, 30 do
+      psp:submit(N.KIND.ECHO, tostring(i), nil, function()
+        busy(0.2)
+        ran[#ran + 1] = i
+        if i == 2 then
+          for k = 1, 5 do
+            zs[psp:submit(N.KIND.ECHO, "z" .. k, nil, function() ran[#ran + 1] = "z" .. k end)] = true
+          end
+          vim.uv.sleep(30) -- the five complete, and this tick is over
+          local rz = psp:await(zs, 1000)
+          ran[#ran + 1] = ("await %s, %d stashed"):format(tostring(rz), #psp.stash)
+        end
+      end)
+    end
+    local inl = psp:submit(N.KIND.ECHO, "inline", { inline = true }, function() end)
+    vim.uv.sleep(100) -- the loop is blocked: all 31 complete, none is dispatched
+    chk("A6g (split) await on the inline job returns true", psp:await({ [inl] = true }, 2000) == true)
+    chk("A6g (split) the 30 earlier completions are stashed", #psp.stash == 30, #psp.stash)
+    wait_for(function() return #ran >= 36 end)
+    vim.wait(30)
+    local want = { 1, 2, "await true, 5 stashed" }
+    for i = 3, 30 do want[#want + 1] = i end
+    for k = 1, 5 do want[#want + 1] = "z" .. k end
+    chk("A6g (split) the rest of the pass goes first, what a callback stashed follows it, each once",
+      table.concat(ran, ",") == table.concat(want, ","), table.concat(ran, ","))
+    chk("A6g (split) nothing is pending and the stash is empty", psp:pending_count() == 0 and #psp.stash == 0,
+      ("%d pending, %d stashed"):format(psp:pending_count(), #psp.stash))
+    psp:close()
+  end
+
+  -- The tick ends in the last callback of a pass: there is no rest of the
+  -- pass, but what that callback stashed still waits for the next pump, so
+  -- the tick budget holds for it too.
+  local pse = N._new_context({ workers = 1 })
+  chk("A6g (last callback) a private context with one worker", pse ~= nil)
+  if pse then
+    local ran, zs, pump_of = {}, {}, {}
+    pse:submit(N.KIND.ECHO, "a", nil, function()
+      ran[#ran + 1] = "a"
+      pump_of.a = pse.stats.pumps
+      for k = 1, 3 do
+        zs[pse:submit(N.KIND.ECHO, "z" .. k, nil, function()
+          ran[#ran + 1] = "z" .. k
+          pump_of[k] = pse.stats.pumps
+        end)] = true
+      end
+      vim.uv.sleep(30) -- the three complete, and this tick is over
+      pse:await(zs, 1000)
+    end)
+    local inl = pse:submit(N.KIND.ECHO, "inline", { inline = true }, function() end)
+    vim.uv.sleep(30)
+    chk("A6g (last callback) await on the inline job returns true", pse:await({ [inl] = true }, 2000) == true)
+    wait_for(function() return #ran >= 4 end)
+    vim.wait(30)
+    chk("A6g (last callback) every callback ran once, in poll order", table.concat(ran, ",") == "a,z1,z2,z3",
+      table.concat(ran, ","))
+    chk("A6g (last callback) what it stashed past the tick waits for a later pump",
+      pump_of.a ~= nil and pump_of[1] ~= nil and pump_of[1] > pump_of.a,
+      ("a in pump %s, z1 in pump %s"):format(tostring(pump_of.a), tostring(pump_of[1])))
+    chk("A6g (last callback) nothing is pending and the stash is empty", pse:pending_count() == 0 and #pse.stash == 0,
+      ("%d pending, %d stashed"):format(pse:pending_count(), #pse.stash))
+    pse:close()
+  end
+
+  -- Inside one tick: what a stash callback stashed runs in the same drain,
+  -- before anything the library holds. "later" has completed in the library
+  -- when the pass ends, so a drain that stops after one pass lets the pump
+  -- poll it ahead of z1. A tick that runs out splits the drain and hides
+  -- that, so the case is tried until a tick stays inside the budget; the
+  -- order is the same in every try.
+  do
+    local order, tick, tries, same = "", 0, 0, true
+    repeat
+      tries = tries + 1
+      local pt = N._new_context({ workers = 1 })
+      if not pt then same = false; break end
+      local ran, zs = {}, {}
+      pt:submit(N.KIND.ECHO, "a1", nil, function()
+        ran[#ran + 1] = "a1"
+        zs[pt:submit(N.KIND.ECHO, "z1", nil, function() ran[#ran + 1] = "z1" end)] = true
+        pt:await(zs, 1000)
+        pt:submit(N.KIND.ECHO, "later", nil, function() ran[#ran + 1] = "later" end)
+        busy(0.8) -- the worker finishes it before this pass ends
+      end)
+      local inl = pt:submit(N.KIND.ECHO, "inline", { inline = true }, function() end)
+      vim.uv.sleep(30)
+      pt:await({ [inl] = true }, 2000)
+      wait_for(function() return #ran >= 3 end)
+      tick = pt.stats.max_tick_ns / 1e6
+      order = table.concat(ran, ",")
+      pt:close()
+      if order ~= "a1,z1,later" then same = false end
+    until tick < 1.9 or tries >= 20
+    chk("A6g (one tick) what a stash callback stashed runs before what the library holds", same,
+      ("%s, max tick %.2f ms, try %d"):format(order, tick, tries))
+  end
+
+  -- And with no clock in it: a tick that cannot run out (t0 is far ahead),
+  -- so the drain alone must empty the stash, as its comment says.
+  local psd = N._new_context({ workers = 1 })
+  chk("A6g (drain) a private context with one worker", psd ~= nil)
+  if psd then
+    local ran, zs = {}, {}
+    psd:submit(N.KIND.ECHO, "a1", nil, function()
+      ran[#ran + 1] = "a1"
+      zs[psd:submit(N.KIND.ECHO, "z1", nil, function()
+        ran[#ran + 1] = "z1"
+        local zz = {}
+        zz[psd:submit(N.KIND.ECHO, "y1", nil, function() ran[#ran + 1] = "y1" end)] = true
+        psd:await(zz, 1000)
+      end)] = true
+      psd:await(zs, 1000)
+    end)
+    local inl = psd:submit(N.KIND.ECHO, "inline", { inline = true }, function() end)
+    vim.uv.sleep(30)
+    chk("A6g (drain) await on the inline job returns true", psd:await({ [inl] = true }, 2000) == true)
+    local drained = psd:_drain_stash(vim.uv.hrtime() + 3.6e12)
+    chk("A6g (drain) the drain runs what its callbacks stashed, two levels deep, and returns true once the stash is empty",
+      drained == true and #psd.stash == 0 and table.concat(ran, ",") == "a1,z1,y1",
+      ("%s, %d stashed, ran %s"):format(tostring(drained), #psd.stash, table.concat(ran, ",")))
+    psd:close()
+  end
+
+  -- A6h (first). A stashed result is a buffer the library allocated: once
+  -- the context is closed and dropped the collector frees every one (live
+  -- buffers are back to what they were). Before the other A6h sections,
+  -- which leave jobs running on closed contexts.
+  do
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local libh = N.lib()
+    local base = tonumber(libh.jnv_live_buffers())
+    local pl = N._new_context({ workers = 1 })
+    local ids = {}
+    if pl then
+      for i = 1, 20 do ids[pl:submit(N.KIND.ECHO, ("x"):rep(100) .. i, nil, function() end)] = true end
+    end
+    local rl = pl and pl:await(ids, 2000)
+    local held = pl and #pl.stash
+    local live_held = tonumber(libh.jnv_live_buffers())
+    if pl then pl:close() end
+    pl = nil
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local after = tonumber(libh.jnv_live_buffers())
+    chk("A6h twenty stashed results are live until the context is closed, then freed",
+      rl == true and held == 20 and live_held >= base + 20 and after == base,
+      ("await %s, %s stashed, live buffers %d before, %d while stashed, %d after close and two collections"):format(
+        tostring(rl), tostring(held), base, live_held, after))
+  end
+  -- A6h. close keeps (in the graveyard) the entries of jobs a worker may
+  -- still read and drops those whose completion was already polled: a
+  -- stashed one, and the rest of the batch a callback closed the context in
+  local ph = N._new_context({ workers = 2 })
+  chk("A6h a private context with two workers", ph ~= nil)
+  if ph then
+    local sid = ph:submit(N.KIND.SLEEP, N.u32(300), nil, function() end)
+    local eid = ph:submit(N.KIND.ECHO, "e", nil, function() end)
+    vim.uv.sleep(100) -- the echo completes, the sleep still runs
+    local okh = ph:await({ [eid] = true }, 2000)
+    chk("A6h await on a plain job stashes it", okh == true and ph.pending[eid] ~= nil and ph.pending[eid].stashed == true)
+    local g0 = #S.graveyard
+    ph:close()
+    local grave = S.graveyard[#S.graveyard]
+    chk("A6h the graveyard holds the running job's entry, not the stashed one's",
+      #S.graveyard == g0 + 1 and grave[sid] ~= nil and grave[eid] == nil,
+      ("%d tables, running %s, stashed %s"):format(#S.graveyard - g0, tostring(grave[sid] ~= nil), tostring(grave[eid] ~= nil)))
+    -- the stashed result is the collector's now: free it here, or it counts
+    -- as live when sections B and C read their start, and goes while they run
+    collectgarbage("collect")
+    collectgarbage("collect")
+  end
+  local pb = N._new_context({ workers = 2 })
+  chk("A6h a second private context with two workers", pb ~= nil)
+  if pb then
+    local ran, grave, gn = {}, nil, nil
+    local sid = pb:submit(N.KIND.SLEEP, N.u32(400), nil, function() ran[#ran + 1] = "sleep" end)
+    local g0 = #S.graveyard
+    pb:submit(N.KIND.ECHO, "a", nil, function()
+      ran[#ran + 1] = "a"
+      pb:close()
+      gn, grave = #S.graveyard, S.graveyard[#S.graveyard]
+    end)
+    local bid = pb:submit(N.KIND.ECHO, "b", nil, function() ran[#ran + 1] = "b" end)
+    local cid = pb:submit(N.KIND.ECHO, "c", nil, function() ran[#ran + 1] = "c" end)
+    vim.uv.sleep(150) -- a, b and c complete on one worker, the sleep runs on the other
+    wait_for(function() return #ran >= 1 end)
+    vim.wait(50)
+    chk("A6h a callback that closes its context: the rest of its batch is not run", table.concat(ran, ",") == "a",
+      table.concat(ran, ","))
+    chk("A6h and the graveyard holds the running job's entry, not those of the rest of the batch",
+      gn == g0 + 1 and grave ~= nil and grave[sid] ~= nil and grave[bid] == nil and grave[cid] == nil,
+      grave and ("running %s, b %s, c %s"):format(tostring(grave[sid] ~= nil), tostring(grave[bid] ~= nil),
+        tostring(grave[cid] ~= nil)) or "no new graveyard table")
+  end
+end)
+chk("A6c to A6h ran without an error", ok6, err6)
+
+-- A6i. await inside callbacks, in a child Neovim, since a broken nested
+-- await can free a buffer twice and abort the process: in a pump callback
+-- while that pump's batch still holds records, in an inline callback
+-- inside an await while the outer await's batch still holds records the
+-- inner await's poll would overwrite in a shared array, on completions a
+-- batch below it already holds (up to three levels deep), and the poll
+-- order such an await keeps. tests/native/child_case.lua (case
+-- await_nested) makes the checks; each is reported here.
+do
+  local j, why = child("await_nested")
+  chk("A6i the child ran every scenario to the end", j ~= nil and j.available == true and j.extra.await_done == true, why)
+  local list = j and type(j.extra.checks) == "table" and j.extra.checks or {}
+  chk("A6i the child made its 28 checks", #list == 28, #list)
+  for _, c in ipairs(list) do chk("A6i " .. tostring(c.name), c.ok == true, c.detail) end
+end
 local src = table.concat(vim.fn.readfile(REPO .. "/lua/jupynvim/native.lua"), "\n"):lower()
 chk("A7 native.lua never mentions mpack or msgpack", not has(src, "mpack") and not has(src, "msgpack"))
 -- the largest worker count native.lua asks for is the largest the library takes
@@ -1205,19 +1901,19 @@ section("F. the checks on the fake libraries (in this process)")
 vim.env.JNV_FAKE = "ok"
 local pr = N._probe(FAKE)
 chk("F8 control: the fake in ok mode passes _probe with the plugin version", pr.ok == true
-    and pr.version == VERSION and pr.abi == "1.1", vim.inspect(pr))
+    and pr.version == VERSION and pr.abi == "1.2", vim.inspect(pr))
 local flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
 chk("F8 control: and _open_lib with the version check", flib ~= nil and fstate == "ok", vim.inspect({ fstate, freason }))
 local preal = N._probe(LIB)
-chk("F8 _probe of the real library", preal.ok == true and preal.version == VERSION and preal.abi == "1.1", vim.inspect(preal))
+chk("F8 _probe of the real library", preal.ok == true and preal.version == VERSION and preal.abi == "1.2", vim.inspect(preal))
 vim.env.JNV_FAKE = "abi_major"
 flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
-chk("F9 ABI major 2: mismatch, ABI 2.0", flib == nil and fstate == "mismatch" and has(freason, "has ABI 2.0, this plugin needs 1.1 or a later 1.x"),
+chk("F9 ABI major 2: mismatch, ABI 2.0", flib == nil and fstate == "mismatch" and has(freason, "has ABI 2.0, this plugin needs 1.2 or a later 1.x"),
     vim.inspect({ fstate, freason }))
 vim.env.JNV_FAKE = "ok"
-flib, fstate, freason = N._open_lib(FAKE, { want = VERSION, need_minor = 2 })
-chk("F10 a plugin that needs ABI 1.2: mismatch naming 1.1 and 1.2", flib == nil and fstate == "mismatch"
-    and has(freason, "ABI 1.1") and has(freason, "needs 1.2"), vim.inspect({ fstate, freason }))
+flib, fstate, freason = N._open_lib(FAKE, { want = VERSION, need_minor = 3 })
+chk("F10 a plugin that needs ABI 1.3: mismatch naming 1.2 and 1.3", flib == nil and fstate == "mismatch"
+    and has(freason, "ABI 1.2") and has(freason, "needs 1.3"), vim.inspect({ fstate, freason }))
 vim.env.JNV_FAKE = "version"
 flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
 chk("F11 another version: mismatch naming both", flib == nil and fstate == "mismatch"
@@ -1288,14 +1984,14 @@ local function clean(part) return not has(part, "WARNING") and not has(part, "ER
 
 -- H1 the library loads: an OK line with its version, ABI, path and workers
 local hj, htext, hlib, hinst = health({})
-local hl = hj and line_with(hlib, "libjupynvim v" .. VERSION .. " (ABI 1.1)")
+local hl = hj and line_with(hlib, "libjupynvim v" .. VERSION .. " (ABI 1.2)")
 local nw = hj and tonumber(hj.status.workers)
 chk("H1 the report has the library's section, after the backend's and before the installer's", hj ~= nil
     and (htext:find(BACKEND_HEAD, 1, true) or math.huge) < (htext:find(LIB_HEAD, 1, true) or -1)
     and htext:find(LIB_HEAD, 1, true) < (htext:find(INSTALL_HEAD, 1, true) or -1), htext)
-chk("H1 with the library: OK libjupynvim v" .. VERSION .. " (ABI 1.1) at the library, its worker threads",
+chk("H1 with the library: OK libjupynvim v" .. VERSION .. " (ABI 1.2) at the library, its worker threads",
     level(hl) == "ok" and nw ~= nil and nw >= 1 and nw <= 4
-    and has(hl, ("libjupynvim v%s (ABI 1.1) at %s, %d worker thread%s"):format(VERSION, LIB, nw or -1, nw == 1 and "" or "s")),
+    and has(hl, ("libjupynvim v%s (ABI 1.2) at %s, %d worker thread%s"):format(VERSION, LIB, nw or -1, nw == 1 and "" or "s")),
     hl or hlib)
 chk("H1 nothing in the library's section warns", hj ~= nil and clean(hlib), hlib)
 chk("H1 setup({}) loads nothing; the default native config is enabled with workers = 0", hj ~= nil

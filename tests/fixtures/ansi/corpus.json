@@ -1,0 +1,1289 @@
+[
+ {
+  "name": "ipython_zero_division_traceback",
+  "source": "captured",
+  "channel": "traceback",
+  "code": "1/0",
+  "text": "\u001b[31m---------------------------------------------------------------------------\u001b[39m\n\u001b[31mZeroDivisionError\u001b[39m                         Traceback (most recent call last)\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[1]\u001b[39m\u001b[32m, line 1\u001b[39m\n\u001b[32m----> \u001b[39m\u001b[32m1\u001b[39m \u001b[32;43m1\u001b[39;49m\u001b[43m/\u001b[49m\u001b[32;43m0\u001b[39;49m\n\n\u001b[31mZeroDivisionError\u001b[39m: division by zero"
+ },
+ {
+  "name": "ipython_zero_division_message",
+  "source": "captured",
+  "channel": "message",
+  "code": "1/0",
+  "text": "ZeroDivisionError: division by zero"
+ },
+ {
+  "name": "ipython_name_error_traceback",
+  "source": "captured",
+  "channel": "traceback",
+  "code": "undefined_name",
+  "text": "\u001b[31m---------------------------------------------------------------------------\u001b[39m\n\u001b[31mNameError\u001b[39m                                 Traceback (most recent call last)\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[2]\u001b[39m\u001b[32m, line 1\u001b[39m\n\u001b[32m----> \u001b[39m\u001b[32m1\u001b[39m \u001b[43mundefined_name\u001b[49m\n\n\u001b[31mNameError\u001b[39m: name 'undefined_name' is not defined"
+ },
+ {
+  "name": "ipython_name_error_message",
+  "source": "captured",
+  "channel": "message",
+  "code": "undefined_name",
+  "text": "NameError: name 'undefined_name' is not defined"
+ },
+ {
+  "name": "ipython_syntax_error_traceback",
+  "source": "captured",
+  "channel": "traceback",
+  "code": "1 +* 2",
+  "text": "  \u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[3]\u001b[39m\u001b[32m, line 1\u001b[39m\n\u001b[31m    \u001b[39m\u001b[31m1 +* 2\u001b[39m\n       ^\n\u001b[31mSyntaxError\u001b[39m\u001b[31m:\u001b[39m invalid syntax\n"
+ },
+ {
+  "name": "ipython_syntax_error_message",
+  "source": "captured",
+  "channel": "message",
+  "code": "1 +* 2",
+  "text": "SyntaxError: invalid syntax (1193089034.py, line 1)"
+ },
+ {
+  "name": "ipython_error_with_escapes_in_message_traceback",
+  "source": "captured",
+  "channel": "traceback",
+  "code": "raise ValueError(\"\\x1b[31mred\\x1b[0m\")",
+  "text": "\u001b[31m---------------------------------------------------------------------------\u001b[39m\n\u001b[31mValueError\u001b[39m                                Traceback (most recent call last)\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[4]\u001b[39m\u001b[32m, line 1\u001b[39m\n\u001b[32m----> \u001b[39m\u001b[32m1\u001b[39m \u001b[38;5;28;01mraise\u001b[39;00m \u001b[38;5;167;01mValueError\u001b[39;00m(\u001b[33m\"\u001b[39m\u001b[38;5;130;01m\\x1b\u001b[39;00m\u001b[33m[31mred\u001b[39m\u001b[38;5;130;01m\\x1b\u001b[39;00m\u001b[33m[0m\u001b[39m\u001b[33m\"\u001b[39m)\n\n\u001b[31mValueError\u001b[39m: \u001b[31mred\u001b[0m"
+ },
+ {
+  "name": "ipython_error_with_escapes_in_message_message",
+  "source": "captured",
+  "channel": "message",
+  "code": "raise ValueError(\"\\x1b[31mred\\x1b[0m\")",
+  "text": "ValueError: \u001b[31mred\u001b[0m"
+ },
+ {
+  "name": "ipython_chained_exception_traceback",
+  "source": "captured",
+  "channel": "traceback",
+  "code": "try:\n    1/0\nexcept Exception as e:\n    raise RuntimeError(\"wrapped\") from e",
+  "text": "\u001b[31m---------------------------------------------------------------------------\u001b[39m\n\u001b[31mZeroDivisionError\u001b[39m                         Traceback (most recent call last)\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[5]\u001b[39m\u001b[32m, line 2\u001b[39m\n\u001b[32m      1\u001b[39m \u001b[38;5;28;01mtry\u001b[39;00m:\n\u001b[32m----> \u001b[39m\u001b[32m2\u001b[39m     \u001b[32;43m1\u001b[39;49m\u001b[43m/\u001b[49m\u001b[32;43m0\u001b[39;49m\n\u001b[32m      3\u001b[39m \u001b[38;5;28;01mexcept\u001b[39;00m \u001b[38;5;167;01mException\u001b[39;00m \u001b[38;5;28;01mas\u001b[39;00m e:\n\n\u001b[31mZeroDivisionError\u001b[39m: division by zero\n\nThe above exception was the direct cause of the following exception:\n\n\u001b[31mRuntimeError\u001b[39m                              Traceback (most recent call last)\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[5]\u001b[39m\u001b[32m, line 4\u001b[39m\n\u001b[32m      2\u001b[39m     \u001b[32m1\u001b[39m/\u001b[32m0\u001b[39m\n\u001b[32m      3\u001b[39m \u001b[38;5;28;01mexcept\u001b[39;00m \u001b[38;5;167;01mException\u001b[39;00m \u001b[38;5;28;01mas\u001b[39;00m e:\n\u001b[32m----> \u001b[39m\u001b[32m4\u001b[39m     \u001b[38;5;28;01mraise\u001b[39;00m \u001b[38;5;167;01mRuntimeError\u001b[39;00m(\u001b[33m\"\u001b[39m\u001b[33mwrapped\u001b[39m\u001b[33m\"\u001b[39m) \u001b[38;5;28;01mfrom\u001b[39;00m\u001b[38;5;250m \u001b[39m\u001b[34;01me\u001b[39;00m\n\n\u001b[31mRuntimeError\u001b[39m: wrapped"
+ },
+ {
+  "name": "ipython_chained_exception_message",
+  "source": "captured",
+  "channel": "message",
+  "code": "try:\n    1/0\nexcept Exception as e:\n    raise RuntimeError(\"wrapped\") from e",
+  "text": "RuntimeError: wrapped"
+ },
+ {
+  "name": "ipython_recursion_error_traceback",
+  "source": "captured",
+  "channel": "traceback",
+  "code": "def f(n):\n    return f(n + 1)\nf(0)",
+  "text": "\u001b[31m---------------------------------------------------------------------------\u001b[39m\n\u001b[31mRecursionError\u001b[39m                            Traceback (most recent call last)\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[6]\u001b[39m\u001b[32m, line 3\u001b[39m\n\u001b[32m      1\u001b[39m \u001b[38;5;28;01mdef\u001b[39;00m\u001b[38;5;250m \u001b[39m\u001b[34mf\u001b[39m(n):\n\u001b[32m      2\u001b[39m     \u001b[38;5;28;01mreturn\u001b[39;00m f(n + \u001b[32m1\u001b[39m)\n\u001b[32m----> \u001b[39m\u001b[32m3\u001b[39m \u001b[43mf\u001b[49m\u001b[43m(\u001b[49m\u001b[32;43m0\u001b[39;49m\u001b[43m)\u001b[49m\n\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[6]\u001b[39m\u001b[32m, line 2\u001b[39m, in \u001b[36mf\u001b[39m\u001b[34m(n)\u001b[39m\n\u001b[32m      1\u001b[39m \u001b[38;5;28;01mdef\u001b[39;00m\u001b[38;5;250m \u001b[39m\u001b[34mf\u001b[39m(n):\n\u001b[32m----> \u001b[39m\u001b[32m2\u001b[39m     \u001b[38;5;28;01mreturn\u001b[39;00m \u001b[43mf\u001b[49m\u001b[43m(\u001b[49m\u001b[43mn\u001b[49m\u001b[43m \u001b[49m\u001b[43m+\u001b[49m\u001b[43m \u001b[49m\u001b[32;43m1\u001b[39;49m\u001b[43m)\u001b[49m\n\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[6]\u001b[39m\u001b[32m, line 2\u001b[39m, in \u001b[36mf\u001b[39m\u001b[34m(n)\u001b[39m\n\u001b[32m      1\u001b[39m \u001b[38;5;28;01mdef\u001b[39;00m\u001b[38;5;250m \u001b[39m\u001b[34mf\u001b[39m(n):\n\u001b[32m----> \u001b[39m\u001b[32m2\u001b[39m     \u001b[38;5;28;01mreturn\u001b[39;00m \u001b[43mf\u001b[49m\u001b[43m(\u001b[49m\u001b[43mn\u001b[49m\u001b[43m \u001b[49m\u001b[43m+\u001b[49m\u001b[43m \u001b[49m\u001b[32;43m1\u001b[39;49m\u001b[43m)\u001b[49m\n\n    \u001b[31m[... skipping similar frames: f at line 2 (2975 times)]\u001b[39m\n\n\u001b[36mCell\u001b[39m\u001b[36m \u001b[39m\u001b[32mIn[6]\u001b[39m\u001b[32m, line 2\u001b[39m, in \u001b[36mf\u001b[39m\u001b[34m(n)\u001b[39m\n\u001b[32m      1\u001b[39m \u001b[38;5;28;01mdef\u001b[39;00m\u001b[38;5;250m \u001b[39m\u001b[34mf\u001b[39m(n):\n\u001b[32m----> \u001b[39m\u001b[32m2\u001b[39m     \u001b[38;5;28;01mreturn\u001b[39;00m \u001b[43mf\u001b[49m\u001b[43m(\u001b[49m\u001b[43mn\u001b[49m\u001b[43m \u001b[49m\u001b[43m+\u001b[49m\u001b[43m \u001b[49m\u001b[32;43m1\u001b[39;49m\u001b[43m)\u001b[49m\n\n\u001b[31mRecursionError\u001b[39m: maximum recursion depth exceeded"
+ },
+ {
+  "name": "ipython_recursion_error_message",
+  "source": "captured",
+  "channel": "message",
+  "code": "def f(n):\n    return f(n + 1)\nf(0)",
+  "text": "RecursionError: maximum recursion depth exceeded"
+ },
+ {
+  "name": "status_repr",
+  "source": "captured",
+  "channel": "result",
+  "code": "class Status:\n    def __repr__(self):\n        return \"\\x1b[31mred\\x1b[0m and \\x1b[1;32mbold green\\x1b[0m\"\n\nStatus()",
+  "text": "\u001b[31mred\u001b[0m and \u001b[1;32mbold green\u001b[0m"
+ },
+ {
+  "name": "print_16_colors",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\".join(f\"\\x1b[{c}m{c}\\x1b[0m \" for c in list(range(30, 38)) + list(range(90, 98))))\nprint(\"\".join(f\"\\x1b[{c}m {c} \\x1b[0m\" for c in list(range(40, 48)) + list(range(100, 108))))",
+  "text": "\u001b[30m30\u001b[0m \u001b[31m31\u001b[0m \u001b[32m32\u001b[0m \u001b[33m33\u001b[0m \u001b[34m34\u001b[0m \u001b[35m35\u001b[0m \u001b[36m36\u001b[0m \u001b[37m37\u001b[0m \u001b[90m90\u001b[0m \u001b[91m91\u001b[0m \u001b[92m92\u001b[0m \u001b[93m93\u001b[0m \u001b[94m94\u001b[0m \u001b[95m95\u001b[0m \u001b[96m96\u001b[0m \u001b[97m97\u001b[0m \n\u001b[40m 40 \u001b[0m\u001b[41m 41 \u001b[0m\u001b[42m 42 \u001b[0m\u001b[43m 43 \u001b[0m\u001b[44m 44 \u001b[0m\u001b[45m 45 \u001b[0m\u001b[46m 46 \u001b[0m\u001b[47m 47 \u001b[0m\u001b[100m 100 \u001b[0m\u001b[101m 101 \u001b[0m\u001b[102m 102 \u001b[0m\u001b[103m 103 \u001b[0m\u001b[104m 104 \u001b[0m\u001b[105m 105 \u001b[0m\u001b[106m 106 \u001b[0m\u001b[107m 107 \u001b[0m\n"
+ },
+ {
+  "name": "print_256_colors",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\".join(f\"\\x1b[38;5;{n}m#\\x1b[0m\" for n in range(256)))\nprint(\"\".join(f\"\\x1b[48;5;{n}m \\x1b[0m\" for n in range(256)))",
+  "text": "\u001b[38;5;0m#\u001b[0m\u001b[38;5;1m#\u001b[0m\u001b[38;5;2m#\u001b[0m\u001b[38;5;3m#\u001b[0m\u001b[38;5;4m#\u001b[0m\u001b[38;5;5m#\u001b[0m\u001b[38;5;6m#\u001b[0m\u001b[38;5;7m#\u001b[0m\u001b[38;5;8m#\u001b[0m\u001b[38;5;9m#\u001b[0m\u001b[38;5;10m#\u001b[0m\u001b[38;5;11m#\u001b[0m\u001b[38;5;12m#\u001b[0m\u001b[38;5;13m#\u001b[0m\u001b[38;5;14m#\u001b[0m\u001b[38;5;15m#\u001b[0m\u001b[38;5;16m#\u001b[0m\u001b[38;5;17m#\u001b[0m\u001b[38;5;18m#\u001b[0m\u001b[38;5;19m#\u001b[0m\u001b[38;5;20m#\u001b[0m\u001b[38;5;21m#\u001b[0m\u001b[38;5;22m#\u001b[0m\u001b[38;5;23m#\u001b[0m\u001b[38;5;24m#\u001b[0m\u001b[38;5;25m#\u001b[0m\u001b[38;5;26m#\u001b[0m\u001b[38;5;27m#\u001b[0m\u001b[38;5;28m#\u001b[0m\u001b[38;5;29m#\u001b[0m\u001b[38;5;30m#\u001b[0m\u001b[38;5;31m#\u001b[0m\u001b[38;5;32m#\u001b[0m\u001b[38;5;33m#\u001b[0m\u001b[38;5;34m#\u001b[0m\u001b[38;5;35m#\u001b[0m\u001b[38;5;36m#\u001b[0m\u001b[38;5;37m#\u001b[0m\u001b[38;5;38m#\u001b[0m\u001b[38;5;39m#\u001b[0m\u001b[38;5;40m#\u001b[0m\u001b[38;5;41m#\u001b[0m\u001b[38;5;42m#\u001b[0m\u001b[38;5;43m#\u001b[0m\u001b[38;5;44m#\u001b[0m\u001b[38;5;45m#\u001b[0m\u001b[38;5;46m#\u001b[0m\u001b[38;5;47m#\u001b[0m\u001b[38;5;48m#\u001b[0m\u001b[38;5;49m#\u001b[0m\u001b[38;5;50m#\u001b[0m\u001b[38;5;51m#\u001b[0m\u001b[38;5;52m#\u001b[0m\u001b[38;5;53m#\u001b[0m\u001b[38;5;54m#\u001b[0m\u001b[38;5;55m#\u001b[0m\u001b[38;5;56m#\u001b[0m\u001b[38;5;57m#\u001b[0m\u001b[38;5;58m#\u001b[0m\u001b[38;5;59m#\u001b[0m\u001b[38;5;60m#\u001b[0m\u001b[38;5;61m#\u001b[0m\u001b[38;5;62m#\u001b[0m\u001b[38;5;63m#\u001b[0m\u001b[38;5;64m#\u001b[0m\u001b[38;5;65m#\u001b[0m\u001b[38;5;66m#\u001b[0m\u001b[38;5;67m#\u001b[0m\u001b[38;5;68m#\u001b[0m\u001b[38;5;69m#\u001b[0m\u001b[38;5;70m#\u001b[0m\u001b[38;5;71m#\u001b[0m\u001b[38;5;72m#\u001b[0m\u001b[38;5;73m#\u001b[0m\u001b[38;5;74m#\u001b[0m\u001b[38;5;75m#\u001b[0m\u001b[38;5;76m#\u001b[0m\u001b[38;5;77m#\u001b[0m\u001b[38;5;78m#\u001b[0m\u001b[38;5;79m#\u001b[0m\u001b[38;5;80m#\u001b[0m\u001b[38;5;81m#\u001b[0m\u001b[38;5;82m#\u001b[0m\u001b[38;5;83m#\u001b[0m\u001b[38;5;84m#\u001b[0m\u001b[38;5;85m#\u001b[0m\u001b[38;5;86m#\u001b[0m\u001b[38;5;87m#\u001b[0m\u001b[38;5;88m#\u001b[0m\u001b[38;5;89m#\u001b[0m\u001b[38;5;90m#\u001b[0m\u001b[38;5;91m#\u001b[0m\u001b[38;5;92m#\u001b[0m\u001b[38;5;93m#\u001b[0m\u001b[38;5;94m#\u001b[0m\u001b[38;5;95m#\u001b[0m\u001b[38;5;96m#\u001b[0m\u001b[38;5;97m#\u001b[0m\u001b[38;5;98m#\u001b[0m\u001b[38;5;99m#\u001b[0m\u001b[38;5;100m#\u001b[0m\u001b[38;5;101m#\u001b[0m\u001b[38;5;102m#\u001b[0m\u001b[38;5;103m#\u001b[0m\u001b[38;5;104m#\u001b[0m\u001b[38;5;105m#\u001b[0m\u001b[38;5;106m#\u001b[0m\u001b[38;5;107m#\u001b[0m\u001b[38;5;108m#\u001b[0m\u001b[38;5;109m#\u001b[0m\u001b[38;5;110m#\u001b[0m\u001b[38;5;111m#\u001b[0m\u001b[38;5;112m#\u001b[0m\u001b[38;5;113m#\u001b[0m\u001b[38;5;114m#\u001b[0m\u001b[38;5;115m#\u001b[0m\u001b[38;5;116m#\u001b[0m\u001b[38;5;117m#\u001b[0m\u001b[38;5;118m#\u001b[0m\u001b[38;5;119m#\u001b[0m\u001b[38;5;120m#\u001b[0m\u001b[38;5;121m#\u001b[0m\u001b[38;5;122m#\u001b[0m\u001b[38;5;123m#\u001b[0m\u001b[38;5;124m#\u001b[0m\u001b[38;5;125m#\u001b[0m\u001b[38;5;126m#\u001b[0m\u001b[38;5;127m#\u001b[0m\u001b[38;5;128m#\u001b[0m\u001b[38;5;129m#\u001b[0m\u001b[38;5;130m#\u001b[0m\u001b[38;5;131m#\u001b[0m\u001b[38;5;132m#\u001b[0m\u001b[38;5;133m#\u001b[0m\u001b[38;5;134m#\u001b[0m\u001b[38;5;135m#\u001b[0m\u001b[38;5;136m#\u001b[0m\u001b[38;5;137m#\u001b[0m\u001b[38;5;138m#\u001b[0m\u001b[38;5;139m#\u001b[0m\u001b[38;5;140m#\u001b[0m\u001b[38;5;141m#\u001b[0m\u001b[38;5;142m#\u001b[0m\u001b[38;5;143m#\u001b[0m\u001b[38;5;144m#\u001b[0m\u001b[38;5;145m#\u001b[0m\u001b[38;5;146m#\u001b[0m\u001b[38;5;147m#\u001b[0m\u001b[38;5;148m#\u001b[0m\u001b[38;5;149m#\u001b[0m\u001b[38;5;150m#\u001b[0m\u001b[38;5;151m#\u001b[0m\u001b[38;5;152m#\u001b[0m\u001b[38;5;153m#\u001b[0m\u001b[38;5;154m#\u001b[0m\u001b[38;5;155m#\u001b[0m\u001b[38;5;156m#\u001b[0m\u001b[38;5;157m#\u001b[0m\u001b[38;5;158m#\u001b[0m\u001b[38;5;159m#\u001b[0m\u001b[38;5;160m#\u001b[0m\u001b[38;5;161m#\u001b[0m\u001b[38;5;162m#\u001b[0m\u001b[38;5;163m#\u001b[0m\u001b[38;5;164m#\u001b[0m\u001b[38;5;165m#\u001b[0m\u001b[38;5;166m#\u001b[0m\u001b[38;5;167m#\u001b[0m\u001b[38;5;168m#\u001b[0m\u001b[38;5;169m#\u001b[0m\u001b[38;5;170m#\u001b[0m\u001b[38;5;171m#\u001b[0m\u001b[38;5;172m#\u001b[0m\u001b[38;5;173m#\u001b[0m\u001b[38;5;174m#\u001b[0m\u001b[38;5;175m#\u001b[0m\u001b[38;5;176m#\u001b[0m\u001b[38;5;177m#\u001b[0m\u001b[38;5;178m#\u001b[0m\u001b[38;5;179m#\u001b[0m\u001b[38;5;180m#\u001b[0m\u001b[38;5;181m#\u001b[0m\u001b[38;5;182m#\u001b[0m\u001b[38;5;183m#\u001b[0m\u001b[38;5;184m#\u001b[0m\u001b[38;5;185m#\u001b[0m\u001b[38;5;186m#\u001b[0m\u001b[38;5;187m#\u001b[0m\u001b[38;5;188m#\u001b[0m\u001b[38;5;189m#\u001b[0m\u001b[38;5;190m#\u001b[0m\u001b[38;5;191m#\u001b[0m\u001b[38;5;192m#\u001b[0m\u001b[38;5;193m#\u001b[0m\u001b[38;5;194m#\u001b[0m\u001b[38;5;195m#\u001b[0m\u001b[38;5;196m#\u001b[0m\u001b[38;5;197m#\u001b[0m\u001b[38;5;198m#\u001b[0m\u001b[38;5;199m#\u001b[0m\u001b[38;5;200m#\u001b[0m\u001b[38;5;201m#\u001b[0m\u001b[38;5;202m#\u001b[0m\u001b[38;5;203m#\u001b[0m\u001b[38;5;204m#\u001b[0m\u001b[38;5;205m#\u001b[0m\u001b[38;5;206m#\u001b[0m\u001b[38;5;207m#\u001b[0m\u001b[38;5;208m#\u001b[0m\u001b[38;5;209m#\u001b[0m\u001b[38;5;210m#\u001b[0m\u001b[38;5;211m#\u001b[0m\u001b[38;5;212m#\u001b[0m\u001b[38;5;213m#\u001b[0m\u001b[38;5;214m#\u001b[0m\u001b[38;5;215m#\u001b[0m\u001b[38;5;216m#\u001b[0m\u001b[38;5;217m#\u001b[0m\u001b[38;5;218m#\u001b[0m\u001b[38;5;219m#\u001b[0m\u001b[38;5;220m#\u001b[0m\u001b[38;5;221m#\u001b[0m\u001b[38;5;222m#\u001b[0m\u001b[38;5;223m#\u001b[0m\u001b[38;5;224m#\u001b[0m\u001b[38;5;225m#\u001b[0m\u001b[38;5;226m#\u001b[0m\u001b[38;5;227m#\u001b[0m\u001b[38;5;228m#\u001b[0m\u001b[38;5;229m#\u001b[0m\u001b[38;5;230m#\u001b[0m\u001b[38;5;231m#\u001b[0m\u001b[38;5;232m#\u001b[0m\u001b[38;5;233m#\u001b[0m\u001b[38;5;234m#\u001b[0m\u001b[38;5;235m#\u001b[0m\u001b[38;5;236m#\u001b[0m\u001b[38;5;237m#\u001b[0m\u001b[38;5;238m#\u001b[0m\u001b[38;5;239m#\u001b[0m\u001b[38;5;240m#\u001b[0m\u001b[38;5;241m#\u001b[0m\u001b[38;5;242m#\u001b[0m\u001b[38;5;243m#\u001b[0m\u001b[38;5;244m#\u001b[0m\u001b[38;5;245m#\u001b[0m\u001b[38;5;246m#\u001b[0m\u001b[38;5;247m#\u001b[0m\u001b[38;5;248m#\u001b[0m\u001b[38;5;249m#\u001b[0m\u001b[38;5;250m#\u001b[0m\u001b[38;5;251m#\u001b[0m\u001b[38;5;252m#\u001b[0m\u001b[38;5;253m#\u001b[0m\u001b[38;5;254m#\u001b[0m\u001b[38;5;255m#\u001b[0m\n\u001b[48;5;0m \u001b[0m\u001b[48;5;1m \u001b[0m\u001b[48;5;2m \u001b[0m\u001b[48;5;3m \u001b[0m\u001b[48;5;4m \u001b[0m\u001b[48;5;5m \u001b[0m\u001b[48;5;6m \u001b[0m\u001b[48;5;7m \u001b[0m\u001b[48;5;8m \u001b[0m\u001b[48;5;9m \u001b[0m\u001b[48;5;10m \u001b[0m\u001b[48;5;11m \u001b[0m\u001b[48;5;12m \u001b[0m\u001b[48;5;13m \u001b[0m\u001b[48;5;14m \u001b[0m\u001b[48;5;15m \u001b[0m\u001b[48;5;16m \u001b[0m\u001b[48;5;17m \u001b[0m\u001b[48;5;18m \u001b[0m\u001b[48;5;19m \u001b[0m\u001b[48;5;20m \u001b[0m\u001b[48;5;21m \u001b[0m\u001b[48;5;22m \u001b[0m\u001b[48;5;23m \u001b[0m\u001b[48;5;24m \u001b[0m\u001b[48;5;25m \u001b[0m\u001b[48;5;26m \u001b[0m\u001b[48;5;27m \u001b[0m\u001b[48;5;28m \u001b[0m\u001b[48;5;29m \u001b[0m\u001b[48;5;30m \u001b[0m\u001b[48;5;31m \u001b[0m\u001b[48;5;32m \u001b[0m\u001b[48;5;33m \u001b[0m\u001b[48;5;34m \u001b[0m\u001b[48;5;35m \u001b[0m\u001b[48;5;36m \u001b[0m\u001b[48;5;37m \u001b[0m\u001b[48;5;38m \u001b[0m\u001b[48;5;39m \u001b[0m\u001b[48;5;40m \u001b[0m\u001b[48;5;41m \u001b[0m\u001b[48;5;42m \u001b[0m\u001b[48;5;43m \u001b[0m\u001b[48;5;44m \u001b[0m\u001b[48;5;45m \u001b[0m\u001b[48;5;46m \u001b[0m\u001b[48;5;47m \u001b[0m\u001b[48;5;48m \u001b[0m\u001b[48;5;49m \u001b[0m\u001b[48;5;50m \u001b[0m\u001b[48;5;51m \u001b[0m\u001b[48;5;52m \u001b[0m\u001b[48;5;53m \u001b[0m\u001b[48;5;54m \u001b[0m\u001b[48;5;55m \u001b[0m\u001b[48;5;56m \u001b[0m\u001b[48;5;57m \u001b[0m\u001b[48;5;58m \u001b[0m\u001b[48;5;59m \u001b[0m\u001b[48;5;60m \u001b[0m\u001b[48;5;61m \u001b[0m\u001b[48;5;62m \u001b[0m\u001b[48;5;63m \u001b[0m\u001b[48;5;64m \u001b[0m\u001b[48;5;65m \u001b[0m\u001b[48;5;66m \u001b[0m\u001b[48;5;67m \u001b[0m\u001b[48;5;68m \u001b[0m\u001b[48;5;69m \u001b[0m\u001b[48;5;70m \u001b[0m\u001b[48;5;71m \u001b[0m\u001b[48;5;72m \u001b[0m\u001b[48;5;73m \u001b[0m\u001b[48;5;74m \u001b[0m\u001b[48;5;75m \u001b[0m\u001b[48;5;76m \u001b[0m\u001b[48;5;77m \u001b[0m\u001b[48;5;78m \u001b[0m\u001b[48;5;79m \u001b[0m\u001b[48;5;80m \u001b[0m\u001b[48;5;81m \u001b[0m\u001b[48;5;82m \u001b[0m\u001b[48;5;83m \u001b[0m\u001b[48;5;84m \u001b[0m\u001b[48;5;85m \u001b[0m\u001b[48;5;86m \u001b[0m\u001b[48;5;87m \u001b[0m\u001b[48;5;88m \u001b[0m\u001b[48;5;89m \u001b[0m\u001b[48;5;90m \u001b[0m\u001b[48;5;91m \u001b[0m\u001b[48;5;92m \u001b[0m\u001b[48;5;93m \u001b[0m\u001b[48;5;94m \u001b[0m\u001b[48;5;95m \u001b[0m\u001b[48;5;96m \u001b[0m\u001b[48;5;97m \u001b[0m\u001b[48;5;98m \u001b[0m\u001b[48;5;99m \u001b[0m\u001b[48;5;100m \u001b[0m\u001b[48;5;101m \u001b[0m\u001b[48;5;102m \u001b[0m\u001b[48;5;103m \u001b[0m\u001b[48;5;104m \u001b[0m\u001b[48;5;105m \u001b[0m\u001b[48;5;106m \u001b[0m\u001b[48;5;107m \u001b[0m\u001b[48;5;108m \u001b[0m\u001b[48;5;109m \u001b[0m\u001b[48;5;110m \u001b[0m\u001b[48;5;111m \u001b[0m\u001b[48;5;112m \u001b[0m\u001b[48;5;113m \u001b[0m\u001b[48;5;114m \u001b[0m\u001b[48;5;115m \u001b[0m\u001b[48;5;116m \u001b[0m\u001b[48;5;117m \u001b[0m\u001b[48;5;118m \u001b[0m\u001b[48;5;119m \u001b[0m\u001b[48;5;120m \u001b[0m\u001b[48;5;121m \u001b[0m\u001b[48;5;122m \u001b[0m\u001b[48;5;123m \u001b[0m\u001b[48;5;124m \u001b[0m\u001b[48;5;125m \u001b[0m\u001b[48;5;126m \u001b[0m\u001b[48;5;127m \u001b[0m\u001b[48;5;128m \u001b[0m\u001b[48;5;129m \u001b[0m\u001b[48;5;130m \u001b[0m\u001b[48;5;131m \u001b[0m\u001b[48;5;132m \u001b[0m\u001b[48;5;133m \u001b[0m\u001b[48;5;134m \u001b[0m\u001b[48;5;135m \u001b[0m\u001b[48;5;136m \u001b[0m\u001b[48;5;137m \u001b[0m\u001b[48;5;138m \u001b[0m\u001b[48;5;139m \u001b[0m\u001b[48;5;140m \u001b[0m\u001b[48;5;141m \u001b[0m\u001b[48;5;142m \u001b[0m\u001b[48;5;143m \u001b[0m\u001b[48;5;144m \u001b[0m\u001b[48;5;145m \u001b[0m\u001b[48;5;146m \u001b[0m\u001b[48;5;147m \u001b[0m\u001b[48;5;148m \u001b[0m\u001b[48;5;149m \u001b[0m\u001b[48;5;150m \u001b[0m\u001b[48;5;151m \u001b[0m\u001b[48;5;152m \u001b[0m\u001b[48;5;153m \u001b[0m\u001b[48;5;154m \u001b[0m\u001b[48;5;155m \u001b[0m\u001b[48;5;156m \u001b[0m\u001b[48;5;157m \u001b[0m\u001b[48;5;158m \u001b[0m\u001b[48;5;159m \u001b[0m\u001b[48;5;160m \u001b[0m\u001b[48;5;161m \u001b[0m\u001b[48;5;162m \u001b[0m\u001b[48;5;163m \u001b[0m\u001b[48;5;164m \u001b[0m\u001b[48;5;165m \u001b[0m\u001b[48;5;166m \u001b[0m\u001b[48;5;167m \u001b[0m\u001b[48;5;168m \u001b[0m\u001b[48;5;169m \u001b[0m\u001b[48;5;170m \u001b[0m\u001b[48;5;171m \u001b[0m\u001b[48;5;172m \u001b[0m\u001b[48;5;173m \u001b[0m\u001b[48;5;174m \u001b[0m\u001b[48;5;175m \u001b[0m\u001b[48;5;176m \u001b[0m\u001b[48;5;177m \u001b[0m\u001b[48;5;178m \u001b[0m\u001b[48;5;179m \u001b[0m\u001b[48;5;180m \u001b[0m\u001b[48;5;181m \u001b[0m\u001b[48;5;182m \u001b[0m\u001b[48;5;183m \u001b[0m\u001b[48;5;184m \u001b[0m\u001b[48;5;185m \u001b[0m\u001b[48;5;186m \u001b[0m\u001b[48;5;187m \u001b[0m\u001b[48;5;188m \u001b[0m\u001b[48;5;189m \u001b[0m\u001b[48;5;190m \u001b[0m\u001b[48;5;191m \u001b[0m\u001b[48;5;192m \u001b[0m\u001b[48;5;193m \u001b[0m\u001b[48;5;194m \u001b[0m\u001b[48;5;195m \u001b[0m\u001b[48;5;196m \u001b[0m\u001b[48;5;197m \u001b[0m\u001b[48;5;198m \u001b[0m\u001b[48;5;199m \u001b[0m\u001b[48;5;200m \u001b[0m\u001b[48;5;201m \u001b[0m\u001b[48;5;202m \u001b[0m\u001b[48;5;203m \u001b[0m\u001b[48;5;204m \u001b[0m\u001b[48;5;205m \u001b[0m\u001b[48;5;206m \u001b[0m\u001b[48;5;207m \u001b[0m\u001b[48;5;208m \u001b[0m\u001b[48;5;209m \u001b[0m\u001b[48;5;210m \u001b[0m\u001b[48;5;211m \u001b[0m\u001b[48;5;212m \u001b[0m\u001b[48;5;213m \u001b[0m\u001b[48;5;214m \u001b[0m\u001b[48;5;215m \u001b[0m\u001b[48;5;216m \u001b[0m\u001b[48;5;217m \u001b[0m\u001b[48;5;218m \u001b[0m\u001b[48;5;219m \u001b[0m\u001b[48;5;220m \u001b[0m\u001b[48;5;221m \u001b[0m\u001b[48;5;222m \u001b[0m\u001b[48;5;223m \u001b[0m\u001b[48;5;224m \u001b[0m\u001b[48;5;225m \u001b[0m\u001b[48;5;226m \u001b[0m\u001b[48;5;227m \u001b[0m\u001b[48;5;228m \u001b[0m\u001b[48;5;229m \u001b[0m\u001b[48;5;230m \u001b[0m\u001b[48;5;231m \u001b[0m\u001b[48;5;232m \u001b[0m\u001b[48;5;233m \u001b[0m\u001b[48;5;234m \u001b[0m\u001b[48;5;235m \u001b[0m\u001b[48;5;236m \u001b[0m\u001b[48;5;237m \u001b[0m\u001b[48;5;238m \u001b[0m\u001b[48;5;239m \u001b[0m\u001b[48;5;240m \u001b[0m\u001b[48;5;241m \u001b[0m\u001b[48;5;242m \u001b[0m\u001b[48;5;243m \u001b[0m\u001b[48;5;244m \u001b[0m\u001b[48;5;245m \u001b[0m\u001b[48;5;246m \u001b[0m\u001b[48;5;247m \u001b[0m\u001b[48;5;248m \u001b[0m\u001b[48;5;249m \u001b[0m\u001b[48;5;250m \u001b[0m\u001b[48;5;251m \u001b[0m\u001b[48;5;252m \u001b[0m\u001b[48;5;253m \u001b[0m\u001b[48;5;254m \u001b[0m\u001b[48;5;255m \u001b[0m\n"
+ },
+ {
+  "name": "print_truecolor",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\".join(f\"\\x1b[38;2;{r};{255 - r};128m\\u2588\\x1b[0m\" for r in range(0, 256, 16)))\nprint(\"\".join(f\"\\x1b[48;2;{r};64;{255 - r}m \\x1b[0m\" for r in range(0, 256, 16)))",
+  "text": "\u001b[38;2;0;255;128m█\u001b[0m\u001b[38;2;16;239;128m█\u001b[0m\u001b[38;2;32;223;128m█\u001b[0m\u001b[38;2;48;207;128m█\u001b[0m\u001b[38;2;64;191;128m█\u001b[0m\u001b[38;2;80;175;128m█\u001b[0m\u001b[38;2;96;159;128m█\u001b[0m\u001b[38;2;112;143;128m█\u001b[0m\u001b[38;2;128;127;128m█\u001b[0m\u001b[38;2;144;111;128m█\u001b[0m\u001b[38;2;160;95;128m█\u001b[0m\u001b[38;2;176;79;128m█\u001b[0m\u001b[38;2;192;63;128m█\u001b[0m\u001b[38;2;208;47;128m█\u001b[0m\u001b[38;2;224;31;128m█\u001b[0m\u001b[38;2;240;15;128m█\u001b[0m\n\u001b[48;2;0;64;255m \u001b[0m\u001b[48;2;16;64;239m \u001b[0m\u001b[48;2;32;64;223m \u001b[0m\u001b[48;2;48;64;207m \u001b[0m\u001b[48;2;64;64;191m \u001b[0m\u001b[48;2;80;64;175m \u001b[0m\u001b[48;2;96;64;159m \u001b[0m\u001b[48;2;112;64;143m \u001b[0m\u001b[48;2;128;64;127m \u001b[0m\u001b[48;2;144;64;111m \u001b[0m\u001b[48;2;160;64;95m \u001b[0m\u001b[48;2;176;64;79m \u001b[0m\u001b[48;2;192;64;63m \u001b[0m\u001b[48;2;208;64;47m \u001b[0m\u001b[48;2;224;64;31m \u001b[0m\u001b[48;2;240;64;15m \u001b[0m\n"
+ },
+ {
+  "name": "print_attributes",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "for n, name in ((1, \"bold\"), (2, \"dim\"), (3, \"italic\"), (4, \"underline\"), (5, \"blink\"), (7, \"reverse\"),\n                (8, \"hidden\"), (9, \"strike\"), (21, \"double underline\"), (53, \"overline\")):\n    print(f\"\\x1b[{n}m{name}\\x1b[0m\", end=\" \")\nprint()\nprint(\"\\x1b[4:3mcurly\\x1b[4:0m \\x1b[4:2mdouble\\x1b[24m \\x1b[58;5;196;4munderline color\\x1b[59;24m done\")\nprint(\"\\x1b[1;31;4mboth\\x1b[22m not bold\\x1b[24;39m plain\")",
+  "text": "\u001b[1mbold\u001b[0m \u001b[2mdim\u001b[0m \u001b[3mitalic\u001b[0m \u001b[4munderline\u001b[0m \u001b[5mblink\u001b[0m \u001b[7mreverse\u001b[0m \u001b[8mhidden\u001b[0m \u001b[9mstrike\u001b[0m \u001b[21mdouble underline\u001b[0m \u001b[53moverline\u001b[0m \n\u001b[4:3mcurly\u001b[4:0m \u001b[4:2mdouble\u001b[24m \u001b[58;5;196;4munderline color\u001b[59;24m done\n\u001b[1;31;4mboth\u001b[22m not bold\u001b[24;39m plain\n"
+ },
+ {
+  "name": "erase_line_and_column",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\\x1b[2K\\x1b[1Gdone\")",
+  "text": "\u001b[2K\u001b[1Gdone\n"
+ },
+ {
+  "name": "cursor_movement",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"a\\x1b[2Ab\\x1b[1Bc\\x1b[10;20Hd\\x1b[sx\\x1b[u\")",
+  "text": "a\u001b[2Ab\u001b[1Bc\u001b[10;20Hd\u001b[sx\u001b[u\n"
+ },
+ {
+  "name": "alternate_screen_and_private_modes",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\\x1b[?1049h\\x1b[?25lscreen\\x1b[?25h\\x1b[?1049l\\x1b[?2004h\")",
+  "text": "\u001b[?1049h\u001b[?25lscreen\u001b[?25h\u001b[?1049l\u001b[?2004h\n"
+ },
+ {
+  "name": "shell_printf",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "!printf \"\\033[32mok\\033[0m\\n\"",
+  "text": "\u001b[32mok\u001b[0m\r\n"
+ },
+ {
+  "name": "tput_sgr0",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import subprocess\ntry:\n    reset = subprocess.run([\"tput\", \"sgr0\"], capture_output=True, text=True, timeout=10).stdout\nexcept Exception:\n    reset = \"\"\nprint(\"\\x1b[1mbold\" + (reset or \"\\x1b(B\\x1b[m\") + \" plain\")",
+  "text": "\u001b[1mbold\u001b[m plain\n"
+ },
+ {
+  "name": "osc8_link_ended_by_bel",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\\x1b]8;;https://example.com/a\\x07link a\\x1b]8;;\\x07 after\")",
+  "text": "\u001b]8;;https://example.com/a\u0007link a\u001b]8;;\u0007 after\n"
+ },
+ {
+  "name": "osc8_link_ended_by_st",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\\x1b]8;;https://example.com/b\\x1b\\\\link b\\x1b]8;;\\x1b\\\\ after\")",
+  "text": "\u001b]8;;https://example.com/b\u001b\\link b\u001b]8;;\u001b\\ after\n"
+ },
+ {
+  "name": "window_title_osc",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\\x1b]0;a title\\x07shown\")",
+  "text": "\u001b]0;a title\u0007shown\n"
+ },
+ {
+  "name": "kitty_graphics_apc",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"A\\x1b_Ga=T,f=100,m=0;iVBORw0KGgo=\\x1b\\\\B\")",
+  "text": "A\u001b_Ga=T,f=100,m=0;iVBORw0KGgo=\u001b\\B\n"
+ },
+ {
+  "name": "tqdm_to_stdout",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import sys\nimport tqdm\nfor _ in tqdm.tqdm(range(5), file=sys.stdout):\n    pass",
+  "text": "\r  0%|          | 0/5 [00:00<?, ?it/s]\r100%|██████████| 5/5 [00:00<00:00, 156503.88it/s]\n"
+ },
+ {
+  "name": "tqdm_to_stderr",
+  "source": "captured",
+  "channel": "stderr",
+  "code": "import tqdm\nfor _ in tqdm.tqdm(range(5)):\n    pass",
+  "text": "\r  0%|          | 0/5 [00:00<?, ?it/s]\r100%|██████████| 5/5 [00:00<00:00, 190650.18it/s]\n"
+ },
+ {
+  "name": "pip_style_progress",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import sys\nsys.stdout.write(\"\\x1b[?25l\")\nfor i in range(4):\n    sys.stdout.write(\"\\r\\x1b[2K\\x1b[32m\" + \"\\u2501\" * (i * 8) + \"\\x1b[0m\\x1b[90m\" + \"\\u2578\" + \"\\x1b[0m \" + str(i * 120) + \" kB\")\nsys.stdout.write(\"\\x1b[?25h\\n\")\nsys.stdout.write(\"\\x1b[32mSuccessfully installed\\x1b[0m pkg-1.0\\n\")",
+  "text": "\u001b[?25l\r\u001b[2K\u001b[32m\u001b[0m\u001b[90m╸\u001b[0m 0 kB\r\u001b[2K\u001b[32m━━━━━━━━\u001b[0m\u001b[90m╸\u001b[0m 120 kB\r\u001b[2K\u001b[32m━━━━━━━━━━━━━━━━\u001b[0m\u001b[90m╸\u001b[0m 240 kB\r\u001b[2K\u001b[32m━━━━━━━━━━━━━━━━━━━━━━━━\u001b[0m\u001b[90m╸\u001b[0m 360 kB\u001b[?25h\n\u001b[32mSuccessfully installed\u001b[0m pkg-1.0\n"
+ },
+ {
+  "name": "logging_with_colorlog_codes",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import logging, sys\nlog = logging.getLogger(\"demo\")\nlog.setLevel(logging.DEBUG)\nlog.handlers.clear()\nh = logging.StreamHandler(sys.stdout)\nh.setFormatter(logging.Formatter(\"\\x1b[32m%(levelname)-8s\\x1b[0m \\x1b[36m%(name)s\\x1b[0m: \\x1b[1m%(message)s\\x1b[0m\"))\nlog.addHandler(h)\nlog.info(\"started\")\nlog.warning(\"\\x1b[33mcareful\\x1b[0m\")\nlog.error(\"failed\")",
+  "text": "\u001b[32mINFO    \u001b[0m \u001b[36mdemo\u001b[0m: \u001b[1mstarted\u001b[0m\n\u001b[32mWARNING \u001b[0m \u001b[36mdemo\u001b[0m: \u001b[1m\u001b[33mcareful\u001b[0m\u001b[0m\n\u001b[32mERROR   \u001b[0m \u001b[36mdemo\u001b[0m: \u001b[1mfailed\u001b[0m\n"
+ },
+ {
+  "name": "stderr_colored",
+  "source": "captured",
+  "channel": "stderr",
+  "code": "import sys\nprint(\"\\x1b[31merr\\x1b[0m plain\", file=sys.stderr)",
+  "text": "\u001b[31merr\u001b[0m plain\n"
+ },
+ {
+  "name": "plain_stderr_line",
+  "source": "captured",
+  "channel": "stderr",
+  "code": "import sys\nprint(\"a plain line on stderr\", file=sys.stderr)",
+  "text": "a plain line on stderr\n"
+ },
+ {
+  "name": "carriage_return_counter",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "for i in range(5):\n    print(i, end=\"\\r\")",
+  "text": "0\r1\r2\r3\r4\r"
+ },
+ {
+  "name": "progress_row_cleared",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "for i in range(3):\n    print(f'\\rprocessing {i}', end='', flush=True)\nprint('\\r\\033[K', end='')",
+  "text": "\rprocessing 0\rprocessing 1\rprocessing 2\r\u001b[K"
+ },
+ {
+  "name": "progress_row_cleared_then_text",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "for i in range(3):\n    print(f'\\rprocessing {i}', end='', flush=True)\nprint('\\r\\033[Kdone')",
+  "text": "\rprocessing 0\rprocessing 1\rprocessing 2\r\u001b[Kdone\n"
+ },
+ {
+  "name": "row_cleared_before_carriage_return",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print('working', end='', flush=True)\nprint('\\033[2K', end='\\r', flush=True)",
+  "text": "working\u001b[2K\r"
+ },
+ {
+  "name": "sevenzip_progress",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "!d=$(mktemp -d); cd \"$d\" && head -c 40000000 /dev/urandom > f.bin && 7z a -mx=9 -mmt=1 out.7z f.bin; cd /; rm -rf \"$d\"",
+  "text": "\r\n7-Zip [64] 17.05 : Copyright (c) 1999-2021 Igor Pavlov : 2017-08-28\r\np7zip Version 17.05 (locale=utf8,Utf16=on,HugeFiles=on,64 bits,16 CPUs LE)\r\n\r\nScanning the drive:\r\n  0M Scan \b\b\b\b\b\b\b\b\b\b          \b\b\b\b\b\b\b\b\b\b1 file, 40000000 bytes (39 MiB)\r\n\r\nCreating archive: out.7z\r\n\r\nItems to compress: 1\r\n\r\n  0%\b\b\b\b    \b\b\b\b  3% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b  4% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b  5% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b  7% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b  8% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 10% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 11% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 12% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 13% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 14% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 15% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 16% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 19% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 20% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 21% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 22% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 23% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 25% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 26% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 27% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 28% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 30% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 31% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 32% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 33% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 34% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 35% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 36% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 37% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 39% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 40% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 41% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 42% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 43% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 44% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 45% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 46% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 47% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 48% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 49% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 50% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 51% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 52% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 53% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 54% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 55% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 56% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 57% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 58% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 59% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 60% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 61% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 62% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 63% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 64% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 65% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 66% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 67% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 68% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 69% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 70% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 71% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 72% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 73% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 74% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 76% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 77% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 78% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 79% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 81% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 82% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 83% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 85% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 86% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 88% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 89% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 91% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 92% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 93% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 95% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 96% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 98% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b 99% + f.bin\b\b\b\b\b\b\b\b\b\b\b\b            \b\b\b\b\b\b\b\b\b\b\b\b\r\nFiles read from disk: 1\r\nArchive size: 40002239 bytes (39 MiB)\r\nEverything is Ok\r\n"
+ },
+ {
+  "name": "pip_spinner",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import os, sys\nos.environ[\"KERNEL_PYTHON\"] = sys.executable\n!d=$(mktemp -d); cd \"$d\" && mkdir pkg && printf 'import time\\ntime.sleep(1)\\nfrom setuptools import setup\\nsetup(name=\"pkg\", version=\"1.0\", py_modules=[])\\n' > pkg/setup.py && \"$KERNEL_PYTHON\" -m pip install --no-index --no-deps --no-build-isolation --disable-pip-version-check --target t ./pkg; cd /; rm -rf \"$d\"",
+  "text": "Processing ./pkg\r\n  Preparing metadata (pyproject.toml) ... \u001b[?25l-\b \bdone\r\n\u001b[?25hBuilding wheels for collected packages: pkg\r\n  Building wheel for pkg (pyproject.toml) ... \u001b[?25l-\b \bdone\r\n\u001b[?25h  Created wheel for pkg: filename=pkg-1.0-py3-none-any.whl size=868 sha256=f31d2b6af649ffac8f07613d1f9fd66de92276fd2b8520e79008d7fe09bb956d\r\n  Stored in directory: /cache/wheels\r\nSuccessfully built pkg\r\nInstalling collected packages: pkg\r\nSuccessfully installed pkg-1.0\r\n"
+ },
+ {
+  "name": "keras_style_progress",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import sys, time\nwidth = 0\nfor i in range(1, 4):\n    bar = f\"{i}/3 [\" + \"=\" * i + \">\" + \".\" * (3 - i) + f\"] - {i}s - loss: 0.{9 - i}\"\n    sys.stdout.write(\"\\b\" * width + \"\\r\" + bar)\n    sys.stdout.flush()\n    width = len(bar)\nsys.stdout.write(\"\\n\")",
+  "text": "\r1/3 [=>..] - 1s - loss: 0.8\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\r2/3 [==>.] - 2s - loss: 0.7\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\b\r3/3 [===>] - 3s - loss: 0.6\n"
+ },
+ {
+  "name": "bell_in_text",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"ding\\a dong\")\nprint(\"\\a\")",
+  "text": "ding\u0007 dong\n\u0007\n"
+ },
+ {
+  "name": "crlf_line_endings",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "import sys\nsys.stdout.write(\"one\\r\\ntwo\\r\\n\")",
+  "text": "one\r\ntwo\r\n"
+ },
+ {
+  "name": "unicode_in_color",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"\\x1b[31m\\u6f22\\u5b57 \\U0001f600 e\\u0301 \\u05e9\\u05dc\\u05d5\\u05dd \\u0627\\u0644\\x1b[0m end\")\nprint(\"\\x1b[7m\\u00e9\\u00e8\\x1b[0m \\u2603 \\x1b[1m\\u2764\\ufe0f\\x1b[0m\")",
+  "text": "\u001b[31m漢字 😀 é שלום ال\u001b[0m end\n\u001b[7méè\u001b[0m ☃ \u001b[1m❤️\u001b[0m\n"
+ },
+ {
+  "name": "blank_with_colors",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"   \")\nprint(\"\\x1b[31m  \\x1b[0m\")\nprint(\"\\t\")",
+  "text": "   \n\u001b[31m  \u001b[0m\n\t\n"
+ },
+ {
+  "name": "long_line_with_one_color",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "print(\"x\" * 5000 + \"\\x1b[31m\" + \"y\" * 5000 + \"\\x1b[0m\")",
+  "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[31myyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\u001b[0m\n"
+ },
+ {
+  "name": "many_colored_rows",
+  "source": "captured",
+  "channel": "stdout",
+  "code": "for i in range(300):\n    print(f\"\\x1b[3{i % 8}mline {i}\\x1b[0m\")",
+  "text": "\u001b[30mline 0\u001b[0m\n\u001b[31mline 1\u001b[0m\n\u001b[32mline 2\u001b[0m\n\u001b[33mline 3\u001b[0m\n\u001b[34mline 4\u001b[0m\n\u001b[35mline 5\u001b[0m\n\u001b[36mline 6\u001b[0m\n\u001b[37mline 7\u001b[0m\n\u001b[30mline 8\u001b[0m\n\u001b[31mline 9\u001b[0m\n\u001b[32mline 10\u001b[0m\n\u001b[33mline 11\u001b[0m\n\u001b[34mline 12\u001b[0m\n\u001b[35mline 13\u001b[0m\n\u001b[36mline 14\u001b[0m\n\u001b[37mline 15\u001b[0m\n\u001b[30mline 16\u001b[0m\n\u001b[31mline 17\u001b[0m\n\u001b[32mline 18\u001b[0m\n\u001b[33mline 19\u001b[0m\n\u001b[34mline 20\u001b[0m\n\u001b[35mline 21\u001b[0m\n\u001b[36mline 22\u001b[0m\n\u001b[37mline 23\u001b[0m\n\u001b[30mline 24\u001b[0m\n\u001b[31mline 25\u001b[0m\n\u001b[32mline 26\u001b[0m\n\u001b[33mline 27\u001b[0m\n\u001b[34mline 28\u001b[0m\n\u001b[35mline 29\u001b[0m\n\u001b[36mline 30\u001b[0m\n\u001b[37mline 31\u001b[0m\n\u001b[30mline 32\u001b[0m\n\u001b[31mline 33\u001b[0m\n\u001b[32mline 34\u001b[0m\n\u001b[33mline 35\u001b[0m\n\u001b[34mline 36\u001b[0m\n\u001b[35mline 37\u001b[0m\n\u001b[36mline 38\u001b[0m\n\u001b[37mline 39\u001b[0m\n\u001b[30mline 40\u001b[0m\n\u001b[31mline 41\u001b[0m\n\u001b[32mline 42\u001b[0m\n\u001b[33mline 43\u001b[0m\n\u001b[34mline 44\u001b[0m\n\u001b[35mline 45\u001b[0m\n\u001b[36mline 46\u001b[0m\n\u001b[37mline 47\u001b[0m\n\u001b[30mline 48\u001b[0m\n\u001b[31mline 49\u001b[0m\n\u001b[32mline 50\u001b[0m\n\u001b[33mline 51\u001b[0m\n\u001b[34mline 52\u001b[0m\n\u001b[35mline 53\u001b[0m\n\u001b[36mline 54\u001b[0m\n\u001b[37mline 55\u001b[0m\n\u001b[30mline 56\u001b[0m\n\u001b[31mline 57\u001b[0m\n\u001b[32mline 58\u001b[0m\n\u001b[33mline 59\u001b[0m\n\u001b[34mline 60\u001b[0m\n\u001b[35mline 61\u001b[0m\n\u001b[36mline 62\u001b[0m\n\u001b[37mline 63\u001b[0m\n\u001b[30mline 64\u001b[0m\n\u001b[31mline 65\u001b[0m\n\u001b[32mline 66\u001b[0m\n\u001b[33mline 67\u001b[0m\n\u001b[34mline 68\u001b[0m\n\u001b[35mline 69\u001b[0m\n\u001b[36mline 70\u001b[0m\n\u001b[37mline 71\u001b[0m\n\u001b[30mline 72\u001b[0m\n\u001b[31mline 73\u001b[0m\n\u001b[32mline 74\u001b[0m\n\u001b[33mline 75\u001b[0m\n\u001b[34mline 76\u001b[0m\n\u001b[35mline 77\u001b[0m\n\u001b[36mline 78\u001b[0m\n\u001b[37mline 79\u001b[0m\n\u001b[30mline 80\u001b[0m\n\u001b[31mline 81\u001b[0m\n\u001b[32mline 82\u001b[0m\n\u001b[33mline 83\u001b[0m\n\u001b[34mline 84\u001b[0m\n\u001b[35mline 85\u001b[0m\n\u001b[36mline 86\u001b[0m\n\u001b[37mline 87\u001b[0m\n\u001b[30mline 88\u001b[0m\n\u001b[31mline 89\u001b[0m\n\u001b[32mline 90\u001b[0m\n\u001b[33mline 91\u001b[0m\n\u001b[34mline 92\u001b[0m\n\u001b[35mline 93\u001b[0m\n\u001b[36mline 94\u001b[0m\n\u001b[37mline 95\u001b[0m\n\u001b[30mline 96\u001b[0m\n\u001b[31mline 97\u001b[0m\n\u001b[32mline 98\u001b[0m\n\u001b[33mline 99\u001b[0m\n\u001b[34mline 100\u001b[0m\n\u001b[35mline 101\u001b[0m\n\u001b[36mline 102\u001b[0m\n\u001b[37mline 103\u001b[0m\n\u001b[30mline 104\u001b[0m\n\u001b[31mline 105\u001b[0m\n\u001b[32mline 106\u001b[0m\n\u001b[33mline 107\u001b[0m\n\u001b[34mline 108\u001b[0m\n\u001b[35mline 109\u001b[0m\n\u001b[36mline 110\u001b[0m\n\u001b[37mline 111\u001b[0m\n\u001b[30mline 112\u001b[0m\n\u001b[31mline 113\u001b[0m\n\u001b[32mline 114\u001b[0m\n\u001b[33mline 115\u001b[0m\n\u001b[34mline 116\u001b[0m\n\u001b[35mline 117\u001b[0m\n\u001b[36mline 118\u001b[0m\n\u001b[37mline 119\u001b[0m\n\u001b[30mline 120\u001b[0m\n\u001b[31mline 121\u001b[0m\n\u001b[32mline 122\u001b[0m\n\u001b[33mline 123\u001b[0m\n\u001b[34mline 124\u001b[0m\n\u001b[35mline 125\u001b[0m\n\u001b[36mline 126\u001b[0m\n\u001b[37mline 127\u001b[0m\n\u001b[30mline 128\u001b[0m\n\u001b[31mline 129\u001b[0m\n\u001b[32mline 130\u001b[0m\n\u001b[33mline 131\u001b[0m\n\u001b[34mline 132\u001b[0m\n\u001b[35mline 133\u001b[0m\n\u001b[36mline 134\u001b[0m\n\u001b[37mline 135\u001b[0m\n\u001b[30mline 136\u001b[0m\n\u001b[31mline 137\u001b[0m\n\u001b[32mline 138\u001b[0m\n\u001b[33mline 139\u001b[0m\n\u001b[34mline 140\u001b[0m\n\u001b[35mline 141\u001b[0m\n\u001b[36mline 142\u001b[0m\n\u001b[37mline 143\u001b[0m\n\u001b[30mline 144\u001b[0m\n\u001b[31mline 145\u001b[0m\n\u001b[32mline 146\u001b[0m\n\u001b[33mline 147\u001b[0m\n\u001b[34mline 148\u001b[0m\n\u001b[35mline 149\u001b[0m\n\u001b[36mline 150\u001b[0m\n\u001b[37mline 151\u001b[0m\n\u001b[30mline 152\u001b[0m\n\u001b[31mline 153\u001b[0m\n\u001b[32mline 154\u001b[0m\n\u001b[33mline 155\u001b[0m\n\u001b[34mline 156\u001b[0m\n\u001b[35mline 157\u001b[0m\n\u001b[36mline 158\u001b[0m\n\u001b[37mline 159\u001b[0m\n\u001b[30mline 160\u001b[0m\n\u001b[31mline 161\u001b[0m\n\u001b[32mline 162\u001b[0m\n\u001b[33mline 163\u001b[0m\n\u001b[34mline 164\u001b[0m\n\u001b[35mline 165\u001b[0m\n\u001b[36mline 166\u001b[0m\n\u001b[37mline 167\u001b[0m\n\u001b[30mline 168\u001b[0m\n\u001b[31mline 169\u001b[0m\n\u001b[32mline 170\u001b[0m\n\u001b[33mline 171\u001b[0m\n\u001b[34mline 172\u001b[0m\n\u001b[35mline 173\u001b[0m\n\u001b[36mline 174\u001b[0m\n\u001b[37mline 175\u001b[0m\n\u001b[30mline 176\u001b[0m\n\u001b[31mline 177\u001b[0m\n\u001b[32mline 178\u001b[0m\n\u001b[33mline 179\u001b[0m\n\u001b[34mline 180\u001b[0m\n\u001b[35mline 181\u001b[0m\n\u001b[36mline 182\u001b[0m\n\u001b[37mline 183\u001b[0m\n\u001b[30mline 184\u001b[0m\n\u001b[31mline 185\u001b[0m\n\u001b[32mline 186\u001b[0m\n\u001b[33mline 187\u001b[0m\n\u001b[34mline 188\u001b[0m\n\u001b[35mline 189\u001b[0m\n\u001b[36mline 190\u001b[0m\n\u001b[37mline 191\u001b[0m\n\u001b[30mline 192\u001b[0m\n\u001b[31mline 193\u001b[0m\n\u001b[32mline 194\u001b[0m\n\u001b[33mline 195\u001b[0m\n\u001b[34mline 196\u001b[0m\n\u001b[35mline 197\u001b[0m\n\u001b[36mline 198\u001b[0m\n\u001b[37mline 199\u001b[0m\n\u001b[30mline 200\u001b[0m\n\u001b[31mline 201\u001b[0m\n\u001b[32mline 202\u001b[0m\n\u001b[33mline 203\u001b[0m\n\u001b[34mline 204\u001b[0m\n\u001b[35mline 205\u001b[0m\n\u001b[36mline 206\u001b[0m\n\u001b[37mline 207\u001b[0m\n\u001b[30mline 208\u001b[0m\n\u001b[31mline 209\u001b[0m\n\u001b[32mline 210\u001b[0m\n\u001b[33mline 211\u001b[0m\n\u001b[34mline 212\u001b[0m\n\u001b[35mline 213\u001b[0m\n\u001b[36mline 214\u001b[0m\n\u001b[37mline 215\u001b[0m\n\u001b[30mline 216\u001b[0m\n\u001b[31mline 217\u001b[0m\n\u001b[32mline 218\u001b[0m\n\u001b[33mline 219\u001b[0m\n\u001b[34mline 220\u001b[0m\n\u001b[35mline 221\u001b[0m\n\u001b[36mline 222\u001b[0m\n\u001b[37mline 223\u001b[0m\n\u001b[30mline 224\u001b[0m\n\u001b[31mline 225\u001b[0m\n\u001b[32mline 226\u001b[0m\n\u001b[33mline 227\u001b[0m\n\u001b[34mline 228\u001b[0m\n\u001b[35mline 229\u001b[0m\n\u001b[36mline 230\u001b[0m\n\u001b[37mline 231\u001b[0m\n\u001b[30mline 232\u001b[0m\n\u001b[31mline 233\u001b[0m\n\u001b[32mline 234\u001b[0m\n\u001b[33mline 235\u001b[0m\n\u001b[34mline 236\u001b[0m\n\u001b[35mline 237\u001b[0m\n\u001b[36mline 238\u001b[0m\n\u001b[37mline 239\u001b[0m\n\u001b[30mline 240\u001b[0m\n\u001b[31mline 241\u001b[0m\n\u001b[32mline 242\u001b[0m\n\u001b[33mline 243\u001b[0m\n\u001b[34mline 244\u001b[0m\n\u001b[35mline 245\u001b[0m\n\u001b[36mline 246\u001b[0m\n\u001b[37mline 247\u001b[0m\n\u001b[30mline 248\u001b[0m\n\u001b[31mline 249\u001b[0m\n\u001b[32mline 250\u001b[0m\n\u001b[33mline 251\u001b[0m\n\u001b[34mline 252\u001b[0m\n\u001b[35mline 253\u001b[0m\n\u001b[36mline 254\u001b[0m\n\u001b[37mline 255\u001b[0m\n\u001b[30mline 256\u001b[0m\n\u001b[31mline 257\u001b[0m\n\u001b[32mline 258\u001b[0m\n\u001b[33mline 259\u001b[0m\n\u001b[34mline 260\u001b[0m\n\u001b[35mline 261\u001b[0m\n\u001b[36mline 262\u001b[0m\n\u001b[37mline 263\u001b[0m\n\u001b[30mline 264\u001b[0m\n\u001b[31mline 265\u001b[0m\n\u001b[32mline 266\u001b[0m\n\u001b[33mline 267\u001b[0m\n\u001b[34mline 268\u001b[0m\n\u001b[35mline 269\u001b[0m\n\u001b[36mline 270\u001b[0m\n\u001b[37mline 271\u001b[0m\n\u001b[30mline 272\u001b[0m\n\u001b[31mline 273\u001b[0m\n\u001b[32mline 274\u001b[0m\n\u001b[33mline 275\u001b[0m\n\u001b[34mline 276\u001b[0m\n\u001b[35mline 277\u001b[0m\n\u001b[36mline 278\u001b[0m\n\u001b[37mline 279\u001b[0m\n\u001b[30mline 280\u001b[0m\n\u001b[31mline 281\u001b[0m\n\u001b[32mline 282\u001b[0m\n\u001b[33mline 283\u001b[0m\n\u001b[34mline 284\u001b[0m\n\u001b[35mline 285\u001b[0m\n\u001b[36mline 286\u001b[0m\n\u001b[37mline 287\u001b[0m\n\u001b[30mline 288\u001b[0m\n\u001b[31mline 289\u001b[0m\n\u001b[32mline 290\u001b[0m\n\u001b[33mline 291\u001b[0m\n\u001b[34mline 292\u001b[0m\n\u001b[35mline 293\u001b[0m\n\u001b[36mline 294\u001b[0m\n\u001b[37mline 295\u001b[0m\n\u001b[30mline 296\u001b[0m\n\u001b[31mline 297\u001b[0m\n\u001b[32mline 298\u001b[0m\n\u001b[33mline 299\u001b[0m\n"
+ },
+ {
+  "name": "ijulia_printstyled_red",
+  "source": "IJulia 1.12 capture",
+  "channel": "stdout",
+  "code": "printstyled(\"red\\n\"; color = :red)",
+  "text": "\u001b[31mred\u001b[39m\n"
+ },
+ {
+  "name": "ijulia_printstyled_bold",
+  "source": "IJulia 1.12 capture",
+  "channel": "stdout",
+  "code": "printstyled(\"bold\\n\"; bold = true)",
+  "text": "\u001b[0m\u001b[1mbold\u001b[22m\n"
+ },
+ {
+  "name": "ijulia_error_traceback",
+  "source": "IJulia 1.12 capture",
+  "channel": "traceback",
+  "code": "error(\"boom\")",
+  "text": "boom\n\nStacktrace:\n [1] top-level scope\n\u001b[90m   @\u001b[39m \u001b[90m\u001b[4mIn[3]:1\u001b[24m\u001b[39m"
+ },
+ {
+  "name": "ijulia_error_message",
+  "source": "IJulia 1.12 capture",
+  "channel": "message",
+  "code": "error(\"boom\")",
+  "text": "LoadError: boom"
+ },
+ {
+  "name": "ijulia_matrix_result",
+  "source": "IJulia 1.12 capture",
+  "channel": "result",
+  "code": "[1 2; 3 4]",
+  "text": "2×2 Matrix{Int64}:\n 1  2\n 3  4"
+ },
+ {
+  "name": "ijulia_warn_macro",
+  "source": "IJulia 1.12 capture",
+  "channel": "stderr",
+  "code": "@warn \"deprecated\"",
+  "text": "\u001b[33m\u001b[1m┌ \u001b[22m\u001b[39m\u001b[33m\u001b[1mWarning: \u001b[22m\u001b[39mdeprecated\n\u001b[33m\u001b[1m└ \u001b[22m\u001b[39m\u001b[90m@ Main In[5]:1\u001b[39m\n"
+ },
+ {
+  "name": "ijulia_info_macro",
+  "source": "IJulia 1.12 capture",
+  "channel": "stderr",
+  "code": "@info \"note\"",
+  "text": "\u001b[36m\u001b[1m[ \u001b[22m\u001b[39m\u001b[36m\u001b[1mInfo: \u001b[22m\u001b[39mnote\n"
+ },
+ {
+  "name": "ijulia_nested_error_traceback",
+  "source": "IJulia 1.12 capture",
+  "channel": "traceback",
+  "code": "f(x) = g(x)\ng(x) = error(\"deep\")\nf(1)",
+  "text": "deep\n\nStacktrace:\n [1] \u001b[0m\u001b[1mg\u001b[22m\u001b[0m\u001b[1m(\u001b[22m\u001b[90mx\u001b[39m::\u001b[0mInt64\u001b[0m\u001b[1m)\u001b[22m\n\u001b[90m   @\u001b[39m \u001b[35mMain\u001b[39m \u001b[90m./\u001b[39m\u001b[90m\u001b[4mIn[7]:2\u001b[24m\u001b[39m\n [2] \u001b[0m\u001b[1mf\u001b[22m\u001b[0m\u001b[1m(\u001b[22m\u001b[90mx\u001b[39m::\u001b[0mInt64\u001b[0m\u001b[1m)\u001b[22m\n\u001b[90m   @\u001b[39m \u001b[35mMain\u001b[39m \u001b[90m./\u001b[39m\u001b[90m\u001b[4mIn[7]:1\u001b[24m\u001b[39m\n [3] top-level scope\n\u001b[90m   @\u001b[39m \u001b[90m\u001b[4mIn[7]:3\u001b[24m\u001b[39m"
+ },
+ {
+  "name": "ijulia_nested_error_message",
+  "source": "IJulia 1.12 capture",
+  "channel": "message",
+  "code": "f(x) = g(x)\ng(x) = error(\"deep\")\nf(1)",
+  "text": "LoadError: deep"
+ },
+ {
+  "name": "ijulia_world_age_warning",
+  "source": "IJulia 1.12 capture",
+  "channel": "stderr",
+  "code": "f(x) = g(x)\ng(x) = error(\"deep\")\nf(1)",
+  "text": "WARNING: Detected access to binding `Main.g` in a world prior to its definition world.\n  Julia 1.12 has introduced more strict world age semantics for global bindings.\n  !!! This code may malfunction under Revise.\n  !!! This code will error in future versions of Julia.\nHint: Add an appropriate `invokelatest` around the access to this binding.\nTo make this warning an error, and hence obtain a stack trace, use `julia --depwarn=error`.\nWARNING: Detected access to binding `Main.f` in a world prior to its definition world.\n  Julia 1.12 has introduced more strict world age semantics for global bindings.\n  !!! This code may malfunction under Revise.\n  !!! This code will error in future versions of Julia.\nHint: Add an appropriate `invokelatest` around the access to this binding.\nTo make this warning an error, and hence obtain a stack trace, use `julia --depwarn=error`.\n"
+ },
+ {
+  "name": "ijulia_dataframe_result",
+  "source": "IJulia 1.12 capture",
+  "channel": "result",
+  "code": "using DataFrames\nDataFrame(a = [1, 2, 3], b = [\"x\", \"y\", \"z\"])",
+  "text": "\u001b[1m3×2 DataFrame\u001b[0m\n\u001b[1m Row \u001b[0m│\u001b[1m a     \u001b[0m\u001b[1m b      \u001b[0m\n\u001b[1m     \u001b[0m│\u001b[90m Int64 \u001b[0m\u001b[90m String \u001b[0m\n─────┼───────────────\n   1 │     1  x\n   2 │     2  y\n   3 │     3  z"
+ },
+ {
+  "name": "ijulia_dataframe_missing_result",
+  "source": "IJulia 1.12 capture",
+  "channel": "result",
+  "code": "DataFrame(a = [1, missing], b = [\"x\", missing])",
+  "text": "\u001b[1m2×2 DataFrame\u001b[0m\n\u001b[1m Row \u001b[0m│\u001b[1m a       \u001b[0m\u001b[1m b       \u001b[0m\n\u001b[1m     \u001b[0m│\u001b[90m Int64?  \u001b[0m\u001b[90m String? \u001b[0m\n─────┼──────────────────\n   1 │       1  x\n   2 │\u001b[90m missing \u001b[0m\u001b[90m missing \u001b[0m"
+ },
+ {
+  "name": "ijulia_dataframe_long_result",
+  "source": "IJulia 1.12 capture",
+  "channel": "result",
+  "code": "using DataFrames\nDataFrame(a = 1:1000, b = string.(1:1000))",
+  "text": "\u001b[1m1000×2 DataFrame\u001b[0m\n\u001b[1m  Row \u001b[0m│\u001b[1m a     \u001b[0m\u001b[1m b      \u001b[0m\n\u001b[1m      \u001b[0m│\u001b[90m Int64 \u001b[0m\u001b[90m String \u001b[0m\n──────┼───────────────\n    1 │     1  1\n    2 │     2  2\n    3 │     3  3\n    4 │     4  4\n    5 │     5  5\n    6 │     6  6\n    7 │     7  7\n    8 │     8  8\n    9 │     9  9\n   10 │    10  10\n   11 │    11  11\n  ⋮   │   ⋮      ⋮\n  991 │   991  991\n  992 │   992  992\n  993 │   993  993\n  994 │   994  994\n  995 │   995  995\n  996 │   996  996\n  997 │   997  997\n  998 │   998  998\n  999 │   999  999\n 1000 │  1000  1000\n\u001b[36m      979 rows omitted\u001b[0m"
+ },
+ {
+  "name": "ijulia_dataframe_wide_result",
+  "source": "IJulia 1.12 capture",
+  "channel": "result",
+  "code": "DataFrame(reshape(collect(1:120), 3, 40), :auto)",
+  "text": "\u001b[1m3×40 DataFrame\u001b[0m\n\u001b[1m Row \u001b[0m│\u001b[1m x1    \u001b[0m\u001b[1m x2    \u001b[0m\u001b[1m x3    \u001b[0m\u001b[1m x4    \u001b[0m\u001b[1m x5    \u001b[0m\u001b[1m x6    \u001b[0m\u001b[1m x7    \u001b[0m\u001b[1m x8    \u001b[0m\u001b[1m x9    \u001b[0m\u001b[1m x10   \u001b[0m\u001b[1m x\u001b[0m ⋯\n\u001b[1m     \u001b[0m│\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m Int64 \u001b[0m\u001b[90m I\u001b[0m ⋯\n─────┼──────────────────────────────────────────────────────────────────────────\n   1 │     1      4      7     10     13     16     19     22     25     28    ⋯\n   2 │     2      5      8     11     14     17     20     23     26     29\n   3 │     3      6      9     12     15     18     21     24     27     30\n\u001b[36m                                                              30 columns omitted\u001b[0m"
+ },
+ {
+  "name": "irkernel_cat_red",
+  "source": "IRkernel capture",
+  "channel": "stdout",
+  "code": "cat(\"\\033[31mred\\033[0m\\n\")",
+  "text": "\u001b[31mred\u001b[0m\n"
+ },
+ {
+  "name": "irkernel_message",
+  "source": "IRkernel capture",
+  "channel": "stderr",
+  "code": "message(\"note\")",
+  "text": "note\n\n"
+ },
+ {
+  "name": "irkernel_stop_traceback",
+  "source": "IRkernel capture",
+  "channel": "traceback",
+  "code": "stop(\"boom\")",
+  "text": "Error: boom\nTraceback:\n\n1. .handleSimpleError(function (cnd) \n . {\n .     watcher$capture_plot_and_output()\n .     cnd <- sanitize_call(cnd)\n .     watcher$push(cnd)\n .     switch(on_error, continue = invokeRestart(\"eval_continue\"), \n .         stop = invokeRestart(\"eval_stop\"), error = NULL)\n . }, \"boom\", base::quote(eval(expr, envir)))"
+ },
+ {
+  "name": "irkernel_stop_message",
+  "source": "IRkernel capture",
+  "channel": "message",
+  "code": "stop(\"boom\")",
+  "text": "ERROR: Error: boom\n"
+ },
+ {
+  "name": "irkernel_cli_alerts",
+  "source": "IRkernel capture",
+  "channel": "stderr",
+  "code": "options(cli.num_colors = 256, cli.hyperlink = TRUE)\ncli::cli_alert_success(\"Done\")\ncli::cli_alert_info(\"note\")\ncli::cli_alert_warning(\"careful\")\ncli::cli_alert_danger(\"failed\")",
+  "text": "\u001b[32m✔\u001b[39m Done\n\n\u001b[36mℹ\u001b[39m note\n\n\u001b[33m!\u001b[39m careful\n\n\u001b[31m✖\u001b[39m failed\n\n"
+ },
+ {
+  "name": "irkernel_cli_hyperlink_and_styles",
+  "source": "IRkernel capture",
+  "channel": "stdout",
+  "code": "cat(cli::style_hyperlink(\"cli\", \"https://cli.r-lib.org\"), cli::style_bold(\"bold\"), cli::style_italic(\"italic\"), cli::col_br_red(\"br\"), \"\\n\")",
+  "text": "\u001b]8;;https://cli.r-lib.org\u0007cli\u001b]8;;\u0007 \u001b[1mbold\u001b[22m \u001b[3mitalic\u001b[23m \u001b[91mbr\u001b[39m \n"
+ },
+ {
+  "name": "irkernel_warning",
+  "source": "IRkernel capture",
+  "channel": "stderr",
+  "code": "warning(\"careful\")",
+  "text": "Warning message:\n“careful”\n"
+ },
+ {
+  "name": "rich_styles",
+  "source": "authored",
+  "text": "\u001b[1;31mError\u001b[0m: \u001b[2mdetails\u001b[0m \u001b[38;2;255;100;0morange\u001b[0m \u001b[1;4;38;5;208mbold underline 256\u001b[0m"
+ },
+ {
+  "name": "rich_table",
+  "source": "authored",
+  "text": "\u001b[3m          Results          \u001b[0m\n┏━━━━━━━━━┳━━━━━━━┓\n┃\u001b[1m name      \u001b[0m┃\u001b[1m value \u001b[0m┃\n┡━━━━━━━━━╇━━━━━━━┩\n│\u001b[36m alpha     \u001b[0m│\u001b[32m 1     \u001b[0m│\n│\u001b[36m beta      \u001b[0m│\u001b[48;2;40;40;40m\u001b[38;2;255;255;255m 2     \u001b[0m│\n└─────────┴───────┘"
+ },
+ {
+  "name": "rich_live_redraw",
+  "source": "authored",
+  "text": "\u001b[?25l\r\u001b[2K\u001b[32m⠋\u001b[0m working\r\u001b[2K\u001b[32m⠙\u001b[0m working\r\u001b[2K\u001b[32m✓\u001b[0m done\n\u001b[?25h"
+ },
+ {
+  "name": "rich_traceback_fragment",
+  "source": "authored",
+  "text": "\u001b[31m╭────────── \u001b[0m\u001b[1;31mTraceback \u001b[0m\u001b[2;33m(most recent call last)\u001b[0m\u001b[31m ──────────╮\u001b[0m\n\u001b[31m│\u001b[0m \u001b[2;33m/tmp/x.py\u001b[0m:\u001b[94m3\u001b[0m in \u001b[92m<module>\u001b[0m \u001b[31m│\u001b[0m"
+ },
+ {
+  "name": "cut_esc_alone",
+  "source": "authored",
+  "text": "abc\u001b"
+ },
+ {
+  "name": "cut_csi_introducer",
+  "source": "authored",
+  "text": "abc\u001b["
+ },
+ {
+  "name": "cut_csi_parameters",
+  "source": "authored",
+  "text": "abc\u001b[3"
+ },
+ {
+  "name": "cut_csi_semicolon",
+  "source": "authored",
+  "text": "abc\u001b[38;5;"
+ },
+ {
+  "name": "cut_sgr_without_final_byte",
+  "source": "authored",
+  "text": "\u001b[31"
+ },
+ {
+  "name": "cut_osc_title",
+  "source": "authored",
+  "text": "abc\u001b]0;ti"
+ },
+ {
+  "name": "cut_osc_hyperlink",
+  "source": "authored",
+  "text": "\u001b]8;;https://example.com/very/long/url"
+ },
+ {
+  "name": "cut_osc_before_st",
+  "source": "authored",
+  "text": "abc\u001b]8;;u\u001b"
+ },
+ {
+  "name": "cut_dcs",
+  "source": "authored",
+  "text": "abc\u001bPq#0;2;0;0;0"
+ },
+ {
+  "name": "cut_apc",
+  "source": "authored",
+  "text": "abc\u001b_Ga=T;AAAA"
+ },
+ {
+  "name": "cut_nf_charset",
+  "source": "authored",
+  "text": "abc\u001b("
+ },
+ {
+  "name": "cut_in_the_middle_of_a_row_then_text",
+  "source": "authored",
+  "text": "first\u001b[3\nsecond\u001b[1m bold"
+ },
+ {
+  "name": "sequence_spans_a_line_feed",
+  "source": "authored",
+  "text": "\u001b[3\n1mnot a color\u001b[0m"
+ },
+ {
+  "name": "osc_spans_a_line_feed",
+  "source": "authored",
+  "text": "x\u001b]0;ti\ntle\u0007y"
+ },
+ {
+  "name": "style_carries_across_rows",
+  "source": "authored",
+  "text": "\u001b[31mred\nstill red\n\u001b[0mplain"
+ },
+ {
+  "name": "style_then_cr_overwrite",
+  "source": "authored",
+  "text": "\u001b[31mabc\rdef\r\u001b[32mghi"
+ },
+ {
+  "name": "only_resets",
+  "source": "authored",
+  "text": "\u001b[0m\u001b[m\u001b[0;0m"
+ },
+ {
+  "name": "sgr_with_empty_and_large_parameters",
+  "source": "authored",
+  "text": "\u001b[;;1;;mx\u001b[99999999mx\u001b[38;5;256mx\u001b[38;2;1;2mx\u001b[38;9;1mx\u001b[0m"
+ },
+ {
+  "name": "sgr_colon_forms",
+  "source": "authored",
+  "text": "\u001b[38:5:196mx\u001b[38:2::1:2:3mx\u001b[38:2:0:1:2:3mx\u001b[48:5:21mx\u001b[58:2::9:8:7mx\u001b[4:5mx\u001b[4:9mx\u001b[0m"
+ },
+ {
+  "name": "private_and_intermediate_csi",
+  "source": "authored",
+  "text": "\u001b[?1mx\u001b[>4;1mx\u001b[<1mx\u001b[=1mx\u001b[1 mx\u001b[1\"mx\u001b[!px\u001b[2~x"
+ },
+ {
+  "name": "c1_bytes_are_text",
+  "source": "authored",
+  "text": "31mnot a color  0;t"
+ },
+ {
+  "name": "c0_controls_removed",
+  "source": "authored",
+  "text": "a\u0000b\bcd\u0007e\u000bf\fg"
+ },
+ {
+  "name": "conda_spinner",
+  "source": "authored",
+  "text": "Solving environment: /\b-\b\\\b|\bdone\n"
+ },
+ {
+  "name": "overstrike_bold_and_underline",
+  "source": "authored",
+  "text": "b\bbo\bol\bld\bd _\bu_\bn_\bd\n"
+ },
+ {
+  "name": "rubout",
+  "source": "authored",
+  "text": "abc\b \b\b \bd\n"
+ },
+ {
+  "name": "backspace_through_colors",
+  "source": "authored",
+  "text": "\u001b[31mred\u001b[32m green\u001b[0m\b\b\b\b\u001b[1mbold\u001b[0m\n"
+ },
+ {
+  "name": "backspace_over_wide_characters",
+  "source": "authored",
+  "text": "\u001b[31m漢字😀\u001b[0m\b\bx\n"
+ },
+ {
+  "name": "more_backspaces_than_the_row_holds",
+  "source": "authored",
+  "text": "ab\b\b\b\b\b\ncd\r\b\b\n\u001b[31mef\b\b\b\u001b[0m"
+ },
+ {
+  "name": "blank_rows_with_escapes",
+  "source": "authored",
+  "text": "\u001b[31m   \u001b[0m\n\t\u001b[2K\n\u001b[1m\u001b[0m"
+ },
+ {
+  "name": "only_a_carriage_return",
+  "source": "authored",
+  "text": "\r"
+ },
+ {
+  "name": "only_line_feeds",
+  "source": "authored",
+  "text": "\n\n\n"
+ },
+ {
+  "name": "empty",
+  "source": "authored",
+  "text": ""
+ },
+ {
+  "name": "whitespace_only",
+  "source": "authored",
+  "text": "  \t \u000b \f "
+ },
+ {
+  "name": "scan_001",
+  "source": "authored",
+  "text": "\u001b[31m"
+ },
+ {
+  "name": "scan_002",
+  "source": "authored",
+  "text": "\u001b[m"
+ },
+ {
+  "name": "scan_003",
+  "source": "authored",
+  "text": "\u001b[1;38;5;196m"
+ },
+ {
+  "name": "scan_004",
+  "source": "authored",
+  "text": "\u001b[4:3m"
+ },
+ {
+  "name": "scan_005",
+  "source": "authored",
+  "text": "\u001b[38;2;1;2;3mtext"
+ },
+ {
+  "name": "scan_006",
+  "source": "authored",
+  "text": "ab\u001b[31mcd"
+ },
+ {
+  "name": "scan_007",
+  "source": "authored",
+  "text": "\u001b[2K"
+ },
+ {
+  "name": "scan_008",
+  "source": "authored",
+  "text": "\u001b[?25l"
+ },
+ {
+  "name": "scan_009",
+  "source": "authored",
+  "text": "\u001b[?25h rest"
+ },
+ {
+  "name": "scan_010",
+  "source": "authored",
+  "text": "\u001b[>4;1m"
+ },
+ {
+  "name": "scan_011",
+  "source": "authored",
+  "text": "\u001b[<1m"
+ },
+ {
+  "name": "scan_012",
+  "source": "authored",
+  "text": "\u001b[=1m"
+ },
+ {
+  "name": "scan_013",
+  "source": "authored",
+  "text": "\u001b[?1m"
+ },
+ {
+  "name": "scan_014",
+  "source": "authored",
+  "text": "\u001b[1 q"
+ },
+ {
+  "name": "scan_015",
+  "source": "authored",
+  "text": "\u001b[1 m"
+ },
+ {
+  "name": "scan_016",
+  "source": "authored",
+  "text": "\u001b[2~"
+ },
+ {
+  "name": "scan_017",
+  "source": "authored",
+  "text": "\u001b[10;20H"
+ },
+ {
+  "name": "scan_018",
+  "source": "authored",
+  "text": "\u001b[1;2;3A"
+ },
+ {
+  "name": "scan_019",
+  "source": "authored",
+  "text": "\u001b[0J"
+ },
+ {
+  "name": "scan_020",
+  "source": "authored",
+  "text": "\u001b[1:2:3m"
+ },
+ {
+  "name": "scan_021",
+  "source": "authored",
+  "text": "\u001b[1:2:3A"
+ },
+ {
+  "name": "scan_022",
+  "source": "authored",
+  "text": "\u001b[31"
+ },
+ {
+  "name": "scan_023",
+  "source": "authored",
+  "text": "\u001b["
+ },
+ {
+  "name": "scan_024",
+  "source": "authored",
+  "text": "\u001b[3\u0007m"
+ },
+ {
+  "name": "scan_025",
+  "source": "authored",
+  "text": "\u001b[ 1m"
+ },
+ {
+  "name": "scan_026",
+  "source": "authored",
+  "text": "\u001b[3\u001b[31m"
+ },
+ {
+  "name": "scan_027",
+  "source": "authored",
+  "text": "\u001b[3\rm"
+ },
+ {
+  "name": "scan_028",
+  "source": "authored",
+  "text": "\u001b[3é"
+ },
+ {
+  "name": "scan_029",
+  "source": "authored",
+  "text": "\u001b["
+ },
+ {
+  "name": "scan_030",
+  "source": "authored",
+  "text": "\u001b[3\u0001"
+ },
+ {
+  "name": "scan_031",
+  "source": "authored",
+  "text": "\u001b[ "
+ },
+ {
+  "name": "scan_032",
+  "source": "authored",
+  "text": "\u001b]0;title\u0007rest"
+ },
+ {
+  "name": "scan_033",
+  "source": "authored",
+  "text": "\u001b]8;;http://x\u001b\\tail"
+ },
+ {
+  "name": "scan_034",
+  "source": "authored",
+  "text": "\u001b]0;ti\u001b[31m"
+ },
+ {
+  "name": "scan_035",
+  "source": "authored",
+  "text": "\u001b]0;ti\rX"
+ },
+ {
+  "name": "scan_036",
+  "source": "authored",
+  "text": "\u001b]0;title"
+ },
+ {
+  "name": "scan_037",
+  "source": "authored",
+  "text": "\u001b]0;t\u001b"
+ },
+ {
+  "name": "scan_038",
+  "source": "authored",
+  "text": "\u001b]"
+ },
+ {
+  "name": "scan_039",
+  "source": "authored",
+  "text": "\u001b]\u0007"
+ },
+ {
+  "name": "scan_040",
+  "source": "authored",
+  "text": "\u001bPq#0;2;0;0;0\u001b\\"
+ },
+ {
+  "name": "scan_041",
+  "source": "authored",
+  "text": "\u001bXsos text\u0007!"
+ },
+ {
+  "name": "scan_042",
+  "source": "authored",
+  "text": "\u001b^private\u001b\\!"
+ },
+ {
+  "name": "scan_043",
+  "source": "authored",
+  "text": "\u001b_Ga=T;AAAA\u001b\\!"
+ },
+ {
+  "name": "scan_044",
+  "source": "authored",
+  "text": "\u001bPunterminated dcs"
+ },
+ {
+  "name": "scan_045",
+  "source": "authored",
+  "text": "\u001b]0;a\u0001bc\u0007"
+ },
+ {
+  "name": "scan_046",
+  "source": "authored",
+  "text": "\u001b]0;é\u0007x"
+ },
+ {
+  "name": "scan_047",
+  "source": "authored",
+  "text": "\u001b(B"
+ },
+ {
+  "name": "scan_048",
+  "source": "authored",
+  "text": "\u001b#8"
+ },
+ {
+  "name": "scan_049",
+  "source": "authored",
+  "text": "\u001b F"
+ },
+ {
+  "name": "scan_050",
+  "source": "authored",
+  "text": "\u001b(0"
+ },
+ {
+  "name": "scan_051",
+  "source": "authored",
+  "text": "\u001b(("
+ },
+ {
+  "name": "scan_052",
+  "source": "authored",
+  "text": "\u001b("
+ },
+ {
+  "name": "scan_053",
+  "source": "authored",
+  "text": "\u001b(\u0001x"
+ },
+ {
+  "name": "scan_054",
+  "source": "authored",
+  "text": "\u001b( é"
+ },
+ {
+  "name": "scan_055",
+  "source": "authored",
+  "text": "\u001b7"
+ },
+ {
+  "name": "scan_056",
+  "source": "authored",
+  "text": "\u001b8"
+ },
+ {
+  "name": "scan_057",
+  "source": "authored",
+  "text": "\u001bM"
+ },
+ {
+  "name": "scan_058",
+  "source": "authored",
+  "text": "\u001bc"
+ },
+ {
+  "name": "scan_059",
+  "source": "authored",
+  "text": "\u001b="
+ },
+ {
+  "name": "scan_060",
+  "source": "authored",
+  "text": "\u001b>"
+ },
+ {
+  "name": "scan_061",
+  "source": "authored",
+  "text": "\u001b\\"
+ },
+ {
+  "name": "scan_062",
+  "source": "authored",
+  "text": "\u001b~x"
+ },
+ {
+  "name": "scan_063",
+  "source": "authored",
+  "text": "\u001b0"
+ },
+ {
+  "name": "scan_064",
+  "source": "authored",
+  "text": "\u001b"
+ },
+ {
+  "name": "scan_065",
+  "source": "authored",
+  "text": "\u001b\u0001"
+ },
+ {
+  "name": "scan_066",
+  "source": "authored",
+  "text": "\u001b"
+ },
+ {
+  "name": "scan_067",
+  "source": "authored",
+  "text": "\u001bé"
+ },
+ {
+  "name": "scan_068",
+  "source": "authored",
+  "text": "\u001b\u001b"
+ },
+ {
+  "name": "scan_069",
+  "source": "authored",
+  "text": "\u001b\r"
+ },
+ {
+  "name": "scan_070",
+  "source": "authored",
+  "text": "\u001b\u0007"
+ },
+ {
+  "name": "scan_071",
+  "source": "authored",
+  "text": "\u001b\u001b[31m"
+ },
+ {
+  "name": "scan_072",
+  "source": "authored",
+  "text": "ab\u001b"
+ },
+ {
+  "name": "scan_073",
+  "source": "authored",
+  "text": ""
+ },
+ {
+  "name": "scan_074",
+  "source": "authored",
+  "text": "\n"
+ },
+ {
+  "name": "scan_075",
+  "source": "authored",
+  "text": "a\nb\n"
+ },
+ {
+  "name": "scan_076",
+  "source": "authored",
+  "text": "abc\r"
+ },
+ {
+  "name": "scan_077",
+  "source": "authored",
+  "text": "abc\rX"
+ },
+ {
+  "name": "scan_078",
+  "source": "authored",
+  "text": "abc\r\r"
+ },
+ {
+  "name": "scan_079",
+  "source": "authored",
+  "text": "\rabc"
+ },
+ {
+  "name": "scan_080",
+  "source": "authored",
+  "text": "a\r\u001b[0m"
+ },
+ {
+  "name": "scan_081",
+  "source": "authored",
+  "text": "a\r\n"
+ },
+ {
+  "name": "scan_082",
+  "source": "authored",
+  "text": "0\r1\r2\r"
+ },
+ {
+  "name": "scan_083",
+  "source": "authored",
+  "text": "\u001b[31mred\u001b[0m"
+ },
+ {
+  "name": "scan_084",
+  "source": "authored",
+  "text": "a\u001b[2Kb"
+ },
+ {
+  "name": "scan_085",
+  "source": "authored",
+  "text": "a\u001b]8;;u\u0007b"
+ },
+ {
+  "name": "scan_086",
+  "source": "authored",
+  "text": "a\u001b]8;;u\rb"
+ },
+ {
+  "name": "scan_087",
+  "source": "authored",
+  "text": "\u001b[31\nm"
+ },
+ {
+  "name": "scan_088",
+  "source": "authored",
+  "text": "\n\n\n"
+ },
+ {
+  "name": "scan_089",
+  "source": "authored",
+  "text": "one"
+ },
+ {
+  "name": "scan_090",
+  "source": "authored",
+  "text": "a\r\u001b[2Kb"
+ },
+ {
+  "name": "scan_091",
+  "source": "authored",
+  "text": "abc\r\ndef\r\n"
+ },
+ {
+  "name": "scan_092",
+  "source": "authored",
+  "text": "abc\r\r\ndef"
+ },
+ {
+  "name": "scan_093",
+  "source": "authored",
+  "text": "\r 10%|█         | 1/10\r 20%|██        | 2/10"
+ },
+ {
+  "name": "scan_094",
+  "source": "authored",
+  "text": "x\ry\rz\nw"
+ },
+ {
+  "name": "scan_095",
+  "source": "authored",
+  "text": "\u001b[31mabc\rdef"
+ },
+ {
+  "name": "scan_096",
+  "source": "authored",
+  "text": "\u001b[31ma\nb\u001b[0m"
+ },
+ {
+  "name": "scan_097",
+  "source": "authored",
+  "text": "\u001b[31mabc\r\u001b[0mdef"
+ },
+ {
+  "name": "scan_098",
+  "source": "authored",
+  "text": "\u001b[31mab\u001b[31mcd"
+ },
+ {
+  "name": "scan_099",
+  "source": "authored",
+  "text": "\u001b[31mab\u001b[0m\u001b[31mcd"
+ },
+ {
+  "name": "scan_100",
+  "source": "authored",
+  "text": "\u001b[31mab\u001b[32mcd"
+ },
+ {
+  "name": "scan_101",
+  "source": "authored",
+  "text": "\u001b[31mab\u001b[0mcd\u001b[31mef"
+ },
+ {
+  "name": "scan_102",
+  "source": "authored",
+  "text": "  \t"
+ },
+ {
+  "name": "scan_103",
+  "source": "authored",
+  "text": "\u001b[31m\u001b[0m"
+ },
+ {
+  "name": "scan_104",
+  "source": "authored",
+  "text": "abc\r   "
+ },
+ {
+  "name": "scan_105",
+  "source": "authored",
+  "text": " \n\t\n"
+ },
+ {
+  "name": "scan_106",
+  "source": "authored",
+  "text": "\u000b\f"
+ },
+ {
+  "name": "scan_107",
+  "source": "authored",
+  "text": "a"
+ },
+ {
+  "name": "scan_108",
+  "source": "authored",
+  "text": "  \na"
+ },
+ {
+  "name": "scan_109",
+  "source": "authored",
+  "text": "\u0000"
+ },
+ {
+  "name": "scan_110",
+  "source": "authored",
+  "text": " "
+ },
+ {
+  "name": "scan_111",
+  "source": "authored",
+  "text": "\u001b[31m  x"
+ },
+ {
+  "name": "scan_112",
+  "source": "authored",
+  "text": "a\u001b[?25lb\u001b[?25h"
+ },
+ {
+  "name": "scan_113",
+  "source": "authored",
+  "text": "\u001b]8;;http://x.y/\u0007link\u001b]8;;\u0007"
+ },
+ {
+  "name": "scan_114",
+  "source": "authored",
+  "text": "\u001b]8;;http://x.y/\u001b\\link\u001b]8;;\u001b\\"
+ },
+ {
+  "name": "scan_115",
+  "source": "authored",
+  "text": "\u001b[2~k"
+ },
+ {
+  "name": "scan_116",
+  "source": "authored",
+  "text": "\u001b(Bplain"
+ },
+ {
+  "name": "scan_117",
+  "source": "authored",
+  "text": "\u001b7a\u001b8b\u001bMc"
+ },
+ {
+  "name": "scan_118",
+  "source": "authored",
+  "text": "a\u001bPq#0\u001b\\b"
+ },
+ {
+  "name": "scan_119",
+  "source": "authored",
+  "text": "a\u001b_Ga=T;AAAA\u001b\\b"
+ },
+ {
+  "name": "scan_120",
+  "source": "authored",
+  "text": "a\u001b"
+ },
+ {
+  "name": "scan_121",
+  "source": "authored",
+  "text": "a\u001b\u001b[31mb"
+ },
+ {
+  "name": "scan_122",
+  "source": "authored",
+  "text": "x\u001b]0;title\ny"
+ },
+ {
+  "name": "scan_123",
+  "source": "authored",
+  "text": "a\u0000b\bcd\u0007e"
+ },
+ {
+  "name": "scan_124",
+  "source": "authored",
+  "text": "café 漢字 😀 שלום é"
+ },
+ {
+  "name": "scan_125",
+  "source": "authored",
+  "text": "\u001b[7;38;2;1;2;3;48;5;200mx"
+ },
+ {
+  "name": "scan_126",
+  "source": "authored",
+  "text": "a\u001b[31m"
+ },
+ {
+  "name": "scan_127",
+  "source": "authored",
+  "text": "\u001b[1m\n\n\u001b[0mz"
+ },
+ {
+  "name": "scan_128",
+  "source": "authored",
+  "text": "\u001b[1m\nb\nc\u001b[0md"
+ }
+]

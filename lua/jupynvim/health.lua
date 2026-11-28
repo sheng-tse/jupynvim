@@ -103,6 +103,34 @@ function M._palette(h)
   for _, what in ipairs(r.ignored) do h.warn("palette: ignored " .. what) end
 end
 
+-- The colors of ANSI escape codes in outputs (lua/jupynvim/notebook/ansi.lua):
+-- where each of the 16 terminal colors comes from right now. Its own section,
+-- after the palette's. It reads what is known and asks the terminal nothing.
+function M._ansi(h)
+  h.start("jupynvim: output colors")
+  local oka, A = pcall(require, "jupynvim.notebook.ansi")
+  if not oka then
+    h.warn("output colors: the module failed to load: " .. tostring(A))
+    return
+  end
+  local count = { terminal = 0, terminal_color = 0, default = 0, user = 0 }
+  local sources = A.info().sources
+  for n = 0, 15 do
+    local src = sources[n]
+    count[src] = (count[src] or 0) + 1
+  end
+  h.info(("ANSI colors in outputs: %d from the terminal, %d from the colorscheme's terminal colors, %d from VS Code's defaults, %d set by you")
+    :format(count.terminal, count.terminal_color, count.default, count.user))
+  -- the colors need the library's output builder; the report above says why it is not up
+  local okn, N = pcall(require, "jupynvim.native")
+  local state = okn and N.status().state or nil
+  if state == "unloaded" then
+    h.info("ANSI colors in outputs: libjupynvim is still being opened for the first time; run :checkhealth jupynvim again")
+  elseif state ~= "ok" then
+    h.info("ANSI colors in outputs need libjupynvim; without it escape codes are removed and the text is plain")
+  end
+end
+
 function M.check()
   local h = vim.health
   local J = require("jupynvim")
@@ -147,6 +175,7 @@ function M.check()
 
   M._library(h, J, Install)
   M._palette(h)
+  M._ansi(h)
 
   h.start("jupynvim: installing the prebuilt")
   local tag = want and ("v" .. want)

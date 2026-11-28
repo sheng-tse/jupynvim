@@ -119,9 +119,9 @@ fn poll_n(ctx: *mut JnvCtx, n: usize) -> Vec<JnvDone> {
 }
 
 #[test]
-fn abi_version_is_one_one() {
+fn abi_version_is_one_two() {
     let _l = start();
-    assert_eq!(jnv_abi_version(), 0x0001_0001);
+    assert_eq!(jnv_abi_version(), 0x0001_0002);
     assert_eq!(jnv_abi_version() >> 16, ABI_MAJOR);
     assert_eq!(jnv_abi_version() & 0xffff, ABI_MINOR);
 }

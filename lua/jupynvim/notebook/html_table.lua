@@ -34,6 +34,9 @@ local find, sub, byte, lower_, rep, gsub, match =
 -- library's locale, which may count bytes of UTF-8 text as letters or space.
 -- HTML's white space is tab, line feed, form feed, carriage return and space.
 local NBSP = "\194\160" -- U+00A0, a no-break space
+-- Control characters: C0 but HTML's white space, DEL, and C1 as UTF-8 (U+0080 to U+009F)
+local C0 = "[%z\1-\8\11\14-\31\127]"
+local C1 = "\194[\128-\159]"
 local concat = table.concat
 local strwidth = vim.api.nvim_strwidth
 
@@ -162,12 +165,17 @@ local function strip_tags(s)
 end
 
 -- A cell's inner HTML as one line of plain text: tags dropped (<br> is a
--- space), entities decoded, white space folded and trimmed, no-break spaces
--- kept as they are. Each pass runs only when the text has a tag, an entity,
--- white space or a no-break space to deal with.
+-- space), entities decoded, control characters dropped, white space folded and
+-- trimmed, no-break spaces kept as they are. Each pass runs only when the text
+-- has a tag, an entity, a control character, white space or a no-break space to
+-- deal with. A browser draws control characters as nothing, so a cell over
+-- colored text reads [31mred[0m there and here; they go before the cell is
+-- measured, or the columns after it would not line up (Neovim draws ESC as ^[,
+-- two cells where the width counts one). It also leaves the output rows' rule
+-- (outtext.lua), which is for text/plain, nothing to act on in a table's text.
 local function cell_text(inner)
   local s = inner
-  if find(s, "[<& \t\n\f\r\194]") then
+  if find(s, "[%z\1-\31\127<& \194]") then
     if find(s, "<", 1, true) then
       -- A tag opens only at "<" and a letter, "/", "!" or "?", as an HTML
       -- tokenizer reads it. Any other "<" is text: "x < 5", "a <> b", "<18".
@@ -180,6 +188,8 @@ local function cell_text(inner)
       end
     end
     if find(s, "&", 1, true) then s = gsub(s, "&(#?[A-Za-z0-9]+);", entity) end
+    if find(s, C0) then s = gsub(s, C0, "") end
+    if find(s, C1) then s = gsub(s, C1, "") end
     if find(s, "[ \t\n\f\r]") then
       s = gsub(s, "[ \t\n\f\r]+", " ")
       if byte(s, 1) == 32 then s = sub(s, 2) end

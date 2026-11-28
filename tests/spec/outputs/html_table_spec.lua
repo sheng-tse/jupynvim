@@ -595,6 +595,69 @@ end
 local strict = (vim.env.JNV_PERF_STRICT or "") ~= ""
 -- What a Styler of floats writes (pandas 3.0.0): a five character table id
 -- and the default %.6f, so the sizes are those the budgets name.
+-- H20: a cell reads as a browser shows it, which draws control characters as nothing.
+-- A Styler over a column of colored log lines has them. They go before the cell is
+-- measured: Neovim draws an ESC as ^[, two cells where the width counts one, and the
+-- output rows' rule would take the whole sequence out afterwards, each of which pulls
+-- the columns after the cell out of line. So the rule of text/plain has nothing to do
+-- in a table's text, and leaves it as it is.
+do
+  local OT = require("jupynvim.notebook.outtext")
+  local W = require("jupynvim.notebook.widgets")
+  local function one_cell(inner)
+    return HtmlTable.to_text("<table><tr><td>" .. inner .. "</td></tr></table>")
+  end
+  chk("H20 an escape sequence's ESC is not in the cell, the rest reads as written",
+    one_cell("\27[31mred\27[0m") == "[31mred[0m", vim.inspect(one_cell("\27[31mred\27[0m")))
+  chk("H20 every C0 control, DEL and every C1 control is dropped",
+    one_cell("a\8b\7c\11d\1e\31f\127g\194\128h\194\155i\194\159j") == "abcdefghij",
+    vim.inspect(one_cell("a\8b\7c\11d\1e\31f\127g\194\128h\194\155i\194\159j")))
+  chk("H20 a NUL too", HtmlTable.to_text("<table><tr><td>a\0b</td></tr></table>") == "ab")
+  chk("H20 as an entity too", one_cell("a&#27;b&#x1b;c&#155;d") == "abcd", vim.inspect(one_cell("a&#27;b&#x1b;c&#155;d")))
+  chk("H20 white space still folds and a no-break space still shows",
+    one_cell("a\tb\nc&nbsp;d") == "a b c d", vim.inspect(one_cell("a\tb\nc&nbsp;d")))
+  chk("H20 letters next to a C1 range byte stay: U+00C2 and U+00A9",
+    one_cell("\195\130\194\169") == "\195\130\194\169", vim.inspect(one_cell("\195\130\194\169")))
+  local cap = HtmlTable.to_text("<table><caption>\27[1mcap</caption><tr><td>1234567890</td></tr></table>")
+  chk("H20 a caption too", not cap:find("\27", 1, true) and cap:find("[1mcap", 1, true) ~= nil, vim.inspect(cap))
+
+  -- a recording: pandas 3.0.0, df.style over a colored string
+  local fx = read_json("tests/fixtures/styler/styler_ansi_cell.json")
+  local want = HtmlTable.to_text(fx.data["text/html"])
+  local widths = {}
+  for _, row in ipairs(vim.split(want, "\n", { plain = true })) do widths[#widths + 1] = vim.fn.strdisplaywidth(row) end
+  chk("H20 every row of the recording is as wide on the screen", #widths == 3
+    and widths[1] == widths[2] and widths[2] == widths[3], vim.inspect(widths) .. vim.inspect(want))
+
+  local text, nb = lines_for(fx.data)
+  chk("H20 the output's rows are the table's", text == indent(want),
+    "\n" .. vim.inspect(text) .. "\n" .. vim.inspect(indent(want)))
+  chk("H20 the rows of a table have no colors", next(NB.output_ansi(nb.cells[1])) == nil)
+
+  -- the rule has nothing to do in any table's text
+  for _, path in ipairs(vim.fn.glob("tests/fixtures/styler/styler_*.json", false, true)) do
+    local t = HtmlTable.to_text(read_json(path).data["text/html"])
+    if t and t ~= "" then
+      chk("H20 the output rows' rule leaves the text of " .. vim.fn.fnamemodify(path, ":t"),
+        vim.deep_equal(OT.rows(t), vim.split(t, "\n", { plain = true })), vim.inspect(OT.rows(t)))
+    end
+  end
+
+  -- the same table in an Output widget
+  W.load("h20", { { model_id = "out", model_name = "OutputModel", model_module = "@jupyter-widgets/output",
+    model_module_version = "1.0.0", live = true, buffers = {},
+    state = { msg_id = "", outputs = { { output_type = "display_data", metadata = {}, data = fx.data } } } } })
+  local block = W.view_block({ session_id = "h20", cells = { nb.cells[1] } }, nb.cells[1],
+    { data = { [W.VIEW_MIME] = { model_id = "out", version_major = 2, version_minor = 0 } } })
+  chk("H20 an Output widget shows the same rows", block and table.concat(block.lines, "\n") == want,
+    vim.inspect(block and block.lines))
+  W.drop("h20")
+
+  -- the control: text/plain beside a table is still read by the rule
+  local plain = lines_for({ ["text/plain"] = "\27[31mred\27[0m", ["text/html"] = fx.data["text/html"] })
+  chk("H20 text/plain beside a table still goes through the rule", plain == "  red", vim.inspect(plain))
+end
+
 local function styler_html(nrows, ncols)
   local t = { '<style type="text/css">\n</style>\n<table id="T_d5e8d">\n  <thead>\n    <tr>\n'
     .. '      <th class="blank level0" >&nbsp;</th>\n' }

@@ -7,11 +7,13 @@
  * The library's version (jnv_version) also equals the plugin's.
  *
  * Memory: every jnv_buf the library returns belongs to the caller until it
- * calls jnv_buf_free. Input given to jnv_call is read during the call only.
+ * calls jnv_buf_free. Input given to jnv_call is read during the call only,
+ * and so is the text a kind 1537 request points at (jnv_outtext_req, below).
  * Input given to jnv_submit without JNV_FLAG_COPY is read in place by a
  * worker: the caller keeps it alive and unchanged until jnv_poll has
  * returned that job's jnv_done, or for the rest of the process after
- * jnv_close.
+ * jnv_close. The text a submitted kind 1537 request points at follows that
+ * rule with or without JNV_FLAG_COPY, which copies the request only.
  *
  * Threads: call every function from one thread. Submitted jobs run on the
  * library's worker threads; a finished batch writes one byte to the wake fd
@@ -21,7 +23,9 @@
  *
  * Job kinds by range: 0x0001-0x00ff diagnostics (below); later features
  * take 0x0100 painter, 0x0200 markdown, 0x0300 tables, 0x0400 widgets,
- * 0x0500 images, 0x0600 output text, 0x0700 RPC framing, 0x0800 palette
+ * 0x0500 images, 0x0600 output text (JNV_KIND_OUTTEXT and
+ * JNV_KIND_OUTTEXT_WINDOW, ABI 1.2; text, or a request pointing at it, in;
+ * a doc of src/outtext out), 0x0700 RPC framing, 0x0800 palette
  * (JNV_KIND_PALETTE and the two after it, ABI 1.1; text in, text out).
  */
 #ifndef JUPYNVIM_H
@@ -44,6 +48,8 @@ enum {
   JNV_KIND_NOP = 1, JNV_KIND_ECHO = 2, JNV_KIND_BYTESUM = 3, JNV_KIND_PTR = 4,
   JNV_KIND_SLEEP = 5, JNV_KIND_PANIC = 6, JNV_KIND_FILL = 7
 };
+enum { JNV_KIND_OUTTEXT = 1536, JNV_KIND_OUTTEXT_WINDOW = 1537 };
+typedef struct jnv_outtext_req { uint64_t text; uint64_t len; uint32_t head; uint32_t tail; } jnv_outtext_req;
 enum { JNV_KIND_PALETTE = 2048, JNV_KIND_PALETTE_SCHEMA = 2049, JNV_KIND_PALETTE_READABLE = 2050 };
 enum { JNV_SIZEOF_BUF = 1, JNV_SIZEOF_DONE = 2 };
 uint32_t jnv_abi_version(void);

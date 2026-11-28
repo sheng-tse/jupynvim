@@ -50,6 +50,14 @@
 --            when the first callback ran)
 --   (health) with $JNV_TEST_BG set, the main module's _lib_bg_state is that
 --            value right after setup(), as during a background install
+--   await_nested await (native.lua) inside callbacks on private contexts:
+--            in a pump callback and in an inline callback inside an await,
+--            on new jobs and on completions a batch below it holds (up to
+--            three levels deep), an inner await that polls more records
+--            than the outer batch has handled, and the poll order such an
+--            await keeps; the case makes its checks and
+--            reports them in extra.checks ({ name, ok, detail } each), with
+--            extra.await_done once every scenario ran
 --
 -- Every case: extra.log_path, the file jupynvim.log writes to, and
 -- extra.columns and extra.echospace, the screen width the notices met and
@@ -281,6 +289,255 @@ elseif case == "health" then
   out.extra.health = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
   N = require("jupynvim.native")
   out.available = N.available()
+elseif case == "await_nested" then
+  -- await inside callbacks (native.lua Ctx:await): the checks are made here,
+  -- each reported in extra.checks as { name, ok, detail }, and
+  -- extra.await_done is set once every scenario ran, so a crash or an
+  -- error on the way leaves it out
+  N = require_native()
+  out.available = N.available()
+  local checks = {}
+  out.extra.checks = checks
+  local function chk(name, cond, detail)
+    checks[#checks + 1] = { name = name, ok = cond and true or false, detail = detail ~= nil and tostring(detail) or nil }
+  end
+  local function ms_since(t0) return (vim.uv.hrtime() - t0) / 1e6 end
+  local function idle(ctx, what)
+    chk(what .. ": nothing is pending and the stash is empty", ctx:pending_count() == 0 and #ctx.stash == 0,
+      ("%d pending, %d stashed"):format(ctx:pending_count(), #ctx.stash))
+  end
+  local function ran_once(seen, names)
+    local count = {}
+    for _, name in ipairs(seen) do count[name] = (count[name] or 0) + 1 end
+    for _, name in ipairs(names) do
+      if count[name] ~= 1 then return false end
+    end
+    return #seen == #names
+  end
+  local function index_of(seen, name)
+    for i, v in ipairs(seen) do if v == name then return i end end
+  end
+  if out.available then
+    local E = N.KIND.ECHO
+    -- 1. an await in a pump callback, on jobs submitted there, while the
+    -- pump's batch still holds the records after this one
+    local p1 = N._new_context({ workers = 2 })
+    local seen, at_return = {}, nil
+    local r1
+    local function note(name) return function() seen[#seen + 1] = name end end
+    p1:submit(E, "a", nil, function()
+      seen[#seen + 1] = "a"
+      local did = p1:submit(E, "d", { inline = true }, note("inline"))
+      local eid = p1:submit(E, "e", nil, note("plain"))
+      vim.uv.sleep(50) -- both complete
+      r1 = p1:await({ [did] = true, [eid] = true }, 1000)
+      at_return = table.concat(seen, ",")
+    end)
+    for _, k in ipairs({ "b", "c", "f", "g", "h" }) do p1:submit(E, k, nil, note(k)) end
+    vim.uv.sleep(150) -- the loop is blocked: every job completes, none is dispatched
+    vim.wait(3000, function() return #seen >= 8 end, 2)
+    vim.wait(50)
+    local s = table.concat(seen, ",")
+    chk("1 an await in a pump callback returns true", r1 == true, r1)
+    chk("1 the inline job's callback ran inside the await, the plain one's did not",
+      at_return ~= nil and at_return:find("inline", 1, true) ~= nil and at_return:find("plain", 1, true) == nil, at_return)
+    chk("1 every callback ran exactly once (the pump's batch stayed intact)",
+      ran_once(seen, { "a", "b", "c", "f", "g", "h", "inline", "plain" }), s)
+    local last = index_of(seen, "plain") or 0
+    local after = true
+    for _, k in ipairs({ "a", "b", "c", "f", "g", "h" }) do
+      if (index_of(seen, k) or math.huge) > last then after = false end
+    end
+    chk("1 the plain job's callback ran from the pump, after the whole batch", after, s)
+    idle(p1, "1")
+    p1:close()
+
+    -- 2. an await in an inline callback inside an await, on a job submitted there
+    local p2 = N._new_context({ workers = 2 })
+    local order = {}
+    local x2
+    local x1 = p2:submit(E, "x1", { inline = true }, function()
+      order[#order + 1] = "x1"
+      x2 = p2:submit(E, "x2", { inline = true }, function() order[#order + 1] = "x2" end)
+      local r = p2:await({ [x2] = true }, 1000)
+      order[#order + 1] = "x1 after " .. tostring(r)
+    end)
+    local r2 = p2:await({ [x1] = true }, 2000)
+    chk("2 an await in an inline callback inside an await: x1, x2, then x1 after true",
+      r2 == true and table.concat(order, ",") == "x1,x2,x1 after true", table.concat(order, ","))
+    idle(p2, "2")
+    p2:close()
+
+    -- 3. an await in a pump callback on jobs whose completions that pump's
+    -- batch already holds (one worker: the batch is A, B, C)
+    local p3 = N._new_context({ workers = 1 })
+    local s3, ms3, r3 = {}, nil, nil
+    local B, C
+    p3:submit(E, "A", nil, function()
+      s3[#s3 + 1] = "A"
+      local t0 = vim.uv.hrtime()
+      r3 = p3:await({ [B] = true, [C] = true }, 1000)
+      ms3 = ms_since(t0)
+      s3[#s3 + 1] = "A after " .. tostring(r3)
+    end)
+    B = p3:submit(E, "B", { inline = true }, function() s3[#s3 + 1] = "B" end)
+    C = p3:submit(E, "C", nil, function() s3[#s3 + 1] = "C" end)
+    vim.uv.sleep(150)
+    vim.wait(3000, function() return #s3 >= 4 end, 2)
+    vim.wait(50)
+    chk("3 an await on completions its pump's batch holds returns true at once (under 100 ms of 1000)",
+      r3 == true and ms3 ~= nil and ms3 < 100, ("%s after %s ms"):format(tostring(r3), tostring(ms3)))
+    chk("3 the held inline job ran inside the await, the held plain one after it, from its batch, once",
+      table.concat(s3, ",") == "A,B,A after true,C", table.concat(s3, ","))
+    idle(p3, "3")
+    p3:close()
+
+    -- 4. an await in an inline callback on jobs whose completions the outer
+    -- await's batch already holds (one worker: the batch is x1, x2, p)
+    local p4 = N._new_context({ workers = 1 })
+    local s4, ms4, r4 = {}, nil, nil
+    local X2, P
+    local X1 = p4:submit(E, "x1", { inline = true }, function()
+      s4[#s4 + 1] = "x1"
+      local t0 = vim.uv.hrtime()
+      r4 = p4:await({ [X2] = true, [P] = true }, 1000)
+      ms4 = ms_since(t0)
+      s4[#s4 + 1] = "x1 after " .. tostring(r4)
+    end)
+    X2 = p4:submit(E, "x2", { inline = true }, function() s4[#s4 + 1] = "x2" end)
+    P = p4:submit(E, "p", nil, function() s4[#s4 + 1] = "p" end)
+    vim.uv.sleep(150)
+    local r4o = p4:await({ [X1] = true }, 2000)
+    local at4 = table.concat(s4, ",")
+    vim.wait(1000, function() return #s4 >= 4 end, 2)
+    vim.wait(50)
+    chk("4 an await on completions the outer await's batch holds returns true at once (under 100 ms of 1000)",
+      r4o == true and r4 == true and ms4 ~= nil and ms4 < 100, ("%s %s after %s ms"):format(tostring(r4o), tostring(r4), tostring(ms4)))
+    chk("4 the held inline job ran inside the inner await, the held plain one waits for the pump",
+      at4 == "x1,x2,x1 after true", at4)
+    chk("4 each ran once, the plain one from the pump", table.concat(s4, ",") == "x1,x2,x1 after true,p", table.concat(s4, ","))
+    idle(p4, "4")
+    p4:close()
+
+    -- 5. the poll order when an await in a pump callback stashes and the
+    -- pump's batch is full (one worker: 200 completions in submit order;
+    -- the batch is 64, the await stashes the next 64)
+    local p5 = N._new_context({ workers = 1 })
+    local s5, ids5, r5 = {}, {}, nil
+    for i = 1, 200 do
+      ids5[i] = p5:submit(E, tostring(i), nil, function()
+        s5[#s5 + 1] = i
+        if i == 1 then r5 = p5:await({ [ids5[70]] = true }, 1000) end
+      end)
+    end
+    vim.uv.sleep(300)
+    vim.wait(3000, function() return #s5 >= 200 end, 2)
+    vim.wait(50)
+    local inorder, firstbad = #s5 == 200, nil
+    for i = 1, 200 do
+      if s5[i] ~= i then
+        inorder, firstbad = false, ("at %d: %s"):format(i, tostring(s5[i]))
+        break
+      end
+    end
+    chk("5 the await returns true", r5 == true, r5)
+    chk("5 all 200 callbacks ran in poll order, the stashed ones before anything polled after them", inorder,
+      firstbad or #s5)
+    idle(p5, "5")
+    p5:close()
+
+    -- 6. the poll order when an inline callback inside an await stashes
+    -- while the outer await's batch still holds plain records (one worker:
+    -- the batch is p1, x, p2; p3 is submitted in x's callback)
+    local p6 = N._new_context({ workers = 1 })
+    local s6 = {}
+    p6:submit(E, "p1", nil, function() s6[#s6 + 1] = "p1" end)
+    local X = p6:submit(E, "x", { inline = true }, function()
+      s6[#s6 + 1] = "x"
+      local P3 = p6:submit(E, "p3", nil, function() s6[#s6 + 1] = "p3" end)
+      p6:await({ [P3] = true }, 1000)
+    end)
+    p6:submit(E, "p2", nil, function() s6[#s6 + 1] = "p2" end)
+    vim.uv.sleep(150)
+    local r6 = p6:await({ [X] = true }, 2000)
+    vim.wait(1000, function() return #s6 >= 4 end, 2)
+    vim.wait(50)
+    chk("6 the stash keeps the poll order: x, then p1, p2, p3 from the pump",
+      r6 == true and table.concat(s6, ",") == "x,p1,p2,p3", table.concat(s6, ","))
+    idle(p6, "6")
+    p6:close()
+
+    -- 7. an await in an inline callback inside an await that polls more
+    -- records than the outer await has handled, while the outer await's
+    -- batch still holds inline records nobody awaits (one worker: the outer
+    -- batch is x1, y1, y2, y3; z1 to z4 are submitted in x1's callback and
+    -- complete before the inner await polls). The inner await polls into an
+    -- array of its own, so y1 to y3 stay intact and run once, when the outer
+    -- batch reaches them
+    local p7 = N._new_context({ workers = 1 })
+    local s7, r7in = {}, nil
+    local function note7(name) return function() s7[#s7 + 1] = name end end
+    local X7 = p7:submit(E, "x1", { inline = true }, function()
+      s7[#s7 + 1] = "x1"
+      local want = {}
+      for k = 1, 4 do want[p7:submit(E, "z" .. k, { inline = true }, note7("z" .. k))] = true end
+      vim.uv.sleep(60) -- z1 to z4 complete
+      r7in = p7:await(want, 1000)
+      s7[#s7 + 1] = "x1 after " .. tostring(r7in)
+    end)
+    for k = 1, 3 do p7:submit(E, "y" .. k, { inline = true }, note7("y" .. k)) end
+    vim.uv.sleep(150) -- x1 and y1 to y3 complete, none is dispatched
+    local r7 = p7:await({ [X7] = true }, 2000)
+    -- taken before any vim.wait: what ran inside the outer await, not what
+    -- the pump ran after it (an inline completion the await polls runs
+    -- inside it whether or not the await waits for it)
+    local at7 = table.concat(s7, ",")
+    vim.wait(500, function() return #s7 >= 9 end, 2)
+    vim.wait(50)
+    local o7 = table.concat(s7, ",")
+    chk("7 both awaits return true", r7 == true and r7in == true, ("%s %s"):format(tostring(r7), tostring(r7in)))
+    chk("7 every callback ran exactly once (the outer await's batch stayed intact)",
+      ran_once(s7, { "x1", "z1", "z2", "z3", "z4", "x1 after true", "y1", "y2", "y3" }), o7)
+    chk("7 the inner await's own completions ran inside it, y1 to y3 when the outer batch reached them",
+      o7 == "x1,z1,z2,z3,z4,x1 after true,y1,y2,y3", o7)
+    chk("7 y1 to y3 ran inside the outer await (the order at its return is the whole order)",
+      at7 == "x1,z1,z2,z3,z4,x1 after true,y1,y2,y3", at7)
+    idle(p7, "7")
+    p7:close()
+
+    -- 8. three levels: a pump callback awaits an inline job whose callback
+    -- awaits a record the pump's batch holds, two frames below it (one
+    -- worker: the pump's batch is A, B, C; Q is submitted in A's callback
+    -- and completes before A's await polls)
+    local p8 = N._new_context({ workers = 1 })
+    local s8, r8mid, r8in, ms8 = {}, nil, nil, nil
+    local B8
+    p8:submit(E, "A", nil, function()
+      s8[#s8 + 1] = "A"
+      local Q = p8:submit(E, "Q", { inline = true }, function()
+        s8[#s8 + 1] = "Q"
+        local t0 = vim.uv.hrtime()
+        r8in = p8:await({ [B8] = true }, 1000)
+        ms8 = ms_since(t0)
+        s8[#s8 + 1] = "Q after " .. tostring(r8in)
+      end)
+      vim.uv.sleep(30) -- Q completes
+      r8mid = p8:await({ [Q] = true }, 2000)
+    end)
+    B8 = p8:submit(E, "B", { inline = true }, function() s8[#s8 + 1] = "B" end)
+    p8:submit(E, "C", nil, function() s8[#s8 + 1] = "C" end)
+    vim.uv.sleep(150) -- A, B and C complete, none is dispatched
+    vim.wait(4000, function() return #s8 >= 5 end, 2)
+    vim.wait(50)
+    chk("8 the innermost await sees the record two frames below it: true at once (under 100 ms of 1000)",
+      r8in == true and ms8 ~= nil and ms8 < 100, ("%s after %s ms"):format(tostring(r8in), tostring(ms8)))
+    chk("8 the middle await returns true", r8mid == true, r8mid)
+    chk("8 B ran inside the innermost await, C after it from the pump's batch, each once",
+      table.concat(s8, ",") == "A,Q,B,Q after true,C", table.concat(s8, ","))
+    idle(p8, "8")
+    p8:close()
+    out.extra.await_done = true
+  end
 else
   io.stderr:write("unknown case " .. tostring(case) .. "\n")
   vim.cmd("cquit 2")

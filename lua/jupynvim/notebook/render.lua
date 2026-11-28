@@ -121,14 +121,6 @@ local function as_str(v)
   return ""
 end
 
--- Strip ANSI escape sequences (SGR colors, cursor moves, etc.).
-local function strip_ansi(s)
-  s = s:gsub("\27%[[?]?[%d;]*[a-zA-Z]", "")
-  s = s:gsub("\27%][^\27]*\27\\", "")
-  s = s:gsub("\27.", "")
-  return s
-end
-
 -- Expand tabs to spaces so wrap computes the same width that virt_text
 -- actually renders (virt_text doesn't honour tabstop).
 local function expand_tabs(s, tabstop)
@@ -151,69 +143,6 @@ local function expand_tabs(s, tabstop)
     i = i + 1
   end
   return table.concat(out)
-end
-
--- Apply tqdm/progress-bar carriage-return semantics: \r OVERWRITES the
--- current line. Each \r-terminated chunk is replaced; only the LAST chunk
--- per logical line is kept. Then split by real newlines.
---
--- Normalize CRLF → LF first: shell output (e.g. IPython's `!cmd`) sends
--- `\r\n` as a regular line ending. Without the normalize the bare-\r path
--- below treats the \r as a tqdm overwrite, takes the empty segment after
--- it, and the entire output renders as blank.
-local function process_cr(s)
-  s = s:gsub("\r\n", "\n")
-  local out = {}
-  for chunk in (s .. "\n"):gmatch("([^\n]*)\n") do
-    local segments = {}
-    for seg in (chunk .. "\r"):gmatch("([^\r]*)\r") do
-      table.insert(segments, seg)
-    end
-    table.insert(out, segments[#segments] or "")
-  end
-  if out[#out] == "" then table.remove(out) end
-  return table.concat(out, "\n")
-end
-
--- Compact a tqdm progress bar: shorten the long block-char run while
--- preserving the actual progress fraction.
-local PARTIAL_BLOCKS = { "▏", "▎", "▍", "▌", "▋", "▊", "▉" }
-
-local function compact_tqdm(line)
-  local prefix, bar, rest = line:match("^(%s*%d+%%)|(.-)|(.*)$")
-  if not prefix or not bar then return line end
-  if not bar:match("[█▏▎▍▌▋▊▉ ]") then return line end
-
-  local total = 15
-  local frac
-  local n, m = rest:match("(%d+)/(%d+)")
-  if n and m then
-    local nm = tonumber(m)
-    if nm and nm > 0 then
-      frac = tonumber(n) / nm
-    end
-  end
-  if not frac then
-    frac = (tonumber(prefix:match("(%d+)")) or 0) / 100
-  end
-  if frac < 0 then frac = 0 end
-  if frac > 1 then frac = 1 end
-
-  local exact = frac * total
-  local full = math.floor(exact)
-  local rem = exact - full
-  local idx = math.floor(rem * 8 + 0.5)
-  local short
-  if idx >= 8 then
-    full = math.min(full + 1, total)
-    short = string.rep("█", full) .. string.rep(" ", total - full)
-  elseif idx > 0 and full < total then
-    short = string.rep("█", full) .. PARTIAL_BLOCKS[idx]
-      .. string.rep(" ", total - full - 1)
-  else
-    short = string.rep("█", full) .. string.rep(" ", total - full)
-  end
-  return prefix .. "|" .. short .. "|" .. rest
 end
 
 -- Indent every output row slightly so outputs read as the linked chunk
@@ -473,7 +402,8 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
   -- ── boxed editor: code cells always; markdown while being edited ──
   local bc = box_chars(selected)
   local border_hl = busy and HL_BUSY or HL_BORDER   -- whole frame runs the busy color while executing
-  local label = cell.cell_type == "code" and "Python" or "Markdown"
+  local label = cell.cell_type == "code" and Notebook.language_label(nb)
+    or (cell.cell_type == "raw" and "Raw" or "Markdown")
   local hdr = header_line(total_w, gut, cellno, busy, bc)
   vim.api.nvim_buf_set_extmark(buf, nb.border_ns, range.start, 0, {
     virt_lines = { { { hdr, border_hl } } },
@@ -986,6 +916,9 @@ function M.setup_highlights()
   require("jupynvim.notebook.markdown").setup_hl()
   require("jupynvim.notebook.cellmode").setup_hl()
   require("jupynvim.notebook.widgets").setup_hl()
+  -- the colors of ANSI escape codes in outputs, after JupynvimOutputText is set
+  local oka, ansi = pcall(require, "jupynvim.notebook.ansi")
+  if oka then pcall(ansi.redefine) end
 end
 
 return M

@@ -542,6 +542,107 @@ do
   NBm.max_output_lines = 500
 end
 
+-- ── 6b. colored outputs cost what plain ones do ────────────────────────
+-- An escape sequence in an output is removed by the output builder
+-- (lua/jupynvim/notebook/outtext.lua): the library's, on a worker thread, or
+-- the Lua one that answers while a job runs. The cap still applies before any
+-- work on the rows that do not show.
+do
+  local NBm = require("jupynvim.notebook")
+  local OT = require("jupynvim.notebook.outtext")
+  NBm.max_output_lines = 500
+  local E = "\27"
+  local hr = vim.uv.hrtime
+  local function best_of(n, f)
+    local best = math.huge
+    for _ = 1, n do best = math.min(best, f()) end
+    return best
+  end
+  local big = {}
+  for i = 1, 20000 do big[i] = E .. "[38;5;33mline " .. i .. E .. "[0m" end
+  local text = table.concat(big, "\n")
+  big = nil
+
+  -- B2: the 20,000-row colored stream by the Lua builder (the library not asked)
+  OT._force("fallback")
+  local lua_ms = best_of(7, function()
+    local c = { id = "big", cell_type = "code", outputs = { { output_type = "stream", text = text } } }
+    local t0 = hr()
+    NBm.output_lines(c)
+    return (hr() - t0) / 1e6
+  end)
+  OT._force(nil)
+  io.write(("  B2 Lua builder, uncached colored stream: %.2f ms\n"):format(lua_ms))
+  chk("B2 the Lua builder makes the rows of the colored 20,000-row stream in at most 5 ms",
+      lua_ms <= 5, ("%.2f ms"):format(lua_ms))
+
+  -- B2c: the same lines as one execute_result, which used to keep its escapes
+  local want = {}
+  for i = 1, 500 do want[i] = "  line " .. i end
+  want[501] = "  \u{22EF} 19495 lines hidden (20000 total)"
+  for i = 1, 5 do want[501 + i] = "  line " .. (19995 + i) end
+  local got
+  OT._force("fallback")
+  local res_ms = best_of(7, function()
+    local c = { id = "bigr", cell_type = "code",
+                outputs = { { output_type = "execute_result", data = { ["text/plain"] = text }, metadata = {} } } }
+    local t0 = hr()
+    got = NBm.output_lines(c)
+    return (hr() - t0) / 1e6
+  end)
+  OT._force(nil)
+  io.write(("  B2c Lua builder, uncached colored result: %.2f ms\n"):format(res_ms))
+  chk("B2c a colored 20,000-row result under the cap builds in at most 5 ms", res_ms <= 5, ("%.2f ms"):format(res_ms))
+  chk("B2c its lines are the escape-stripped lines of the build before this change",
+      vim.deep_equal(got, want), ("%d lines, first %s"):format(#got, vim.inspect(got[1])))
+  local nul = 0
+  for _, l in ipairs(got) do if l == "\0" then nul = nul + 1 end end
+  chk("B2c and no placeholder line is left", nul == 0, tostring(nul))
+
+  -- B2d (AN-07), the part about a cell: a 50 MB colored stream, its record arrived
+  local N = 2000000
+  local rows, parts, k = {}, {}, 0
+  for i = 1, N do
+    rows[i] = E .. "[3" .. (i % 8) .. "mrow " .. i .. " text" .. E .. "[0m"
+    if i % 4096 == 0 then k = k + 1; parts[k] = table.concat(rows, "\n", i - 4095, i) end
+  end
+  local rest = k * 4096 + 1
+  if rest <= N then k = k + 1; parts[k] = table.concat(rows, "\n", rest, N) end
+  rows = nil
+  local huge = table.concat(parts, "\n")
+  parts = nil
+  collectgarbage()
+  chk("B2d the stream is 50 MB or more", #huge >= 50e6, tostring(#huge))
+  local outs = { { output_type = "stream", text = huge } }
+  local c0 = { id = "huge", cell_type = "code", outputs = outs }
+  OT._wait_ready(10000)
+  NBm.prefetch(c0)
+  local arrived = OT.await(30000)
+  chk("B2d the window record of the 50 MB stream arrives", arrived == true and OT.native_ready())
+  -- a new cell table over the same outputs: no memo, the record is the output's
+  local build_ms = best_of(5, function()
+    local c = { id = "huge", cell_type = "code", outputs = outs }
+    local t0 = hr()
+    local l = NBm.output_lines(c)
+    local dt = (hr() - t0) / 1e6
+    assert(#l == 506 and l[1] == "  row 1 text" and l[506] == "  row " .. N .. " text", "rows " .. #l)
+    return dt
+  end)
+  io.write(("  B2d uncached output_lines of the 50 MB stream with its record: %.3f ms\n"):format(build_ms))
+  chk("B2d uncached output_lines of the 50 MB stream (record arrived) takes at most 2 ms", build_ms <= 2, ("%.3f ms"):format(build_ms))
+  local s0, f0 = OT._stats.submits, OT._stats.fallback_docs
+  local c1 = { id = "huge", cell_type = "code", outputs = outs }
+  NBm.output_lines(c1)
+  c1._widget_rev = (c1._widget_rev or 0) + 1   -- the memo goes, the output stays
+  local again = NBm.output_lines(c1)
+  chk("B2d a build after a memo invalidation that leaves the output alone: 0 submits, 0 Lua builder docs",
+      OT._stats.submits == s0 and OT._stats.fallback_docs == f0 and #again == 506,
+      ("%d submits, %d docs"):format(OT._stats.submits - s0, OT._stats.fallback_docs - f0))
+  huge, outs, c0, c1 = nil, nil, nil, nil
+  collectgarbage()
+  collectgarbage()
+end
+
 -- ── 7. what the cap's marker says ────────────────────────────────────────
 -- The newline that ends a print's last line was counted as a line of its
 -- own. 1000 printed lines read "501 lines hidden (1001 total)" while 502 were

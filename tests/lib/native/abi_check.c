@@ -8,14 +8,16 @@
  * Every export is type-checked against the header's prototype at compile
  * time, so a header that drifts from this program fails to build. At run
  * time it checks the ABI major, the version (when given), the struct sizes,
- * a call on the calling thread, a caught panic, a worker round trip through
- * the wake fd, that jnv_close ends the wake fd and frees the descriptors a
- * context holds, every NULL-handle answer, that no buffer is left, and that
- * the library stays mapped after dlclose (it must never be unloaded while
- * its worker threads may run). Prints "ok <check>" or "FAIL <check>" per
- * check, then "ALL ABI CHECKS PASSED" (exit 0) or "<n> ABI CHECKS FAILED"
- * (exit 1). C99 plus POSIX and RTLD_NOLOAD (an extension every target's
- * libc has; on Linux it needs _GNU_SOURCE, defined below).
+ * a call on the calling thread, the output text kinds' docs (the full one and
+ * the window of a request that points at the text), a caught panic,
+ * a worker round trip through the wake fd, that jnv_close ends the wake fd
+ * and frees the descriptors a context holds, every NULL-handle answer, that
+ * no buffer is left, and that the library stays mapped after dlclose (it
+ * must never be unloaded while its worker threads may run). Prints
+ * "ok <check>" or "FAIL <check>" per check, then "ALL ABI CHECKS PASSED"
+ * (exit 0) or "<n> ABI CHECKS FAILED" (exit 1). C99 plus POSIX and
+ * RTLD_NOLOAD (an extension every target's libc has; on Linux it needs
+ * _GNU_SOURCE, defined below).
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
@@ -202,6 +204,9 @@ int main(int argc, char **argv) {
 
     check(p_kind_supported(JNV_KIND_ECHO) == 1, "jnv_kind_supported(ECHO) == 1");
     check(p_kind_supported(0) == 0, "jnv_kind_supported(0) == 0");
+    check(p_kind_supported(JNV_KIND_OUTTEXT) == 1, "jnv_kind_supported(OUTTEXT) == 1");
+    check(p_kind_supported(JNV_KIND_OUTTEXT_WINDOW) == 1, "jnv_kind_supported(OUTTEXT_WINDOW) == 1");
+    check(sizeof(jnv_outtext_req) == 24, "sizeof(jnv_outtext_req) == 24");
 
     jnv_buf *err = NULL;
     jnv_ctx *ctx = p_open(1, &err);
@@ -229,6 +234,57 @@ int main(int argc, char **argv) {
         check(st == JNV_PANIC && buf_contains(out, "boom"), what);
         p_buf_free(out);
 
+        /* Output text: "a" is one row of one byte, 24 + 16 + 1 bytes in
+         * the doc, which begins with its magic and is 4-byte aligned. */
+        out = NULL;
+        st = p_call(ctx, JNV_KIND_OUTTEXT, "a", 1, &out);
+        snprintf(what, sizeof what, "jnv_call OUTTEXT \"a\" gives a doc of 24 + 16 + 1 bytes (status %d, length %zu)",
+                 (int)st, out ? out->len : (size_t)0);
+        check(st == JNV_OK && out != NULL && out->len == 24 + 16 + 1 && memcmp(out->ptr, "JNO1", 4) == 0 &&
+                  ((uintptr_t)out->ptr % 4) == 0,
+              what);
+        p_buf_free(out);
+
+        /* The window kind: a request that points at the text, head 1 and
+         * tail 1 over "a\nb\nc". Three pieces, the first and the last
+         * shown: a doc of 40 + 2 * 16 + 2 bytes ("ac") that begins with
+         * its magic. */
+        {
+            static const char text[] = "a\nb\nc";
+            jnv_outtext_req req;
+            memset(&req, 0, sizeof req);
+            req.text = (uint64_t)(uintptr_t)text;
+            req.len = sizeof text - 1;
+            req.head = 1;
+            req.tail = 1;
+            out = NULL;
+            st = p_call(ctx, JNV_KIND_OUTTEXT_WINDOW, (const char *)&req, sizeof req, &out);
+            snprintf(what, sizeof what, "jnv_call OUTTEXT_WINDOW over \"a\\nb\\nc\" gives a JNOW doc of 74 bytes (status %d, length %zu)",
+                     (int)st, out ? out->len : (size_t)0);
+            check(st == JNV_OK && out != NULL && out->len == 74 && memcmp(out->ptr, "JNOW", 4) == 0 &&
+                      ((uintptr_t)out->ptr % 4) == 0,
+                  what);
+            if (out != NULL && out->len >= 40) {
+                uint32_t w[10];
+                memcpy(w, out->ptr, sizeof w);
+                snprintf(what, sizeof what,
+                         "the window doc: nrows %u, npieces %u, head_rows %u, tail_first %u, last %u", (unsigned)w[1],
+                         (unsigned)w[6], (unsigned)w[7], (unsigned)w[8], (unsigned)w[9]);
+                check(w[1] == 2 && w[6] == 3 && w[7] == 1 && w[8] == 3 && w[9] == 3, what);
+                check(out->len == 74 && memcmp((const char *)out->ptr + 72, "ac", 2) == 0,
+                      "the window doc's text is \"ac\"");
+            } else {
+                check(0, "the window doc has a header");
+            }
+            p_buf_free(out);
+
+            /* A request of the wrong size is an error with a message. */
+            out = NULL;
+            st = p_call(ctx, JNV_KIND_OUTTEXT_WINDOW, (const char *)&req, sizeof req - 1, &out);
+            check(st == JNV_ERR && out != NULL && buf_contains(out, "outtext"), "jnv_call OUTTEXT_WINDOW with 23 bytes is JNV_ERR");
+            p_buf_free(out);
+        }
+
         int32_t fd = p_wake_fd(ctx);
         check(fd >= 0, "jnv_wake_fd returns the read end");
         check(p_wake_fd(ctx) == -1, "jnv_wake_fd a second time is -1");
@@ -248,6 +304,43 @@ int main(int argc, char **argv) {
                       buf_is(done[0].result, "xyz", 3),
                   "jnv_poll returns the job with \"xyz\"");
             for (size_t i = 0; i < n && i < 4; i++) p_buf_free(done[i].result);
+        }
+        /* The window kind through a submit: a worker reads the caller's
+         * text, which stays alive until the completion is polled, and gives
+         * the doc jnv_call gives (74 bytes, JNOW). With JNV_FLAG_COPY the
+         * request is copied and the text still stays. */
+        if (fd >= 0) {
+            static const char wtext[] = "a\nb\nc";
+            for (int copy = 0; copy < 2; copy++) {
+                jnv_outtext_req wreq;
+                memset(&wreq, 0, sizeof wreq);
+                wreq.text = (uint64_t)(uintptr_t)wtext;
+                wreq.len = sizeof wtext - 1;
+                wreq.head = 1;
+                wreq.tail = 1;
+                uint64_t wjob = 0;
+                st = p_submit(ctx, JNV_KIND_OUTTEXT_WINDOW, JNV_PRIO_VISIBLE | (copy ? JNV_FLAG_COPY : 0),
+                              (const char *)&wreq, sizeof wreq, &wjob);
+                snprintf(what, sizeof what, "jnv_submit OUTTEXT_WINDOW%s over \"a\\nb\\nc\" is queued (status %d)",
+                         copy ? " with JNV_FLAG_COPY" : "", (int)st);
+                check(st == JNV_OK && wjob >= 1, what);
+                if (st != JNV_OK) continue;
+                struct pollfd wpfd = {fd, POLLIN, 0};
+                int wready = poll(&wpfd, 1, 2000);
+                char wbyte;
+                check(wready > 0 && read(fd, &wbyte, 1) == 1, "the wake fd announces the window job");
+                jnv_done wdone[4];
+                memset(wdone, 0, sizeof wdone);
+                size_t wn = wready > 0 ? p_poll(ctx, wdone, 4) : 0;
+                snprintf(what, sizeof what,
+                         "jnv_poll returns the submitted window job: status %d, a JNOW doc of 74 bytes (%zu polled, length %zu)",
+                         wn > 0 ? (int)wdone[0].status : -1, wn, wn > 0 && wdone[0].result ? wdone[0].result->len : (size_t)0);
+                check(wn == 1 && wdone[0].job == wjob && wdone[0].kind == JNV_KIND_OUTTEXT_WINDOW &&
+                          wdone[0].status == JNV_OK && wdone[0].result != NULL && wdone[0].result->len == 74 &&
+                          memcmp(wdone[0].result->ptr, "JNOW", 4) == 0,
+                      what);
+                for (size_t i = 0; i < wn && i < 4; i++) p_buf_free(wdone[i].result);
+            }
         }
         /* jnv_close closes the wake socket's write end: the read end the
          * caller took reaches end of file. */

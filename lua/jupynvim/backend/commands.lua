@@ -223,7 +223,8 @@ function Commands.install(M, Image)
       for _, vl in ipairs(m[4].virt_lines or {}) do
         local s = ""
         for _, c in ipairs(vl) do s = s .. (c[1] or "") end
-        if s:find("#%d") or s:find("Python") or s:find("Markdown") then
+        -- a frame's top or bottom row, whatever its label says
+        if s:find("╭", 1, true) or s:find("╰", 1, true) then
           table.insert(frames, string.format("  row %d  width=%d  %q", m[2], vim.fn.strwidth(s), s:sub(1, 24)))
         end
       end
