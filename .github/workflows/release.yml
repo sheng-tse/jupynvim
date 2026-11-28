@@ -24,7 +24,9 @@ jobs:
   # The installer downloads the release tagged v<version of core/Cargo.toml>
   # and keeps only binaries that report that version, so a tag that is not
   # exactly that publishes a release nothing installs. A pre-release tag
-  # such as v0.5.0-beta.1 needs the same suffix in both manifests.
+  # such as v0.5.0-beta.2 needs the same suffix in every manifest that
+  # builds a release asset: the library's, and the web helper's, which
+  # refuses a plugin of any other version.
   version:
     name: tag matches core/Cargo.toml
     runs-on: ubuntu-latest
@@ -36,8 +38,9 @@ jobs:
         run: |
           core=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' core/Cargo.toml | head -n 1)
           lib=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' core/native/Cargo.toml | head -n 1)
-          if [ -z "$core" ] || [ "$TAG" != "v$core" ] || [ "$lib" != "$core" ]; then
-            echo "::error::the tag is $TAG, core/Cargo.toml says ${core:-nothing} and core/native/Cargo.toml ${lib:-nothing}; the tag must be v<version> with both manifests at that version"
+          web=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' core/web/Cargo.toml | head -n 1)
+          if [ -z "$core" ] || [ "$TAG" != "v$core" ] || [ "$lib" != "$core" ] || [ "$web" != "$core" ]; then
+            echo "::error::the tag is $TAG, core/Cargo.toml says ${core:-nothing}, core/native/Cargo.toml ${lib:-nothing} and core/web/Cargo.toml ${web:-nothing}; the tag must be v<version> with all three manifests at that version"
             exit 1
           fi
           echo "tag $TAG matches version $core"
