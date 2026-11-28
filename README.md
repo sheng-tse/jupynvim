@@ -857,6 +857,16 @@ reopens with its outputs shown the same way, unless the file changed since.
 | `<leader>nx` | Restart kernel |
 | `<leader>nL` | Force re-render |
 
+## Scripts and the kernel API
+
+jupynvim stays notebook-first. A `.py`, `.jl` or `.R` file gets no REPL and no output under its lines, as in VS Code, whose Jupyter extension runs a script's `# %%` cells, a selection or the whole file in a separate Interactive Window and never shows output inside the script. For scripts, jupynvim gives you a kernel API instead: `require("jupynvim.api")` starts a kernel from any buffer, or reaches the kernel an open notebook owns (local or on a remote), runs code and hands you its outputs as they arrive, with completion, inspection, interrupt, restart and the kernel's state. It runs code and nothing else: it edits no notebook, buffer or file, draws nothing and adds no keymap.
+
+A recipe of under thirty lines of config binds send-line, send-selection and send-cell (the lines between `# %%` markers) to that API and prints the results into a scratch buffer. It is yours to copy and change, and jupynvim owns none of its keymaps.
+
+- [docs/api.md](docs/api.md): the kernel API, its version, options, events and outputs.
+- [docs/scripts.md](docs/scripts.md): the recipe, with how to aim it at one notebook, a kernel of its own, Julia, R and a remote buffer.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md): the backend's wire protocol, generated from its source, for a client that is not Lua.
+
 ## Configuration
 
 ```lua

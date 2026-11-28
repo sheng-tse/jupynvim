@@ -62,6 +62,7 @@ A folder that holds folders holds no files: once a kind folder is split by area,
 
 | area | what it covers |
 |---|---|
+| `api` | the Lua kernel API (`jupynvim.api`), the scripts recipe built on it, the protocol doc, one run at a time per kernel (`api_queue_spec.lua` and its kernel `fixtures/kernels/queuekernel.py`) |
 | `backend` | starting the backend, finding a Python environment, RPC calls, kernel connection files, the plugin's log files |
 | `cells` | editing cells, moving between them, keymaps, frames, queued cells |
 | `ci` | the CI setup |

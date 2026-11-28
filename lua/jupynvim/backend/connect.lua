@@ -514,6 +514,12 @@ local function spawn_client(cmd_vec, alias, trust)
       -- released, whichever backend is registered now.
       local okr, rerr = pcall(M._release_client_cells, client)
       if not okr then Log.warn("releasing the cells of an exited backend: " .. tostring(rerr)) end
+      -- The kernels the kernel API (jupynvim.api) started on it are gone too.
+      local api = package.loaded["jupynvim.api.kernel"]
+      if api then
+        local oka, aerr = pcall(api._on_client_exit, client)
+        if not oka then Log.warn("jupynvim.api: an exited backend: " .. tostring(aerr)) end
+      end
       -- A remote backend that died before it ever answered did not start.
       -- That counts against the deploy record only when the spawn rested on
       -- the record alone: 127 for a binary gone, 126 for another arch. After
@@ -555,8 +561,27 @@ local function spawn_client(cmd_vec, alias, trust)
   client:on("widget_event", function(args)
     require("jupynvim.notebook.widgets").handle_event(args[1] or args)
   end)
+  -- The kernel API hears the notes of its own kernels, when it is loaded:
+  -- the outputs and the end of a run, and what happens to a kernel.
+  client:on("code_event", function(args)
+    local api = package.loaded["jupynvim.api.kernel"]
+    if not api then return end
+    local oka, aerr = pcall(api._on_code_event, args[1] or args, client)
+    if not oka then Log.warn("jupynvim.api: a code_event: " .. tostring(aerr)) end
+  end)
   client:on("kernel_event", function(args)
-    M._handle_kernel_event(args[1] or args, client)
+    local p = args[1] or args
+    local api = package.loaded["jupynvim.api.kernel"]
+    if api then
+      local oka, aerr = pcall(api._on_kernel_event, p, client)
+      if not oka then Log.warn("jupynvim.api: a kernel_event: " .. tostring(aerr)) end
+    end
+    -- The state notes belong to the API: the notebook layer only logged
+    -- them, after a vim.inspect of each.
+    local ev = type(p) == "table" and p.event or nil
+    local kind = type(ev) == "table" and ev.kind or nil
+    if kind == "status" or kind == "started" or kind == "stopped" then return end
+    M._handle_kernel_event(p, client)
   end)
   -- Backend-initiated user-facing messages (e.g. "installing ipykernel into
   -- this env..." during a first-use kernel start).
