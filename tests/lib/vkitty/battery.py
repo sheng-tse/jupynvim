@@ -13,12 +13,13 @@ tab commands: tmux reads 0 as 1 there, Ghostty reads 0 as no change.
 
 The utf8_splice case holds an unfinished UTF-8 character carried across escape
 sequences, C0 bytes and strings, decoded the way tmux 3.5a decodes it. Its rows are
-UTF8_SPLICE_ROWS, each checked against a live tmux 3.5a; the 80 x 24 screen holds 21 of
-them, so utf8_splice_2 draws the rest. The cases after it (motion_outside,
-nel, decrc_unsaved and placeholder_marks) were added from the review of the terminal model:
-relative moves that start outside the scroll region, NEL, restoring a cursor that was never
-saved, and the placeholder marks for the indices 112 to 123 (the diacritics that a placeholder
-row and column of an image 112 or more cells across or down carry).
+UTF8_SPLICE_ROWS, each checked against a live tmux 3.5a (one row, above_max, shows differently
+on a glibc host, where tmux keeps the character: tests/lib/vkitty/grid_tmux.py --tmux-libc); the
+80 x 24 screen holds 21 of them, so utf8_splice_2 draws the rest. The cases after it
+(motion_outside, nel, decrc_unsaved and placeholder_marks) were added from the review of the
+terminal model: relative moves that start outside the scroll region, NEL, restoring a cursor
+that was never saved, and the placeholder marks for the indices 112 to 123 (the diacritics that a
+placeholder row and column of an image 112 or more cells across or down carry).
 """
 import os
 import random
@@ -45,42 +46,45 @@ SMILE = "\U0001F600"
 PLACEHOLDER = "\U0010EEEE"
 
 # Rows of the utf8_splice case and of the tmux 3.5a probe of the same rules. Each row is
-# (name, data, want, splices, in_battery): data follows an "A" (a %d in it is the row number),
-# want is the text tmux shows after the "A", splices the count the tmux hop reports. A row with
-# in_battery False holds a raw DEL or CAN in ground. The tokenizer prints both (its ground rule
-# prints every byte above 0x0F, the known gap for those two bytes), while tmux shows neither, so
-# the battery leaves those rows out; the tokens spec cases hold their text and their state.
+# (name, data, want, splices, in_battery, want_glibc): data follows an "A" (a %d in it is the row
+# number), want is the text tmux shows after the "A" on macOS, splices the count the tmux hop
+# reports. A row with in_battery False holds a raw DEL or CAN in ground. The tokenizer prints both
+# (its ground rule prints every byte above 0x0F, the known gap for those two bytes), while tmux
+# shows neither, so the battery leaves those rows out; the tokens spec cases hold their text and
+# their state. want_glibc is the text a tmux on a glibc host (Linux) shows when it differs from
+# want, else None: glibc's mbtowc accepts a character above U+10FFFF (F4 90..BF 80..BF 80..BF)
+# that macOS's rejects, and tmux draws its four bytes, which show as four U+FFFD.
 UTF8_SPLICE_ROWS = [
-    ("csi_inside", b"\xe4\x1b[31m\xb8\x96\x1b[mZ", "\u4e16Z", 1, True),
+    ("csi_inside", b"\xe4\x1b[31m\xb8\x96\x1b[mZ", "\u4e16Z", 1, True, None),
     ("dcs_tmux_inside", b"\xf4" + tmux_wrap(b"\x1b_Ga=d,d=i,i=7,q=2\x1b\\")
      + b"\x8e\xbb\xae\xcc\x85\xcc\x8dZ",
-     "\U0010eeee\u0305\u030dZ", 1, True),
-    ("osc_bel_inside", b"\xe4\x1b]0;title\x07\xb8\x96Z", "\u4e16Z", 1, True),
-    ("ascii_resets", b"\xe4B\xb8\x96Z", "BZ", 0, True),
-    ("nul_in_csi_resets", b"\xe4\x1b[3\x001m\xb8\x96Z\x1b[m", "Z", 1, True),
-    ("lead_after_lead", b"\xe4\xe4\xb8\x96Z", "Z", 0, True),
-    ("stray_continuation", b"\x8eZ", "Z", 0, True),
-    ("esc7_esc8_inside", b"\xe4\xb8\x1b7\x1b8\x96Z", "\u4e16Z", 2, True),
-    ("dcs_normal_inside", b"\xe4\x1bP|ab\x1b\\\xb8\x96Z", "\u4e16Z", 1, True),
-    ("raw_apc_inside", b"\xe4\x1b_Gi=1;AAAA\x1b\\\xb8\x96Z", "\u4e16Z", 1, True),
-    ("overlong", b"\xe0\x80\x80Z", "Z", 0, True),
-    ("surrogate", b"\xed\xa0\x80Z", "Z", 0, True),
-    ("above_max", b"\xf4\x90\x80\x80Z", "Z", 0, True),
-    ("del_keeps", b"\xe4\x7f\xb8\x96Z", "\x7f\u4e16Z", 0, False),
-    ("can_ground_resets", b"\xe4\x18\xb8\x96Z", "\x18Z", 0, False),
-    ("can_in_csi_resets", b"\xe4\x1b[1;31\x18\xb8\x96Z", "Z", 1, True),
-    ("cup_inside", b"\xe4\x1b[%d;30H\xb8\x96Z", "\u4e16Z", 1, True),
-    ("c0_in_esc_resets", b"\xe4\x1b\x007\xb8\x96Z", "Z", 1, True),
-    ("c0_after_osc_esc_resets", b"\xe4\x1b]0;t\x1b\x01\\\xb8\x96Z", "Z", 1, True),
-    ("c0_in_tmux_body_keeps", b"\xe4\x1bPtmux;\x01\x1b\\\xb8\x96Z", "\u4e16Z", 1, True),
-    ("can_in_osc_resets", b"\xe4\x1b]0;ab\x18\xb8\x96Z", "Z", 1, True),
+     "\U0010eeee\u0305\u030dZ", 1, True, None),
+    ("osc_bel_inside", b"\xe4\x1b]0;title\x07\xb8\x96Z", "\u4e16Z", 1, True, None),
+    ("ascii_resets", b"\xe4B\xb8\x96Z", "BZ", 0, True, None),
+    ("nul_in_csi_resets", b"\xe4\x1b[3\x001m\xb8\x96Z\x1b[m", "Z", 1, True, None),
+    ("lead_after_lead", b"\xe4\xe4\xb8\x96Z", "Z", 0, True, None),
+    ("stray_continuation", b"\x8eZ", "Z", 0, True, None),
+    ("esc7_esc8_inside", b"\xe4\xb8\x1b7\x1b8\x96Z", "\u4e16Z", 2, True, None),
+    ("dcs_normal_inside", b"\xe4\x1bP|ab\x1b\\\xb8\x96Z", "\u4e16Z", 1, True, None),
+    ("raw_apc_inside", b"\xe4\x1b_Gi=1;AAAA\x1b\\\xb8\x96Z", "\u4e16Z", 1, True, None),
+    ("overlong", b"\xe0\x80\x80Z", "Z", 0, True, None),
+    ("surrogate", b"\xed\xa0\x80Z", "Z", 0, True, None),
+    ("above_max", b"\xf4\x90\x80\x80Z", "Z", 0, True, "\ufffd\ufffd\ufffd\ufffdZ"),
+    ("del_keeps", b"\xe4\x7f\xb8\x96Z", "\x7f\u4e16Z", 0, False, None),
+    ("can_ground_resets", b"\xe4\x18\xb8\x96Z", "\x18Z", 0, False, None),
+    ("can_in_csi_resets", b"\xe4\x1b[1;31\x18\xb8\x96Z", "Z", 1, True, None),
+    ("cup_inside", b"\xe4\x1b[%d;30H\xb8\x96Z", "\u4e16Z", 1, True, None),
+    ("c0_in_esc_resets", b"\xe4\x1b\x007\xb8\x96Z", "Z", 1, True, None),
+    ("c0_after_osc_esc_resets", b"\xe4\x1b]0;t\x1b\x01\\\xb8\x96Z", "Z", 1, True, None),
+    ("c0_in_tmux_body_keeps", b"\xe4\x1bPtmux;\x01\x1b\\\xb8\x96Z", "\u4e16Z", 1, True, None),
+    ("can_in_osc_resets", b"\xe4\x1b]0;ab\x18\xb8\x96Z", "Z", 1, True, None),
     ("two_splices", b"\xf4\x1b[1m\x8e\x1b[22m\xbb\x1b[0m\xae\xcc\x85\xcc\x8dZ",
-     "\U0010eeee\u0305\u030dZ", 3, True),
-    ("e4_then_valid_4byte", b"\xe4\xf0\x9f\x98\x80Z", "Z", 0, True),
-    ("lead_c0_dropped", b"\xc0\xe4\xb8\x96Z", "\u4e16Z", 0, True),
-    ("lead_f5_dropped", b"\xf5\xe4\xb8\x96Z", "\u4e16Z", 0, True),
-    ("sp_in_csi_keeps", b"\xe4\x1b[2 q\xb8\x96Z", "\u4e16Z", 1, True),
-    ("c0_in_dcs_entry_keeps", b"\xe4\x1bP\x01|ab\x1b\\\xb8\x96Z", "\u4e16Z", 1, True),
+     "\U0010eeee\u0305\u030dZ", 3, True, None),
+    ("e4_then_valid_4byte", b"\xe4\xf0\x9f\x98\x80Z", "Z", 0, True, None),
+    ("lead_c0_dropped", b"\xc0\xe4\xb8\x96Z", "\u4e16Z", 0, True, None),
+    ("lead_f5_dropped", b"\xf5\xe4\xb8\x96Z", "\u4e16Z", 0, True, None),
+    ("sp_in_csi_keeps", b"\xe4\x1b[2 q\xb8\x96Z", "\u4e16Z", 1, True, None),
+    ("c0_in_dcs_entry_keeps", b"\xe4\x1bP\x01|ab\x1b\\\xb8\x96Z", "\u4e16Z", 1, True, None),
 ]
 
 
@@ -338,7 +342,7 @@ def _splice_stream(skip, limit, rows):
     out = [_clear()]
     number = 0
     seen = 0
-    for _name, data, _want, _splices, in_battery in UTF8_SPLICE_ROWS:
+    for _name, data, _want, _splices, in_battery, _want_glibc in UTF8_SPLICE_ROWS:
         if not in_battery:
             continue
         seen += 1

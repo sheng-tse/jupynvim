@@ -184,13 +184,21 @@ class Terminal:
     hop says what sits between the program and the terminal. Under "tmux" the outer stream's UTF-8
     is decoded as tmux 3.5a decodes it and passthrough bodies follow tmux's rules (the size
     limit, the 5 s timer, what reaches the terminal); under "none" Ghostty's rules apply.
+
+    tmux_libc names the C library of the host that runs the tmux of a hop "tmux" stream: "darwin"
+    (the default; macOS's mbtowc rejects a character above U+10FFFF, so tmux prints nothing for
+    it) or "glibc" (Linux: tmux keeps F4 90..BF 80..BF 80..BF and the terminal shows it as four
+    U+FFFD). It changes nothing under hop "none"; any other value is an error.
     """
 
     def __init__(self, cols, rows, *, cell=(13, 33), pad=4, profile="ghostty-1.3.1", hop="none",
                  media=None, tmpdir=None, storage_limit=320_000_000, respond=None, clock=None,
-                 grapheme_cluster=True):
+                 grapheme_cluster=True, tmux_libc="darwin"):
         if hop not in (HOP_NONE, HOP_TMUX, HOP_TMUX_OFF):
             raise ValueError("hop must be none, tmux or tmux-off, not %r" % (hop,))
+        if tmux_libc not in ("darwin", "glibc"):
+            raise ValueError("tmux_libc must be darwin or glibc, not %r" % (tmux_libc,))
+        self.tmux_libc = tmux_libc
         if cols < 1 or rows < 1:
             raise ValueError("a terminal needs at least 1 column and 1 row")
         self.cols = int(cols)
@@ -291,8 +299,9 @@ class Terminal:
         def sink(tok, _ch=channel):
             self._on_token(tok, _ch)
         tk = _tokens.Tokenizer(sink, tmux_passthrough=(self.hop == HOP_TMUX),
-                               utf8=(_tokens.UTF8_TMUX if self.hop == HOP_TMUX
-                                     else _tokens.UTF8_GHOSTTY),
+                               utf8=(_tokens.UTF8_GHOSTTY if self.hop != HOP_TMUX
+                                     else _tokens.UTF8_TMUX_GLIBC if self.tmux_libc == "glibc"
+                                     else _tokens.UTF8_TMUX),
                                v14=_kgp.is_140(self.profile))
         self._tokenizers[channel] = tk
         # cuts, discards, warnings, splices already counted

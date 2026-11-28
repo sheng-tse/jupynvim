@@ -2,7 +2,7 @@
 emulator snapshot with it.
 
     python3 -I tests/lib/vkitty/grid_tmux.py compare --stream FILE --size CxR \\
-        --capture CAP [--cursor X,Y] [--hop tmux|tmux-off|none]
+        --capture CAP [--cursor X,Y] [--hop tmux|tmux-off|none] [--tmux-libc darwin|glibc]
 
 parse_capture follows the reference capture parser: the SGR state carries across
 lines, a zero-width character joins the cell before it, a wide character takes
@@ -10,6 +10,11 @@ two cells, and tmux 3.5a's overline (written as 5:3) is read as 53. Widths are
 Ghostty's (vkitty.widths), so a capture is read the way the emulator reads a
 stream. compare checks, for every cell, the text and width and each style key
 the two sides report; it returns the differences as text lines (at most 30).
+
+--tmux-libc says which C library the tmux that made the capture ran on, because tmux keeps a
+four-byte character above U+10FFFF when glibc decodes it (a Linux host) and prints nothing for it
+when the C library rejects it (macOS). The default is glibc on Linux and darwin elsewhere: the
+capture always comes from this host's tmux.
 
 Exit status of the CLI: 0 when the emulator and the capture agree, 1 when they
 differ, 2 on a usage error.
@@ -172,6 +177,14 @@ def compare(emu, cap, keys=DEFAULT_KEYS, cursor=None, notes=None):
     return diffs
 
 
+def default_tmux_libc(platform=None):
+    """The C library of the tmux that makes a capture on this host: "glibc" where sys.platform
+    (or the given value) starts with "linux", "darwin" everywhere else."""
+    if platform is None:
+        platform = sys.platform
+    return "glibc" if platform.startswith("linux") else "darwin"
+
+
 def _parse_size(text):
     cols, rows = text.lower().split("x")
     return int(cols), int(rows)
@@ -192,6 +205,9 @@ def main(argv):
     cmp_p.add_argument("--capture", required=True, help="tmux capture-pane -p -e -N output")
     cmp_p.add_argument("--cursor", default=None, help="X,Y from tmux display-message")
     cmp_p.add_argument("--hop", default="tmux", choices=("tmux", "tmux-off", "none"))
+    cmp_p.add_argument("--tmux-libc", default=None, choices=("darwin", "glibc"),
+                       help="the C library of the tmux that made the capture "
+                       "(default: glibc on Linux, darwin elsewhere)")
     try:
         args = parser.parse_args(argv)
     except SystemExit:
@@ -209,7 +225,7 @@ def main(argv):
         stream = fh.read()
     with open(args.capture, "r", encoding="utf-8", errors="replace") as fh:
         capture = fh.read()
-    term = Terminal(cols, rows, hop=args.hop)
+    term = Terminal(cols, rows, hop=args.hop, tmux_libc=args.tmux_libc or default_tmux_libc())
     term.feed(stream)
     emu = term.snapshot()
     cap = parse_capture(capture, cols, rows)

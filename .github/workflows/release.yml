@@ -43,7 +43,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
           # Static musl, so it runs on any x86_64 Linux. A glibc build made
           # on the current Ubuntu needs a glibc that new, which rules out
@@ -100,11 +100,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             ext: dylib
           # Cross-built on the arm64 runner and checked under Rosetta.
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             ext: dylib
             arch: x86_64
@@ -155,6 +155,7 @@ jobs:
           cflags=""; ldl=""; run=""
           if [ "${{ matrix.arch }}" = x86_64 ]; then cflags="-arch x86_64"; run="arch -x86_64"; fi
           if [ "$(uname -s)" = Linux ]; then ldl="-ldl"; fi
+          # shellcheck disable=SC2086 # cflags and ldl hold several words or none
           cc -std=gnu99 -Wall -Wextra -Werror $cflags -I core/native/include tests/lib/native/abi_check.c -o "$RUNNER_TEMP/abi_check" $ldl
           # The installer wants the library to report the plugin's version,
           # the first version line of core/Cargo.toml.

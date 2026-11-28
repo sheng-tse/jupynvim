@@ -1,0 +1,32 @@
+# The kernel environment of the test suite on CI (tests/ci/provision.sh makes
+# it). Every version is pinned, so the cache key, a hash of this file, names
+# one exact environment. Pillow comes from pip because conda-forge's has no
+# raqm, which tests/lib/vkitty needs; the wheel opens fribidi at run time and
+# finds the env's through python's rpath. The other Python packages come from
+# pip too, so one resolver owns them. tmux 3.5a is the version
+# tests/screen/vkitty/vkitty_screen.sh was measured on. A package a test starts to need goes
+# here in the same change; a command line tool goes to TOOLS in
+# tests/ci/provision.sh instead (node is there, and not here: a tool's own
+# fontconfig must not answer fc-match for the tests). The numpy, pillow
+# and fonttools pins repeat tests/lib/vkitty/requirements.txt; tests/spec/ci/ci_spec.py
+# keeps them equal.
+name: jupynvim
+channels:
+  - conda-forge
+dependencies:
+  - python=3.14
+  - pip
+  - tmux=3.5a
+  - fribidi=1.0.17
+  - pip:
+      - fonttools==4.62.0
+      - ipykernel==7.1.0
+      - ipython==9.6.0
+      - ipywidgets==8.1.8
+      - jupyter_client==8.6.3
+      - matplotlib==3.10.8
+      - msgpack==1.1.2
+      - numpy==2.4.2
+      - pillow==12.1.1
+      - pyzmq==27.1.0
+      - tqdm==4.70.0

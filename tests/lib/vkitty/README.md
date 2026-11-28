@@ -159,6 +159,7 @@ replay.py REC_DIR [--at MARK] [--png OUT] [--report OUT.json] [--crop R0:R1] [--
 replay.py --stream TUI_FILE --size CxR [--gfx GFX_FILE] [same outputs]
 replay.py --capture CAP.ansi --size CxR [--gfx GFX_FILE] [same outputs]
 grid_tmux.py compare --stream FILE --size CxR --capture CAP.ansi [--cursor X,Y] [--hop tmux|tmux-off|none]
+                     [--tmux-libc darwin|glibc]
 battery.py --list | NAME COLS ROWS OUT
 checks.py grid | cuts | case3 | toprow | tiles | fit | stats ...
 ```
@@ -338,6 +339,19 @@ The tmux hop is modeled from tmux 3.5a for a full window pane with `allow-passth
   strings and finishes when its last byte arrives, a byte that cannot start or continue a character
   is dropped, and a malformed character prints nothing (`input.c` `input_top_bit_set`, `utf8_open`,
   `utf8_append`). The replacement character rule of the next section applies to hop `none` only.
+- One case depends on the C library of the host that runs tmux, and `Terminal(tmux_libc=...)`
+  (`grid_tmux.py --tmux-libc`) names it. tmux finishes a character at its last byte and keeps it
+  when the C library's `mbtowc` decodes it. glibc accepts the four-byte forms
+  `F4 90..BF 80..BF 80..BF` (U+110000 to U+13FFFF), so tmux on Linux stores the bytes in one cell
+  and writes them out, which the outer terminal shows as four U+FFFD (`darwin` is the default
+  and `glibc` the Linux rule, tokenizer mode `tmux-glibc`); macOS's C library rejects them and
+  tmux prints nothing. Overlong forms and surrogates print nothing under both, and U+10FFFF
+  prints under both (probed on macOS tmux 3.5a, Ubuntu tmux 3.4 and conda-forge tmux 3.5a). The
+  tmux test compares a capture made by this host's tmux, so `grid_tmux.py` defaults to `glibc` on
+  Linux and `darwin` elsewhere. `sys.platform` is `linux` on a musl host too, so a tmux that links
+  musl names its rule with `--tmux-libc`. With `--cursor`, a stream with such a character on the
+  cursor row shows a cursor difference on a glibc host: the model puts the cursor after the four
+  U+FFFD cells, where tmux keeps one cell. The battery row `above_max` carries both texts.
 
 ## VT queries
 

@@ -174,11 +174,17 @@ SH
   }
   CAP() { tmux capture-pane -t "=jupy_detach_${name}_$1_$$:" -p; }
   # prompt PANE TAG: that pane's shell has shown its next prompt and read
-  # what was pending
+  # what was pending. The shell logs what it read before it prints the prompt,
+  # and the print passes the relay (a slow link) and tmux, so the log line is
+  # not the prompt on the screen: the screen is read once its last line is the
+  # bare prompt (a terminal answer typed into the shell stays on that line, so
+  # the wait then ends at the limit and the screen is read as it is).
+  at_prompt() { [ "$(CAP "$1" 2>/dev/null | sed -e 's/[[:space:]]*$//' -e '/^$/d' | tail -n 1)" = 'SH$' ]; }
   prompt() {
     local cnt
     if [ "$1" = F ]; then npF=$((npF + 1)); cnt=$npF; else npS=$((npS + 1)); cnt=$npS; fi
     jnv_wait_lines "$P/shellin_$1" "$cnt" 30 || echo "phase $name: no prompt $cnt in $1 ($2)"
+    _jnv_poll 30 at_prompt "$1"
     CAP "$1" > "$P/screen_$1_$2.txt" 2>/dev/null
   }
   waitev() {

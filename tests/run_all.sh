@@ -6,6 +6,7 @@
 #      only on a private server, every test on the run env and wired in here)
 #      + gitignore_spec.sh (the fake library sources are tracked, while the
 #      top-level examples/ playground and the build output stay ignored)
+#      + ci_spec.py (the CI workflow, its kernel environment and provisioning, the log check: what .github/workflows/ci.yml promises)
 #      + audit_rules_spec.sh (the audit's rules for the node helpers under
 #      tests/ and the native library's Rust files, on made-up trees)
 #      + layout_audit.py (nothing loose outside the allowlist; tests/README.md)
@@ -128,8 +129,13 @@
 #      (tests/lib/palette/reorder_pty.py), the canvas learned again when
 #      'background' changes, with Neovim's handler alive and gone, the
 #      messages of the start-up and their hit-enter prompt still drawn, no
-#      screen drawn before a dashboard, and the question asked while Neovim
-#      starts still the palette's on a slow link after a long VimEnter)
+#      screen drawn before a dashboard, the question asked while Neovim
+#      starts still the palette's on a slow link after a long VimEnter, a
+#      start whose every answer comes late and in order (slowstart), and
+#      Neovim's own answer coming late and out of order, judged against a
+#      session without jupynvim, after checks that the helper making it
+#      refuses every shape it does not mean, takes the edges of the ones it
+#      does and counts each OSC 11 question once (lateans))
 #      routing_screen.sh (real nvim via tmux: a remote notebook, then a local
 #      one; each runs on its own kernel and saves through its own backend)
 #      stream_order_screen.sh (real nvim behind a slow terminal: no escape
@@ -281,6 +287,8 @@ python3 -I "$ROOT/tests/audit/isolation_audit.py" "$ROOT"
 section "isolation audit" "$?"
 bash "$ROOT/tests/audit/gitignore_spec.sh"
 section "gitignore spec" "$?"
+python3 -I "$ROOT/tests/spec/ci/ci_spec.py"
+section "ci spec" "$?"
 bash "$ROOT/tests/audit/audit_rules_spec.sh"
 section "audit rules spec" "$?"
 # the layout: every file in the folder for its kind and area (tests/README.md)

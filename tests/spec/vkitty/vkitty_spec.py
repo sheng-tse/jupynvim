@@ -92,6 +92,12 @@ def utf8_tmux():
     return UTF8_TMUX
 
 
+def utf8_tmux_glibc():
+    """The utf8 value of tmux's rule on a glibc host (vkitty.tokens.UTF8_TMUX_GLIBC)."""
+    from vkitty.tokens import UTF8_TMUX_GLIBC
+    return UTF8_TMUX_GLIBC
+
+
 def merge_prints(tokens):
     """Join PRINT tokens that touch (a.end == b.start, same tmux origin): a feed
     boundary may split one printed run into two tokens; the text is the same."""
@@ -489,22 +495,33 @@ def _tokens_random_bytes():
 def _tokens_utf8_tmux_rule():
     """The tmux hop's UTF-8 rule (input.c input_top_bit_set, utf8_open, utf8_append): every row of
     battery.UTF8_SPLICE_ROWS, after an "A", prints the text tmux shows however its bytes are fed,
-    and counts its splices. The default rule (Ghostty's decoder) keeps its own answers."""
+    and counts its splices, in both modes: "tmux" (a C library that rejects U+110000 and above, as
+    macOS's does) against the row's `want`, and "tmux-glibc" against its `want_glibc` (None: the
+    same as `want`). The default rule (Ghostty's decoder) keeps its own answers."""
     from vkitty.battery import UTF8_SPLICE_ROWS
-    for name, data, want, splices, _in_battery in UTF8_SPLICE_ROWS:
+    differ = []
+    for name, data, want, splices, _in_battery, want_glibc in UTF8_SPLICE_ROWS:
+        if want_glibc is not None:
+            differ.append(name)
         stream = b"A" + (data % 1 if b"%d" in data else data)
         n = len(stream)
-        whole, whole_tk = tokenize([stream], utf8=utf8_tmux())
-        ones, ones_tk = tokenize([stream[i:i + 1] for i in range(n)], utf8=utf8_tmux())
-        threes, threes_tk = tokenize([stream[i:i + 3] for i in range(0, n, 3)], utf8=utf8_tmux())
-        slow, slow_tk = tokenize([stream], _force_slow=True, utf8=utf8_tmux())
-        for how, toks, tk in (("whole", whole, whole_tk), ("1-byte", ones, ones_tk),
-                              ("3-byte", threes, threes_tk), ("slow", slow, slow_tk)):
-            text = "".join(t.payload for t in toks if t.kind == PRINT and not t.via_tmux)
-            eq(text, "A" + want, "%s (%s): printed text" % (name, how))
-            eq(len(tk.splices), splices, "%s (%s): splices" % (name, how))
-            eq(tk.cuts, whole_tk.cuts, "%s (%s): cuts" % (name, how))
-            eq(tk.splices, whole_tk.splices, "%s (%s): splice positions" % (name, how))
+        for libc, mode, expected in (("darwin", utf8_tmux(), want),
+                                     ("glibc", utf8_tmux_glibc(),
+                                      want if want_glibc is None else want_glibc)):
+            whole, whole_tk = tokenize([stream], utf8=mode)
+            ones, ones_tk = tokenize([stream[i:i + 1] for i in range(n)], utf8=mode)
+            threes, threes_tk = tokenize([stream[i:i + 3] for i in range(0, n, 3)], utf8=mode)
+            slow, slow_tk = tokenize([stream], _force_slow=True, utf8=mode)
+            for how, toks, tk in (("whole", whole, whole_tk), ("1-byte", ones, ones_tk),
+                                  ("3-byte", threes, threes_tk), ("slow", slow, slow_tk)):
+                text = "".join(t.payload for t in toks if t.kind == PRINT and not t.via_tmux)
+                eq(text, "A" + expected, "%s (%s, %s): printed text" % (name, libc, how))
+                eq(len(tk.splices), splices, "%s (%s, %s): splices" % (name, libc, how))
+                eq(tk.cuts, whole_tk.cuts, "%s (%s, %s): cuts" % (name, libc, how))
+                eq(tk.splices, whole_tk.splices,
+                   "%s (%s, %s): splice positions" % (name, libc, how))
+    # the two C libraries differ on the one row of characters above U+10FFFF
+    eq(differ, ["above_max"], "the rows whose text depends on the C library")
     # the default rule keeps Ghostty's answers for the same bytes
     toks, tk = tokenize([b"A\xe4\x1b[31m\xb8\x96\x1b[mZ"])
     eq("".join(t.payload for t in toks if t.kind == PRINT), "A\ufffd\ufffd\ufffdZ",
@@ -527,6 +544,119 @@ def _tokens_utf8_tmux_rule():
         pass
     else:
         raise AssertionError("an unknown utf8 rule is accepted")
+
+
+@case("tokens", "tmux_glibc_above_max")
+def _tokens_tmux_glibc_above_max():
+    """tmux on a glibc host keeps a four-byte character F4 90..BF 80..BF 80..BF (U+110000 to
+    U+13FFFF: glibc's mbtowc accepts it, tmux stores the bytes in one cell) and draws the bytes,
+    which the outer terminal shows as four U+FFFD; macOS's C library rejects it and tmux prints
+    nothing. Mode "tmux-glibc" prints four U+FFFD for it, mode "tmux" prints nothing; every other
+    value (U+10FFFF and below, overlong forms, surrogates, a bad continuation byte, a lead byte
+    tmux drops) is the same in both modes. Checked fed whole, byte by byte, in three-byte pieces
+    and on the slow path, and by a random mix of characters, escape sequences and splits."""
+    from vkitty.tokens import UTF8_TMUX, UTF8_TMUX_GLIBC
+    check(UTF8_TMUX != UTF8_TMUX_GLIBC, "the two tmux modes are one value")
+    bad4 = "\ufffd" * 4
+    rows = [
+        # (name, bytes between the "A" and the "Z", text darwin shows, text glibc shows)
+        ("u110000", b"\xf4\x90\x80\x80", "", bad4),
+        ("u13ffff", b"\xf4\xbf\xbf\xbf", "", bad4),
+        ("u12abcd", b"\xf4\xaa\xaf\x8d", "", bad4),
+        ("two_in_a_row", b"\xf4\x90\x80\x80\xf4\xbf\xbf\xbf", "", bad4 * 2),
+        ("u10ffff", b"\xf4\x8f\xbf\xbf", "\U0010ffff", "\U0010ffff"),
+        ("u100000", b"\xf4\x80\x80\x80", "\U00100000", "\U00100000"),
+        ("above_then_max", b"\xf4\x90\x80\x80\xf4\x8f\xbf\xbf", "\U0010ffff",
+         bad4 + "\U0010ffff"),
+        ("overlong3", b"\xe0\x80\x80", "", ""),
+        ("overlong3_max", b"\xe0\x9f\xbf", "", ""),
+        ("overlong4", b"\xf0\x80\x80\x80", "", ""),
+        ("overlong4_max", b"\xf0\x8f\xbf\xbf", "", ""),
+        ("overlong2", b"\xc0\x80", "", ""),
+        ("surrogate_low", b"\xed\xa0\x80", "", ""),
+        ("surrogate_high", b"\xed\xbf\xbf", "", ""),
+        ("bad_continuation_last", b"\xf4\x90\x80\xc3", "", ""),
+        ("bad_continuation_second", b"\xf4\xc3\x80\x80", "", ""),
+        ("bad_continuation_third", b"\xf4\x90\xc3\x80", "", ""),
+        ("ascii_inside", b"\xf4\x90\x80B", "B", "B"),
+        ("lead_f5_dropped", b"\xf5\x90\x80\x80", "", ""),
+        ("lead_f8_dropped", b"\xf8\x90\x80\x80", "", ""),
+        ("truncated", b"\xf4\x90\x80", "", ""),
+        ("lead_after_lead", b"\xf4\xf4\x90\x80\x80", "", ""),
+        ("valid_4byte_after", b"\xf4\x90\x80\x80\xf0\x9f\x98\x80", "\U0001f600",
+         bad4 + "\U0001f600"),
+    ]
+    for name, data, darwin, glibc in rows:
+        stream = b"A" + data + b"Z"
+        n = len(stream)
+        for libc, mode, expected in (("darwin", UTF8_TMUX, darwin),
+                                     ("glibc", UTF8_TMUX_GLIBC, glibc)):
+            for how, toks in (
+                    ("whole", tokenize([stream], utf8=mode)[0]),
+                    ("1-byte", tokenize([stream[i:i + 1] for i in range(n)], utf8=mode)[0]),
+                    ("3-byte", tokenize([stream[i:i + 3] for i in range(0, n, 3)], utf8=mode)[0]),
+                    ("slow", tokenize([stream], _force_slow=True, utf8=mode)[0])):
+                text = "".join(t.payload for t in toks if t.kind == PRINT and not t.via_tmux)
+                eq(text, "A" + expected + "Z", "%s (%s, %s): printed text" % (name, libc, how))
+    # the four U+FFFD cover the character's own bytes, offsets 1 to 5 of "A", F4 90 80 80, "Z":
+    # fed byte by byte the prints are three tokens, fed whole one token from 0 to 6
+    stream = b"A\xf4\x90\x80\x80Z"
+    ones, _ = tokenize([stream[i:i + 1] for i in range(len(stream))], utf8=UTF8_TMUX_GLIBC)
+    eq([(t.payload, t.start, t.end) for t in ones if t.kind == PRINT],
+       [("A", 0, 1), (bad4, 1, 5), ("Z", 5, 6)], "glibc, byte by byte: the prints")
+    whole, _ = tokenize([stream], utf8=UTF8_TMUX_GLIBC)
+    eq([(t.payload, t.start, t.end) for t in merge_prints(whole) if t.kind == PRINT],
+       [("A" + bad4 + "Z", 0, 6)], "glibc, whole: the print")
+    ones, _ = tokenize([stream[i:i + 1] for i in range(len(stream))], utf8=UTF8_TMUX)
+    eq([(t.payload, t.start, t.end) for t in ones if t.kind == PRINT],
+       [("A", 0, 1), ("Z", 5, 6)], "darwin, byte by byte: the prints")
+    # an escape sequence inside the character is a splice, and the character finishes after it
+    stream = b"A\xf4\x90\x1b[m\x80\x80Z"
+    for libc, mode, prints in (
+            ("darwin", UTF8_TMUX, [("A", 0, 1), ("Z", 8, 9)]),
+            ("glibc", UTF8_TMUX_GLIBC, [("A", 0, 1), (bad4 + "Z", 1, 9)])):
+        for how, chunks in (("whole", [stream]),
+                            ("1-byte", [stream[i:i + 1] for i in range(len(stream))])):
+            toks, tk = tokenize(chunks, utf8=mode)
+            eq([(t.payload, t.start, t.end) for t in merge_prints(toks) if t.kind == PRINT],
+               prints, "%s, %s, a CSI inside: the prints" % (libc, how))
+            eq(tk.splices, [(1, 3)], "%s, %s, a CSI inside: the splice" % (libc, how))
+    # a C0 byte, ASCII or a lead byte before the last byte drops the character in both modes
+    for libc, mode in (("darwin", UTF8_TMUX), ("glibc", UTF8_TMUX_GLIBC)):
+        for label, data in (("ASCII", b"\xf4\x90B\x80\x80"), ("TAB", b"\xf4\x90\t\x80\x80"),
+                            ("CAN", b"\xf4\x90\x80\x18\x80")):
+            toks, _ = tokenize([b"A" + data + b"Z"], utf8=mode)
+            text = "".join(t.payload for t in toks if t.kind == PRINT)
+            check("\ufffd" not in text, "%s, %s inside an above-max character: %r"
+                  % (libc, label, text))
+    # random mixes: the fast path, the slow path and any split give the same tokens and splices
+    rnd = random.Random(20261102)
+    pieces = [b"A", b"Z", b" ", b"\xe4\xb8\x96", b"\xf0\x9f\x98\x80", b"\xf4\x8f\xbf\xbf",
+              b"\xf4\x90\x80\x80", b"\xf4\xbf\xbf\xbf", b"\xf4\x90", b"\x80", b"\xbf",
+              b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf4", b"\x1b[31m", b"\x1b[m", b"\x1b7",
+              b"\x1b]0;t\x07", wrap(b"\x1b_Ga=d,d=i,i=7,q=2\x1b\\"), b"\r\n", b"\t"]
+    above_seen = 0
+    for index in range(150):
+        stream = b"".join(rnd.choice(pieces) for _ in range(rnd.randrange(3, 30)))
+        chunks = []
+        pos = 0
+        while pos < len(stream):
+            step = rnd.randrange(1, 9)
+            chunks.append(stream[pos:pos + step])
+            pos += step
+        fast, fast_tk = tokenize(chunks, utf8=UTF8_TMUX_GLIBC)
+        slow, slow_tk = tokenize([stream], _force_slow=True, utf8=UTF8_TMUX_GLIBC)
+        ones, ones_tk = tokenize([stream[i:i + 1] for i in range(len(stream))],
+                                 utf8=UTF8_TMUX_GLIBC)
+        want = as_tuples(merge_prints(slow))
+        eq(as_tuples(merge_prints(fast)), want, "stream %d: chunks against the slow path" % index)
+        eq(as_tuples(merge_prints(ones)), want, "stream %d: byte by byte against slow" % index)
+        eq(fast_tk.splices, slow_tk.splices, "stream %d: splices" % index)
+        eq(ones_tk.splices, slow_tk.splices, "stream %d: splices byte by byte" % index)
+        eq(fast_tk.cuts, slow_tk.cuts, "stream %d: cuts" % index)
+        above_seen += sum(t.payload.count("\ufffd") for t in slow if t.kind == PRINT)
+    check(above_seen >= 40, "only %d replacement characters in the random runs: too tame"
+          % above_seen)
 
 
 # ------------------------------------------------------ tmux 3.5a passthrough ---
@@ -1739,6 +1869,101 @@ def _vt_utf8_splice_tmux():
     snap = _term(20, 2, stream).snapshot()
     eq(_cell(snap, 11, 0)[0], "\ufffd", "hop none: Ghostty's decoder shows the replacement")
     eq(snap.stats["splices"], 1, "hop none: the splice is counted")
+
+
+@case("vt", "tmux_libc")
+def _vt_tmux_libc():
+    """Terminal(tmux_libc=...) picks the C library whose rule the tmux hop follows. "darwin" (the
+    default) drops a character above U+10FFFF; "glibc" shows its four bytes as four U+FFFD, one
+    cell each. Under hop none Ghostty's decoder applies whatever the value, and any other value
+    is an error."""
+    from vkitty.vt import HOP_NONE, HOP_TMUX, HOP_TMUX_OFF, Terminal
+    stream = b"A\xf4\x90\x80\x80Z\xf4\x8f\xbf\xbf"
+    for hop in (HOP_TMUX, HOP_TMUX_OFF):
+        default = Terminal(12, 1, hop=hop)
+        default.feed(stream)
+        eq(_row(default.snapshot(), 0), "AZ\U0010ffff", "%s: the default is darwin" % hop)
+        darwin = Terminal(12, 1, hop=hop, tmux_libc="darwin")
+        darwin.feed(stream)
+        eq(_row(darwin.snapshot(), 0), "AZ\U0010ffff", "%s: darwin" % hop)
+        for label, chunks in (("whole", [stream]),
+                              ("1-byte", [stream[i:i + 1] for i in range(len(stream))])):
+            glibc = Terminal(12, 1, hop=hop, tmux_libc="glibc")
+            for chunk in chunks:
+                glibc.feed(chunk)
+            snap = glibc.snapshot()
+            eq(_row(snap, 0), "A\ufffd\ufffd\ufffd\ufffdZ\U0010ffff",
+               "%s: glibc (%s)" % (hop, label))
+            eq([snap.cells[0][x][0] for x in range(7)],
+               ["A", "\ufffd", "\ufffd", "\ufffd", "\ufffd", "Z", "\U0010ffff"],
+               "%s: glibc (%s): one cell each" % (hop, label))
+            eq(snap.cursor[0], 7, "%s: glibc (%s): the cursor follows seven cells" % (hop, label))
+    for libc in ("darwin", "glibc"):
+        none = Terminal(12, 1, hop=HOP_NONE, tmux_libc=libc)
+        none.feed(b"A\xe0\x80\x80Z")
+        eq(_row(none.snapshot(), 0), "A\ufffd\ufffd\ufffdZ",
+           "hop none, %s: Ghostty's decoder (an overlong form is three U+FFFD)" % libc)
+    for bad in ("linux", "glibc ", "GLIBC", "", None, "musl"):
+        try:
+            Terminal(4, 1, hop=HOP_TMUX, tmux_libc=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("tmux_libc=%r is accepted" % (bad,))
+
+
+@case("vt", "grid_tmux_libc")
+def _vt_grid_tmux_libc():
+    """grid_tmux compare takes --tmux-libc {darwin,glibc}. Its default follows the host whose tmux
+    made the capture: glibc where sys.platform starts with "linux", darwin elsewhere. The capture
+    of a tmux on a glibc host holds the four bytes of a character above U+10FFFF (read as four
+    U+FFFD), on macOS nothing: each agrees with the emulator of its own libc only."""
+    import contextlib
+    import io
+    from vkitty import grid_tmux
+    for platform, want in (("linux", "glibc"), ("linux2", "glibc"), ("darwin", "darwin"),
+                           ("freebsd14", "darwin"), ("win32", "darwin"), ("cygwin", "darwin")):
+        eq(grid_tmux.default_tmux_libc(platform), want, "the default for %r" % platform)
+    eq(grid_tmux.default_tmux_libc(), "glibc" if sys.platform.startswith("linux") else "darwin",
+       "the default for this host")
+    cap_glibc = "A\ufffd\ufffd\ufffd\ufffdZ       \n"
+    cap_darwin = "AZ           \n"
+    tmp = _spec_tempdir()
+    try:
+        stream_path = os.path.join(tmp, "s.bin")
+        with open(stream_path, "wb") as fh:
+            fh.write(b"A\xf4\x90\x80\x80Z")
+        for name, text in (("glibc.cap", cap_glibc), ("darwin.cap", cap_darwin)):
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        def run(capture, *libc, platform=None):
+            args = ["compare", "--stream", stream_path, "--size", "12x1", "--capture",
+                    os.path.join(tmp, capture)] + list(libc)
+            out = io.StringIO()
+            saved = sys.platform
+            try:
+                if platform is not None:
+                    sys.platform = platform
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = grid_tmux.main(args)
+            finally:
+                sys.platform = saved
+            return rc, out.getvalue()
+
+        for libc, ok_cap, bad_cap in (("glibc", "glibc.cap", "darwin.cap"),
+                                      ("darwin", "darwin.cap", "glibc.cap")):
+            rc, out = run(ok_cap, "--tmux-libc", libc)
+            eq(rc, 0, "--tmux-libc %s against its own capture: %s" % (libc, out))
+            rc, out = run(bad_cap, "--tmux-libc", libc)
+            eq(rc, 1, "--tmux-libc %s against the other capture: %s" % (libc, out))
+        for platform, ok_cap in (("linux", "glibc.cap"), ("darwin", "darwin.cap")):
+            rc, out = run(ok_cap, platform=platform)
+            eq(rc, 0, "default on %s against %s: %s" % (platform, ok_cap, out))
+        rc, out = run("glibc.cap", "--tmux-libc", "musl")
+        eq(rc, 2, "an unknown libc is a usage error")
+    finally:
+        _drop_spec_dir(tmp)
 
 
 @case("vt", "passthrough_body_other")

@@ -63,6 +63,15 @@ do not. The tokenizer follows that with a held character that spans sequences: t
 token of the finished character covers its first to its last byte, and every ESC that
 interrupts an open character appends (offset of the lead byte, offset of the ESC) to
 ``splices``. Both modes record splices; ``utf8`` only changes what is printed.
+
+The one place the C library decides is a four-byte character above U+10FFFF (utf8="tmux-glibc"
+against utf8="tmux"). tmux finishes a character at its last byte and keeps it when the C
+library's mbtowc decodes it. glibc accepts F4 90..BF 80..BF 80..BF (U+110000 to U+13FFFF), so
+tmux on Linux stores the bytes in one cell (wcwidth -1, taken as width 1) and writes them out,
+and the outer terminal shows four U+FFFD; macOS's C library rejects them and tmux prints
+nothing. "tmux" is the macOS rule and "tmux-glibc" the Linux one; both reject overlong forms and
+surrogates, so those print nothing in either (probed on macOS tmux 3.5a, Ubuntu tmux 3.4 and
+conda-forge tmux 3.5a).
 """
 import codecs
 import re
@@ -83,6 +92,8 @@ TMUX_DCS_TIMEOUT = 5.0
 # The values of Tokenizer's utf8 keyword: the decoder of ground text.
 UTF8_GHOSTTY = "ghostty"   # Ghostty's own decoder (the default)
 UTF8_TMUX = "tmux"         # tmux 3.5a's byte rule, for a stream that went through tmux
+# the same rule on a glibc host: a character above U+10FFFF (F4 90..BF 80..BF 80..BF) is kept
+UTF8_TMUX_GLIBC = "tmux-glibc"
 
 
 class Token(NamedTuple):
@@ -340,13 +351,14 @@ class Tokenizer:
     sink receives each Token. strings_only keeps only APC tokens (the parse is
     the same; ground text and CSI, OSC and DCS are not materialized). utf8 is the
     rule for bytes above 0x7F in ground: "ghostty" (the default) decodes as Ghostty
-    does, "tmux" as tmux 3.5a does (see the module docstring).
+    does, "tmux" as tmux 3.5a does on macOS and "tmux-glibc" as it does on Linux (see the
+    module docstring).
     """
 
     def __init__(self, sink, *, strings_only=False, tmux_passthrough=True, _force_slow=False,
                  _tmux_limit=TMUX_INPUT_BUF_LIMIT, utf8=UTF8_GHOSTTY, v14=False):
-        if utf8 not in (UTF8_GHOSTTY, UTF8_TMUX):
-            raise ValueError("utf8 must be 'ghostty' or 'tmux'")
+        if utf8 not in (UTF8_GHOSTTY, UTF8_TMUX, UTF8_TMUX_GLIBC):
+            raise ValueError("utf8 must be 'ghostty', 'tmux' or 'tmux-glibc'")
         # Ghostty 1.4.0 (v14): C0 controls 0x10 to 0x1F are executed (1.3.1 prints them), C1 code
         # points decoded from UTF-8 are ignored (1.3.1 prints them), a string canceled by CAN or
         # SUB, or aborted by a C1 control other than ST, is discarded (1.3.1 runs it), and the
@@ -356,7 +368,8 @@ class Tokenizer:
         self._c0_max = 0x1F if v14 else 0x0F
         self._ground_run = _GROUND_RUN14 if v14 else _GROUND_RUN
         self._dcs_run = _DCS_RUN14 if v14 else _DCS_RUN
-        self._u8_tmux = utf8 == UTF8_TMUX
+        self._u8_tmux = utf8 in (UTF8_TMUX, UTF8_TMUX_GLIBC)
+        self._u8_glibc = utf8 == UTF8_TMUX_GLIBC
         # (offset of an unfinished character's first byte, offset of the ESC)
         self.splices = []
         # tmux mode: the unfinished character (its bytes, its size, a stored byte that was not a
@@ -662,7 +675,9 @@ class Tokenizer:
                     try:
                         text = bytes(self._u8).decode("utf-8")
                     except UnicodeDecodeError:
-                        text = None
+                        if self._u8_glibc and self._u8[0] == 0xF4 and 0x90 <= self._u8[1] <= 0xBF:
+                            # glibc's mbtowc accepts U+110000 to U+13FFFF; tmux draws the bytes
+                            text = bytes(self._u8).decode("utf-8", "replace")
                 self._u8_drop()
                 if text:
                     self._add_print(text, start, pos + 1)

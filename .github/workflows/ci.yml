@@ -1,0 +1,66 @@
+name: ci
+
+# The whole test suite on every push and pull request, on Linux and macOS.
+# Everything after the toolchain and the caches is a script under tests/ci, so
+# tests/ci/container.sh runs these same steps in a clean Ubuntu container.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: suite ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      # The kernel environment (tests/ci/provision.sh): restored whole while
+      # its spec is unchanged, so nothing is downloaded, and saved right after
+      # it is made, so a red suite does not make the next run build it again.
+      - name: restore the kernel environment
+        id: kenv
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/jupynvim-ci
+          key: jupynvim-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh') }}
+
+      - name: provision
+        run: bash tests/ci/provision.sh
+
+      - name: save the kernel environment
+        if: steps.kenv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/jupynvim-ci
+          key: ${{ steps.kenv.outputs.cache-primary-key }}
+
+      - name: run the suite
+        run: bash tests/ci/run_suite.sh
+
+      - name: keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: suite-logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/jupynvim-ci-logs
+          if-no-files-found: ignore

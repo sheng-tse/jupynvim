@@ -73,9 +73,40 @@
 #              on a link that brings every answer 300 ms late (longer than
 #              the grace): the answer is still the palette's, 'background'
 #              stays.
+#   slowstart  (Neovim 0.12) the start-up case (a transparent colorscheme,
+#              the wait in init.lua) on a link that is late with every answer
+#              of the start, 300 ms and in order, as a busy tmux is: Neovim's
+#              wait of 100 ms is over before the first one (E1568), and the
+#              case still runs in the shape it means.
+#   lateans    first, the helper that makes the late answers: its hold
+#              options refuse every shape they do not mean (exit 2, the
+#              command never started), take the edges of the ones they do,
+#              and count each OSC 11 question once, also one that comes in
+#              two writes. Then Neovim's own start-up answer arrives late and
+#              out of order, at a moment the test chooses: before VimEnter
+#              (the config set 'background' after Neovim's handler was made),
+#              at the palette's question with the handler taken away, and at
+#              it with the handler alive. Each is run twice, without jupynvim
+#              and with it, and jupynvim must change nothing that Neovim does
+#              with the answer.
 #
 # The nvim is JNV_PALETTE_NVIM (a path, default nvim on PATH), so the same
 # test runs the writer of Neovim 0.11 (io.stdout) and of 0.12 (nvim_ui_send).
+#
+# Neovim 0.12 waits 100 ms for the answer to its own start-up question. On a
+# busy machine tmux can answer later than that; Neovim goes on, and its handler
+# then reads the answer after the config has set 'background' and moves it
+# back, with or without jupynvim. No case here runs again for that: it is
+# either made not to matter or made on purpose.
+#   - Late but in order (tmux answers in order, so every answer of the start is
+#     late, E1568): write_init waits, on no clock, until the terminal has
+#     answered everything it was asked at start-up (a marker written after
+#     Neovim's own questions is answered after them), so each case runs in the
+#     on-time shape it means. slowstart runs a case under such a link.
+#   - Late and out of order (the DSR and the rest first, the color last, which
+#     Neovim's handler allows for): that cannot be waited for, so lateans makes
+#     it, with tests/lib/palette/reorder_pty.py --hold-osc, and judges it: against the
+#     same session without jupynvim, and against the palette's own contract.
 #
 #   bash tests/screen/palette/palette_terminal_screen.sh
 set -u
@@ -186,6 +217,19 @@ vim.api.nvim_create_autocmd("TermResponse", {
       or (s == "\027[0n" and "dsr") or "other"
   end,
 })
+-- fn at the next answer to the marker: a terminal answers in order, so the answer
+-- to a question written last says that all before it are answered
+function _G.__on_mark(fn)
+  vim.api.nvim_create_autocmd("TermResponse", {
+    callback = function(ev)
+      local s = type(ev.data) == "table" and ev.data.sequence or ev.data
+      if type(s) == "string" and s:find("^\027P>|") then
+        fn()
+        return true
+      end
+    end,
+  })
+end
 -- when VimEnter ran, for the dumps (how long after it a dump was taken)
 vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
   _G.__t_enter = vim.uv.hrtime()
@@ -200,6 +244,18 @@ end
 vim.o.swapfile = false
 vim.o.laststatus = 0
 $intro
+-- Neovim 0.12 reads what it asks at start-up before the config, but only inside a
+-- wait of 100 ms: an answer later than that (a busy machine) comes after the
+-- config, sets 'background' over the config's and tells the palette the terminal,
+-- with or without jupynvim. These cases are about what comes after it, so the wait
+-- here goes on until the terminal has answered, on no clock. (0.11 reads those
+-- answers after VimEnter, always.)
+if vim.api.nvim_ui_send then
+  local answered = false
+  _G.__on_mark(function() answered = true end)
+  vim.api.nvim_ui_send("\027[>q")
+  vim.wait(10000, function() return answered end, 1)
+end
 $2
 vim.cmd.colorscheme("$1")
 $4
@@ -230,6 +286,13 @@ end
 function _G.__watch(want, ms)
   vim.wait(ms, function() return vim.o.background ~= want end, 5)
 end
+-- fn, once the terminal has answered all it was asked so far and Neovim has read
+-- it (see __on_mark): an OSC 11 answer still on its way reaches Neovim's handler
+-- and sets 'background' to the terminal's, with or without jupynvim.
+function _G.__when_all_answered(fn)
+  _G.__on_mark(function() vim.schedule(fn) end)
+  require("jupynvim.palette")._send("\027[>q")
+end
 -- 'background' and what bears on it, as JSON, through a tmp file and a rename,
 -- once the palette is derived for what Neovim and the terminal say now
 function _G.__bgdump(path)
@@ -251,9 +314,6 @@ function _G.__bgdump(path)
         end
         return t
       end)(),
-      -- Neovim 0.12 gave up waiting for its own start-up answer (a slow start): its
-      -- handler then reads that answer after the config, with or without us
-      slow_start = vim.fn.execute("messages"):find("E1568", 1, true) ~= nil,
       bg_log = _G.__bg_log,
       loads = _G.__loads or vim.empty_dict(),
       normal_bg = normal.bg or vim.NIL,
@@ -315,17 +375,21 @@ HAS_SEND="$("$NV" --headless -u NONE '+lua io.stdout:write(vim.api.nvim_ui_send 
 # ── start-up: the user's 'background' stays ───────────────────────────────
 # The config sets background=light in a dark terminal; the event loop runs
 # before VimEnter. TRIGGER: file (a BufReadCmd that waits, for a file given
-# on the command line) or initwait (a vim.wait in init.lua).
+# on the command line) or initwait (a vim.wait in init.lua). LABEL (optional)
+# names a variant of the case: slowstart is the same case on a link that is
+# late with every answer of the start (Neovim 0.12's 100 ms wait is over before
+# the first one comes, E1568), see the call of it below.
 startup() {
-  local scheme="$1" trigger="$2" post="" file=""
+  local scheme="$1" trigger="$2" label="${3:-}" post="" file=""
+  local name="startup_${scheme}_${trigger}"
+  [ -z "$label" ] || name="${name}_$label"
   case "$trigger" in
     file)
       post='vim.api.nvim_create_autocmd("BufReadCmd", { pattern = "*.pt", callback = function() vim.wait(300, function() return false end, 5) end })'
-      file="$WORK/startup_${scheme}_${trigger}/x.pt"
+      file="$WORK/$name/x.pt"
       ;;
     initwait) post='vim.wait(300, function() return false end, 5)' ;;
   esac
-  local name="startup_${scheme}_${trigger}"
   DIR="$WORK/$name"; mkdir -p "$DIR"
   write_init "$scheme" 'vim.o.background = "light"' "$post" 'require("jupynvim").setup({})'
   [ -n "$file" ] && : > "$file"
@@ -333,11 +397,24 @@ startup() {
   cmd ":lua __watch('light', 1500)"
   nv_sync
   dump r
-  run_py_checks "$DIR/r.json" "$scheme" "$trigger" <<'PY'
+  if [ "$label" = slowstart ]; then
+    # the precondition: the link was late with every answer of the start. On 0.11 there is no
+    # such wait (its start-up answers are read after VimEnter, always).
+    cmd ":redir! > $DIR/msgs | silent messages | redir END"
+    nv_sync
+    if [ "$HAS_SEND" != y ]; then
+      ok "slowstart: Neovim 0.11 reads its start-up answers after VimEnter by design, so there is no wait of 100 ms to run out"
+    elif grep -qF E1568 "$DIR/msgs"; then
+      ok "slowstart: the precondition: every answer of the start came after Neovim's 100 ms wait (E1568 in :messages)"
+    else
+      bad "slowstart: the precondition: every answer of the start came after Neovim's 100 ms wait (E1568 in :messages)"
+    fi
+  fi
+  run_py_checks "$DIR/r.json" "$scheme" "$trigger" "$label" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-scheme, trigger = sys.argv[2], sys.argv[3]
-tag = "start-up %s %s" % (scheme, trigger)
+scheme, trigger, label = sys.argv[2], sys.argv[3], sys.argv[4]
+tag = "start-up %s %s" % (scheme, trigger) + (" " + label if label else "")
 def chk(name, cond, detail=""):
     print(("ok " if cond else "FAIL ") + tag + ": " + name + ("" if cond else " (" + str(detail) + ")"))
 st, info, tokens = d["stats"], d["info"], d["tokens"] or {}
@@ -372,6 +449,9 @@ for scheme in opaquelight transp; do
     startup "$scheme" "$trigger"
   done
 done
+# every answer of the start 300 ms late, in order (a busy tmux): the start-up wait in write_init
+# goes on until the terminal has answered, so 'background' is the config's all the same
+NVENV="python3 -I $ROOT/tests/lib/palette/reorder_pty.py 0 --hold-all ms:300 --" NVNOUP=1 startup transp initwait slowstart
 
 # ── late: jupynvim is set up after the user changed 'background' ──────────
 # Neovim's handler is still there (the user set nothing in a startup file).
@@ -510,44 +590,24 @@ stale gone
 # TRIGGER: vimenter (a VimEnter autocmd made after jupynvim's), sched (a
 # vim.schedule), scheme (a nested VimEnter loads a light colorscheme that sets
 # 'background' itself), uienter (a scheduled UIEnter does).
-afterenter_run() {
-  local trigger="$1" post="" name="after_$1" want_scheme=transp
+afterenter() {
+  local trigger="$1" post="" name="after_$1"
   case "$trigger" in
     vimenter) post='vim.api.nvim_create_autocmd("VimEnter", { callback = function() vim.o.background = "light" end })' ;;
     sched) post='vim.schedule(function() vim.o.background = "light" end)' ;;
     scheme)
       post='vim.api.nvim_create_autocmd("VimEnter", { nested = true, callback = function() vim.cmd.colorscheme("forcelight") end })'
-      want_scheme=forcelight
       ;;
     uienter)
       post='vim.api.nvim_create_autocmd("UIEnter", { nested = true, callback = function() vim.schedule(function() vim.cmd.colorscheme("forcelight") end) end })'
-      want_scheme=forcelight
       ;;
   esac
   DIR="$WORK/$name"; mkdir -p "$DIR"
   write_init transp '' "$post" 'require("jupynvim").setup({})'
-  begin "$name" '#222436' || return 1
+  begin "$name" '#222436' || return 0
   cmd ":lua __watch('light', 1500)"
   nv_sync
   dump r
-  AFTER_SLOW=False
-  [ -f "$DIR/r.json" ] && AFTER_SLOW="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["slow_start"])' "$DIR/r.json")"
-  return 0
-}
-afterenter() {
-  local trigger="$1" try
-  for try in 1 2 3; do
-    afterenter_run "$trigger" || return 0
-    # Neovim 0.12 that gave up waiting for its own start-up answer reads it
-    # after the config, with or without jupynvim (the control flips the same):
-    # not a result, start again
-    if [ "$AFTER_SLOW" = True ] && [ "$try" -lt 3 ]; then
-      echo "-- $NAME: Neovim's own start-up answer was late (E1568), again"
-      finish
-      continue
-    fi
-    break
-  done
   local scheme=transp
   case "$trigger" in scheme|uienter) scheme=forcelight ;; esac
   run_py_checks "$DIR/r.json" "$trigger" "$scheme" <<'PY'
@@ -558,9 +618,9 @@ tag = "afterenter %s" % trigger
 def chk(name, cond, detail=""):
     print(("ok " if cond else "FAIL ") + tag + ": " + name + ("" if cond else " (" + str(detail) + ")"))
 st, info, tokens = d["stats"], d["info"], d["tokens"] or {}
-print("   background %s, colors_name %s, handler %s, bg_log %s, loads %s, queries %s, answers %s, canvas %s from %s, slow start %s" % (
+print("   background %s, colors_name %s, handler %s, bg_log %s, loads %s, queries %s, answers %s, canvas %s from %s" % (
     d["background"], d["colors_name"], d["handler"], d["bg_log"], d["loads"], st["queries"], st["answers"],
-    tokens.get("canvas"), info.get("canvas_source"), d["slow_start"]))
+    tokens.get("canvas"), info.get("canvas_source")))
 chk("Neovim's own handler is alive (the precondition: nothing set 'background' before VimEnter's check)",
     d["handler"] >= 1, d["handler"])
 chk("'background' is light 1.5 s after VimEnter", d["background"] == "light", d["background"])
@@ -624,11 +684,14 @@ lightterm
 # Without COLORTERM (ssh, a tmux with no RGB) Neovim keeps a TermResponse
 # autocmd of its own for the first second to find out about truecolor, and
 # removes it by its id. A question of ours in that second must not take it
-# and put it back under another id: it would stay for the session.
+# and put it back under another id: it would stay for the session. 'background'
+# changes 150 ms in, or when all that was asked is answered if that is later.
 probe() {
   local name="probe"
   DIR="$WORK/$name"; mkdir -p "$DIR"
-  TGC=0 write_init transp '' 'vim.defer_fn(function() vim.o.background = "light" end, 150)' 'require("jupynvim").setup({})'
+  TGC=0 write_init transp '' 'vim.defer_fn(function()
+  _G.__when_all_answered(function() vim.o.background = "light" end)
+end, 150)' 'require("jupynvim").setup({})'
   NVENV='env -u COLORTERM TERM=screen-256color' begin "$name" '#222436' || return 0
   cmd ":lua __wait_since_start(3000)"
   nv_sync
@@ -709,6 +772,390 @@ PY
   finish
 }
 ooo
+
+# ── lateans: Neovim's own start-up answer comes late, out of order ─────
+# Neovim asks the terminal for its background itself at start-up and, on 0.12,
+# waits 100 ms for the DSR answer that follows (0.11 reads the answers after
+# VimEnter). Its handler documents that the OSC 11 answer may come "later in
+# the startup sequence": a chain that answers the DSR and everything else first
+# and the color last. No delay in ms makes that at the same moment on every
+# machine, so tests/lib/palette/reorder_pty.py --hold-osc keeps the answers until the
+# test lets them go (a file, or the Nth question the command writes), and each
+# SHAPE is run twice, without jupynvim (ctl: what Neovim does with the answer)
+# and with it (jnv). jupynvim must change nothing that Neovim does, and keep
+# its own contract: the canvas, the kind, the number of its questions, and an
+# answer that is not its own given to Neovim's handler when it was taken away.
+#   cfg    (0.12) 'background' set in the config, the answer comes while the
+#          config still runs, before VimEnter: Neovim's handler is still
+#          there, and sets it back; opaque and transparent colorschemes
+#   enter  the answer comes with the palette's question at VimEnter, after
+#          Neovim's handler was taken away because the config set
+#          'background': it goes nowhere
+#   after  'background' set by a VimEnter autocmd made after jupynvim's, the
+#          answers come with the palette's question: the handler is alive, and
+#          the answers more than the palette asked for are Neovim's own
+# A shape that did not happen in ctl is a fault of the harness, not of the
+# product. (Neovim 0.12: _core/defaults.lua; 0.11: _defaults.lua.)
+
+# late_run SHAPE SCHEME MODE [N]: one session; MODE jnv sets jupynvim up, ctl does not. N is the number
+# of OSC 11 questions Neovim writes by itself before the config (the ctl session's wire log counts
+# them: 2 on 0.12, where the TUI and defaults.lua each ask, 1 on 0.11), so the palette's is number N+1.
+# Writes $DIR/r.json when the answers are in; the wire log of what Neovim wrote is $DIR/wire.log.
+late_run() {
+  local shape="$1" scheme="$2" mode="$3" name="late_$1_$2_$3" until pre="" post="" setup="" withpal=false
+  DIR="$WORK/$name"; mkdir -p "$DIR"
+  if [ "$mode" = jnv ]; then setup='require("jupynvim").setup({})'; withpal=true; fi
+  case "$shape" in
+    cfg)
+      pre='vim.o.background = "light"; __late_note()'
+      post='__release(); vim.wait(10000, function() return __late.osc > 0 end, 5)'
+      until="file:$DIR/release"
+      ;;
+    enter)
+      pre='vim.o.background = "light"; __late_note()'
+      until="query:$((${4:-1} + 1))"
+      if [ "$mode" = ctl ]; then
+        until="file:$DIR/release"
+        post='vim.api.nvim_create_autocmd("VimEnter", { callback = function() __release() end })'
+      fi
+      ;;
+    after)
+      until="query:$((${4:-1} + 1))"
+      post='vim.api.nvim_create_autocmd("VimEnter", { callback = function() vim.o.background = "light"; __late_note() end })'
+      if [ "$mode" = ctl ]; then
+        until="file:$DIR/release"
+        post='vim.api.nvim_create_autocmd("VimEnter", { callback = function() vim.o.background = "light"; __late_note(); __release() end })'
+      fi
+      ;;
+  esac
+  cat > "$DIR/late.lua" <<LUA
+-- every real change of 'background' and every OSC 11 answer, in the order Neovim saw them
+_G.__late = { seq = 0, osc = 0, first = vim.NIL, log = {}, bg = vim.o.background }
+-- log a change of 'background' that was not seen yet as old>new. OptionSet does not fire while
+-- Neovim starts (the config, the VimEnter autocmds), so the changes of the start are noticed
+-- where they matter: at the line that sets it (see the shapes) and at each OSC 11 answer, after
+-- Neovim's handler ran. A change after the start sources the colorscheme again, which loads
+-- shows, so no OptionSet hook is needed.
+function _G.__late_note()
+  local now = vim.o.background
+  if now ~= __late.bg then
+    __late.seq = __late.seq + 1
+    __late.log[#__late.log + 1] = { change = __late.bg .. ">" .. now, seq = __late.seq }
+    __late.bg = now
+  end
+end
+vim.api.nvim_create_autocmd("TermResponse", {
+  callback = function(ev)
+    local s = type(ev.data) == "table" and ev.data.sequence or ev.data
+    if type(s) == "string" and s:find("\027]11;", 1, true) then
+      __late_note()
+      __late.seq = __late.seq + 1
+      __late.osc = __late.osc + 1
+      if __late.first == vim.NIL then
+        local P = package.loaded["jupynvim.palette"]
+        __late.first = { seq = __late.seq, entered = vim.v.vim_did_enter, queries = (P and P._stats.queries) or 0 }
+      end
+    end
+  end,
+})
+-- lets the held answers go (reorder_pty.py --hold-osc ... file:)
+function _G.__release()
+  local f = io.open("$DIR/release", "w"); f:close()
+end
+-- 1 in settled once the terminal has answered all it was asked and Neovim has read it
+function _G.__late_settle()
+  _G.__on_mark(function()
+    vim.schedule(function()
+      local f = io.open("$DIR/settled.tmp", "w"); f:write("1"); f:close()
+      os.rename("$DIR/settled.tmp", "$DIR/settled")
+    end)
+  end)
+  if vim.api.nvim_ui_send then
+    vim.api.nvim_ui_send("\027[>q")
+  else
+    io.stdout:write("\027[>q"); io.stdout:flush()
+  end
+end
+-- the state as JSON through a tmp file and a rename; with_palette also waits for the palette
+-- (jupynvim is never loaded by a ctl session)
+function _G.__latedump(path, with_palette)
+  local function write(extra)
+    local changes, handler = {}, 0
+    for _, c in ipairs(__late.log) do changes[#changes + 1] = c.change end
+    for _, a in ipairs(vim.api.nvim_get_autocmds({ group = "nvim.tty", event = "TermResponse" })) do
+      if (a.desc or ""):find("^Update the value of 'background' automatically") then handler = handler + 1 end
+    end
+    local d = {
+      background = vim.o.background, colors_name = vim.g.colors_name or vim.NIL,
+      loads = _G.__loads or vim.empty_dict(), handler = handler, changes = changes,
+      log = __late.log, first = __late.first, osc = __late.osc,
+    }
+    for k, v in pairs(extra or {}) do d[k] = v end
+    local f = io.open(path .. ".tmp", "w"); f:write(vim.json.encode(d), "\n"); f:close()
+    os.rename(path .. ".tmp", path)
+  end
+  if with_palette then
+    local P = require("jupynvim.palette")
+    P.when_ready(function(tokens, info) write({ tokens = tokens or vim.NIL, info = info, stats = P._stats }) end)
+  else
+    write()
+  end
+end
+LUA
+  local prelines="dofile(\"$DIR/late.lua\")"
+  [ -z "$pre" ] || prelines="$prelines"$'\n'"$pre"
+  write_init "$scheme" "$prelines" "$post" "$setup"
+  NVENV="python3 -I $ROOT/tests/lib/palette/reorder_pty.py 0 --out $DIR/wire.log --hold-osc $until --" NVNOUP=1 begin "$name" '#222436' || return 1
+  # Neovim's own answer has come (it is held until the shape lets it go), and the terminal has answered
+  # all that was asked since
+  cmd ":lua vim.wait(10000, function() return __late.osc >= 1 end, 5)"
+  nv_sync
+  cmd ":lua __late_settle()"
+  jnv_wait_file_eq "$DIR/settled" 1 15 || { bad "$NAME: the terminal's answers were not all read within 15s"; screen_note; }
+  cmd ":lua __latedump('$DIR/r.json', $withpal)"
+  jnv_wait_lines "$DIR/r.json" 1 15 || { bad "$NAME: the dump never came"; screen_note; }
+  finish
+}
+
+lateans() {
+  local shape="$1" scheme="$2" mode
+  if [ "$shape" = cfg ] && [ "$HAS_SEND" != y ]; then
+    ok "lateans $shape $scheme: Neovim 0.11 reads terminal answers only after VimEnter, so there is no answer before it to hold (the shapes enter and after run)"
+    return 0
+  fi
+  late_run "$shape" "$scheme" ctl || return 0
+  # how many questions Neovim writes itself, from the session that has only those
+  local qn
+  qn="$(python3 -I -c 'import sys; print(open(sys.argv[1], "rb").read().count(b"\x1b]11;?"))' "$WORK/late_${shape}_${scheme}_ctl/wire.log")"
+  if [ "${qn:-0}" -lt 1 ]; then
+    bad "lateans $shape $scheme: the precondition: Neovim wrote no OSC 11 question of its own at start-up (wire log: $qn)"
+    return 0
+  fi
+  late_run "$shape" "$scheme" jnv "$qn" || return 0
+  run_py_checks "$WORK/late_${shape}_${scheme}_ctl/r.json" "$WORK/late_${shape}_${scheme}_jnv/r.json" \
+    "$shape" "$scheme" "$HAS_SEND" <<'PY'
+import json, sys
+ctl, jnv = (json.load(open(a)) for a in sys.argv[1:3])
+shape, scheme, has_send = sys.argv[3], sys.argv[4], sys.argv[5] == "y"
+tag = "lateans %s %s" % (shape, scheme)
+def chk(name, cond, detail=""):
+    print(("ok " if cond else "FAIL ") + tag + ": " + name + ("" if cond else " (" + str(detail) + ")"))
+first = lambda d: d["first"] or {}
+changes = lambda d: d["changes"] or []
+for label, d in (("ctl", ctl), ("jnv", jnv)):
+    print("   %s: background %s, changes %s, first %s, osc %s, handler %s, loads %s, colors_name %s" % (
+        label, d["background"], changes(d), first(d), d["osc"], d["handler"], d["loads"], d["colors_name"]))
+# the shape happened, in the session without jupynvim (Neovim 0.12 sets 'background' back
+# in cfg and after; 0.11's handler leaves a 'background' the user set on its first answer)
+if shape == "cfg":
+    chk("the precondition: Neovim's answer came before VimEnter, and its handler set the config's 'background' back",
+        first(ctl).get("entered") == 0 and changes(ctl) == ["dark>light", "light>dark"], "%s %s" % (first(ctl), changes(ctl)))
+elif shape == "enter":
+    chk("the precondition: Neovim's answer came after VimEnter, to a handler that was taken away",
+        first(ctl).get("entered") == 1 and changes(ctl) == ["dark>light"], "%s %s" % (first(ctl), changes(ctl)))
+else:
+    want = ["dark>light", "light>dark"] if has_send else ["dark>light"]
+    chk("the precondition: Neovim's answer came after the user's change in a VimEnter autocmd, to a handler that was alive",
+        first(ctl).get("entered") == 1 and changes(ctl) == want
+        and len(ctl["log"] or []) > 0 and ctl["log"][0]["seq"] < first(ctl).get("seq", 0), "%s %s" % (first(ctl), ctl["log"]))
+# what Neovim does is the same with jupynvim
+chk("the answer came at the same point of the start (before or after VimEnter)",
+    first(jnv).get("entered") == first(ctl).get("entered"), "%s %s" % (first(jnv), first(ctl)))
+if shape != "cfg":
+    chk("it came inside the window of the palette's question", first(jnv).get("queries", 0) >= 1, first(jnv))
+for key in ("background", "colors_name", "loads", "handler"):
+    chk("%s is what Neovim leaves without jupynvim" % key, jnv[key] == ctl[key], "%s against %s" % (jnv[key], ctl[key]))
+chk("the changes of 'background' are what Neovim makes without jupynvim", changes(jnv) == changes(ctl),
+    "%s against %s" % (changes(jnv), changes(ctl)))
+# the palette's own contract
+st, info, tokens = jnv["stats"], jnv["info"], jnv["tokens"] or {}
+print("   palette: state %s, kind %s, canvas %s from %s, queries %s, answers %s, forwarded %s" % (
+    info.get("state"), info.get("kind"), tokens.get("canvas"), info.get("canvas_source"),
+    st["queries"], st["answers"], st["forwarded"]))
+if shape != "cfg":
+    chk("every answer of Neovim's own came, and one for each question the palette asked",
+        jnv["osc"] == ctl["osc"] + st["queries"], "%s, %s of Neovim's own, %s questions" % (jnv["osc"], ctl["osc"], st["queries"]))
+chk("the palette is ready, and its kind is the 'background' that stays", info.get("state") == "ok"
+    and info.get("kind") == jnv["background"], "%s %s %s" % (info.get("state"), info.get("kind"), jnv["background"]))
+if scheme == "opaquelight":
+    chk("the canvas is Normal's", tokens.get("canvas") == "#e1e2e7" and info.get("canvas_source") == "Normal.bg",
+        "%s %s" % (tokens.get("canvas"), info.get("canvas_source")))
+else:
+    chk("the canvas is the terminal's", tokens.get("canvas") == "#222436" and info.get("canvas_source") == "terminal",
+        "%s %s" % (tokens.get("canvas"), info.get("canvas_source")))
+if shape == "cfg":
+    chk("the palette asked the terminal at most once", st["queries"] <= 1, st["queries"])
+    chk("nothing was given to Neovim's handler (no question was open)", st["forwarded"] == 0, st["forwarded"])
+elif shape == "enter":
+    chk("the palette asked the terminal once", st["queries"] == 1, st["queries"])
+    chk("nothing was given to Neovim's handler (it was gone)", st["forwarded"] == 0, st["forwarded"])
+else:
+    chk("the palette asked the terminal", st["queries"] >= 1, st["queries"])
+    chk("every answer more than the question asked for went to Neovim's handler (all of its own: %d)" % ctl["osc"],
+        st["forwarded"] == ctl["osc"], st["forwarded"])
+sys.exit(0)
+PY
+}
+
+# reorder_refusals: the hold options of tests/lib/palette/reorder_pty.py mean something
+# only on a link with no delay and no slow start, one at a time, with an UNTIL
+# of one of its three forms (ms:N with N a number of 0 or more, query:N with N
+# a whole number of 1 or more, file: with a path). Anywhere else (a kind it
+# does not know, even with a value the three forms would take, a value that is
+# not such a number, a bound passed, a delay or a slow start, two hold options)
+# the helper exits 2 with its usage and never starts the command, so a harness
+# that mistypes a shape stops at once instead of running a test that holds
+# nothing. One command per shape (a touch of a file of its own) with nothing
+# on its stdin, so the helper ends at once any command it did start: a shape
+# that was not refused shows as an rc other than 2 (rc 2 is the helper's usage
+# only), and one refused only after the command started shows as a command that
+# ran. No Neovim is needed.
+reorder_refusals() {
+  local i=0 line rc
+  while IFS= read -r line; do
+    i=$((i + 1))
+    # shellcheck disable=SC2086 # a shape is split into its words on purpose
+    perl -e 'alarm 10; exec @ARGV' python3 -I "$ROOT/tests/lib/palette/reorder_pty.py" $line -- touch "$WORK/refused_ran_$i" \
+      </dev/null >/dev/null 2>"$WORK/refused_err_$i"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -e "$WORK/refused_ran_$i" ] \
+      && head -n 1 "$WORK/refused_err_$i" | grep -qF "A terminal chain that answers out of order"; then
+      ok "reorder_pty refuses '$line': exit 2, the usage, the command never ran"
+    else
+      bad "reorder_pty refuses '$line': exit 2, the usage, the command never ran (rc $rc$([ -e "$WORK/refused_ran_$i" ] && echo ', the command ran'))"
+    fi
+  done <<'SHAPES'
+300 --hold-osc ms:1
+0 --slow-after 100 --hold-all ms:1
+0 --hold-osc ms:1 --hold-all ms:1
+0 --hold-osc soon
+0 --hold-osc query:0
+0 --hold-all ms:-1
+0 --hold-osc file:
+0 --hold-osc ms:300ms
+0 --hold-osc soon:1
+0 --hold-osc query:1.5
+SHAPES
+}
+reorder_refusals
+# reorder_edges: the other side of those refusals. The edges of the two
+# number forms (ms:0, query:1) are taken, and so is a number that is not
+# whole where any number goes (ms:0.5): the command runs and the helper
+# writes nothing to stderr. The helper also counts each OSC 11 question
+# once: one that reaches it in two writes (ESC ] 1 then 1;?, or
+# ESC ] 1 1 ; then ?, each part sent once the command has been told to go
+# on) still counts, and the answer held since the start reaches the command
+# right after it, never before; with query:2, a question that ends one write
+# is not counted again with the next, so the answer comes only after the
+# second question. No Neovim is needed.
+reorder_edges() {
+  run_py_checks "$ROOT/tests/lib/palette/reorder_pty.py" "$WORK" <<'PY'
+import os, select, subprocess, sys, time
+helper, work = sys.argv[1], sys.argv[2]
+
+
+def chk(what, cond, got):
+    print("ok %s" % what if cond else "FAIL %s (%s)" % (what, got))
+
+
+def finish(p):
+    p.stdin.close()  # the end of the input: the helper ends the command and returns
+    try:
+        p.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    return p.stderr.read()
+
+
+for i, shape in enumerate(("0 --hold-osc ms:0", "0 --hold-osc ms:0.5", "0 --hold-osc query:1"), 1):
+    ran = os.path.join(work, "edge_ran_%d" % i)
+    p = subprocess.Popen([sys.executable, "-I", helper] + shape.split() + ["--", "touch", ran], cwd=work,
+                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    end = time.monotonic() + 20
+    while not os.path.exists(ran) and p.poll() is None and time.monotonic() < end:
+        time.sleep(0.005)
+    err = finish(p)
+    chk("reorder_pty takes '%s': the command ran, no usage, nothing on stderr" % shape,
+        p.returncode != 2 and os.path.exists(ran) and not err,
+        "rc %s, ran %s, stderr %r" % (p.returncode, os.path.exists(ran), err[:200]))
+
+ANSWER = b"\x1b]11;rgb:1111/2222/3333\x1b\\"
+# a child that writes PARTS one at a time, each after the driver's go byte for the one before
+CHILD = r"""
+import os, select, sys, time, tty
+tty.setraw(0)
+parts = [bytes.fromhex(h) for h in sys.argv[1:]]
+def read_until(want, secs):
+    got, end = b"", time.monotonic() + secs
+    while want not in got:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([0], [], [], left)[0]:
+            return None
+        chunk = os.read(0, 1024)
+        if not chunk:
+            return None
+        got += chunk
+    return got
+for part in parts[:-1]:
+    os.write(1, part)
+    got = read_until(b"!", 10)
+    if got is None:
+        sys.exit(4)
+    if b"\x1b]11;" in got:
+        sys.exit(5)
+os.write(1, parts[-1])
+sys.exit(0 if read_until(b"\x1b]11;rgb:1111/2222/3333", 10) is not None else 3)
+"""
+
+
+def relay(until, parts):
+    p = subprocess.Popen([sys.executable, "-I", helper, "0", "--hold-osc", until, "--",
+                          sys.executable, "-I", "-c", CHILD] + [x.hex() for x in parts], cwd=work,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.write(p.stdin.fileno(), ANSWER)
+    out, gos, end, fd = b"", 0, time.monotonic() + 30, p.stdout.fileno()
+    # the go byte for part i once the output holds parts[0..i] in full
+    marks = [b"".join(parts[: i + 1]) for i in range(len(parts) - 1)]
+    while time.monotonic() < end:
+        while gos < len(marks) and marks[gos] in out:
+            os.write(p.stdin.fileno(), b"!")
+            gos += 1
+        if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+            break
+        chunk = os.read(fd, 1024)
+        if not chunk:
+            break
+        out += chunk
+    err = finish(p)
+    return p.returncode, gos, err
+
+
+why = {3: "the held answer never came", 4: "a go byte never came", 5: "the answer came before the question"}
+parts = [b"\x1b]1", b"1;?"]
+rc, gos, err = relay("query:1", parts)
+chk("reorder_pty --hold-osc query:1 counts a question that comes in two writes: the held answer comes right after it",
+    rc == 0 and gos == len(parts) - 1 and not err,
+    "rc %s (%s), go %s, stderr %r" % (rc, why.get(rc, "?"), gos, err[:200]))
+parts = [b"\x1b]11;", b"?"]
+rc, gos, err = relay("query:1", parts)
+chk("reorder_pty --hold-osc query:1 counts a question split before its last byte: the held answer comes right after it",
+    rc == 0 and gos == len(parts) - 1 and not err,
+    "rc %s (%s), go %s, stderr %r" % (rc, why.get(rc, "?"), gos, err[:200]))
+parts = [b"\x1b]11;?", b"x", b"\x1b]11;?"]
+rc, gos, err = relay("query:2", parts)
+chk("reorder_pty --hold-osc query:2 counts a question that ends a write once: the held answer comes only after the second",
+    rc == 0 and gos == len(parts) - 1 and not err,
+    "rc %s (%s), go %s, stderr %r" % (rc, why.get(rc, "?"), gos, err[:200]))
+sys.exit(0)
+PY
+}
+reorder_edges
+
+lateans cfg opaquelight
+lateans cfg transp
+lateans enter transp
+lateans after transp
 
 # ── waitbg: a 'background' set inside a long vim.wait ─────────────────
 # jupynvim's own blocking calls (open, save, the read of a remote file) run
@@ -860,6 +1307,10 @@ insession() {
   begin "$name" '#222436' || return 0
   cmd ":colorscheme transp"
   nv_sync || { finish; return 0; }
+  # who read the start-up answer differs (Neovim 0.12 before the config, 0.11 the palette after it):
+  # the palette forgets it, so the get() asks on either
+  cmd ":lua require('jupynvim.palette')._set_terminal_bg(nil)"
+  nv_sync || { finish; return 0; }
   cmd ':echo "INSESSION one\nINSESSION two\nINSESSION three" | lua require("jupynvim.palette").get()'
   if _jnv_poll 10 pane_has "Press ENTER"; then
     ok "$NAME: the hit-enter prompt of the three lines is on the screen"
@@ -874,6 +1325,9 @@ insession() {
     screen_note
   fi
   send Enter
+  nv_sync || { finish; return 0; }
+  # the answer was read after the prompt: the window ends a moment later, see startmsg
+  cmd ':lua vim.wait(1500, function() return #vim.api.nvim_get_autocmds({ group = "nvim.tty", event = "TermResponse" }) > 0 end, 5)'
   nv_sync || { finish; return 0; }
   dump r
   run_py_checks "$DIR/r.json" "$HAS_SEND" <<'PY'
@@ -891,11 +1345,11 @@ chk("the palette is ready on the terminal's #222436", tokens.get("canvas") == "#
     and info.get("canvas_source") == "terminal" and info.get("state") == "ok",
     "%s %s %s" % (tokens.get("canvas"), info.get("canvas_source"), info.get("state")))
 if has_send:
-    # Neovim 0.12 reads its own start-up answer before the config, so the palette did not know the terminal
     chk("the get() asked, and its question was held (the messages waited for their prompt)",
         st["queries"] == 1 and st.get("held") == 1, "queries %s held %s" % (st["queries"], st.get("held")))
 else:
-    print("ok insession: this Neovim reads its own start-up answer after the config (the palette took it), so the get() needs no question")
+    chk("the get() asked, on this Neovim's own stdout, never held", st["queries"] == 1 and st.get("held") == 0,
+        "queries %s held %s" % (st["queries"], st.get("held")))
 chk("Neovim's own handler is alive again", d["handler"] >= 1, d["handler"])
 sys.exit(0)
 PY
@@ -1044,12 +1498,20 @@ function _G.__flips(n, path)
   os.rename(path .. ".tmp", path)
 end
 LUA
-  begin "$name" '#222436' "--listen $DIR/s.sock" || return 0
+  # The server's socket sits at the run dir's top, the shortest dir the run owns: a Unix socket
+  # path holds 103 bytes on macOS (107 on Linux), and under the run's TMPDIR it is 105 bytes
+  # there, which the release Neovim (its bundled libuv) refuses and a Homebrew Neovim cuts short.
+  local sock="$JNV_RUN_ROOT/pt$$.sock"
+  if [ "${#sock}" -ge 100 ]; then
+    bad "$name: the socket path is ${#sock} bytes; a Unix socket path must stay under 100 to work on every supported OS"
+    return 0
+  fi
+  begin "$name" '#222436' "--listen $sock" || { rm -f "$sock"; return 0; }
   local S2="jnv_pt_${name}_ui2_$$" tries=0
   tmux new-session -d -s "$S2" -x 120 -y 40
   tmux set-option -t "=$S2:" status off
   tmux set-option -w -t "=$S2:" window-style 'bg=#eff1f5'
-  tmux send-keys -t "=$S2:" "cd $DIR && $NV --remote-ui --server $DIR/s.sock" Enter
+  tmux send-keys -t "=$S2:" "cd $DIR && $NV --remote-ui --server $sock" Enter
   # the second UI has attached when the server counts two
   while [ "$tries" -lt 20 ]; do
     cmd ":lua __uis('$DIR/uis')"
@@ -1060,6 +1522,7 @@ LUA
     bad "$NAME: the second UI did not attach"
     jnv_stop_session "$S2"
     finish
+    rm -f "$sock"
     return 0
   fi
   cmd ":lua __flips(8, '$DIR/flips.json')"
@@ -1084,6 +1547,7 @@ sys.exit(0)
 PY
   jnv_stop_session "$S2" || bad "$NAME: session $S2 did not stop cleanly (LEAK above)"
   finish
+  rm -f "$sock"
 }
 twouis
 

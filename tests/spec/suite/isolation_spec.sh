@@ -1668,6 +1668,10 @@ else
   chk "the pane has SHELL=/bin/sh" grep -qx 'SHELL=/bin/sh' "$R/iso_env"
   chk "the pane has KITTY_WINDOW_ID=1" grep -qx 'KITTY_WINDOW_ID=1' "$R/iso_env"
   chk "the pane has TERM_PROGRAM=tmux" grep -qx 'TERM_PROGRAM=tmux' "$R/iso_env"
+  # the build's own default decides otherwise (conda-forge's tmux gives screen, which has no
+  # italics: the ansi screen test then fails on Linux), so the run's config sets it
+  chk "the run's tmux.conf sets default-terminal tmux-256color" grep -qx 'set -g default-terminal tmux-256color' "$R/tmux.conf"
+  chk "the pane has TERM=tmux-256color" grep -qx 'TERM=tmux-256color' "$R/iso_env"
   chk "the pane's TMPDIR is under the run dir" is_under "$(pane_var TMPDIR)" "$R"
   chk "the pane's XDG_CACHE_HOME is under the run dir" is_under "$(pane_var XDG_CACHE_HOME)" "$R"
   no_ghostty() { [ -f "$R/iso_env" ] && ! grep -q '^GHOSTTY_' "$R/iso_env"; }

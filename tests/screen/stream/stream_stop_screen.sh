@@ -177,8 +177,13 @@ SH
   tmux pipe-pane -t "=$S:" -O "cat > $(q "$P/raw.bin")"
   touch "$P/go"
   CAP() { tmux capture-pane -t "=$S:" -p; }
-  # prompt: the shell has shown its next prompt and read what was pending
-  prompt() { p=$((p + 1)); jnv_wait_lines "$P/shellin" "$p" 30 || echo "phase $name: no prompt $p ($1)"; CAP > "$P/screen_$1.txt" 2>/dev/null; }
+  # prompt TAG: the shell has shown its next prompt and read what was pending. The shell logs
+  # what it read before it prints the prompt, and the print passes the relay (a slow link) and
+  # tmux, so the log line is not the prompt on the screen: the screen is read once its last
+  # line is the bare prompt (a terminal answer typed into the shell stays on that line, so the
+  # wait then ends at the limit and the screen is read as it is).
+  at_prompt() { [ "$(CAP 2>/dev/null | sed -e 's/[[:space:]]*$//' -e '/^$/d' | tail -n 1)" = 'SH$' ]; }
+  prompt() { p=$((p + 1)); jnv_wait_lines "$P/shellin" "$p" 30 || echo "phase $name: no prompt $p ($1)"; _jnv_poll 30 at_prompt; CAP > "$P/screen_$1.txt" 2>/dev/null; }
   rstats() {
     n=$((n + 1))
     "$NVIM_BIN" --server "$addr" --remote-expr "luaeval('_G.__stats(\"$1\") or 0')" >/dev/null 2>&1
