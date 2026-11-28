@@ -18,7 +18,10 @@ ties each claim to the code it is about, so a change on either side fails it:
               README's :JupynvimImageMode row lists the modes the command takes
   D3 commands every :Jupynvim command the README names is one the plugin creates
   D4 claims   each CLAIMS row: a phrase the README must hold, and the code
-              line that makes it true (a number, a name, a file)
+              line that makes it true (a number, a name, a file); and the
+              size range of a fetched font, computed from the smallest and
+              the largest pack of image_fonts.lua as its fetch notice writes
+              a size
   D5 stale    the sentences the old pipeline made true are gone from the README
   D6 text     no em or en dash in the README
   D7 rpc      the backend's kitty_* methods and the Lua frontend's calls of them
@@ -123,10 +126,6 @@ CLAIMS = [
     ("shipped scripts", r"Arabic and Hebrew", [
         ("core/native/vendor/fonts/NotoSansArabic-Regular.ttf", None),
         ("core/native/vendor/fonts/NotoSansHebrew-Regular.ttf", None),
-    ]),
-    ("font fetch size", r"20 KB to 16 MB", [
-        ("lua/jupynvim/notebook/image_fonts.lua", r"size = 20960"),
-        ("lua/jupynvim/notebook/image_fonts.lua", r"size = 16437364"),
     ]),
     ("font fetch check", r"SHA-256", [("lua/jupynvim/notebook/image_fonts.lua", r"sha256 = ")]),
     ("font folder", r'stdpath\("data"\)/jupynvim/fonts', [("lua/jupynvim/notebook/image_fonts.lua", r'stdpath\("data"\) \.\. "/jupynvim/fonts"')]),
@@ -292,6 +291,37 @@ def rule_claims(root):
             txt = read(root, rel)
             if txt is None or not re.search(code_re, txt):
                 bad.append(f"D4 {rel}: the README says '{cid}' but the code has no /{code_re}/")
+    bad.extend(font_size_claim(root))
+    return bad
+
+
+# D4: the font packs and the way their fetch notice writes a size (image_fonts.lua's human())
+FONTS_LUA = "lua/jupynvim/notebook/image_fonts.lua"
+FONT_HUMAN = [
+    r'if bytes >= 1048576 then return \("%\.0f MB"\):format\(bytes / 1048576\) end',
+    r'return \("%\.0f KB"\):format\(bytes / 1024\)',
+]
+
+
+def font_size_text(n):
+    return "%.0f MB" % (n / 1048576) if n >= 1048576 else "%.0f KB" % (n / 1024)
+
+
+def font_size_claim(root):
+    """The README's size range of a fetched font runs from the smallest pack to the largest, each written
+    as the fetch notice writes it, so a user who reads the notice finds its figure inside the range."""
+    txt = read(root, FONTS_LUA)
+    if txt is None:
+        return [f"D4 {FONTS_LUA}: the README states a font fetch size but the file is not there"]
+    bad = [f"D4 {FONTS_LUA}: the fetch notice no longer writes a size as /{h}/" for h in FONT_HUMAN
+           if not re.search(h, txt)]
+    sizes = [int(s) for s in re.findall(r"\bsize = (\d+)", txt)]
+    if not sizes:
+        return bad + [f"D4 {FONTS_LUA}: no font pack gives its size"]
+    want = f"{font_size_text(min(sizes))} to {font_size_text(max(sizes))}"
+    if want not in re.sub(r"\s+", " ", read(root, "README.md") or ""):
+        bad.append(f"D4 README.md: the claim 'font fetch size' ({want}, from the smallest and the largest pack"
+                   f" of {FONTS_LUA}) is not stated")
     return bad
 
 
@@ -1211,6 +1241,21 @@ def _self_test(made):
     d = tree(with_(CLEAN))
     if not [b for b in rule_claims(d) if b.startswith("D4")]:
         failures.append("self-test claims: rule_claims stayed quiet on a README with no claims")
+    # the font fetch size: from the smallest pack to the largest, as the fetch notice writes each
+    fonts = (
+        '  { name = "A", size = 20960 },\n  { name = "B", size = 18772 },\n  { name = "C", size = 16437364 },\n'
+        "local function human(bytes)\n"
+        '  if bytes >= 1048576 then return ("%.0f MB"):format(bytes / 1048576) end\n'
+        '  return ("%.0f KB"):format(bytes / 1024)\nend\n'
+    )
+    def font_tree(readme, lua=fonts):
+        return {"README.md": readme, FONTS_LUA: lua}
+    expect("the font range of the smallest and the largest pack", font_tree("one file of 18 KB to\n16 MB,\n"), font_size_claim, "D4", False)
+    expect("the font range from a pack that is not the smallest", font_tree("one file of 20 KB to 16 MB,\n"), font_size_claim, "D4", True)
+    expect("a smaller pack than the README's range", font_tree("one file of 18 KB to 16 MB,\n", fonts + "  { size = 9000 },\n"), font_size_claim, "D4", True)
+    expect("a larger pack than the README's range", font_tree("one file of 18 KB to 16 MB,\n", fonts + "  { size = 30000000 },\n"), font_size_claim, "D4", True)
+    expect("the notice writes a size another way", font_tree("one file of 18 KB to 16 MB,\n", fonts.replace("%.0f KB", "%.1f KB")), font_size_claim, "D4", True)
+    expect("no font packs", font_tree("one file of 18 KB to 16 MB,\n", "local x = 1\n"), font_size_claim, "D4", True)
 
     # D8: quiet on the quotes the code makes, and each way a quote can differ from it fires
     qr = Q_CLEAN["README.md"]

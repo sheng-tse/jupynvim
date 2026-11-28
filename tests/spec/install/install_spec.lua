@@ -4931,6 +4931,20 @@ do
         .. "Rust toolchain and run :JupynvimInstall, or set core_path.", INSTALL,
       { '"jupynvim: no prebuilt jupynvim-core%s could be installed (%s) and cargo is not on PATH. Install a Rust '
           .. 'toolchain and run :JupynvimInstall, or set core_path."', '(" of " .. tag)' } },
+    -- a Ctrl-C during the core's download or its signature's stops the install (interrupted_msg)
+    { "jupynvim: the download of <asset>.sig from <tag> was interrupted. Refusing <asset>.", INSTALL,
+      { '"jupynvim: the download of %s.sig from %s was interrupted. Refusing %s."' } },
+    { "jupynvim: the prebuilt jupynvim-core of <tag> was not installed (<why>). Run :JupynvimInstall to install it, "
+        .. "or set core_path.", INSTALL,
+      { '"jupynvim: the prebuilt jupynvim-core of %s was not installed (%s)"',
+        'if opts.no_cargo then return head .. ". Run :JupynvimInstall to install it, or set core_path." end' } },
+    { "jupynvim: the prebuilt jupynvim-core of <tag> was not installed (<why>); the install stopped there.", INSTALL,
+      { '"jupynvim: the prebuilt jupynvim-core of %s was not installed (%s)"',
+        'return head .. "; the install stopped there."' } },
+    { "the download of <asset> was interrupted", INSTALL,
+      { 'return false, "the download of " .. asset .. " was interrupted", nil, "interrupted"' } },
+    { "the download of <asset>.sig was interrupted", INSTALL,
+      { 'return false, "the download of " .. asset .. ".sig was interrupted", "interrupted"' } },
     { "jupynvim: signature verified", INSTALL, { '"jupynvim: signature verified"' } },
     { "prebuilt downloads are refused: <why>", HEALTH, { '"prebuilt downloads are refused: " .. why' } },
     { "jupynvim: backend v<version> updated on <alias> (signature checked)", CONNECT,
@@ -5012,6 +5026,14 @@ do
         .. ' connection is gone"' } },
     { "jupynvim: <alias> did not start; :JupynvimConnect <alias>", RECOVER,
       { '"jupynvim: " .. a .. " did not start; :JupynvimConnect " .. a' } },
+    -- the same for an alias in a Slurm job (a slurm string or a :JupynvimUseJob job: recover.lua slurm_alias)
+    { "jupynvim: the <alias> backend could not be started (code=N). :JupynvimUseJob <alias> <new jobid> if its job"
+        .. " ended, :JupynvimConnect <alias> if the connection is gone", RECOVER,
+      { 'start_failed_slurm = "jupynvim: the %s backend could not be started (%s). :JupynvimUseJob %s <new jobid> if'
+        .. ' its job ended, :JupynvimConnect %s if the connection is gone"',
+        'if slurm_alias(alias) then\n    return with_forms("start_failed_slurm"' } },
+    { "jupynvim: <alias> did not start; :JupynvimUseJob <alias> <new jobid>", RECOVER,
+      { '"jupynvim: " .. a .. " did not start; :JupynvimUseJob " .. a .. " <new jobid>"' } },
   }
   local quoted, known = {}, {}
   for _, n in ipairs(NOTICES) do known[n[1]] = true end
@@ -5055,13 +5077,17 @@ do
           .. " while no backend has answered from that `core_path` since Neovim started or the last"
           .. " `:JupynvimDisconnect`:"
           .. " `jupynvim-core (<alias>) exited (code=N); auto_install is off`."))
-  chk("README: with auto_install = false, once a backend there has answered, a wrapper's exit is said alone",
+  chk("README: with auto_install = false, once a backend there has answered, a wrapper's exit is said alone, and a"
+      .. " start that exits before it answers names :JupynvimUseJob first for an alias in a Slurm job",
       has(rem, "Once one has, such an exit of a backend that was running (a job that has ended) is said alone, as"
-          .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers (a login node with no"
-          .. " `srun`) is said alone as a backend that did not start,"
+          .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers is said alone as a"
+          .. " backend that did not start,"
           .. " `jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is"
           .. " gone`, or `jupynvim: <alias> did not start; :JupynvimConnect <alias>` where that does not fit the message"
-          .. " line."))
+          .. " line. For an alias whose backend runs in a Slurm job, through `slurm` or `:JupynvimUseJob` (a login node"
+          .. " with no `srun`, say), that line names a new job first: `jupynvim: the <alias> backend could not be started"
+          .. " (code=N). :JupynvimUseJob <alias> <new jobid> if its job ended, :JupynvimConnect <alias> if the connection"
+          .. " is gone`, or a shorter form down to `jupynvim: <alias> did not start; :JupynvimUseJob <alias> <new jobid>`."))
   chk("README: behind a setup_cmd or slurm the exit is said, and with auto_install = false, which says nothing before,"
       .. " the exit's line names it",
       has(rem, "with one, the exit is said and `:messages` keeps the notice; `auto_install = false` says no notice before"
@@ -5077,11 +5103,15 @@ do
           .. " backend's exit is said with the reason while no backend has answered from that `core_path` since Neovim"
           .. " started or the last `:JupynvimDisconnect`: `jupynvim-core (<alias>) exited (code=N); auto_install is"
           .. " off`. Once one has, such an exit of a backend that was running (a job that has ended) is said alone, as"
-          .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers (a login node with no"
-          .. " `srun`) is said alone as a backend that did not start,"
+          .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers is said alone as a"
+          .. " backend that did not start,"
           .. " `jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is"
           .. " gone`, or `jupynvim: <alias> did not start; :JupynvimConnect <alias>` where that does not fit the message"
-          .. " line. `dev_core` and `local_core` are a build you asked for, so they still go up."))
+          .. " line. For an alias whose backend runs in a Slurm job, through `slurm` or `:JupynvimUseJob` (a login node"
+          .. " with no `srun`, say), that line names a new job first: `jupynvim: the <alias> backend could not be started"
+          .. " (code=N). :JupynvimUseJob <alias> <new jobid> if its job ended, :JupynvimConnect <alias> if the connection"
+          .. " is gone`, or a shorter form down to `jupynvim: <alias> did not start; :JupynvimUseJob <alias> <new jobid>`."
+          .. " `dev_core` and `local_core` are a build you asked for, so they still go up."))
   chk("README: with auto_install = false, the exit of a backend behind a setup_cmd or slurm names the reason while"
       .. " none has answered from that core_path: the sentence, whole",
       has(rem, "With a `setup_cmd` or `slurm`, which can be what exits, the backend's exit is said with the reason"

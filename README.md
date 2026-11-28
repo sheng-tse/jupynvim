@@ -3,8 +3,6 @@
 [![release](https://img.shields.io/github/v/release/sheng-tse/jupynvim?label=release&labelColor=24292f&color=F58426)](https://github.com/sheng-tse/jupynvim/releases)
 [![downloads](https://img.shields.io/github/downloads/sheng-tse/jupynvim/total?labelColor=24292f&color=006BB6)](https://github.com/sheng-tse/jupynvim/releases)
 [![license](https://img.shields.io/badge/license-MIT-006BB6?labelColor=24292f)](LICENSE)
-[![closed issues](https://img.shields.io/github/issues-closed/sheng-tse/jupynvim?labelColor=24292f&color=006BB6)](https://github.com/sheng-tse/jupynvim/issues?q=is%3Aissue+is%3Aclosed)
-[![open issues](https://img.shields.io/github/issues/sheng-tse/jupynvim?labelColor=24292f&color=006BB6)](https://github.com/sheng-tse/jupynvim/issues)
 [![Neovim](https://img.shields.io/badge/Neovim-0.11%2B-006BB6?logo=neovim&logoColor=57A143&labelColor=24292f)](https://neovim.io)
 
 Open `.ipynb` files in Neovim and edit them like a real notebook. Cells with
@@ -140,10 +138,11 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   uses), and neither is mosh or a plain xterm. Pictures are drawn only for a
   terminal that names itself Ghostty or kitty and confirms how it reads them
   (see [How an image reaches the terminal](#how-an-image-reaches-the-terminal)).
-  Any other terminal, and a terminal that gives no answer within 1.5 seconds
-  (mosh, a plain xterm, GNU screen), gets every image as half blocks in the
-  terminal's colours instead, with nothing to install (`image_renderer =
-  "text"` asks for that anywhere); the rest of the editor works the same.
+  Any other terminal, such as a plain xterm or GNU screen, and a terminal
+  that gives no answer within 1.5 seconds, such as mosh, gets every image as
+  half blocks in the terminal's colours instead, with nothing to install
+  (`image_renderer = "text"` asks for that anywhere); the rest of the editor
+  works the same.
 - Rust toolchain (`cargo`) only where no prebuilt binary runs. Prebuilt
   `jupynvim-core` binaries are made for macOS arm64, Linux x86_64 and Linux
   arm64; the install hook, or the first notebook you open, downloads the one
@@ -185,10 +184,13 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   text until tmux allow-passthrough is on: run tmux set -g
   allow-passthrough on` on a wide one and `jupynvim: images show as text
   until tmux allow-passthrough is on` on an 80-column one, with no
-  prompt to dismiss. `:messages` holds the whole line, `jupynvim: tmux
-  passes no images to the terminal (allow-passthrough is off), so they
-  show as text. Add "set -g allow-passthrough on" to your tmux.conf, or
-  run: tmux set -g allow-passthrough on`. Running that command is
+  prompt to dismiss. With Neovim's own `vim.notify`, `:messages` holds the
+  whole line, `jupynvim: tmux passes no images to the terminal
+  (allow-passthrough is off), so they show as text. Add "set -g
+  allow-passthrough on" to your tmux.conf, or run: tmux set -g
+  allow-passthrough on`. A notification plugin that replaces `vim.notify`
+  (noice.nvim, snacks.notifier, nvim-notify) gets only the form that fits,
+  and the whole line is in `lua.log`. Running that command is
   enough: while the option is off jupynvim asks tmux again every 3
   seconds, and the images appear as pixels within 5 seconds of it being
   on. Set
@@ -221,14 +223,16 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   beside it, for one), the terminal is asked nothing, because tmux would
   hand its answers to that pane. Images go by direct transmission when tmux
   names the terminal Ghostty or kitty, and as text otherwise. The question
-  follows when the editor's pane gets the focus, and only the medium of
-  later images changes: nothing is drawn or sent again. tmux can also lose
-  the question on its way: it drops what a pane wrote for a terminal that
-  reads slowly and redraws that terminal from the screen. So when nothing
-  at all comes back within 1.5 seconds and tmux names every terminal
-  Ghostty or kitty, images go by direct transmission and the question is
-  asked again a few times (and whenever the editor's pane gets the focus
-  back); a terminal tmux does not name as one of those gets text.
+  follows when the editor's pane gets the focus. Where images went by
+  direct transmission, only the medium of later images changes: nothing is
+  drawn or sent again. Where they were text and the terminal confirms a
+  way, they turn to pixels and every notebook is drawn again. tmux can
+  also lose the question on its way: it drops what a pane wrote for a
+  terminal that reads slowly and redraws that terminal from the screen. So
+  when nothing at all comes back within 1.5 seconds and tmux names every
+  terminal Ghostty or kitty, images go by direct transmission and the
+  question is asked again a few times (and whenever the editor's pane gets
+  the focus back); a terminal tmux does not name as one of those gets text.
 
   To hear of these changes without polling, jupynvim adds one entry to each
   of the global tmux hooks `client-attached`, `client-detached`,
@@ -242,10 +246,18 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   was killed is removed by the next one. A session with hook tables of its
   own for one of these gets the entry there too. tmux redraws every
   terminal after a hook is set, and while that redraw waits for a terminal
-  that reads slowly, tmux passes nothing of the pane to it. So the hooks go
-  in before anything is drawn, and the first image is sent once a small
-  request written after them is seen to reach the terminal (answered, or a
-  shared-memory object it read). `:checkhealth jupynvim`
+  that reads slowly, tmux passes none of the pane's images to it: the text
+  is redrawn afterwards, and the pictures written meanwhile are lost. So
+  the hooks go in before anything is drawn, and the first image is sent
+  once a small request written after them is seen to reach the terminal
+  (answered, or a shared-memory object it read). When none is seen in
+  time, the first image goes anyway: after 8 seconds when an answer can
+  come and tmux names every terminal Ghostty or kitty, which answer once
+  they read the request, and after 0.3 seconds otherwise, as on Neovim 0.11
+  or while another pane has the focus, where no answer reaches the editor.
+  The request is repeated for up to 15 seconds, and when one is seen after
+  an earlier one was not, the images sent since are sent again.
+  `:checkhealth jupynvim`
   shows the option, the hooks, whether tmux shows the pane and whether the
   editor's pane has the focus.
 
@@ -415,9 +427,10 @@ good install shows `jupynvim: signature verified`.
 A missing or bad signature is refused, and so is every download on a machine
 that cannot check one: one with no `ssh-keygen`, or one older than OpenSSH
 8.1. A refused `jupynvim-core` is then built from source with cargo by the
-build hook or `:JupynvimInstall`; otherwise you get a message that names the
-release and what failed. A refused library is not installed, and jupynvim
-runs without it. What the messages say:
+build hook or `:JupynvimInstall`, unless a Ctrl-C stopped the download of
+its signature; otherwise you get a message that names the release and what
+failed. A refused library is not installed, and jupynvim runs without it.
+What the messages say:
 
 - `jupynvim: release downloads cannot be checked here (<why>). Refusing <asset> from <tag>.`,
   once per `:JupynvimInstall`, where `<why>` is, for example,
@@ -445,6 +458,17 @@ runs without it. What the messages say:
   and the build hook or `:JupynvimInstall` builds it with cargo or, when
   cargo is not installed, says
   `jupynvim: no prebuilt jupynvim-core of <tag> could be installed (<why>) and cargo is not on PATH. Install a Rust toolchain and run :JupynvimInstall, or set core_path.`
+- A Ctrl-C during the download of `jupynvim-core` or of its signature
+  stops the install there: nothing is built with cargo, and neither the
+  library nor `jupynvim-web` is fetched after it. A Ctrl-C during the
+  signature's download first says
+  `jupynvim: the download of <asset>.sig from <tag> was interrupted. Refusing <asset>.`
+  Opening a notebook then says
+  `jupynvim: the prebuilt jupynvim-core of <tag> was not installed (<why>). Run :JupynvimInstall to install it, or set core_path.`,
+  and the build hook or `:JupynvimInstall` says
+  `jupynvim: the prebuilt jupynvim-core of <tag> was not installed (<why>); the install stopped there.`,
+  where `<why>` is `the download of <asset> was interrupted` or
+  `the download of <asset>.sig was interrupted`.
 - `:checkhealth jupynvim` puts the verdict first,
   `prebuilt downloads are refused: <why>`, and one line of advice for that
   reason.
@@ -627,12 +651,16 @@ has answered from that `core_path` since Neovim started or the last
 `jupynvim-core (<alias>) exited (code=N); auto_install is off`. Once one
 has, such an exit of a backend that was running (a job that has ended) is
 said alone, as `jupynvim-core (<alias>) exited (code=N)`, and a start that
-exits before it answers (a login node with no `srun`) is said alone as a
-backend that did not start,
+exits before it answers is said alone as a backend that did not start,
 `jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is gone`,
 or `jupynvim: <alias> did not start; :JupynvimConnect <alias>` where that does
-not fit the message line. `dev_core` and
-`local_core` are a build you asked for, so they still go up.
+not fit the message line. For an alias whose backend runs in a Slurm job,
+through `slurm` or `:JupynvimUseJob` (a login node with no `srun`, say),
+that line names a new job first:
+`jupynvim: the <alias> backend could not be started (code=N). :JupynvimUseJob <alias> <new jobid> if its job ended, :JupynvimConnect <alias> if the connection is gone`,
+or a shorter form down to
+`jupynvim: <alias> did not start; :JupynvimUseJob <alias> <new jobid>`.
+`dev_core` and `local_core` are a build you asked for, so they still go up.
 With no ssh master (a key login before any `:JupynvimConnect <alias>`, or
 after the master has gone) no deploy runs: a remote with no backend says
 only that its backend could not be started
@@ -907,7 +935,9 @@ Which engine draws, by platform:
   or runs it. Until then a render fails at once instead of waiting,
   `:JupynvimWeb status` and `:checkhealth jupynvim` say why, and the first
   render of a session says it once in the message line, naming
-  `:JupynvimWeb install`.
+  `:JupynvimWeb install`. On a message line too narrow for it, as below 78
+  columns with Neovim's default 'showcmd' and 'ruler', it says
+  `jupynvim: see :checkhealth jupynvim` instead.
 
 jupynvim bundles no browser engine, and nothing downloads one unless you
 run `:JupynvimWeb install`.
@@ -1054,7 +1084,7 @@ matches the env you'll actually run ([docs/language-servers.md](docs/language-se
 | `:JupynvimDeleteImage` | Delete an embedded image from a markdown cell. |
 | `:JupynvimImageMode {placeholder\|kitty\|text}` | Switch image renderer at runtime. |
 | `:JupynvimPauseAnimations` | Pause every animated image (GIF, APNG, WebP), or resume them when paused. |
-| `:JupynvimRecover` | Restart the backend for the notebooks that lost it (after repeated crashes or a failed start) and reattach them from the editor's copy, keeping unsaved edits and outputs. |
+| `:JupynvimRecover` | Restart the backend for the notebooks that lost it (after repeated crashes or a failed start) and reattach them from the editor's copy, keeping unsaved edits and outputs. A backend that gave no answer to a restart's kernel start for 330 seconds is stopped and replaced the same way. |
 | `:JupynvimRenderStats` | Show the render and image counters since the last call (renders, terminal writes and their bytes, frames, images uploaded and held by the terminal, its memory, the medium, the cell size, the scale and the colour scheme), then reset them. |
 | `:JupynvimReset` | Close every session and reopen every notebook on its own backend. |
 | `:JupynvimDebug` | Print buffer/cell/notebook state. |
@@ -1426,7 +1456,10 @@ loop.
 An image is uploaded once and kept by the terminal, so scrolling, folding and
 splitting windows move text, not pixels. A hidden output (`<leader>nO`) keeps
 its pictures in the terminal as far ones (an animation among them stops), so
-showing it again sends nothing unless they were freed meanwhile. jupynvim
+showing it again sends nothing unless they were freed meanwhile. With
+`image_renderer = "kitty"` outside tmux, which places each picture at a
+screen position where it would stay, a hidden output frees its pictures,
+and showing it again uploads them again. jupynvim
 uploads an image when its cell is in a window or within a window's height of
 one, and keeps under 80 % of the terminal's memory (`image_memory_mb`, about
 320 MB for Ghostty and kitty): above that it frees the images farthest from the
@@ -1472,7 +1505,7 @@ Sans for Arabic and Hebrew ships with it too. Text in a script no face of the
 machine or of these has (Chinese, Japanese, Korean, emoji and the Indic, South
 East Asian, Georgian, Armenian and Ethiopic scripts) is drawn as boxes until
 its face is fetched. With `fetch_fonts = true`, the default, jupynvim downloads
-the face the first time an SVG needs it (one file of 20 KB to 16 MB, fetched
+the face the first time an SVG needs it (one file of 18 KB to 16 MB, fetched
 with `curl`, checked against a SHA-256 pinned in the plugin and kept in
 `stdpath("data")/jupynvim/fonts`); with `false` it downloads nothing.
 `:checkhealth jupynvim` lists what was fetched and why a fetch failed.
@@ -1614,8 +1647,11 @@ notebook in the form it understands. A server without notebook support gets
 a code view: a document with the buffer's rows, in which everything that is
 not the source of a code cell is blank, and the IPython lines a parser
 cannot read (`%magic`, `!shell`, `obj?`) are blank, so a sentence in a
-Markdown cell cannot become a syntax error and every row a server reports is
-a buffer row. A server whose `notebookDocumentSync` names the notebook
+Markdown cell cannot become a syntax error. The view is sent again only when
+code changes: outputs drawn since (a cell that prints) send the server
+nothing, so it keeps the rows of the last change of code, and every row
+between it and the notebook is moved between those rows and the rows now.
+A server whose `notebookDocumentSync` names the notebook
 (Astral's `ty`, ruff) gets the LSP notebook protocol with one document per
 code cell, in document order; its positions and answers move between the
 cell and the buffer row. Whatever a server says, in a request about the
@@ -1879,7 +1915,9 @@ backend for its notebooks. `:JupynvimReset` reopens every notebook on its own
 backend, which restarts its kernel. When a backend is lost, jupynvim restarts it
 at once and reattaches its notebooks with their unsaved edits and outputs (their
 kernels restart). `:JupynvimRecover` does the same once the automatic restarts
-have stopped, and does nothing for a backend that is running. The lines
+have stopped. It leaves a running backend alone, unless that backend gave no
+answer to a restart's kernel start for 330 seconds: then it stops that backend
+and starts a new one for every notebook on it. The lines
 recovery shows (a restart that failed, a restore the backend refused, a backend
 that did not start, the copy saved for a remote notebook) shorten to fit the
 message line and each window's top row and keep the command that brings the
