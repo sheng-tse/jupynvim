@@ -124,7 +124,9 @@ LUA
 # an interactive shell with job control, as the user's; the pane's raw
 # output (what the terminal got) is logged from its first byte
 # LANGUAGE=en: the test reads the text of bash's job message, which otherwise follows the locale
-tmux new-session -d -s "$S" -x 160 -y 50 "env -u TMUX -u TMUX_PANE LANGUAGE=en PS1='SH\$ ' bash --norc --noprofile -i"
+# (behind a relay that confirms the direct question, --confirm-direct: the pane answers none about pictures, and no
+# answer within the timeout means text mode)
+tmux new-session -d -s "$S" -x 160 -y 50 "python3 -I $(printf %q "$ROOT/tests/lib/stream/tty_relay.py") --confirm-direct -- env -u TMUX -u TMUX_PANE LANGUAGE=en PS1='SH\$ ' bash --norc --noprofile -i"
 tmux pipe-pane -t "=$S:" -O "cat > $(printf %q "$WORK/raw.bin")"
 CAP() { tmux capture-pane -t "=$S:" -p; }
 # CAPWAIT FILE WANT: the screen once it shows WANT, or as it is after 15 s

@@ -245,7 +245,7 @@ LUA
   cat > "$RUN/run.sh" <<SH
 while [ ! -e "$RUN/go" ]; do sleep 0.02; done
 exec "$VKPY" -I "$VK/relay.py" --rec "$RUN/rec" --ctl "$RUN/ctl" --hop none --respond none --media-unlink no \
-  -- python3 -I "$ROOT/tests/lib/stream/tty_relay.py" -- sh -c 'env -u TMUX -u TMUX_PANE TERM=xterm-256color \
+  -- python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct -- sh -c 'env -u TMUX -u TMUX_PANE TERM=xterm-256color \
   XDG_STATE_HOME="$RUN/state" "$NVIM_BIN" -i NONE -u "$RUN/init.lua" "$WORK/nb.ipynb"; printf UI-GONE; \
   while [ ! -e "$RUN/end" ]; do sleep 0.1; done'
 SH

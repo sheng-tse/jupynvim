@@ -180,7 +180,9 @@ phase() {
   pane() {
     local pn="$1" pend="$2"; shift 2
     local relay=""
-    [ "$#" -gt 0 ] && relay="python3 -I $(q "$ROOT/tests/lib/stream/tty_relay.py") $* --"
+    # (the relay confirms the direct question, --confirm-direct: no answer within the timeout means text mode, and a
+    # plain pane answers none about pictures)
+    relay="python3 -I $(q "$ROOT/tests/lib/stream/tty_relay.py") --confirm-direct $* --"
     cat > "$P/run_$pn.sh" <<SH
 exec $relay env -u TMUX -u TMUX_PANE PS1='SH\$ ' PROMPT_COMMAND='python3 -I "$WORK/pending.py" "$P/shellin_$pn" $pend' bash --norc --noprofile -i
 SH

@@ -63,6 +63,9 @@ vim.o.termguicolors = true
 require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
 -- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
 require("jupynvim.notebook.image")._anim_mode = "replace"
+-- the pane answers none of the questions about pictures, and no answer within the timeout means text mode: the case is
+-- about what the image data carries, so the medium is taken by hand, as a terminal that took direct
+vim.api.nvim_create_autocmd("UIEnter", { once = true, callback = function() require("jupynvim.notebook.image").set_medium("direct") end })
 LUA
 
 # an interactive shell, as the user's; the pane's raw output (what the

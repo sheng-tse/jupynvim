@@ -1154,6 +1154,48 @@ fn query_makes_a_three_byte_object_and_its_escape() {
 }
 
 #[test]
+fn query_with_medium_one_asks_the_direct_question_with_no_object() {
+    // the direct question (the third step): a 1 x 1 RGB pixel in the escape itself, nothing made for the terminal
+    // to read, so the name is empty
+    let mut req = 78u32.to_le_bytes().to_vec();
+    req.push(0);
+    req.push(1);
+    let out = bounded(QUERY, &req).unwrap();
+    assert_eq!(out[0], 0, "no name: nothing was made");
+    let esc = apcs(&out[1..], false);
+    assert_eq!(esc.len(), 1);
+    assert_eq!(esc[0].control, "a=q,i=78,s=1,v=1,f=24,t=d");
+    assert_eq!(esc[0].payload, "AAAA".as_bytes().to_vec(), "three zero bytes, base64");
+    assert!(!String::from_utf8_lossy(&out[1..]).contains("t=s") && !String::from_utf8_lossy(&out[1..]).contains("t=t"));
+    // wrapped for tmux (bit 0)
+    req[4] = 1;
+    let out = bounded(QUERY, &req).unwrap();
+    assert_eq!(out[0], 0);
+    assert!(out[1..].starts_with(b"\x1bPtmux;"), "{:?}", String::from_utf8_lossy(&out[1..]));
+    let esc = apcs(&out[1..], true);
+    assert_eq!(esc.len(), 1);
+    assert_eq!(esc[0].control, "a=q,i=78,s=1,v=1,f=24,t=d");
+    assert_eq!(esc[0].payload, "AAAA".as_bytes().to_vec());
+    // quiet (bit 1: q=2, an editor handed no APC answers)
+    req[4] = 2;
+    let out = bounded(QUERY, &req).unwrap();
+    assert_eq!(out[0], 0);
+    let esc = apcs(&out[1..], false);
+    assert_eq!(esc.len(), 1);
+    assert_eq!(esc[0].control, "a=q,i=78,s=1,v=1,f=24,t=d,q=2");
+    // wrapped and quiet
+    req[4] = 3;
+    let out = bounded(QUERY, &req).unwrap();
+    let esc = apcs(&out[1..], true);
+    assert_eq!(esc[0].control, "a=q,i=78,s=1,v=1,f=24,t=d,q=2");
+    // an unknown medium byte is still an error
+    req.pop();
+    req.push(3);
+    let e = job(QUERY, &req).unwrap_err();
+    assert!(e.contains("unknown medium 3"), "{e}");
+}
+
+#[test]
 fn the_file_medium_draws_the_canvas_shared_memory_draws_in_every_format() {
     // the temporary file (medium 2) is the same canvas as the shared-memory object, byte for byte,
     // for each kind of source the engine reads (a still, a transparent one, a photograph, a bitmap,

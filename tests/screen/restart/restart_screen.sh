@@ -94,6 +94,9 @@ source "$ROOT/tests/lib/vkitty/python.sh"
 # (11, bright yellow) is what shows with 'termguicolors' off (case 17).
 cat >> "$WORK/init.lua" <<LUA
 vim.o.termguicolors = true
+-- no terminal behind the pane answers the questions about pictures, and no answer within the timeout means text mode:
+-- case 22 looks at the placeholder cells of a plot, so the medium is taken by hand once the terminal is attached
+do local I = require("jupynvim.notebook.image"); vim.api.nvim_create_autocmd("UIEnter", { once = true, callback = function() I.set_medium("direct") end }) end
 -- whether the current buffer holds a text (case 20)
 _G.__has_text = function(t) return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find(t, 1, true) ~= nil end
 vim.api.nvim_set_hl(0, "WarningMsg", { fg = "#e0af68", ctermfg = 11 })

@@ -3,7 +3,9 @@ renderer paints it, with the image layers of Ghostty 1.3.1.
 
     render(snap, *, theme=DEFAULT_THEME, crop_rows=None, images=True, warn=None) -> (H, W, 3) uint8
 
-W = 2 * pad + cols * cw and H = 2 * pad + rows * ch, at 2x (13 x 33 px cells, pad 4). The text part
+W = 2 * pad + cols * cw and H = 2 * pad + rows * ch, at 2x (13 x 33 px cells, pad 4; a snapshot
+of another cell, after a font size change, is measured in that cell and its text keeps the glyphs
+at the font's own size). The text part
 is a port of the reference renderer (Chrome canvas text with Ghostty's metrics, the box and block
 sprites, the symbol fit of Ghostty's constraint, runs shaped as Ghostty breaks them) and the
 reference capture parser (the per-cell flags). The draw order is Ghostty's (renderer/generic.zig,
@@ -166,6 +168,19 @@ def _metrics():
         got = metrics_for(path)
         _METRICS[path] = got
     return got
+
+
+def _metrics_at(cw, ch):
+    """The metrics at a cell the font was not made for (a font size change of the terminal, the
+    relay's ctl `cell`): the grid, the backgrounds, the cursor and the images are measured in the
+    cell, and the text keeps the glyphs at the font's own size (13 x 33 px cells), at the top of
+    the cell: there is no reference for the text of another cell, so it is not compared."""
+    m = _metrics()
+    if (cw, ch) == (m.cw, m.ch):
+        return m
+    values = dict(m.__dict__)
+    values.update(cw=cw, ch=ch)
+    return Metrics(**values)
 
 
 def drop_caches():
@@ -367,11 +382,10 @@ class _Frame:
         self.snap = snap
         self.cols = snap.cols
         self.rows = snap.rows
-        self.m = _metrics()
-        m = self.m
-        if (snap.cell_w, snap.cell_h, snap.pad) != (m.cw, m.ch, m.pad):
-            raise ValueError("the snapshot's cell %r is not the renderer's %r"
-                             % ((snap.cell_w, snap.cell_h, snap.pad), (m.cw, m.ch, m.pad)))
+        self.m = m = _metrics_at(snap.cell_w, snap.cell_h)
+        if snap.pad != m.pad:
+            raise ValueError("the snapshot's padding %r is not the renderer's %r"
+                             % (snap.pad, m.pad))
         self.W = 2 * m.pad + self.cols * m.cw
         self.H = 2 * m.pad + self.rows * m.ch
         self.theme = theme

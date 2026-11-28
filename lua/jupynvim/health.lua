@@ -448,6 +448,41 @@ function M._images(h)
   local st = Image.stats()
   h.info(("cell: %dx%d px (%s); scale: %s; scheme: %s; medium: %s"):format(st.cell_w, st.cell_h,
     st.cell_exact and "exact" or "estimated", tostring(st.scale), st.scheme, tostring(st.medium)))
+  -- what draws the pictures (the medium is in the line above): pixels or text, the terminal's name and why
+  local graphics = st.graphics
+  h.info(("graphics: %s; terminal: %s; %s"):format(graphics == nil and "asking" or (graphics and "yes" or "no, text mode"),
+    tostring(st.identity), tostring(st.why)))
+  -- inside tmux: the option, the hooks that tell the editor of a change, and whether tmux shows the pane
+  local tm = st.tmux
+  if type(tm) == "table" then
+    if not tm.started then
+      h.info("tmux: not asked yet (it is asked when the first image is, and the hooks go in then)")
+    elseif not tm.known then
+      h.warn("tmux: no answer to the question about the pane" .. (tm.failed and " (the tmux program failed)" or " yet"),
+        { "Images are written as if the pane were shown; check that tmux is the server this Neovim runs in" })
+    else
+      local pass = tm.passthrough == "" and "not an option in this tmux (before 3.3), taken as allowed" or tm.passthrough
+      h.info(("tmux %s: allow-passthrough %s; %d client(s) attached; %s"):format(tostring(tm.version), pass, tm.clients,
+        tm.hidden and ("the pane is hidden (" .. tostring(tm.why) .. "), so no image is written until it is shown")
+          or ("the pane is shown (" .. tostring(tm.why) .. ")")))
+      -- (the terminal's answers go to the pane that has the focus: it is asked nothing while another pane has it)
+      h.info(tm.clients == 0 and "tmux: no client is attached, so no terminal answers"
+        or tm.answers and "tmux: the editor's pane has the focus"
+        or "tmux: another pane has the focus: the terminal is asked when this pane gets it")
+      if tm.passthrough == "off" then
+        h.warn("tmux: allow-passthrough is off, so images show as text",
+          { 'Add "set -g allow-passthrough on" to your tmux.conf, or run: tmux set -g allow-passthrough on' })
+      end
+      if tm.hooks_state == "installed" then
+        h.ok(("tmux hooks: %d entries tell this editor when a client attaches, a window changes, a pane changes mode or the focus moves to another pane; they are removed at exit"):format(tm.hooks))
+      elseif tm.hooks_state == "failed" then
+        h.warn("tmux hooks could not be set: " .. tostring(tm.hooks_err),
+          { "The state of the pane is read again at a resize or when the editor gains focus; an attach from another terminal is not noticed until then" })
+      else
+        h.info("tmux hooks: " .. tostring(tm.hooks_state or "not set yet"))
+      end
+    end
+  end
   h.info(("terminal storage: %d MB, budget %d MB, in use %d MB; %d images, %d evicted"):format(
     math.floor(st.storage_limit / 1048576), math.floor(st.budget / 1048576), math.floor(st.storage / 1048576),
     st.images, st.evictions))

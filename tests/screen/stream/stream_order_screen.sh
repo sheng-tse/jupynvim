@@ -143,10 +143,11 @@ LUA
 # relay's terminal runs nvim and outlives it, as the user's shell does, so
 # the terminal stays open after the UI quits (with the UI as the terminal's
 # session leader the system would revoke it); it prints UI-GONE when nvim's
-# UI has quit and waits for the end file.
+# UI has quit and waits for the end file. The relay confirms the direct question (--confirm-direct): the multiplexer
+# behind it answers none about pictures, and no answer within the timeout means text mode.
 cat > "$WORK/run.sh" <<SH
 while [ ! -e "$WORK/go" ]; do sleep 0.02; done
-exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" -- sh -c 'env -u TMUX -u TMUX_PANE TERM=xterm-256color \
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct -- sh -c 'env -u TMUX -u TMUX_PANE TERM=xterm-256color \
   XDG_STATE_HOME="$WORK/state" "$NVIM_BIN" -i NONE -u "$WORK/init.lua" "$WORK/nb.ipynb"; printf UI-GONE; \
   while [ ! -e "$WORK/end" ]; do sleep 0.1; done'
 SH

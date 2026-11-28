@@ -97,7 +97,7 @@ LUA
 q() { printf %q "$1"; }
 cat > "$WORK/run.sh" <<SH
 while [ ! -e "$WORK/go" ]; do sleep 0.02; done
-exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --read 1024 --delay-ms 4 -- \
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct --read 1024 --delay-ms 4 -- \
   env -u TMUX -u TMUX_PANE TERM=xterm-256color XDG_STATE_HOME=$(q "$WORK/state") \
   $(q "$NVIM_BIN") -i NONE -u $(q "$WORK/init.lua")
 SH

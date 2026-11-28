@@ -535,7 +535,8 @@ function Commands.install(M, Image)
         .. "\n    placement re-asserts: %d"
         .. "\n    held while no terminal showed the editor: %d writes (%d KB), %d images sent again"
         .. "\n    images: %d uploaded (%d KB to the terminal), %d in the terminal (%d MB of a budget of %d MB, limit %d MB), %d evicted"
-        .. "\n      medium: %s, cell: %dx%d px (%s), scale: %s, scheme: %s",
+        .. "\n      medium: %s, cell: %dx%d px (%s), scale: %s, scheme: %s"
+        .. "\n      graphics: %s, terminal: %s, why: %s",
       rnd._render_n or 0, img._tty_n or 0, math.floor((img._tty_bytes or 0) / 1024),
       img._ui_send_n or 0, math.floor((img._ui_send_bytes or 0) / 1024),
       img._frames_sent or 0, img._frames_skipped or 0, img._frames_held or 0, img._frames_quiet or 0,
@@ -546,7 +547,13 @@ function Commands.install(M, Image)
       st.uploads, math.floor(st.terminal_bytes / 1024), st.images, math.floor(st.storage / 1048576),
       math.floor(st.budget / 1048576), math.floor(st.storage_limit / 1048576), st.evictions,
       tostring(st.medium), st.cell_w, st.cell_h, st.cell_exact and "exact" or "estimated",
-      tostring(st.scale), st.scheme)
+      tostring(st.scale), st.scheme,
+      st.graphics == nil and "asking" or (st.graphics and "yes" or "no (text mode)"), tostring(st.identity), tostring(st.why))
+    if type(st.tmux) == "table" and st.tmux.known then
+      msg = msg .. string.format("\n      tmux: allow-passthrough %s, pane %s, %d client(s), hooks %s",
+        st.tmux.passthrough == "" and "(no such option)" or st.tmux.passthrough, st.tmux.hidden and "hidden" or "shown",
+        st.tmux.clients, tostring(st.tmux.hooks_state or "not set"))
+    end
     rnd._render_n = 0
     -- what is still on its way counts in the next period (image.lua)
     img.reset_stats()

@@ -24,6 +24,7 @@ local M = {}
 -- The animation helpers (one table: this chunk is near Lua's limits of locals and upvalues). Defined with
 -- the registry's functions below, section "Animations".
 local A = {}
+M._A = A  -- (for the specs)
 
 -- The 297 row/column diacritics defined by the Kitty protocol, in protocol order
 -- (the same list as Ghostty 1.3.1 src/terminal/kitty/graphics_unicode.zig;
@@ -783,7 +784,8 @@ end
 -- Nothing is written while no terminal shows the editor: it is suspended
 -- (CTRL-Z), or a terminal UI was attached and none that the writes reach is
 -- now (:detach, a --remote-ui client that left, on Neovim 0.11 one in
--- another terminal; see terminal_ui). On the fallback path such a write would go
+-- another terminal; see terminal_ui), or tmux shows the pane on no terminal
+-- (M._tmux_hidden). On the fallback path such a write would go
 -- into a terminal that another program draws on by then (the shell the user
 -- went back to), out of order with it. Each held write is counted, and what
 -- it carried is noted (note_held) and sent again once a terminal shows the
@@ -793,12 +795,20 @@ end
 -- (VimLeavePre) nothing more is written either.
 M._suspended = false
 M._leaving = false
-local function writes_held()
+-- tmux does not show the pane (image_tmux.lua, M._tmux_state): its window is not current, a sibling is zoomed over it,
+-- it is in copy mode. tmux drops what the pane writes for the terminal then, so nothing is written either.
+M._tmux_hidden = false
+-- tmux redraws its clients after the editor sets a hook, and drops the pane's passthrough while a redraw waits
+-- (M._tmux_settle, "tmux's redraw after the editor sets a hook"): nothing but the fence is written then either.
+-- `but_settle`: held for another reason than that (what the fence itself asks).
+M._tmux_settling = false
+local function writes_held(but_settle)
   -- terminal_ui() first: it is what records that a terminal UI is attached
   -- (M._had_ui) when this module loaded after the UI did (a lazy-loaded
   -- plugin sees no UIEnter), and on Neovim 0.11 nothing else asks it
   local tty = terminal_ui()
-  return M._suspended or M._leaving or (M._had_ui and not tty)
+  return M._suspended or M._leaving or M._tmux_hidden or (M._had_ui and not tty)
+    or (M._tmux_settling and not but_settle)
 end
 M._writes_held = writes_held
 -- Asked now, when the module loads, for two reasons. A terminal UI can be
@@ -837,6 +847,21 @@ local function note_held(method, a)
   -- invalidates every placement (M._ui_changed)
 end
 
+-- The registry of the images (its fields are set where it is described, below). R.up is the state of the direct
+-- uploads, which go in paced segments (see "Segmented uploads" above send_upload); tty_write and the books of the
+-- stream window read it, so it is made here:
+--   win     the bytes of an upload the terminal may hold unread: 64 KB to 2 MB, doubled when a segment's status
+--           answer comes within up.fast_ms, halved when it takes over up.slow_ms (see R.up.answer)
+--   book    the segments sent and not answered: { bytes, sent at, number }, oldest first (bytes: their sum);
+--           sent, got, paid, uis, last, answered, epoch are its counters, as the frames' book keeps them
+--   cur     the open transmission: its first chunk is written and its last is not yet { job, img, id, wrap }
+--   after   what other writers asked while it was open, in order: { escape, method, args }
+--   dangling, gone   the transmissions a terminal may hold half of (see UP.cut)
+local R = { up = {
+  win = 64 * 1024, book = {}, bytes = 0, sent = 0, got = 0, paid = 0, last = 0, epoch = 0,
+  after = {}, dangling = {}, gone = {}, fast_ms = 100, slow_ms = 200,
+} }
+
 -- A write made from a fast event (a luv callback) waits for the main loop,
 -- which nvim_ui_send and nvim_list_uis need, and so does every write after
 -- it until that queue has been written: the order is kept.
@@ -855,7 +880,10 @@ local function tty_write(s, method, args)
     queued[#queued + 1] = { s, method, args }
     return true
   end
-  if writes_held() then
+  -- (the fence of a hook's redraw is what ends that hold: it goes through it, M._tmux_fence)
+  if writes_held() and not (method == "tmux_fence" and not writes_held(true)) then
+    -- (an upload that is open cannot go on: the terminal is shown no more of it, see UP.cut)
+    if R.up.cur and not (args and args.seg) then R.up.cut("held") end
     M._held_n = (M._held_n or 0) + 1
     M._held_bytes = (M._held_bytes or 0) + #s
     note_held(method, args)
@@ -865,14 +893,38 @@ local function tty_write(s, method, args)
     -- a gif frame's status request: through the UI only, as it is (tmux
     -- answers it itself once it has read what came before, so it is not
     -- wrapped for the terminal outside), and on no other path: its answer
-    -- would go to whatever reads the terminal then
-    if not ui_send_target() or not pcall(vim.api.nvim_ui_send, s) then return false end
+    -- would go to whatever reads the terminal then. A segment of an upload
+    -- (args.up) is asked of the terminal itself: inside tmux 3.2 or later it
+    -- is wrapped, since tmux's own answer would only say that tmux has read
+    -- it, and tmux holds what it has read for a slow link without a limit.
+    -- It goes in the upload's book, noted before the write so that an answer
+    -- that comes during it counts.
+    local up = args and args.up
+    if not ui_send_target() then return false end
+    if up and args.wrap then s = tmux_wrap(s) end
+    if up then R.up.note_sent(args.bytes or 0, args.wrap) end
+    if not pcall(vim.api.nvim_ui_send, s) then
+      if up then R.up.unnote() end
+      return false
+    end
     M._tty_n = (M._tty_n or 0) + 1
     M._tty_bytes = (M._tty_bytes or 0) + #s
     M._ui_send_n = (M._ui_send_n or 0) + 1
     M._ui_send_bytes = (M._ui_send_bytes or 0) + #s
-    ack_note_sent(args and args.bytes or 0)
+    if not up then ack_note_sent(args and args.bytes or 0) end
     return true
+  end
+  -- Nothing reaches the terminal between the first chunk of an upload and its last (the terminal takes every command
+  -- in between as a chunk): what is asked meanwhile waits, in order, behind the upload (R.up.after), and a transmission
+  -- the terminal may hold half of is closed before anything else goes (R.up.flush_dangling).
+  if R.up.cur or R.up.dangling[1] then
+    if not (args and (args.seg or args.mark)) then
+      if R.up.cur then
+        R.up.after[#R.up.after + 1] = { s, method, args }
+        return true
+      end
+      R.up.flush_dangling()
+    end
   end
   -- counted as written, after the wrap for tmux (as the nvim_ui_send line)
   if IN_TMUX and not (args and args.prewrapped) then s = tmux_wrap(s) end
@@ -1295,14 +1347,24 @@ local mark_seq, mark_closed, flight_note = 0, 0, false
 -- answers a marker still in flight at a reset owes from the UIs that stay: the
 -- next marker needs them too (see marker_carry)
 local mark_carry = 0
+-- (R.mark_asked: a bare request for the terminal's name was written since the last UI change, see M.status_fence)
 M._mark_seen, M._mark_off = false, false
-local function acks_reset()
-  if acks and (#acks > 0 or mark_due > 0) then flight_note = true end
+-- `same_terminal`: only tmux's hold changed (the pane hidden or shown, the hold of image_tmux's install): the requests
+-- in flight are given up with the books (tmux may have dropped them), but the terminal and the editor's UI are the
+-- ones they were, so what the terminal showed of itself stays (up.raw, up.unpaced: it is forgotten when a UI attaches,
+-- leaves, is suspended or resumed, and when a terminal that is new to the pane comes, M._ui_enter)
+local function acks_reset(same_terminal)
+  local up = R.up
+  if acks and (#acks > 0 or mark_due > 0 or #up.book > 0) then flight_note = true end
   acks, ack_bytes, ack_given = {}, 0, 0
   ack_sent, ack_got, ack_paid, ack_uis = 0, 0, 0, nil
   ack_answered, ack_last, ack_quiet = false, vim.uv.now(), 0
   mark_due, mark_wanted, mark_closed = 0, true, mark_seq
   mark_carry = 0
+  R.mark_asked = false
+  -- (the segments of an upload start over with them; the window is the link's and stays)
+  up.book, up.bytes, up.sent, up.got, up.paid, up.uis, up.last, up.epoch, up.answered = {}, 0, 0, 0, 0, nil, vim.uv.now(), 0, false
+  if not same_terminal then up.raw, up.unpaced = false, false end
 end
 acks_reset()
 local function terminal_uis()
@@ -1367,22 +1429,42 @@ local function marking() return not M._mark_off and (mark_wanted or mark_due > 0
 -- main loop (the order of writes is kept: the frame waits and asks again),
 -- and not while the writes are held unless `direct` (a drain before the UI
 -- stops). Noted before the write, so an answer that comes during it counts.
-local function send_marker(direct)
-  if M._mark_off or mark_due > 0 or queued or vim.in_fast_event() or not ui_send_target() then return end
-  if not direct and writes_held() then return end
+-- Without nvim_ui_send (Neovim 0.11) nothing is paced and no frame asks for
+-- one; only the palette's fence does (`via_tty`, see M.status_fence), and the
+-- marker then goes through tty_write, raw as always (method "mark": it passes
+-- an upload that is open, as a pace request does), where a terminal UI takes
+-- the writes. Its answer is a DCS, which Neovim 0.11 hands to TermResponse.
+-- `bare`: only the request for the terminal's name, kept out of the books (no
+-- marker is due, nothing waits for its answer). True when it was written.
+local function send_marker(direct, via_tty, bare)
+  if M._mark_off or queued or vim.in_fast_event() or (mark_due > 0 and not bare) then return false end
+  local ui = ui_send_target()
+  if not ui and not (via_tty and terminal_ui()) then return false end
+  if not direct and writes_held() then return false end
   local carried = mark_carry
-  mark_wanted, mark_due, mark_at = false, terminal_uis() + carried, vim.uv.now()
-  mark_carry = 0
-  mark_seq = mark_seq + 1
-  if not pcall(vim.api.nvim_ui_send, MARK) then
-    mark_wanted, mark_due, mark_seq, mark_carry = true, 0, mark_seq - 1, carried
-    return
+  if not bare then
+    mark_wanted, mark_due, mark_at = false, terminal_uis() + carried, vim.uv.now()
+    mark_carry = 0
+    mark_seq = mark_seq + 1
   end
-  M._tty_n = (M._tty_n or 0) + 1
-  M._tty_bytes = (M._tty_bytes or 0) + #MARK
-  M._ui_send_n = (M._ui_send_n or 0) + 1
-  M._ui_send_bytes = (M._ui_send_bytes or 0) + #MARK
-  M._marks_sent = (M._marks_sent or 0) + 1
+  local ok
+  if ui then
+    ok = pcall(vim.api.nvim_ui_send, MARK)
+    if ok then
+      M._tty_n = (M._tty_n or 0) + 1
+      M._tty_bytes = (M._tty_bytes or 0) + #MARK
+      M._ui_send_n = (M._ui_send_n or 0) + 1
+      M._ui_send_bytes = (M._ui_send_bytes or 0) + #MARK
+    end
+  else
+    ok = tty_write(MARK, "mark", { prewrapped = true, mark = true }) == true
+  end
+  if not ok then
+    if not bare then mark_wanted, mark_due, mark_seq, mark_carry = true, 0, mark_seq - 1, carried end
+    return false
+  end
+  if not bare then M._marks_sent = (M._marks_sent or 0) + 1 end
+  return true
 end
 M._send_marker = send_marker
 -- a marker not answered within the lost limit: given up, and markers stay
@@ -1443,13 +1525,135 @@ local function ask_tmux_version()
   run(M._tmux_server_version_cmd, M._tmux_version_cmd)
 end
 
-local function frame_room(nbytes)
+-- Whether the stream may be written to now: not while a drain waits for the answers, and not while a marker is wanted
+-- or on its way (what is sent is sent behind the marker's answer, which settles the books); a marker not answered
+-- within the lost limit is given up.
+function R.up.gate()
   if draining then return false end
   if marking() then
-    -- frames wait for the marker's answer (send_frame sends a wanted one)
     if mark_due == 0 or vim.uv.now() - mark_at < lost_limit() then return false end
     mark_lost()
   end
+  return true
+end
+
+-- The book of the segments of a direct upload (R.up.book), kept as the frames' book is (acks, ack_given and the rest
+-- above): one status request after each segment, and the answers come in order. The frames' requests sent before an
+-- upload's are answered before its own, so an answer pays the frames' book while it holds requests (see the
+-- TermResponse handler), and no frame goes while the upload's book holds any (frame_room). `wrapped`: the request was
+-- wrapped for the terminal inside tmux (its answer goes to the pane tmux hands it to, R.up.lose_wrapped).
+function R.up.note_sent(nbytes, wrapped)
+  local up = R.up
+  up.uis = up.uis or terminal_uis()
+  up.sent = up.sent + 1
+  up.book[#up.book + 1] = { nbytes, vim.uv.now(), up.sent, wrapped == true }
+  up.bytes = up.bytes + nbytes
+  M._up_sent = (M._up_sent or 0) + 1
+end
+-- The answers to the wrapped requests in flight go to another pane now (the focus moved to a sibling, a popup or copy
+-- mode: tmux hands the terminal's answer to the active pane of the window, families.md F10), so they will not come: the
+-- wrapped entries of the book are paid as lost at once, as a marker's answer pays what it follows (R.up.settle), and
+-- the upload goes on with the raw request, which tmux answers itself, until the answers come here again (up.wrap_pace).
+-- Nothing of it lasts beyond that (up.raw is for a terminal that does not answer the wrapped request at all). The raw
+-- entries stay, in order: their answers still come here. Returns how many were paid.
+function R.up.lose_wrapped()
+  local up = R.up
+  local kept, n = {}, 0
+  for _, a in ipairs(up.book) do
+    if a[4] then up.bytes, n = up.bytes - a[1], n + 1 else kept[#kept + 1] = a end
+  end
+  if n == 0 then return 0 end
+  up.book = kept
+  -- (paid and answered alike, so the entries left are paid by the answers that come as they would have been)
+  up.paid = up.paid + n
+  up.got = math.min(up.got + n, up.sent * (up.uis or 1))
+  M._up_lost = (M._up_lost or 0) + n
+  return n
+end
+-- the request noted for a write that failed
+function R.up.unnote()
+  local up = R.up
+  local a = table.remove(up.book)
+  if a then up.bytes, up.sent = up.bytes - a[1], up.sent - 1 end
+end
+-- One status answer: the oldest segment is read (by every terminal UI). The window doubles when the answer came
+-- within up.fast_ms of the request and halves when it took more than up.slow_ms. A segment's wait is the time its
+-- request spent behind everything written before it, so the first segments of a round are answered fast whatever the
+-- window and only the last ones tell what it holds. So only a segment sent after the last change counts: the answers
+-- of the round that change was made in say nothing of the new window, and a burst of fast ones would otherwise take
+-- the window to its limit before the late ones came and the queue with it. The window settles where the queue in
+-- front of a key's echo is a hundred and some milliseconds long, whatever the link (the first, up.seg_max, is the
+-- largest piece a segment is: no more than a window's part goes in one turn of the main loop).
+function R.up.answer()
+  local up = R.up
+  if #up.book == 0 then return false end
+  local uis = up.uis or 1
+  up.got = math.min(up.got + 1, up.sent * uis)
+  local now = vim.uv.now()
+  while #up.book > 0 and up.paid < up.got - (uis - 1) * up.sent do
+    local a = table.remove(up.book, 1)
+    up.bytes = up.bytes - a[1]
+    up.paid = up.paid + 1
+    local waited = now - a[2]
+    note_quiet(now - math.max(up.last, a[2]))
+    if a[3] > up.epoch then
+      if waited < up.fast_ms and up.win < 2 * 1024 * 1024 then
+        up.win, up.epoch = up.win * 2, up.sent
+      elseif waited > up.slow_ms and up.win > 64 * 1024 then
+        up.win, up.epoch = math.floor(up.win / 2), up.sent
+      end
+    end
+    up.last = now
+    up.answered = true
+    M._up_got = (M._up_got or 0) + 1
+  end
+  return true
+end
+-- a marker's answer (it comes after every answer owed before it): every segment sent before it is read
+function R.up.settle()
+  local up = R.up
+  if #up.book == 0 then return end
+  M._up_got = (M._up_got or 0) + #up.book
+  up.book, up.bytes = {}, 0
+  up.paid, up.got = up.sent, up.sent * (up.uis or 1)
+  up.last, up.answered = vim.uv.now(), true
+end
+-- The room the terminal has for more of an upload, in bytes. No answer for the lost limit: the answers are lost, and
+-- the book is emptied (as for the frames). Before the terminal has answered a request at all (since the last UI
+-- change), the requests in flight are given up when the oldest has gone unanswered for M._ack_timeout_ms, as for the
+-- frames, and the rest goes on without waiting for what may never come. A wrapped request whose answer tmux now hands
+-- to another pane (the editor's pane no longer has the focus: R.answers_here) is paid as lost at once (R.up.lose_wrapped,
+-- also called when image_tmux tells of the change, M._tmux_answers). Inside tmux a wrapped request is given up after
+-- M._ack_timeout_ms even after answers have come and while they come here: a terminal that does not answer it would keep
+-- the editor waiting for the lost limit at each round. The request is then the raw one for this terminal (tmux answers
+-- that itself; acks_reset says until when), and when a raw one is not answered either, the rest of the upload is written
+-- without requests (what it was before it was paced).
+function R.up.room()
+  local up = R.up
+  if #up.book > 0 and up.book[1][4] and not R.answers_here() then R.up.lose_wrapped() end
+  if #up.book > 0 then
+    local now = vim.uv.now()
+    local wrapped = up.book[1][4]
+    if now - math.max(up.last, up.book[1][2]) >= lost_limit() then
+      M._ack_timeouts = (M._ack_timeouts or 0) + 1
+      up.book, up.bytes = {}, 0
+      up.paid, up.got = up.sent, up.sent * (up.uis or 1)
+    elseif now - up.book[1][2] >= M._ack_timeout_ms and (not up.answered or wrapped) then
+      M._ack_timeouts = (M._ack_timeouts or 0) + 1
+      up.book, up.bytes = {}, 0
+      up.paid, up.got = up.sent, up.sent * (up.uis or 1)
+      if wrapped then up.raw = true else up.unpaced = true end
+    end
+  end
+  return up.unpaced and math.huge or (up.win - up.bytes)
+end
+
+local function frame_room(nbytes)
+  if not R.up.gate() then return false end
+  -- (frames are skipped while an upload is open or its last segments are not read: their answers come first, so a
+  -- frame's request after them is the answer after theirs; answers lost for the lost limit end that wait)
+  if #R.up.book > 0 then R.up.room() end
+  if R.up.cur or #R.up.book > 0 then return false end
   if #acks == 0 then return true end
   local now = vim.uv.now()
   if now - math.max(ack_last, acks[1][2]) >= lost_limit() then
@@ -1523,6 +1727,7 @@ local function got_mark()
   acks, ack_bytes, ack_given = {}, 0, 0
   ack_paid, ack_got = ack_sent, ack_sent * (ack_uis or 1)
   ack_answered, ack_last = true, now
+  R.up.settle()
   if not in_send and next(placements) then pcall(M._catch_up) end
 end
 -- answers the terminal still owes: frame requests it has answered before,
@@ -1531,8 +1736,9 @@ end
 local function expect_answers()
   return ack_answered or (mark_due > 0 and not M._mark_off)
     or (flight_note and M._mark_seen and not M._mark_off)
+    or (#R.up.book > 0 and (R.up.answered or (M._mark_seen and not M._mark_off)))
 end
-local function in_flight() return #acks > 0 or mark_due > 0 end
+local function in_flight() return #acks > 0 or mark_due > 0 or #R.up.book > 0 end
 -- Before Neovim's UI stops reading the terminal (quit, CTRL-Z, :detach) the
 -- requests in flight are answered: an answer that comes after it goes to
 -- the shell. The UI's own wait for its DA1 answer would read them too, but
@@ -1557,7 +1763,7 @@ local function in_flight() return #acks > 0 or mark_due > 0 end
 -- resume or an attach, so its answer does not reach the shell. A drain ends
 -- with the last answer, so a faster link than the one measured costs nothing.
 local function drain_limit()
-  local n = #acks + (mark_due > 0 and 1 or 0)
+  local n = #acks + #R.up.book + (mark_due > 0 and 1 or 0)
   return math.max(M._ack_timeout_ms, math.min(lost_limit(), n * M._link_quiet))
 end
 local function drain_acks(ask)
@@ -1626,13 +1832,15 @@ end
 function M._acks_info()
   return { n = #acks, given = ack_given, bytes = ack_bytes, answered = ack_answered, uis = ack_uis,
            mark = mark_due, wanted = mark_wanted, note = flight_note, seq = mark_seq, closed = mark_closed,
-           carry = mark_carry, quiet = ack_quiet, link = M._link_quiet }
+           carry = mark_carry, quiet = ack_quiet, link = M._link_quiet,
+           up = { win = R.up.win, n = #R.up.book, bytes = R.up.bytes, open = R.up.cur ~= nil, after = #R.up.after } }
 end
 
 -- For another module that writes a question of its own to the terminal and
 -- counts the status answers (ESC [ 0 n) that end it: the status answers of
--- gif frames still in flight come before its own, and nothing about them
--- says whose they are. Called right before its write, it returns
+-- gif frames and upload segments still in flight come before its own, and
+-- nothing about them says whose they are. Called right before its write, it
+-- returns
 --   passed, owed
 -- `passed` is a function: true once every status answer to a request
 -- written before the call has been read. The module ignores the status
@@ -1641,22 +1849,51 @@ end
 -- used), and `passed` is true once that marker has been answered by every
 -- terminal UI, in order after every earlier answer; a reset of the books, or
 -- the marker given up, passes it too. Otherwise `passed` is true at once, and
--- `owed` is the number of status answers still owed to the frames' requests
--- (markers off, or no marker could be written now), to be ignored first. With
--- nothing in flight: true, 0. Never a request or a marker is written when no
--- frame can be paced (no nvim_ui_send, or no terminal UI).
+-- `owed` is the number of status answers still owed to the frames' and the
+-- uploads' requests (markers off, or no marker could be written now), to be
+-- ignored first. With nothing in flight: true, 0.
+--
+-- opts.always: the module also wants to know when the terminal has read what
+-- was written before its question, whatever that was (a screen redraw, the
+-- editor's other output, an upload on Neovim 0.11, where nothing is paced and
+-- no request is in flight): its time limit then counts from when the terminal
+-- reached the question, not from the write, which a link that needs seconds
+-- for what came before it would otherwise spend. A marker is written with
+-- nothing in flight too, on Neovim 0.11 as well (through tty_write, see
+-- send_marker); its answer is a DCS, which both versions hand to TermResponse.
+-- But only once a terminal answer has proved that the terminal answers
+-- XTVERSION (M._mark_seen: any such answer, Neovim's own included). A terminal
+-- that does not (mosh, Apple Terminal) would hold the module's own give-up,
+-- which a status answer to its question ends at once, until the marker was
+-- given up, and the books would wait for it at quit. So until then the
+-- question is asked as without `always`, and the request for the terminal's
+-- name goes out in front of it once (per UI change), outside the books: its
+-- answer, if it comes, is what the next question rests on. Never a request or
+-- a marker is written when no frame can be paced (no terminal UI; no
+-- nvim_ui_send, except for opts.always).
 local function always_passed() return true end
-function M.status_fence()
-  if not (lua_encodes() and ui_send_target()) then return always_passed, 0 end
-  if not (#acks > 0 or mark_due > 0 or flight_note) then return always_passed, 0 end
+function M.status_fence(opts)
+  local always = type(opts) == "table" and opts.always == true
+  local ui = ui_send_target()
+  if not lua_encodes() or not (ui or (always and terminal_ui())) then return always_passed, 0 end
+  local requests = #acks > 0 or flight_note or #R.up.book > 0
+  if always and not M._mark_off and not (M._mark_seen or requests) then
+    if mark_due == 0 and not R.mark_asked and send_marker(false, true, true) then R.mark_asked = true end
+    return always_passed, 0
+  end
+  local busy = requests or mark_due > 0
+  if not (busy or (always and not M._mark_off)) then return always_passed, 0 end
   if not M._mark_off then
-    if mark_due == 0 then mark_wanted = true; send_marker() end
+    if mark_due == 0 then
+      if busy then mark_wanted = true end
+      send_marker(false, always)
+    end
     if mark_due > 0 then
       local want = mark_seq
       return function() return mark_closed >= want end, 0
     end
   end
-  return always_passed, math.max(0, ack_sent * (ack_uis or 1) - ack_got)
+  return always_passed, math.max(0, ack_sent * (ack_uis or 1) - ack_got) + math.max(0, R.up.sent * (R.up.uis or 1) - R.up.got)
 end
 
 -- A gif that skipped a frame for want of room waits (p.stale, and p.stale_at
@@ -1748,6 +1985,12 @@ end
 -- (no ghost/double rendering).
 local function send_frame(p)
   local frame = p.frames[p.frame_idx]
+  -- an upload is open: nothing goes between its chunks, and the frame is not queued behind it (it waits, as for want of room)
+  if R.up.cur then
+    M._frames_held = (M._frames_held or 0) + 1
+    mark_waiting(p)
+    return
+  end
   local paced = lua_encodes() and ui_send_target()
   if paced then
     ask_tmux_version()
@@ -1850,18 +2093,29 @@ end
 -- id), so the placeholders showing that id refresh on each tick. Each tick
 -- shows the frame of the gif's clock (M._clock_frame), so a late tick never
 -- slows the animation down.
-local function start_animation(p, cell_id)
+local function start_animation(p, cell_id, resume)
   if not p or not p.frames or #p.frames < 2 then return end
   if M._anim_paused then return end
   if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer) end
-  p.frame_idx = 1
-  p.t0 = M._now_ms()
+  -- (`resume`: a gif whose output was hidden goes on from its clock, R.resume_parked)
+  if not resume then
+    p.frame_idx = 1
+    p.t0 = M._now_ms()
+  end
+  p.parked = nil
   p.cell_id = cell_id
   local function tick()
     -- Stop if the placement was cleared from under us.
     if p.dead or (placements[cell_id] ~= p and not (p.keys and next(p.keys) ~= nil)) then
       if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer) end
       p.timer = nil
+      return
+    end
+    -- Every key of it is a hidden output's (M.hide): the timer stops and the clock is kept (p.t0); sync_view starts it
+    -- again when the output shows (R.resume_parked). One that is only out of view ticks on and sends nothing (below).
+    if R.all_hidden(p, cell_id) then
+      if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer) end
+      p.timer, p.stale, p.stale_at, p.parked = nil, true, nil, cell_id
       return
     end
     local now = M._now_ms()
@@ -1896,7 +2150,28 @@ local function start_animation(p, cell_id)
   end
   p.timer = vim.uv.new_timer()
   local _, w0 = M._clock_frame(p, p.t0)
+  if resume then w0 = 1 end
   pcall(p.timer.start, p.timer, math.max(1, math.ceil(w0 or 100)), 0, vim.schedule_wrap(tick))
+end
+-- Are all the keys of an animation in replace mode those of hidden outputs (M.hide)?
+function R.all_hidden(p, first)
+  local any = false
+  for key in pairs((p.keys and next(p.keys) ~= nil) and p.keys or { [first] = true }) do
+    local e = R.entries[key]
+    if not (e and e.hidden) then return false end
+    any = true
+  end
+  return any
+end
+-- the animations in replace mode that stopped while their output was hidden and show again go on (sync_view)
+function R.resume_parked()
+  if M._anim_paused or writes_held() then return end
+  for _, p in pairs(placements) do
+    local cid = p.parked
+    if cid and not p.timer and not p.dead and not R.all_hidden(p, cid) and any_on_screen(p, cid) then
+      start_animation(p, cid, true)
+    end
+  end
 end
 
 -- Pause / resume all gif animations. Diagnostic + workaround: each animated
@@ -1954,7 +2229,7 @@ end
 
 local key_owner = {}   -- registry key -> the owner (a cell in one buffer) that asked for it
 
-local R = {
+for k, v in pairs({
   entries = {},          -- key -> entry
   imgs = {},             -- ih -> img
   by_id = {},            -- id -> img (the live ids)
@@ -1964,7 +2239,7 @@ local R = {
   names_n = 0,
   stat = { uploads = 0, terminal_bytes = 0, evictions = 0, prepares = 0, probes = 0, refreshes = 0 },
   by_owner = {},         -- owner -> { key -> true }: the output keys of each owner (key_owner by owner)
-}
+}) do R[k] = v end
 M._registry = R
 
 local function conf()
@@ -2626,25 +2901,166 @@ function M.storage()
 end
 function M.budget() return math.floor(M.storage() * 0.8) end
 
--- ── the medium (D6) ──
--- Three steps, in this order: shared memory (t=s), a temporary file (t=t), direct (o=z). Each upload takes
--- the first the terminal confirmed and the library can make for that canvas. The terminal is asked about the
--- first two at once: a 3-byte object for each and both a=q in one write, shared memory first. A step is
--- confirmed by its OK answer, or by its object being gone (a terminal unlinks what it reads, and Neovim 0.11
--- hands over no answer); refused by an error answer, by a later step being confirmed first (the terminal
--- reads in order) or by what is still unanswered after M._probe_ms. The medium is known as soon as every
--- step before the first confirmed one is settled; the file step's answer is kept in M._file_ok also when
+-- ── the medium (D6) and the terminal's identity ──
+-- Pictures are drawn only for a terminal that names itself Ghostty or kitty (image_term.lua: its environment, its
+-- XTVERSION answer, inside tmux its clients' names) and confirms a medium.
+-- Three steps, in this order: shared memory (t=s), a temporary file (t=t), direct (o=z); the terminal is asked about
+-- all three at once, in one write: a 3-byte object for each of the first two and a pixel in the escape itself for
+-- the third. Each upload takes the
+-- first the terminal confirmed and the library can make for that canvas. A step is confirmed by its OK answer, or
+-- by its object being gone (a terminal unlinks what it reads, and Neovim 0.11 hands over no answer); refused by an
+-- error answer, by a later step being confirmed first (the terminal reads in order) or by what is still unanswered
+-- after M._probe_ms. The decision (R.graphics, true or false; nil while asked) is made by PR.verdict:
+--   graphics   the identity is kitty and the first step in order is confirmed, every step before it settled
+--   text       the identity is another terminal (at once, or when its XTVERSION answer names it), every step is
+--              refused, M._probe_ms pass with none confirmed, or one is confirmed and the identity is still unknown
+--              then (the proposal: "No answer within the timeout means no graphics: text mode")
+-- Neovim 0.11 delivers no APC answer: its s and t steps are confirmed by their objects, and the direct step is taken
+-- at the limit when neither was read and the identity is kitty. An answer after the limit still counts and decides
+-- again (R.late keeps the steps until the next question). The file step's answer is kept in M._file_ok also when
 -- shared memory won. Every object of a question goes when its question ends or is cancelled.
 M._probe_ms, M._stat_ms = 1500, 50
 M._apc_answers = vim.api.nvim_ui_send ~= nil  -- Neovim 0.12 hands the terminal's APC answers over
 local medium, probe = nil, nil               -- "shm" | "file" | "direct" | nil; the questions in flight
 local qid_n = 0
 M._file_ok = false                           -- the terminal reads temporary files (the file step's answer)
+R.term = require("jupynvim.notebook.image_term")
+-- tmux (image_tmux.lua): what the pane's visibility, the option allow-passthrough and the clients' terminals say. Its
+-- tracking starts with the first image request (R.tmux_start): an editor that draws no image sets nothing in tmux.
+R.tmux = require("jupynvim.notebook.image_tmux")
+R.TMUX_OFF_WHY = "tmux passes no images to the terminal (allow-passthrough is off): text mode"
+R.TMUX_OFF_MSG = 'jupynvim: tmux passes no images to the terminal (allow-passthrough is off), so they show as text. '
+  .. 'Add "set -g allow-passthrough on" to your tmux.conf, or run: tmux set -g allow-passthrough on'
+-- the forms the message line shows (widest first, each names the setting and says how the images show until then):
+-- the first fits 160 columns, the second 80 with Neovim's defaults (68 cells), the third a little narrower
+R.TMUX_OFF_FORMS = {
+  "jupynvim: images show as text until tmux allow-passthrough is on: run tmux set -g allow-passthrough on",
+  "jupynvim: images show as text until tmux allow-passthrough is on",
+  "jupynvim: images as text until tmux allow-passthrough on",
+}
+-- the message, once per session (the caller): through the notice of the plugin's main module (backend/connect.lua
+-- installs it there), which shows the line or the first form that fits the message line (never a hit-enter prompt) and
+-- keeps the whole line in :messages and the log; with no such notice, or one that fails: one vim.notify of the
+-- shortest form, cut to the message line
+function R.say_tmux_off()
+  local J = package.loaded["jupynvim"]
+  if type(J) == "table" and type(J._notice) == "function"
+      and pcall(J._notice, vim.log.levels.WARN, R.TMUX_OFF_MSG, R.TMUX_OFF_FORMS, R.TMUX_OFF_MSG) then
+    return
+  end
+  local last = R.TMUX_OFF_FORMS[#R.TMUX_OFF_FORMS]
+  local okn, line = pcall(function() return require("jupynvim.native")._one_line(R.TMUX_OFF_MSG, last) end)
+  vim.notify(okn and type(line) == "string" and line or last, vim.log.levels.WARN)
+end
+-- allow-passthrough is off: nothing reaches the terminal, whatever it is
+function R.pass_off() return M._in_tmux and R.tmux_pass == "off" end
+-- Does the terminal's answer to a request wrapped for it come to this pane (families.md F10)? Outside tmux it does. Inside,
+-- tmux hands it to the active pane of the window a client shows (image_tmux.answers_of), so what asks for an answer is
+-- written only while this is that pane: the medium question on Neovim 0.12 (the answers are what it is for), the animation
+-- fence, the wrapped pace request of an upload. When tmux cannot be asked (no pane to name, a tmux that does not answer)
+-- the state stays unknown and nothing says otherwise: as before this rule, the answers come. While its first answer is
+-- awaited nothing is known, and what could wait does. With no client attached there is no terminal to answer, so nothing
+-- can be handed to another pane: what asks is written as it always was (the question is answered by nobody and ends in
+-- text mode at its limit, and the client that attaches is asked again, M._ui_enter; an editor that a harness runs under
+-- a relay inside a tmux pane, with no client at all, is asked and answered on its own terminal).
+-- (R.provisional: the decision is a stand-in taken while no question could be asked, R.ask_owed: the question is still to
+-- be asked, PR.provisional and M.probe_medium; both are fields of R, which is where this chunk keeps what is new)
+function R.answers_here()
+  if not M._in_tmux then return true end
+  local st = R.tmux.state
+  if st.known then return st.answers == true or #(st.clients or {}) == 0 end
+  return R.tmux.ready()
+end
+function R.tmux_start()
+  if not M._in_tmux then return end
+  if R.tmux_started then R.tmux.poke(); return end
+  if R.configured() == "text" then return end
+  R.tmux_started = true
+  R.tmux.start()
+end
 
 function M.medium() return medium end
 
 -- (one table for the steps of a question: this chunk is near Lua's limit of local variables)
 local PR = {}
+
+-- Which terminal is this: "kitty", "other" or "unknown", and why. Outside tmux its XTVERSION answer once it came,
+-- else its environment; inside tmux (which answers XTVERSION itself) the names of the clients that show the pane
+-- (R.client_names, from image_tmux), else the environment's kitty variables, else unknown.
+function R.identity()
+  local T = R.term
+  if M._in_tmux then
+    local any_kitty, any_other
+    for _, n in ipairs(R.client_names or {}) do
+      local k, nm = T.of_name(n)
+      if k == "kitty" then any_kitty = any_kitty or nm elseif k == "other" then any_other = any_other or nm end
+    end
+    if any_other then return "other", "tmux client " .. any_other end
+    if any_kitty then return "kitty", "tmux client " .. any_kitty end
+    local k, why = T.of_env(os.getenv, true)
+    if k == "kitty" then return k, why end
+    return "unknown", "no tmux client names its terminal"
+  end
+  local xt = M._xtversion
+  if xt then
+    if R.xt_for ~= xt then
+      local k, nm = T.of_name(xt)
+      R.xt_for, R.xt_id, R.xt_why = xt, k, k and ("XTVERSION " .. nm) or nil
+    end
+    if R.xt_id then return R.xt_id, R.xt_why end
+    -- (the last answer is another layer's own, tmux's: the terminal's name that came before it stands)
+    if R.xt_named then return R.xt_named[1], R.xt_named[2] end
+  end
+  return T.of_env(os.getenv)
+end
+function M.identity() return R.identity() end
+
+-- The terminals of the clients that show the pane (inside tmux; a list of the names tmux gives them, or nil).
+function M._set_client_names(names)
+  R.client_names = names
+  R.identity_changed()
+end
+
+-- The renderer the user asked for, "placeholder" by default (the old name of text is mapped here too).
+function R.configured()
+  local r = conf().image_renderer
+  if r == "chafa" then r = "text" end
+  return r or "placeholder"
+end
+
+-- Can a question still come? A terminal UI that takes writes, the library writing through Lua, no medium taken by
+-- hand, nothing decided yet, and the renderer not text.
+function R.askable()
+  if medium ~= nil or R.graphics ~= nil then return false end
+  if R.configured() == "text" then return false end
+  return terminal_ui() and lua_encodes() and lib_mode() ~= "off"
+end
+
+-- Do the pictures show as pixels (true), as text (false), or is the terminal being asked (nil)? Text mode by the
+-- user's choice is false; decided by the question once it has; else the identity: another terminal false, and a
+-- terminal that is Ghostty or kitty true unless a question is still to come.
+function M.graphics()
+  if R.configured() == "text" then return false end
+  if R.pass_off() then return false end
+  if R.graphics ~= nil then return R.graphics end
+  local id = R.identity()
+  if id == "other" then return false end
+  if R.askable() then return nil end
+  return id == "kitty"
+end
+
+-- One line for :checkhealth and :JupynvimRenderStats: why the pictures are what they are.
+function M.why()
+  if R.configured() == "text" then return "image_renderer is text" end
+  if R.pass_off() then return R.TMUX_OFF_WHY end
+  if R.graphics ~= nil and R.why then return R.why end
+  local id, w = R.identity()
+  if id == "other" then return "the terminal is not Ghostty or kitty (" .. w .. "): text mode" end
+  local g = M.graphics()
+  if g == nil then return "asking the terminal (" .. w .. ")" end
+  if g then return "the terminal is Ghostty or kitty (" .. w .. "); no question was asked" end
+  return "no question can be asked and the environment names no Ghostty or kitty (" .. w .. "): text mode"
+end
 
 -- a question's objects go however it ended (a terminal that read one unlinked it already, and nothing is
 -- there to remove)
@@ -2669,44 +3085,199 @@ function M.set_medium(m)
   medium = m
   M._file_ok = (m == "file")
   PR.cancel()
+  -- (a medium taken by hand is no answer of a terminal: the identity says what is drawn, nothing is decided)
+  R.late, R.graphics, R.why = nil, nil, nil
+  R.provisional, R.ask_owed = nil, nil
+  PR.provisional_reset()
   if m ~= nil then M._sync_soon() end
 end
 
 local function use_wrap() return M._in_tmux end
 
--- The medium is the first confirmed step once every step before it is settled, direct when every step was
--- refused; the question ends, and its objects go, once every step is settled.
-function PR.decide()
-  local p = probe
-  if not p then return end
-  if medium == nil then
-    local pick, waiting = nil, false
-    for _, st in ipairs(p.steps) do
-      if st.st == "asked" then waiting = true; break end
-      if st.st == "ok" then pick = st.kind; break end
-    end
-    if pick == nil and not waiting then pick = "direct" end
-    if pick ~= nil then
-      medium = pick
-      M._probe_result = pick
-      M._sync_soon()
-    end
+-- What the steps of a question and the identity decide now: graphics (true, with the step that is the medium), text
+-- (false), or nil to wait. The question's steps are in order; the medium is the first that is confirmed once every
+-- step before it is settled.
+PR.STEP_NAME = { shm = "shared memory", file = "a temporary file", direct = "direct transmission" }
+function PR.verdict(p)
+  if R.pass_off() then return false, nil, R.TMUX_OFF_WHY end
+  local id, idwhy = R.identity()
+  if id == "other" then return false, nil, "the terminal is not Ghostty or kitty (" .. idwhy .. "): text mode" end
+  local pick, waiting
+  for _, st in ipairs(p.steps) do
+    if st.st == "asked" then waiting = true; break end
+    if st.st == "ok" then pick = st; break end
   end
+  if pick then
+    if id == "kitty" then return true, pick.kind, "the terminal confirmed " .. PR.STEP_NAME[pick.kind] .. " (" .. idwhy .. ")" end
+    if p.over then
+      return false, nil, "the terminal confirmed " .. PR.STEP_NAME[pick.kind] .. " but did not name itself within " .. M._probe_ms
+        .. " ms (" .. idwhy .. "): text mode"
+    end
+    return nil
+  end
+  if waiting then return nil end
+  if p.over then
+    -- (a question lost on its way decides nothing: the stand-in it left stands until an answer comes, PR.lost)
+    if p.lost then return nil end
+    return false, nil, "no answer within " .. M._probe_ms .. " ms: no graphics, text mode"
+  end
+  return false, nil, "the terminal refused shared memory, a file and direct transmission: text mode"
+end
+
+-- Set the decided value. A change sets R.graphics, draws every notebook again when what is shown changed (text to
+-- pixels or back), asks for the pictures that wait, and tells User JupynvimGraphics (data: { graphics, medium }).
+function PR.set(g, pick, why)
+  local before = M.supported()
+  R.why = why
+  -- (a verdict replaces a stand-in, PR.provisional: the medium it took goes, or is the one the terminal confirmed; with
+  -- graphics unchanged only the medium of later uploads changes, nothing is drawn or sent again)
+  if g and pick and (medium == nil or R.provisional) then medium = pick; M._probe_result = pick
+  elseif R.provisional and not g then medium = nil end
+  R.provisional, R.ask_owed = nil, nil
+  -- (a question that was lost is answered or decided: nothing is asked again for it, PR.lost)
+  PR.reask_stop()
+  R.reask_n, R.ask_later = 0, nil
+  local changed = R.graphics ~= g
+  R.graphics = g
+  M._sync_soon()
+  if not changed then return end
+  if M.supported() ~= before then M._refresh_all() end
+  if not M._leaving then
+    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "JupynvimGraphics", modeline = false,
+      data = { graphics = g, medium = medium } })
+  end
+end
+
+-- A stand-in decision: the question cannot be asked now (inside tmux with another pane of the window focused: the terminal's
+-- answer would go to that pane, which would read it as typed text), and the pictures should not wait for it. Nothing is
+-- written. Direct transmission needs no shared memory and no file, every terminal that draws Kitty graphics takes it, and
+-- tmux names the terminals of the clients: when it names at least one and every name is Ghostty or kitty the pictures are
+-- pixels by direct transmission, and else (no name, or one that is not) text. The question is asked when the answers come
+-- here (M._tmux_answers), and its verdict replaces this decision (PR.set): a medium for later uploads when graphics stays.
+-- A client that has just attached has not told tmux its terminal's name yet (the answer to tmux's XTVERSION request is on its
+-- way, and image_tmux asks again every 250 ms): with no name and such a client the decision waits, at most M._probe_ms (the
+-- limit a question has too), and the boxes stay reserved, instead of showing half blocks for a moment and the pictures after
+-- them; nil is that wait.
+function PR.provisional_choice()
+  local names = R.client_names or {}
+  local all_kitty = #names > 0
+  for _, n in ipairs(names) do
+    if (R.term.of_name(n)) ~= "kitty" then all_kitty = false end
+  end
+  if all_kitty then
+    return true, "direct", "tmux: another pane has the focus, direct transmission until the terminal can be asked"
+  end
+  if #names == 0 and not R.names_waited and ((R.tmux.state or {}).unnamed or 0) > 0 then return nil end
+  return false, nil, "tmux: another pane has the focus, text mode until the terminal can be asked"
+end
+function PR.provisional_wait()
+  if R.names_timer then return end
+  local t = vim.uv.new_timer()
+  R.names_timer = t
+  t:start(M._probe_ms, 0, vim.schedule_wrap(function()
+    pcall(t.stop, t); pcall(t.close, t)
+    if R.names_timer ~= t then return end
+    R.names_timer, R.names_waited = nil, true
+    if R.ask_owed and R.graphics == nil and not probe then pcall(M.probe_medium) end
+  end))
+end
+-- (what a new terminal or a medium taken by hand ends: the wait for a name, and its limit, and the asking again of a
+-- question that was lost, PR.lost)
+function PR.provisional_reset()
+  local t = R.names_timer
+  R.names_timer, R.names_waited = nil, nil
+  if t then pcall(t.stop, t); pcall(t.close, t) end
+  PR.reask_stop()
+  R.reask_n, R.ask_later = 0, nil
+end
+
+-- A question that was lost on its way. Inside tmux silence is no answer of the terminal: tmux drops what the pane wrote
+-- for a client that reads its output too slowly (it redraws that client from the screen afterwards, and a question
+-- wrapped for the terminal is in no screen), and hands an answer to whichever pane has the focus when it comes. So when
+-- nothing at all came back within the limit and tmux names every client Ghostty or kitty, the decision is D8's stand-in,
+-- direct transmission (every Kitty-graphics terminal takes it, and it needs no shared memory or file), and the question
+-- stays owed: asked again after M._reask_ms (doubled each time, M._reask_max times), and at once when the answers come to
+-- this pane again (M._tmux_answers) or the writes are released (up.flush_after); a late answer to the lost one still
+-- decides (R.late). A client tmux does not name as one of those keeps text mode. True when it took the stand-in.
+M._reask_ms, M._reask_max = 2000, 4
+function PR.lost(p)
+  if p.heard or not M._in_tmux or not M._apc_answers or R.pass_off() then return false end
+  local names = R.client_names or {}
+  if #names == 0 then return false end
+  for _, n in ipairs(names) do
+    if (R.term.of_name(n)) ~= "kitty" then return false end
+  end
+  local how = R.answers_here() and "it is asked again" or "another pane has the focus, it is asked when this one has it"
+  PR.provisional(true, "direct", ("tmux: no answer within %d ms (the question was lost on its way: %s); direct transmission until it is answered")
+    :format(M._probe_ms, how))
+  R.ask_owed, R.ask_later = true, true
+  PR.reask_arm()
+  return true
+end
+function PR.reask_stop()
+  local t = R.reask_timer
+  R.reask_timer = nil
+  if t then pcall(t.stop, t); pcall(t.close, t) end
+end
+function PR.reask_arm()
+  if R.reask_timer or (R.reask_n or 0) >= M._reask_max then return end
+  local t = vim.uv.new_timer()
+  R.reask_timer = t
+  t:start(M._reask_ms * 2 ^ (R.reask_n or 0), 0, vim.schedule_wrap(function()
+    pcall(t.stop, t); pcall(t.close, t)
+    if R.reask_timer ~= t then return end
+    R.reask_timer = nil
+    R.reask_n = (R.reask_n or 0) + 1
+    if R.ask_owed and R.provisional and not probe then
+      R.ask_later = nil
+      pcall(M.probe_medium)
+    end
+  end))
+end
+function PR.provisional(g, m, why)
+  local before = M.supported()
+  R.why = why
+  medium = m
+  R.provisional = true
+  local changed = R.graphics ~= g
+  R.graphics = g
+  M._sync_soon()
+  if not changed then return end
+  if M.supported() ~= before then M._refresh_all() end
+  if not M._leaving then
+    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "JupynvimGraphics", modeline = false,
+      data = { graphics = g, medium = medium } })
+  end
+end
+
+-- Decide from a question (in flight or kept in R.late), and end it once every step is settled and the value is
+-- decided.
+function PR.apply(p)
+  local g, pick, why = PR.verdict(p)
+  if g ~= nil then PR.set(g, pick, why) end
+  if probe ~= p or g == nil then return end
+  -- (the direct step only matters when no step before it was confirmed: nothing waits for its answer then)
+  if pick and pick ~= "direct" and p.steps[3].st == "asked" then p.steps[3].st = "no" end
   for _, st in ipairs(p.steps) do
     if st.st == "asked" then return end
   end
   probe = nil
   PR.drop(p)
   M._file_ok = p.steps[2].st == "ok"
+  R.late = p
 end
 
--- A step is confirmed (the terminal reads shared memory, or files) or refused. A confirmed step refuses every
--- step before it that is still unanswered: the terminal reads in order, so it would have answered it first.
+-- A step is confirmed (the terminal reads shared memory, or files, or takes direct) or refused. A confirmed step
+-- refuses every step before it that is still unanswered: the terminal reads in order, so it would have answered it
+-- first. An OK after the limit still confirms a step that timed out.
 function PR.settle(step, ok)
-  local p = probe
-  if not p or step.st ~= "asked" then return end
+  local p = probe or R.late
+  if not p then return end
+  -- (the terminal answered something: its silence was no lost question, PR.lost)
+  p.heard = true
+  if step.st ~= "asked" and not (step.expired and ok) then return end
   if ok then
-    step.st = "ok"
+    step.st, step.expired = "ok", nil
     for _, st in ipairs(p.steps) do
       if st == step then break end
       if st.st == "asked" then st.st = "no" end
@@ -2714,7 +3285,63 @@ function PR.settle(step, ok)
   else
     step.st = "no"
   end
-  PR.decide()
+  PR.apply(p)
+end
+
+-- The limit: whatever is unanswered is refused. Neovim 0.11 hands over no answer, so there the direct step is taken
+-- when neither shared memory nor the file was read and the terminal is Ghostty or kitty.
+function PR.expire(p)
+  p.over = true
+  local steps = p.steps
+  if not M._apc_answers and steps[3].st == "asked" and steps[1].st ~= "ok" and steps[2].st ~= "ok"
+      and R.identity() == "kitty" then
+    steps[3].st = "ok"
+  end
+  for _, st in ipairs(steps) do
+    if st.st == "asked" then st.st, st.expired = "no", true end
+  end
+  -- (inside tmux nothing at all back is a question lost on its way: a stand-in, and it stays owed)
+  if PR.lost(p) then
+    p.lost = true
+    if probe == p then
+      probe = nil
+      PR.drop(p)
+    end
+    M._file_ok = false
+    R.late = p
+    return
+  end
+  PR.apply(p)
+end
+
+-- The terminal's name changed (an XTVERSION answer, a tmux client): the decision is made again.
+function R.identity_changed()
+  local id, why = R.identity()
+  local p = probe or R.late
+  if p then
+    -- (a question that ended in silence before tmux named the terminal: named Ghostty or kitty now, its silence was a
+    -- question lost on its way, PR.lost, and not a terminal without graphics)
+    if p ~= probe and p.over and not p.heard and not p.lost and PR.lost(p) then
+      p.lost = true
+      return
+    end
+    PR.apply(p)
+    return
+  end
+  if id == "other" then
+    -- (a stand-in decision is a decision of text mode now: nothing is left to ask a terminal that is another one)
+    if R.graphics ~= false or R.provisional then PR.set(false, nil, "the terminal is not Ghostty or kitty (" .. why .. "): text mode") end
+  elseif R.graphics == false then
+    -- text only because of a name that said another terminal (or, inside tmux with another pane focused, because no name
+    -- said Ghostty or kitty yet) and nothing was asked: it is asked now, or a stand-in is taken again with the new name
+    local before = M.supported()
+    R.graphics, R.why, R.provisional = nil, nil, nil
+    if M.supported() ~= before then M._refresh_all() end
+    M._sync_soon()
+  elseif R.graphics == nil and R.ask_owed then
+    -- the decision was waiting for a name (PR.provisional_choice): taken now, by the next sync
+    M._sync_soon()
+  end
 end
 
 local function probe_tick()
@@ -2726,57 +3353,101 @@ local function probe_tick()
     if st.st == "asked" and st.name and Job().shm_stat({ st.name }) == 0 then PR.settle(st, true) end
   end
   if probe ~= p then return end
-  if now_ms() - p.t0 >= M._probe_ms then
-    for _, st in ipairs(p.steps) do
-      if st.st == "asked" then st.st = "no" end
-    end
-    PR.decide()
-  end
+  if now_ms() - p.t0 >= M._probe_ms then PR.expire(p) end
 end
 
--- The questions: XTVERSION first (so the answer to ours can tell whether the terminal answers markers at
--- all), then both queries in one write. Only with a terminal UI that takes writes; asked at most once at a
--- time. A step whose object the library cannot make (no shared memory, a temp folder it cannot use) is
--- refused and not asked; with neither asked the medium is direct at once and nothing is written.
+-- The questions: XTVERSION first (the terminal's name, and so the answer to ours can tell whether the terminal
+-- answers markers at all), then the three queries in one write. Only with a terminal UI that takes writes; asked
+-- at most once at a time, and once for a terminal (the decision stands until another attaches, M._ui_enter, or an
+-- answer after the limit changes it). Nothing is asked, and text mode is set at once, when the identity is another
+-- terminal; nothing is asked when image_renderer is text. A step whose object the library cannot make (no shared
+-- memory, a temp folder it cannot use) is refused and not asked; the direct step needs none.
 function M.probe_medium()
   if probe or lib_mode() ~= "lib" then return end
   if not lua_encodes() then medium = "direct"; return end
   if writes_held() or not terminal_ui() then return end
+  if R.configured() == "text" or (R.graphics ~= nil and not R.provisional) then return end
+  -- inside tmux its first answer comes first (the clients' terminals name it, the option allow-passthrough may say
+  -- nothing gets through): asked once, one waiter for however many images want the medium meanwhile
+  if M._in_tmux then
+    R.tmux_start()
+    if not R.tmux.ready() then
+      if not R.tmux_waiting then
+        R.tmux_waiting = true
+        R.tmux.when_ready(function() R.tmux_waiting = nil; pcall(M.probe_medium) end)
+      end
+      return
+    end
+  end
+  if R.pass_off() then
+    PR.set(false, nil, R.TMUX_OFF_WHY)
+    return
+  end
+  local id, idwhy = R.identity()
+  if id == "other" then
+    PR.set(false, nil, "the terminal is not Ghostty or kitty (" .. idwhy .. "): text mode")
+    return
+  end
+  -- Inside tmux the terminal's answers to what is wrapped for it go to the active pane of the window (Neovim 0.12 hands
+  -- them to the editor: it asks for them; 0.11 asks with q=2 and none comes, nothing changes there). Another pane focused:
+  -- the question is owed, written when the answers come here (M._tmux_answers), and a stand-in decision is taken without
+  -- one (PR.provisional); the answers here but an upload open: the question is not queued behind it (the focus can move
+  -- before it is written), it is owed until the upload closes (up.flush_after).
+  if M._in_tmux and M._apc_answers then
+    if not R.answers_here() then
+      R.ask_owed = true
+      if not R.provisional then
+        local g, m, why = PR.provisional_choice()
+        if g == nil then PR.provisional_wait() else PR.provisional(g, m, why) end
+      end
+      return
+    end
+    if R.up.cur then
+      R.ask_owed = true
+      return
+    end
+  end
+  R.ask_owed = nil
   qid_n = qid_n + 1
   local base = 0x4a4e00 + (qid_n % 0xff)
   local steps, escapes = {}, {}
-  for k, kind in ipairs({ "shm", "file" }) do
+  for k, kind in ipairs({ "shm", "file", "direct" }) do
     local qid = base + (k - 1) * 0x100
     -- (an editor that is handed no APC answers, Neovim 0.11, would have the terminal's answer typed into the
     -- buffer as keys: it asks for none, and learns from the object being read or the file being removed)
-    local name, esc = Job().query(qid, use_wrap(), kind == "file" and "file" or nil, not M._apc_answers)
-    steps[k] = { kind = kind, qid = qid, name = name, st = name and "asked" or "no" }
+    local name, esc = Job().query(qid, use_wrap(), kind ~= "shm" and kind or nil, not M._apc_answers)
+    steps[k] = { kind = kind, qid = qid, name = (name and name ~= "") and name or nil, st = name and "asked" or "no" }
     if name then escapes[#escapes + 1] = esc end
   end
   if #escapes == 0 then
-    medium, M._file_ok, M._probe_result = "direct", false, "direct"
+    PR.set(false, nil, "the library could not make a question: text mode")
     return
   end
   local mine = { t0 = now_ms(), steps = steps }
-  probe = mine
+  probe, R.late = mine, nil
   M._probe_asks = (M._probe_asks or 0) + 1
-  if ui_send_target() and not M._mark_off and mark_due == 0 then
-    in_send = true; send_marker(); in_send = false
+  local lead = ""
+  if ui_send_target() then
+    if not M._mark_off and mark_due == 0 then
+      in_send = true; send_marker(); in_send = false
+    end
+  elseif M._xtversion == nil and not M._mark_off then
+    -- (Neovim 0.11 writes through the editor's stderr, not nvim_ui_send: the request for the terminal's name goes in
+    -- front of the questions in the same write, raw, and its answer, a DCS, is handed to TermResponse as on 0.12)
+    lead = MARK
   end
-  tty_write(table.concat(escapes), "upload", { prewrapped = true, query = true })
-  -- (an answer can come while the write is made: nothing is left to watch once every step is settled)
+  -- (an upload that is open holds the question back: its time limit counts from when it is written, on_write, and it is
+  -- not given up for silence meanwhile)
+  if R.up.cur then mine.t0 = math.huge end
+  tty_write(lead .. table.concat(escapes), "upload", { prewrapped = true, query = true, on_write = function() mine.t0 = now_ms() end })
+  -- (an answer can come while the write is made: nothing is left to watch once the question has ended)
   if probe ~= mine then return end
   mine.timer = vim.uv.new_timer()
   mine.timer:start(M._stat_ms, M._stat_ms, vim.schedule_wrap(function()
     local ok, err = pcall(probe_tick)
     if not ok then
       log.warn("image medium probe: " .. tostring(err))
-      if probe == mine then
-        for _, st in ipairs(mine.steps) do
-          if st.st == "asked" then st.st = "no" end
-        end
-        PR.decide()
-      end
+      if probe == mine then pcall(PR.expire, mine) end
     end
   end))
 end
@@ -2785,9 +3456,11 @@ end
 local function got_query_answer(seq)
   local qid, status = seq:match("^\27_Gi=(%d+)[^;]*;([^\27]*)")
   qid = tonumber(qid)
+  -- (the answers of the fence of a tmux redraw, also after it has ended: M._tmux_fence)
+  if qid and R.tf_ids[qid] then R.tf_answer(qid); return true end
   -- (the answers of an animation's fence: A.fence)
   if qid and A.fq.cur and A.fence_answer(qid, status) then return true end
-  local p = probe
+  local p = probe or R.late
   if not p or not qid then return false end
   local step
   for _, st in ipairs(p.steps) do
@@ -2796,7 +3469,7 @@ local function got_query_answer(seq)
   if not step then return false end
   -- our answer came and no marker answer came before it: this terminal does
   -- not answer XTVERSION (answers come in order), so none is waited for
-  if not M._mark_seen and mark_due > 0 and not M._mark_off then
+  if probe and not M._mark_seen and mark_due > 0 and not M._mark_off then
     mark_lost()
     M._mark_off = true
   end
@@ -2870,22 +3543,244 @@ local function backend_write(bytes)
 end
 M._backend_write = backend_write
 
--- Send an upload's escape stream. Direct ones (megabytes) go through the
--- stream window (frame_room, a status request after each); false when the
--- write was held (no terminal shows the editor), in which case nothing was sent.
-local function send_upload(img, bytes, direct)
-  if writes_held() then return false end
-  if not lua_encodes() then return backend_write(bytes) end
-  if direct and lua_encodes() and ui_send_target() then
+-- ── Segmented uploads ──
+--
+-- A direct upload is megabytes of chunks (ESC _ G <keys> ; <base64> ESC \). Written whole it is one write that the
+-- terminal, or the link to it, needs seconds to read, and Neovim's UI output waits behind it: a key's echo is written
+-- after the last byte. With nvim_ui_send it goes in segments instead, each a whole number of chunks (cut after the
+-- ESC \ that ends a chunk: raw, before the next ESC _; wrapped for tmux, before the next ESC P) of at most the room
+-- left in R.up.win, and each followed by a status request. The terminal answers it once it has read the segment,
+-- which is what makes room for the next (R.up.book, and R.up.answer for the window's own rule), so what is written and
+-- not yet read stays within R.up.win however slow the link is, and a key's echo waits behind that much at most. A
+-- segment is at most R.up.seg_max (64 KB), so a window of more is several, and the editor's thread never writes more
+-- than that in one turn of its main loop. Inside tmux 3.2 or later the request is wrapped, so that the terminal answers
+-- it and not tmux, and one follows the last segment of each round instead of every segment (up.send): tmux hands the
+-- answer to whichever pane has the focus when it comes, so a focus that moves hands another pane at most one.
+--
+-- Between the first chunk and the last nothing else may reach the terminal: it takes every command in between for a
+-- chunk of the transmission. While an upload is open (R.up.cur) every other write waits, in order, in R.up.after
+-- (tty_write), and frames are skipped (frame_room); a status request, an XTVERSION marker and the palette's colour
+-- question are no graphics command and go. A transmission that is not finished and will not be (the editor leaves,
+-- is suspended or detached, the pane is hidden, the image is freed, a terminal attaches) is closed in the terminal
+-- before anything else reaches it, with an empty last chunk and a delete of its id (R.up.cut), and the image goes up
+-- whole again later.
+--
+-- Neovim 0.11 has no nvim_ui_send and its answers are not delivered: the segments are 16 KB, one a turn of the main
+-- loop, so the UI's own output goes between them.
+do
+  local up = R.up
+  up.slow_seg = 16 * 1024
+  up.seg_max = 64 * 1024
+  local WRAP_HEAD = "\27Ptmux;"
+  local CLOSE = "\27_Gm=0,q=2;\27\\"
+
+  -- The last byte of the last whole chunk of `s` that ends within `limit` bytes of `pos` (a chunk starts there), or
+  -- nil when not even the first does; `force` takes the first chunk whatever its size. `mark` starts a chunk; none:
+  -- the stream is one piece.
+  function up.chunk_end(s, pos, limit, mark, force)
+    local n = #s
+    if not mark then
+      return (n - pos + 1 <= limit or force) and n or nil
+    end
+    local stop, at = nil, pos
+    while true do
+      local nxt = string.find(s, mark, at + 1, true) or (n + 1)
+      if nxt - pos > limit then break end
+      stop = nxt - 1
+      if nxt > n then break end
+      at = nxt
+    end
+    if not stop and force then stop = (string.find(s, mark, pos + 1, true) or (n + 1)) - 1 end
+    return stop
+  end
+
+  -- tmux 3.2 and later give a terminal's answer to a wrapped request on to a pane (the version is what image_tmux read;
+  -- none known: raw; measured on 3.2a, 3.3a and 3.5a in containers by tests/container/remote/tmux_versions.sh, while
+  -- earlier versions keep the raw request), but the pane that has the focus, not always the one that asked: with another
+  -- pane of the window focused the answer would be typed into that pane's program, so the request is wrapped only while
+  -- the answers come to this pane (R.answers_here, image_tmux's answers_of: the active pane, not in a mode, the window
+  -- shown; tmux's own answer, to the raw request, always reaches the pane that asked)
+  function up.wrap_pace()
+    if not M._in_tmux then return false end
+    local st = R.tmux and R.tmux.state
+    local major, minor = tostring(st and st.version or ""):match("(%d+)%.(%d+)")
+    major, minor = tonumber(major), tonumber(minor)
+    return not up.raw and R.answers_here() and major ~= nil and (major > 3 or (major == 3 and minor >= 2))
+  end
+
+  -- what waited behind an open upload goes, in order
+  function up.flush_after()
+    local q = up.after
+    if #q > 0 then
+      up.after = {}
+      for _, w in ipairs(q) do
+        local ok, err = pcall(tty_write, w[1], w[2], w[3])
+        if not ok then log.warn("image: a write that waited for an upload: " .. tostring(err)) end
+        -- (what the writer counts from the write, such as the medium question's time limit)
+        if w[3] and w[3].on_write then pcall(w[3].on_write) end
+      end
+    end
+    -- the upload is closed: the medium question that was owed behind it (M.probe_medium) is asked now, when the answers
+    -- still come here (it stays owed otherwise). Every UI change reaches this through R.up.cut, so a question that was owed
+    -- while the writes were held (the editor suspended, the pane hidden) is asked when they are released
+    -- (a question lost on its way is asked again on its own clock instead, PR.lost: R.ask_later)
+    if R.ask_owed and not R.ask_later and not up.cur and not probe then pcall(M.probe_medium) end
+  end
+
+  -- The transmissions a terminal may hold half of are closed before anything else is written (tty_write): an empty
+  -- last chunk, and a delete of the id (the half image is dropped as an error, quietly). Nothing is written while the
+  -- writes are held (the list stays); the escapes are the transmission's own kind, wrapped for tmux when it was.
+  function up.flush_dangling()
+    if #up.dangling == 0 or writes_held() then return end
+    local list = up.dangling
+    up.dangling = {}
+    local parts, seen = {}, {}
+    for _, d in ipairs(list) do
+      if not seen[d.id or 0] then
+        seen[d.id or 0] = true
+        local close = CLOSE
+        local del = d.id and ("\27_Ga=d,d=I,i=%d,q=2\27\\"):format(d.id) or nil
+        if d.wrap then close, del = tmux_wrap(close), del and tmux_wrap(del) or nil end
+        parts[#parts + 1] = close .. (del or "")
+      end
+    end
+    tty_write(table.concat(parts), "upload", { prewrapped = true, seg = true, close = true })
+    M._up_closed = (M._up_closed or 0) + #parts
+  end
+
+  local function open_for(job, img, bytes, mark)
+    return { job = job, img = img, wrap = mark == WRAP_HEAD, id = tonumber(bytes:sub(1, 256):match(",i=(%d+)")) }
+  end
+  local function mark_of(job, bytes)
+    if job.mark == nil then
+      job.mark = bytes:sub(1, #WRAP_HEAD) == WRAP_HEAD and WRAP_HEAD or (bytes:sub(1, 3) == "\27_G" and "\27_G" or false)
+    end
+    return job.mark or nil
+  end
+
+  -- An upload that waits looks again when the lost limit has passed even if no answer comes: a marker or the
+  -- status requests that were never answered are given up then (up.gate, up.room), and it goes on.
+  function up.arm()
+    if up.timer then return end
+    up.timer = vim.uv.new_timer()
+    up.timer:start((up.answered and lost_limit() or math.min(lost_limit(), M._ack_timeout_ms)) + 50, 0, vim.schedule_wrap(function()
+      if up.timer then pcall(up.timer.close, up.timer); up.timer = nil end
+      pcall(M._catch_up)
+    end))
+  end
+
+  -- One upload as paced segments (Neovim 0.12). true: its last chunk is written; nil: it waits for room (what is
+  -- written stays open); false: the writes are held.
+  function up.send(img, bytes, job)
     ask_tmux_version()
     -- the books are settled with a marker first, as before a gif's frame
     if mark_wanted and not M._mark_off then
       in_send = true; send_marker(); in_send = false
     end
-    if not frame_room(#bytes) then return nil end  -- no room yet
-    local ok = tty_write(bytes, "upload", { prewrapped = true, img = img })
-    if ok then tty_write(DSR, "pace", { bytes = #bytes }) end
-    return ok
+    local n, pos, mark = #bytes, job.pos or 1, mark_of(job, bytes)
+    local result
+    -- A raw request follows each segment. A wrapped one (inside tmux 3.2 or later, while the answers come to this pane)
+    -- follows only the last segment of the round, the last one the room takes in this call, and pays for all of it: so
+    -- one wrapped request is in flight per round, and a focus that moves to another pane hands that pane at most one
+    -- status answer, not one for each segment of the window (tmux hands the terminal's answer to the active pane, F10).
+    -- `pend`: the bytes of the round written with no request yet; `wrap` is decided at its first segment, once up.room()
+    -- has given up what it gives up (a wrapped request not answered in time makes the rest raw).
+    local wrap, pend = nil, 0
+    local function round_end()
+      if pend > 0 then
+        local b = pend
+        pend = 0
+        tty_write(DSR, "pace", { bytes = b, up = true, wrap = true })
+      end
+    end
+    up.in_send = true
+    -- (a write that raises does not leave the flag set: an answer would never wake the upload again)
+    local ok, err = pcall(function()
+      while pos <= n do
+        if not up.gate() then break end
+        local stop = up.chunk_end(bytes, pos, up.unpaced and n or math.min(up.room() - pend, up.seg_max), mark,
+          #up.book == 0 and pend == 0)
+        if not stop then break end
+        if wrap == nil then wrap = (not up.unpaced) and up.wrap_pace() end
+        local last = stop >= n
+        if pos == 1 and not last then up.cur = open_for(job, img, bytes, mark) end
+        local seg = (pos == 1 and last) and bytes or bytes:sub(pos, stop)
+        if not tty_write(seg, "upload", { prewrapped = true, img = img, seg = true }) then
+          if up.cur and up.cur.job == job then up.cut("held", true) end
+          job.pos, job.mark = nil, nil
+          pend = 0
+          result = false
+          break
+        end
+        pos, job.pos = stop + 1, stop + 1
+        M._up_segments = (M._up_segments or 0) + 1
+        if wrap then pend = pend + #seg
+        elseif not up.unpaced then tty_write(DSR, "pace", { bytes = #seg, up = true, wrap = false }) end
+        if last then
+          round_end()
+          if up.cur and up.cur.job == job then up.cur = nil end
+          job.pos, job.mark = nil, nil
+          up.flush_after()
+          result = true
+          break
+        end
+      end
+      round_end()
+    end)
+    up.in_send = false
+    if not ok then error(err, 0) end
+    if result == nil then up.arm() end
+    return result
+  end
+
+  -- Neovim 0.11: a segment of 16 KB, one for each turn of the main loop
+  function up.send_slow(img, bytes, job)
+    if up.turn then return nil end
+    local n, pos, mark = #bytes, job.pos or 1, mark_of(job, bytes)
+    local stop = up.chunk_end(bytes, pos, up.slow_seg, mark, true)
+    local last = stop >= n
+    if pos == 1 and not last then up.cur = open_for(job, img, bytes, mark) end
+    local seg = (pos == 1 and last) and bytes or bytes:sub(pos, stop)
+    if not tty_write(seg, "upload", { prewrapped = true, img = img, seg = true }) then
+      if up.cur and up.cur.job == job then up.cut("held", true) end
+      job.pos, job.mark = nil, nil
+      return false
+    end
+    M._up_segments = (M._up_segments or 0) + 1
+    if last then
+      if up.cur and up.cur.job == job then up.cur = nil end
+      job.pos, job.mark = nil, nil
+      up.flush_after()
+      return true
+    end
+    job.pos = stop + 1
+    up.turn = true
+    vim.schedule(function()
+      up.turn = false
+      pcall(M._catch_up)
+    end)
+    return nil
+  end
+end
+
+-- Send an upload's escape stream; `job` is its entry (img, bytes, after, and the state of its segments). Direct ones
+-- (megabytes) go in paced segments; false when the write was held (no terminal shows the editor), in which case
+-- nothing was sent; nil when it waits: for room in the terminal's window, or for the upload that is open.
+local function send_upload(img, bytes, direct, job)
+  if writes_held() then return false end
+  if not lua_encodes() then return backend_write(bytes) end
+  local up = R.up
+  if up.cur and up.cur.job ~= job then
+    -- (what the terminal reads from an object it was told of waits for its turn too: the object is kept meanwhile)
+    if not direct and img.names then
+      local t = now_ms()
+      for _, nm in ipairs(img.names) do if R.names[nm] then R.names[nm] = t end end
+    end
+    return nil
+  end
+  if direct and job then
+    if ui_send_target() then return up.send(img, bytes, job) end
+    return up.send_slow(img, bytes, job)
   end
   return tty_write(bytes, "upload", { prewrapped = true, img = img })
 end
@@ -2982,6 +3877,7 @@ end
 -- An image no entry points at any more: gone from the terminal, ids back.
 local function destroy_img(img, from_terminal)
   if img.dead then return end
+  R.up.cut_for(img)
   img.dead = true
   drop_text(img)
   if img.job then pcall(Job().cancel, img.job); img.job = nil end
@@ -3321,6 +4217,9 @@ end
 
 function M.request(key, src, opts)
   opts = opts or {}
+  R.tmux_start()
+  -- (an entry asked for is shown: a hidden output's mark goes when the output shows again, M.hide)
+  if R.entries[key] then R.entries[key].hidden = nil end
   -- the box the image will have, from a stand-in, until its own header is read
   local hint = opts.hint
   if type(src) == "table" then
@@ -3657,7 +4556,22 @@ local function class_rank(c) return c == "visible" and 3 or (c == "near" and 2 o
 R.view_groups = {}
 function M.set_view_group(name, finder) R.view_groups[name] = finder end
 
+-- The images of an output the user hid (<leader>nO; render.lua place_images names their keys): each entry is marked
+-- hidden and its view is far, asked of nobody, until the entry is asked for again (M.request, when the output shows).
+-- The image stays in the terminal under its id, as any far image does: no row shows it, an animation of it stops
+-- (A.sync runs only what is in view), the memory budget evicts it among the far ones, and the output shown again draws
+-- it by its placeholders with nothing sent, or prepares it again when it was evicted meanwhile.
+function M.hide(keys)
+  local changed = false
+  for _, key in ipairs(keys or {}) do
+    local e = R.entries[key]
+    if e and not e.hidden then e.hidden, changed = true, true end
+  end
+  if changed then M._sync_soon() end
+end
+
 local function view_of(e)
+  if e.hidden then return "far" end
   if not e.view then
     local vp = visible_probe[e.key]
     if vp then
@@ -3758,6 +4672,7 @@ local function evict_to(limit, classes)
   for _, v in ipairs(victims) do
     if R.used <= limit then break end
     local img = v[1]
+    R.up.cut_for(img)
     delete_from_terminal(img)
     stop_timer(img)
     A.down(img)
@@ -3823,6 +4738,8 @@ end
 local function img_ready(img, res_bytes)
   img.state = "up"
   img.uploaded = true
+  -- (when it finished: a pane that tmux turns out to have hidden for the last second lost it, M._tmux_state)
+  img.up_at = M._now_ms()
   img.bytes = res_bytes or img.bytes or 0
   note_used(img, img.bytes)
   -- What lands may take the terminal over its budget (an animation holds as many images as it has distinct
@@ -4231,6 +5148,9 @@ end
 A.fq = { n = 0 }
 function A.fence(img)
   if not M._apc_answers or not ui_send_target() or writes_held() then return end
+  -- (inside tmux its escapes are wrapped, so the terminal's answers go to the active pane of the window: another pane
+  -- focused would read them as typed text. The fence only corrects the storage estimate: skipped then, F10)
+  if M._in_tmux and not R.answers_here() then return end
   local a = img.anim
   A.fq.n = A.fq.n % 0xffff + 1
   local qid = 0x4b4e00 + A.fq.n
@@ -4272,10 +5192,15 @@ end
 -- the direct way; a terminal UI is asked once (probe_medium).
 local function medium_name()
   if not lua_encodes() then return "direct" end
+  -- Two terminals show the pane (tmux with two clients): what one of them reads from shared memory or a file is gone
+  -- for the other, so the picture goes through the stream, which both get (the terminals confirmed that step too).
+  if medium and R.tmux_multi and M._in_tmux and medium ~= "direct" then return "direct" end
   if medium then return medium end
   if not terminal_ui() then return "direct" end
   return nil
 end
+
+M._medium_name = medium_name
 
 local function bg_for(img)
   if img.mode == "t" then return canvas_rgb() end
@@ -4283,6 +5208,17 @@ local function bg_for(img)
 end
 
 -- Start PREPARE for an image (sized -> queued); false when it cannot start yet.
+-- The sync that starts the near pictures sync_view held back (R.near_wait) while one in view was being prepared:
+-- asked when the last of those has landed.
+function R.near_wake()
+  if not R.near_wait then return end
+  for img in pairs(R.imgs) do
+    if img.state == "queued" and img.job and img.cls == "visible" then return end
+  end
+  R.near_wait = nil
+  M._sync_soon()
+end
+
 local function start_prepare(img)
   if img.state ~= "sized" or img.dead then return false end
   local lm = lib_mode()
@@ -4360,7 +5296,7 @@ local function start_prepare(img)
   img.queued_at = now_ms()
   img.state = "queued"
   R.stat.prepares = R.stat.prepares + 1
-  local id, why = J.prepare(img.src, req, function(res, err)
+  local function landed(res, err)
     img.job = nil
     if img.dead or img.state ~= "queued" then
       -- Released while it ran: what it made goes at once. A cancel that
@@ -4377,6 +5313,10 @@ local function start_prepare(img)
     end
     -- (when taking it in fails, the objects its answer names go with it)
     if not guarded(img, M._on_prepared, img, res, m) and res.names then drop_names(res.names) end
+  end
+  local id, why = J.prepare(img.src, req, function(res, err)
+    landed(res, err)
+    R.near_wake()
   end, { priority = img.cls == "visible" and "visible" or "normal" })
   if not id then
     img.state = "sized"
@@ -4554,9 +5494,10 @@ function M._on_prepared(img, res, m)
   end
   -- (an answer that names no object is a direct upload whatever was asked: a canvas that did not fit in shared
   -- memory or in a file, and it is paced as one)
-  local r = send_upload(img, first.bytes, #(res.names or {}) == 0)
+  local job = { img = img, bytes = first.bytes, direct = #(res.names or {}) == 0, after = placed }
+  local r = send_upload(img, first.bytes, job.direct, job)
   if r == nil then
-    upload_q[#upload_q + 1] = { img = img, bytes = first.bytes, after = placed }
+    upload_q[#upload_q + 1] = job
     return
   end
   placed(r)
@@ -4570,13 +5511,15 @@ local function drain_upload_q()
   while upload_q[1] do
     local u = upload_q[1]
     if u.img.dead or u.img.state ~= "queued" then
+      -- (one that is open is closed in the terminal: its image is gone, or goes up again whole)
+      if R.up.cur and R.up.cur.job == u then R.up.cut("gone", true) end
       table.remove(upload_q, 1)
       if u.img.uploading == u then u.img.uploading = nil end
     elseif u.list then
       local r = true
       while u.i <= #u.list do
         local f = u.list[u.i]
-        r = send_upload(u.img, f.bytes, f.direct)
+        r = send_upload(u.img, f.bytes, f.direct, u)
         if r ~= true then break end
         u.img.uploaded = true      -- (the terminal holds a frame: a delete must reach it)
         u.i = u.i + 1
@@ -4586,7 +5529,7 @@ local function drain_upload_q()
       u.img.uploading = nil
       guarded(u.img, u.after, r)
     else
-      local r = send_upload(u.img, u.bytes, true)
+      local r = send_upload(u.img, u.bytes, u.direct ~= false, u)
       if r == nil then return end
       table.remove(upload_q, 1)
       guarded(u.img, u.after, r)
@@ -4594,6 +5537,45 @@ local function drain_upload_q()
   end
 end
 M._drain_upload_q = drain_upload_q
+
+-- An upload that is open is closed in the terminal (the empty last chunk and a delete of its id are written before
+-- anything else reaches it; none is written while the writes are held: the list R.up.dangling keeps it for the first
+-- write that is made, tty_write), the writers that waited behind it go, and the image is sized again, to go up whole
+-- later (what it does when the writes are held: `after` of its entry is called with false). `why`: leave (a UI
+-- detached: the terminal that left never got the close, so it is written again at the next attach, "enter"), enter (a
+-- terminal attached: what the others hold half of is closed, and what a terminal that left holds), held, freed, gone,
+-- forget and the rest are only the reason. nocb: the caller sets the image's state itself.
+function R.up.cut(why, nocb)
+  local up = R.up
+  local c = up.cur
+  if c then
+    up.cur = nil
+    local d = { id = c.id, wrap = c.wrap }
+    up.dangling[#up.dangling + 1] = d
+    if why == "leave" then up.gone[#up.gone + 1] = d end
+    local job = c.job
+    job.pos, job.mark = nil, nil
+    for i, u in ipairs(upload_q) do
+      if u == job then table.remove(upload_q, i); break end
+    end
+    M._up_cuts = (M._up_cuts or 0) + 1
+    if not nocb and not c.img.dead then
+      if c.img.uploading == job then c.img.uploading = nil end
+      guarded(c.img, job.after, false)
+    end
+  end
+  if why == "enter" and #up.gone > 0 then
+    for _, d in ipairs(up.gone) do up.dangling[#up.dangling + 1] = d end
+    up.gone = {}
+  end
+  up.flush_dangling()
+  up.flush_after()
+  if c and not nocb and not M._leaving then M._sync_soon() end
+end
+-- the image is going away (freed) or is being taken out of the terminal: its open upload is closed first
+function R.up.cut_for(img)
+  if R.up.cur and R.up.cur.img == img then R.up.cut("freed", true) end
+end
 
 -- ── lazy loading (D11) ──
 M._sync_token = 0
@@ -4669,6 +5651,7 @@ function M.sync_view()
   M._view_pass = nil
   -- the animations in view run and the others do not
   A.sync()
+  R.resume_parked()
   -- text mode: the slots of its pool the pictures in view hold, those the
   -- pictures far from the window hold, and the pictures in view drawn from
   -- the fixed set
@@ -4722,6 +5705,17 @@ function M.sync_view()
   for _, img in pairs(R.imgs) do if img.state == "queued" then on_way = on_way + (img.est_bytes or 0) end end
   evict_to(math.max(budget - need - on_way, 0), classes)
   for _, img in ipairs(vis) do start_prepare(img) end
+  -- What is in view goes up before anything near it (a new terminal, a new cell size, a scroll). The library prepares
+  -- in parallel, so a near picture started beside the pictures in view can land, and be written, before them: it starts
+  -- once no picture in view is being prepared, and the last of those to land asks for the sync that starts it
+  -- (R.near_wake).
+  R.near_wait = nil
+  if near[1] then
+    for img, c in pairs(classes) do
+      if c == "visible" and img.state == "queued" and img.job then R.near_wait = true; break end
+    end
+    if R.near_wait then near = {} end
+  end
   -- what is on its way now, the visible images just started included
   local committed, slots_on_way = R.used, 0
   for _, img in pairs(R.imgs) do
@@ -4764,6 +5758,7 @@ end
 -- the probe an entry registered, as on_screen asks it
 function M._entry_view(key)
   local e = R.entries[key]
+  if e and e.hidden then return "far" end
   if not e or not e.view then return nil end
   return view_of(e)
 end
@@ -4774,12 +5769,17 @@ M._got_query_answer = got_query_answer
 
 -- the terminal holds none of our images any more (a clear-all was held, or a
 -- different terminal attached): every uploaded image counts as not sent, and
--- the ones in view or near it are prepared again
-function M._forget_uploads()
+-- the ones in view or near it are prepared again. With `since` (ms on the
+-- clock of M._now_ms) only the images that were written then or later count:
+-- a pane that tmux turned out to have hidden for a moment lost those.
+function M._forget_uploads(since)
+  R.up.cut("forget", true)
   for _, img in pairs(R.imgs) do
     -- (a picture of text mode that is up is rows of text: the terminal holds
-    -- nothing of it, so there is nothing to send again)
-    if (img.state == "up" and not img.text_rows) or img.state == "queued" then
+    -- nothing of it, so there is nothing to send again; with `since`, only
+    -- what was written then or later, and what has not been written yet)
+    if ((img.state == "up" and not img.text_rows) or img.state == "queued")
+        and (since == nil or img.state == "queued" or (img.up_at or 0) >= since) then
       if img.job then pcall(Job().cancel, img.job); img.job = nil end
       -- (an animation's clock runs on: each of its frames carries the whole
       -- picture, and the upload that follows puts the first one back)
@@ -4801,11 +5801,22 @@ end
 function M._ui_enter()
   M._storage_learned = nil
   A.fq.cur = nil
+  R.up.cut("enter", true)
+  -- (another terminal: another link, and the requests the last one left unanswered say nothing of this one)
+  R.up.win, R.up.raw, R.up.unpaced = 64 * 1024, false, false
   M._forget_uploads()
+  -- (what the last terminal said of itself, and what was decided from it, are not this terminal's: it is asked
+  -- again, and until it answers the environment names it)
+  local was = M.supported()
+  M._xtversion, R.xt_named = nil, nil
   if M.read_cell() then M._refresh_all() end
   M.ask_scale(true)
   if medium ~= nil or probe then M.set_medium(nil) end
   medium = nil
+  R.graphics, R.why, R.late = nil, nil, nil
+  R.provisional, R.ask_owed = nil, nil
+  PR.provisional_reset()
+  if M.supported() ~= was then M._refresh_all() end
   if lua_encodes() then pcall(M.probe_medium) end
   M._sync_soon()
 end
@@ -4851,6 +5862,10 @@ function M.stats()
     storage_limit = M.storage(), evictions = R.stat.evictions, medium = medium or "unknown",
     cell_w = cl.w, cell_h = cl.h, cell_exact = cl.exact, scale = M.device_scale(),
     scheme = M.dark() and "dark" or "light", images = n_up, waiting = n_sized, failed = n_failed,
+    graphics = M.graphics(), identity = (R.identity()), why = M.why(),
+    tmux = M._in_tmux and R.tmux.summary() or nil,
+    -- (how the fence of the hooks' redraw ended, and the pictures sent again after one seen late)
+    tmux_fence = M._tf_last, tmux_fence_resent = M._tf_resent,
     entries = (function() local n = 0 for _ in pairs(R.entries) do n = n + 1 end return n end)(),
     prepares = R.stat.prepares, probes = R.stat.probes, refreshes = R.stat.refreshes,
   }
@@ -5092,6 +6107,7 @@ function M.clear_outputs_for_cell(owner, keep)
 end
 
 function M.clear_all()
+  R.up.cut("clear", true)
   for _, img in pairs(R.imgs) do destroy_img(img, false) end
   for key in pairs(R.entries) do R.entries[key] = nil end
   for k, p in pairs(placements) do
@@ -5114,6 +6130,7 @@ M.delete_all = M.clear_all
 -- the notebooks ask again, and each image is made for the renderer now chosen. Unlike clear_all it deletes only
 -- what this plugin put in the terminal, not every image there is on the screen.
 function M.reset_renderer()
+  R.up.cut("clear", true)
   for _, img in pairs(R.imgs) do destroy_img(img) end
   for key in pairs(R.entries) do R.entries[key] = nil end
   for k, p in pairs(placements) do
@@ -5135,32 +6152,34 @@ end
 -- re-creates them when it next reads the placeholder chars on screen.
 -- Gif animation isn't disturbed because its image bytes survive.
 function M.clear_visible_placements()
-  -- (text mode has no placement of ours to clear, and on a terminal without graphics a command is only noise)
+  -- (text mode has no placement of ours to clear, and on a terminal without graphics a command is only noise; and
+  -- a terminal that has not named itself yet is written nothing but its question)
   if renderer_now() == "text" then return end
+  if R.graphics == nil and R.identity() ~= "kitty" then return end
   kitty_call_async("kitty_clear_visible", {})
   M.invalidate_placements()
 end
 
+-- Does this terminal draw pictures? What the question decided once it has (R.graphics). Until then the identity
+-- (R.identity): another terminal no, Ghostty or kitty yes, and a terminal that names nothing yes only while a
+-- question can still come (the boxes are reserved, and nothing is drawn until it is decided); where none can
+-- (no terminal UI, the backend writing the terminal, a medium taken by hand) the environment decides, as it did
+-- before there was a question: a terminal that names nothing has no graphics.
 function M.supported()
   -- (a fast event, a timer's or a pipe's callback, may not read the environment: the answer of the last look
   -- stands, and a terminal never looked at is taken to have graphics)
   if vim.in_fast_event() then return M._supported_last ~= false end
-  M._supported_last = M._supported_now()
-  return M._supported_last
-end
-
--- Require a TTY (interactive nvim) and Kitty-compat terminal.
--- (the process's environment, which vim.env reads and writes too, read
--- through getenv(3): every image request asks, and vim.env's reads cost
--- several times as much)
-function M._supported_now()
-  local getenv = os.getenv
-  local t = getenv("TERM")
-  if not t then return false end
-  local term = ((getenv("TERM_PROGRAM") or "") .. " " .. t):lower()
-  if term:find("ghostty", 1, true) or term:find("kitty", 1, true) then return true end
-  if getenv("KITTY_WINDOW_ID") or getenv("GHOSTTY_RESOURCES_DIR") then return true end
-  return false
+  local ok = R.graphics
+  if R.pass_off() then
+    ok = false
+  elseif ok == nil then
+    local id = R.identity()
+    if id == "other" then ok = false
+    elseif id == "kitty" then ok = true
+    else ok = R.askable() end
+  end
+  M._supported_last = ok
+  return ok
 end
 
 function M.attach(client, tty_path)
@@ -5237,8 +6256,9 @@ end
 -- (see frame_room).
 function M._ui_changed(ev, chan)
   ui_tty_cache = nil
+  R.up.cut(ev)
   local carry = marker_carry(ev, chan or (vim.v.event or {}).chan)
-  acks_reset()
+  acks_reset(ev == "tmux")
   mark_carry = carry
   local tty = terminal_ui()
   if ev == "enter" and tty then M._suspended = false end  -- in case no VimResume comes
@@ -5265,6 +6285,288 @@ function M._ui_changed(ev, chan)
     pcall(M.sync_view)
   end)
 end
+-- tmux's pane shown or hidden, and a client that is new to the pane (image_tmux.lua):
+--   hidden   graphics writes are held while it is true; at the change to hidden what finished within recent_ms counts
+--            as not sent (the editor learns of it a moment after tmux began dropping what the pane writes)
+--   enter    a terminal that has nothing of ours (an attach, a second terminal, switch-client back in): what is on
+--            screen is sent again, as for a terminal UI that attaches
+function M._tmux_state(s)
+  local was = M._tmux_hidden == true
+  local hidden = s.hidden == true
+  M._tmux_hidden = hidden
+  if hidden and not was and s.recent_ms then M._forget_uploads(M._now_ms() - s.recent_ms) end
+  if hidden ~= was then M._ui_changed("tmux") end
+  if s.enter then M._ui_enter() end
+end
+
+-- Whether the terminal's answers come to this pane changed (image_tmux.lua, answers_of; told at the first state and at each
+-- change). When they stop, the wrapped pace requests in flight will be answered into another pane: they are paid as lost
+-- at once and an upload that waited for them goes on with raw requests (R.up.lose_wrapped). When they come again and the
+-- medium question is owed, it is asked now (M.probe_medium keeps it owed when it cannot be written yet: an upload is open,
+-- the writes are held), and an upload that waits looks again (its next round's request is wrapped again).
+function M._tmux_answers(on)
+  if not on then
+    -- (the answer a fence of a redraw waits for goes to that pane now: its silence proves nothing, R.tf_void)
+    R.tf_void()
+    if R.up.lose_wrapped() > 0 then pcall(M._catch_up) end
+    return
+  end
+  -- (a question lost on its way is asked now too: the answers' way is a new one, PR.lost)
+  R.ask_later = nil
+  if R.ask_owed and not probe then pcall(M.probe_medium) end
+  pcall(M._catch_up)
+end
+
+-- ── tmux's redraw after the editor sets a hook ──
+--
+-- After every set-hook (and set-option) tmux redraws each client: image_tmux.lua installs its hooks with set-hook, and
+-- removes the entries a gone editor left with set-hook -u. A client's redraw waits while tmux still holds output for it
+-- that the terminal has not read, and while it waits tmux passes none of a pane's passthrough to that client
+-- (allow-passthrough on; all passes it) and keeps none of it: a transmission, the question or a placement written then
+-- never reaches the terminal, and nothing tells. A terminal that reads slowly (a busy machine) keeps the redraw waiting
+-- until it has read its backlog. So image_tmux holds every graphics write from the start of its install (M._tmux_settle)
+-- and lets the first picture go only once a fence written after its last set-hook has been seen at the terminal
+-- (M._tmux_fence): tmux read that fence after the redraw, and whatever is written after the fence comes after it too.
+--
+-- The fence is a round of requests, written again every M._tfence_round_ms while none has been seen (a round written
+-- while the redraw waited was dropped):
+--   answered  a wrapped a=q (id R.TF_ANSWERED + n), while the terminal's answers come to this pane (Neovim 0.12 hands
+--             them over, the pane is the active one: R.answers_here); its answer proves the round
+--   quiet     a wrapped a=q with q=2 and a shared memory object (id R.TF_QUIET + n): no answer at all, so no other pane
+--             reads one, and Neovim 0.11 takes it too; the object gone proves the round (a terminal unlinks what it
+--             reads; one on another machine cannot read it)
+-- The first round seen is the earliest that passed. With none seen within M._tfence_ms (the last round asked for an
+-- answer and tmux names every client Ghostty or kitty, which answers once it has read the round: a terminal that reads
+-- slowly is waited for) or M._tfence_quiet_ms (else: the terminal may be on another machine behind ssh, which takes
+-- tmux's output at once, another pane may have the focus, or the terminal may draw no picture at all, as under mosh)
+-- the first picture goes anyway, and rounds go on (every M._tfence_late_ms, up to M._tfence_cap_ms from the start,
+-- while pictures are drawn): a round seen then while an earlier one of its kind was not says that the redraw still
+-- waited after the picture went, so what was sent since counts as not sent and goes again.
+-- No fence where nothing could be dropped or nothing is drawn (R.tf_skip). The ids of both kinds lie in
+-- 0x4d4e00..0x4d4fff, which the screen tests' checkers tell from the medium question (tests/lib/vkitty/checks.py).
+M._tfence_round_ms, M._tfence_ms, M._tfence_quiet_ms, M._tfence_late_ms, M._tfence_cap_ms = 100, 8000, 300, 500, 15000
+R.TF_ANSWERED, R.TF_QUIET = 0x4d4e00, 0x4d4f00
+-- R.tf: the fence in flight { t0, rounds = { { at, f, qid, name, read, void } }, done, opened, opened_at, last, timer,
+-- answerable }; R.tf_ids: the ids of its requests, and of those of an ended one (an answer that comes late is taken
+-- and does nothing); M._tf_last: how the last one ended (stats)
+R.tf, R.tf_ids, R.tf_n = nil, {}, 0
+
+-- The hold, from image_tmux's install: on at its start, off once its fence has ended. recent_ms: what finished that long
+-- before counts as not sent, as for a pane that is found hidden (nothing has been sent before the first install; the
+-- backend writing in its local mode may have).
+function M._tmux_settle(on, recent_ms)
+  on = on == true
+  -- (the hold ends before its fence did, image_tmux.stop: the fence goes too)
+  if not on and R.tf and not R.tf.opened then R.tf_stop() end
+  if (M._tmux_settling == true) == on then return end
+  local before = writes_held()
+  M._tmux_settling = on
+  if on and recent_ms then M._forget_uploads(M._now_ms() - recent_ms) end
+  if writes_held() ~= before then M._ui_changed("tmux") end
+end
+
+-- Why no fence is needed now (nil: one is): nothing written could be dropped by a redraw, or nothing is drawn.
+function R.tf_skip()
+  if not M._in_tmux then return "not in tmux" end
+  if R.tmux_pass == "off" then return "allow-passthrough off: nothing passes" end
+  if R.tmux_pass == "all" then return "allow-passthrough all: tmux passes the pane's writes while it redraws" end
+  if R.configured() == "text" then return "image_renderer is text" end
+  if writes_held(true) or not terminal_ui() then return "no terminal shows the pane (its writes are held)" end
+  local st = R.tmux.state or {}
+  if st.known and #(st.clients or {}) == 0 then return "no client is attached (one that attaches is sent everything)" end
+  if (R.identity()) == "other" then return "the terminal is not Ghostty or kitty: text mode" end
+  if R.graphics == false and not R.provisional then return "text mode: no picture is sent" end
+  return nil
+end
+
+-- Will the terminal answer the last round? It asked for an answer, and tmux names every client Ghostty or kitty.
+function R.tf_expect_answer(f)
+  if not f.answerable then return false end
+  local names = R.client_names or {}
+  if #names == 0 then return false end
+  for _, n in ipairs(names) do
+    if (R.term.of_name(n)) ~= "kitty" then return false end
+  end
+  return true
+end
+
+-- Write a fence; done(proven, how) is called once: true when a round was seen, false when the first picture goes
+-- without (the rounds go on, R.tf_seen), nil when none is needed. M._tmux_fence(nil) ends the one in flight.
+function M._tmux_fence(done)
+  R.tf_stop()
+  if done == nil then return end
+  local why = R.tf_skip()
+  if why then
+    M._tf_last = { how = why, skipped = true }
+    done(nil, why)
+    return
+  end
+  local f = { t0 = now_ms(), rounds = {}, done = done, last = -1e9 }
+  R.tf = f
+  R.tf_round(f)
+  f.timer = vim.uv.new_timer()
+  f.timer:start(M._stat_ms, M._stat_ms, vim.schedule_wrap(function()
+    local ok, err = pcall(R.tf_tick, f)
+    if not ok and R.tf == f then
+      log.warn("tmux redraw fence: " .. tostring(err))
+      pcall(R.tf_open, f, "the fence failed")
+      R.tf_stop()
+    end
+  end))
+end
+
+-- One round: the answered request while an answer can come here, the quiet one where the library makes objects.
+function R.tf_round(f)
+  local r = { at = now_ms(), f = f }
+  f.last = r.at
+  local parts = {}
+  R.tf_n = R.tf_n % 0xff + 1
+  -- (the limit is the answered kind's while the last round asked for an answer: R.tf_tick)
+  f.answerable = false
+  if M._apc_answers and R.answers_here() then
+    r.qid = R.TF_ANSWERED + R.tf_n
+    R.tf_ids[r.qid] = { r = r, kind = "answered" }
+    f.answerable = true
+    parts[#parts + 1] = tmux_wrap(("\27_Ga=q,i=%d,s=1,v=1,f=24,t=d;AAAA\27\\"):format(r.qid))
+  end
+  if lib_mode() == "lib" then
+    local qid = R.TF_QUIET + R.tf_n
+    local name, esc = Job().query(qid, true, nil, true)
+    if type(name) == "string" and name ~= "" and type(esc) == "string" then
+      r.name = name
+      -- (a terminal that answers a q=2 query after all read the object too)
+      R.tf_ids[qid] = { r = r, kind = "quiet" }
+      parts[#parts + 1] = esc
+    end
+  end
+  if #parts == 0 then return end
+  f.rounds[#f.rounds + 1] = r
+  M._tfence_rounds = (M._tfence_rounds or 0) + 1
+  tty_write(table.concat(parts), "tmux_fence", { prewrapped = true })
+end
+
+function R.tf_tick(f)
+  if R.tf ~= f then return end
+  -- the objects the terminal read: the first in order is the earliest round that passed
+  local names = {}
+  for _, r in ipairs(f.rounds) do
+    if r.name and not r.read then names[#names + 1] = r.name end
+  end
+  local left = #names > 0 and Job().shm_stat(names) or nil
+  if left and left < #names then
+    for _, r in ipairs(f.rounds) do
+      if r.name and not r.read and Job().shm_stat({ r.name }) == 0 then
+        r.read = true
+        R.tf_seen(f, r, "quiet", "the terminal read the fence")
+        return
+      end
+    end
+  end
+  local why = R.tf_skip()
+  if why then
+    if not f.opened then R.tf_open(f, why) end
+    R.tf_stop()
+    return
+  end
+  local now = now_ms()
+  if not f.opened and now - f.t0 >= (R.tf_expect_answer(f) and M._tfence_ms or M._tfence_quiet_ms) then
+    R.tf_open(f, ("the fence was not seen within %d ms"):format(now - f.t0))
+  end
+  if R.tf ~= f then return end
+  if now - f.t0 >= M._tfence_cap_ms then R.tf_stop(); return end
+  if now - f.last >= (f.opened and M._tfence_late_ms or M._tfence_round_ms) then R.tf_round(f) end
+end
+
+-- the terminal's answer to a request of a fence (one that has ended takes it and does nothing)
+function R.tf_answer(qid)
+  local e = R.tf_ids[qid]
+  R.tf_ids[qid] = nil
+  local f = R.tf
+  if not e or not f or e.r.f ~= f then return end
+  if e.kind == "quiet" then e.r.read = true end
+  R.tf_seen(f, e.r, e.kind, e.kind == "answered" and "the terminal answered the fence" or "the terminal read the fence")
+end
+
+-- A round is seen. Before the first picture went: it goes now. After: when an earlier round of the same kind was not
+-- seen (and could have been: an answered one whose answer did not go to another pane), the redraw still waited after
+-- the picture went, and what was sent since then may have been dropped: it counts as not sent and goes again.
+function R.tf_seen(f, r, kind, how)
+  if R.tf ~= f then return end
+  local late, dropped, nth = f.opened, false, 0
+  for k, x in ipairs(f.rounds) do
+    if x == r then nth = k; break end
+    if late and ((kind == "answered" and x.qid and not x.void) or (kind == "quiet" and x.name and not x.read)) then dropped = true end
+  end
+  -- (round: which of the rounds written so far was seen first; the ones before it were dropped or not seen)
+  M._tf_last = { how = how, kind = kind, ms = math.floor(now_ms() - f.t0), round = nth, rounds = #f.rounds,
+                 late = late or nil, dropped = dropped or nil }
+  local opened_at = f.opened_at
+  R.tf_stop()
+  if not late then
+    f.done(true, how)
+  elseif dropped then
+    M._tf_resent = (M._tf_resent or 0) + 1
+    M._forget_uploads(opened_at)
+    M._sync_soon()
+  end
+end
+
+-- the first picture goes without a round seen; the rounds go on
+function R.tf_open(f, why)
+  if f.opened then return end
+  f.opened, f.opened_at = true, now_ms()
+  M._tf_last = { how = why, opened = true, ms = math.floor(f.opened_at - f.t0), rounds = #f.rounds }
+  f.done(false, why)
+end
+
+-- the fence ends: its timer, and the objects no terminal read
+function R.tf_stop()
+  local f = R.tf
+  R.tf = nil
+  if not f then return end
+  if f.timer then pcall(f.timer.stop, f.timer); pcall(f.timer.close, f.timer) end
+  local names = {}
+  for _, r in ipairs(f.rounds) do
+    if r.name and not r.read then names[#names + 1] = r.name end
+  end
+  if #names > 0 then pcall(function() Job().unlink(names) end) end
+end
+
+-- the terminal's answers go to another pane: what the answered requests in flight would have said goes there
+function R.tf_void()
+  local f = R.tf
+  if not f then return end
+  for _, r in ipairs(f.rounds) do
+    if r.qid then r.void = true end
+  end
+end
+
+-- the number of clients tmux shows the pane on changed (image_tmux.lua): with two or more, uploads go direct
+function M._tmux_clients(n)
+  R.tmux_multi = (n or 0) > 1
+end
+
+-- allow-passthrough changed (or was read for the first time: prev nil): off means text mode at once and one message
+-- for the session; off to on asks the terminal again, as for a terminal that attaches
+function M._tmux_pass(p, prev)
+  local before = M.supported()
+  R.tmux_pass = p
+  if p == "off" and M._in_tmux then
+    PR.cancel()
+    PR.set(false, nil, R.TMUX_OFF_WHY)
+    if M.supported() ~= before then M._refresh_all() end
+    if not R.tmux_told and R.identity() ~= "other" then
+      R.tmux_told = true
+      R.say_tmux_off()
+    end
+  elseif prev == "off" then
+    M._ui_enter()
+  end
+end
+
+-- is an image asked for (the poll for allow-passthrough on runs while there is one)
+function M._has_entries() return next(R.entries) ~= nil end
+
 local aug = vim.api.nvim_create_augroup("jupynvim_image_ui", { clear = true })
 vim.api.nvim_create_autocmd("UIEnter", {
   group = aug,
@@ -5277,6 +6579,9 @@ vim.api.nvim_create_autocmd("UILeave", {
   group = aug,
   nested = true,
   callback = function()
+    -- (the UI that left is shown no more of an upload that is open: it is closed for the ones that stay, and again at
+    -- the next attach, R.up.cut)
+    R.up.cut("leave")
     drain_on_leave((vim.v.event or {}).chan)
     M._ui_changed("leave")
   end,
@@ -5284,17 +6589,22 @@ vim.api.nvim_create_autocmd("UILeave", {
 vim.api.nvim_create_autocmd("VimSuspend", {
   group = aug,
   nested = true,
-  callback = function() M._suspended = true; drain_acks(true); M._ui_changed("suspend") end,
+  callback = function()
+    R.up.cut("suspend")  -- (before the writes are held: the close reaches the terminal the shell gets)
+    M._suspended = true; drain_acks(true); M._ui_changed("suspend")
+  end,
 })
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = aug,
   nested = true,
   callback = function()
+    R.up.cut("quit")
     M._leaving = true
     -- every shared-memory object and file still named here goes with the editor, and the objects of a
-    -- question still in flight
+    -- question still in flight, and of the fence of a tmux redraw (R.tf_stop)
     pcall(M._sweep, true)
     pcall(PR.cancel)
+    pcall(R.tf_stop)
     drain_acks(true)
   end,
 })
@@ -5329,21 +6639,38 @@ vim.api.nvim_create_autocmd("TermResponse", {
     if seq:find("^\27P>|") then
       local was = M._xtversion
       M._xtversion = seq:match("^\27P>|([^\27]*)") or M._xtversion
+      do
+        local k, nm = R.term.of_name(M._xtversion)
+        if k then R.xt_named = { k, "XTVERSION " .. nm } end
+      end
       -- what is learned of the cell is kept under the terminal's name, and the name is only known now: the cell
       -- the window gives is learned under it too, so that a resize that leaves two candidates (a short window
       -- with leftover pixels) finds it (G4-004)
       if M._xtversion ~= was and M.read_cell() then M._refresh_all() end
+      -- (the terminal's name decides whether pictures are drawn: the question is decided again)
+      if M._xtversion ~= was then pcall(R.identity_changed) end
       got_mark()
       return
     end
     if seq:find("^\27%]11;") then
-      if #acks > 0 and mark_due == 0 and not M._mark_off then mark_wanted = true; send_marker() end
+      if (#acks > 0 or #R.up.book > 0) and mark_due == 0 and not M._mark_off then mark_wanted = true; send_marker() end
       return
     end
     if seq ~= "\27[0n" and seq ~= "\27[3n" then return end
-    if #acks == 0 or marking() then return end
-    got_ack()
-    if next(placements) then pcall(M._catch_up) end
+    if marking() then return end
+    if #acks > 0 then
+      -- (the frames' requests before the upload's are answered first)
+      got_ack()
+      if next(placements) then pcall(M._catch_up) end
+    elseif #R.up.book > 0 then
+      R.up.answer()
+      -- (an answer that comes during a write of the upload's own is taken by the loop that writes.) The next segment
+      -- goes; the frames and gifs that waited for the upload go on once its last request is read
+      if not R.up.in_send then
+        if upload_q[1] then pcall(M._drain_upload_q) end
+        if #R.up.book == 0 and not R.up.cur then pcall(M._catch_up) end
+      end
+    end
   end,
 })
 vim.api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter", "TabEnter" }, {

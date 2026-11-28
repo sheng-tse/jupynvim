@@ -9,7 +9,8 @@
 --   Job.probe(src, enc, mime)            -> info | nil, err        (on this thread)
 --   Job.probe_async(src, enc, mime, cb)  cb(info | nil, err)       (on a worker)
 --   Job.prepare(src, req, cb)            cb(result | nil, err)     (on a worker)
---   Job.query(qid, wrap, medium, quiet)  -> name, escape | nil, err (medium "file": a file, else shared memory;
+--   Job.query(qid, wrap, medium, quiet)  -> name, escape | nil, err (medium "file": a file, "direct": a pixel in
+--                                           the escape itself, no object and an empty name, else shared memory;
 --                                           quiet: the terminal answers nothing, q=2)
 --   Job.unlink(names), Job.shm_stat(names), Job.tty_size(pid), Job.tmux_wrap(s),
 --   Job.display_scale(pid, cb)
@@ -258,8 +259,9 @@ function M.font_dir(path)
 end
 
 -- IMAGE_QUERY: a three byte shared-memory object, or with medium "file" a three byte temporary
--- file, and the escape asking the terminal to read it (a=q). Returns the object's name (the
--- file's path) and the escape.
+-- file, and the escape asking the terminal to read it (a=q); with medium "direct" no object is made
+-- and the escape asks whether the terminal takes a pixel sent in the escape itself (t=d). Returns the
+-- object's name (the file's path; "" for direct) and the escape.
 function M.query(qid, wrap, medium, quiet)
   local req = Native.u32(qid) .. string.char((wrap and 1 or 0) + (quiet and 2 or 0))
   if medium ~= nil and medium ~= "shm" then

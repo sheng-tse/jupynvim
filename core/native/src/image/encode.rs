@@ -247,14 +247,30 @@ pub fn placement(id: u32, cols: u32, rows: u32, virt: bool, wrap: bool) -> Vec<u
     apc(&keys, b"", wrap)
 }
 
+/// What a question of `QUERY` asks the terminal to read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryKind {
+    /// the shared-memory object named `name` (`t=s`)
+    Shm,
+    /// the temporary file at the path `name` (`t=t`)
+    File,
+    /// three bytes of pixel sent in the escape itself (`t=d`): no name
+    Direct,
+}
+
 /// The query escape of `QUERY`: asks whether the terminal can read the
-/// shared-memory object named `name`, or, with `file`, the temporary file at
-/// the path `name`. With `quiet` it adds `q=2` and the terminal answers nothing
+/// shared-memory object named `name`, or, with `QueryKind::File`, the temporary file at
+/// the path `name`, or, with `QueryKind::Direct`, whether it takes a 1 x 1 pixel sent in the
+/// escape itself (the transmission every terminal that draws images takes: `name` is not used).
+/// With `quiet` it adds `q=2` and the terminal answers nothing
 /// (an editor that is handed no APC answers has the answer typed into its buffer
 /// as keys: it learns from the object being read instead).
-pub fn query_escape(qid: u32, name: &str, file: bool, wrap: bool, quiet: bool) -> Vec<u8> {
-    let payload = B64.encode(name.as_bytes());
-    let medium = if file { 't' } else { 's' };
+pub fn query_escape(qid: u32, name: &str, kind: QueryKind, wrap: bool, quiet: bool) -> Vec<u8> {
+    let (payload, medium) = match kind {
+        QueryKind::Shm => (B64.encode(name.as_bytes()), 's'),
+        QueryKind::File => (B64.encode(name.as_bytes()), 't'),
+        QueryKind::Direct => (B64.encode([0u8; 3]), 'd'),
+    };
     let q = if quiet { ",q=2" } else { "" };
     apc(&format!("a=q,i={qid},s=1,v=1,f=24,t={medium}{q}"), payload.as_bytes(), wrap)
 }

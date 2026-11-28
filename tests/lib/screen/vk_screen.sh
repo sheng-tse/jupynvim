@@ -9,11 +9,41 @@
 # (where pictures and reports are kept).
 #
 # vk_launch reads these, all optional: VK_RELAY_ARGS (added to the relay's arguments: --profile,
-# --respond, --hop, --no-shm, --no-file, --leftover), VK_ENV_OPTS (options of env before the
-# variables, such as -u TMUX), VK_ENV (more variables for nvim), VK_COLS and VK_ROWS (the pane,
-# 160 x 50 by default), VK_INIT (the init file, $WORK/init.lua by default), VK_OUTER (a command that
-# wraps the relay in the pane, such as the link of tests/lib/stream/tty_relay.py; nothing by default).
+# --respond, --hop, --no-shm, --no-file, --leftover, --xtversion), VK_ENV_OPTS (options of env
+# before the variables, such as -u TMUX), VK_ENV (more variables for nvim), VK_COLS and VK_ROWS (the
+# pane, 160 x 50 by default), VK_INIT (the init file, $WORK/init.lua by default), VK_OUTER (a command
+# that wraps the relay in the pane; nothing by default) and VK_LINK (a command placed between the
+# relay and nvim, `relay -- $VK_LINK env ... nvim`: the relay, which is the terminal, sits beyond
+# it, as over a slow ssh link; such as `$VKPY -I -B tests/lib/stream/tty_relay.py --out-rate 512
+# --answer-delay-ms 10 --`; nothing by default).
 # (both scripts that source this file have sourced screen_lib.sh already: its WORK is set)
+#
+# The editor in a pane of the run's tmux server with no relay in that pane, and the terminals of its
+# tmux clients (the cases that look at what tmux sends a terminal, and at what it sends one that
+# attaches later):
+#   vk_pane_log NAME     tmux pipe-pane -O of the pane of session $S into $WORK/pane_NAME.log: the raw
+#                        stream the program in the pane wrote (checks.py remote --wrapped all|none
+#                        --stream reads it). Start it before the program draws: its first bytes are
+#                        not in the file otherwise.
+#   vk_client NAME       a tmux client of session $S whose terminal is a relay. The relay runs in a
+#                        pane of a second private tmux server (the run's, with -term added to its
+#                        name; recorded in the run's tmux-sockets and stopped with the run), with
+#                        hop none, --respond ghostty, --no-forward (the pane's own tmux would
+#                        answer the client's queries too) and TMUX unset, and its child is
+#                        `tmux -T RGB -L <the run's server> attach -t =$S` (a truecolor terminal:
+#                        a placeholder names its image by a 24-bit colour). It records
+#                        $WORK/rec_NAME (what the client wrote to its terminal: tmux unwraps the
+#                        passthrough) and listens on $WORK/ctl_NAME, so vk_mark, vk_snap and the
+#                        checks take NAME as they do for vk_launch. VK_CLIENT_ARGS is added to its
+#                        relay arguments (--profile kitty, --leftover, --xtversion, --no-shm),
+#                        VK_CLIENT_LINK is a command placed between the relay and the tmux client
+#                        (a link, as VK_LINK is for nvim), VK_COLS and VK_ROWS give the terminal's
+#                        size, VK_CLIENT_CAP the seconds after which its relay is stopped (900 by
+#                        default). The client is attached when vk_client returns, or the case
+#                        fails, and tmux has had the terminal's XTVERSION answer by then
+#                        (`#{client_termtype}`; for 10 s at most).
+#   vk_client_quit NAME  detach-client for that client; its relay ends with its child and finishes
+#                        the recording of NAME (done); its pane and the terminal's session are gone.
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 [ -n "${WORK:-}" ] || source "$ROOT/tests/lib/screen/screen_lib.sh"
 source "$ROOT/tests/lib/vkitty/python.sh"
@@ -103,7 +133,8 @@ PY
 # vk_launch NAME NB GFX: nvim on NB in a new pane of this run's tmux server, under the relay. The
 # relay runs inside the pane, so its hop (auto) is tmux, the condition under which jupynvim wraps
 # its escapes. GFX=1 gives the backend a FIFO for its graphics (JUPYNVIM_TTY, the gfx channel).
-# VK_RELAY_ARGS, when set, is added to the relay's arguments (--profile, --no-shm, --no-file).
+# VK_RELAY_ARGS, when set, is added to the relay's arguments (--profile, --no-shm, --no-file), and
+# VK_LINK is the command between the relay and nvim.
 vk_launch() {
   local name="$1" nb="$2" gfx="${3:-0}" gfxarg="" gfxenv="" script="$WORK/launch_$1.sh"
   if [ "$gfx" = 1 ]; then
@@ -111,7 +142,7 @@ vk_launch() {
     gfxenv="JUPYNVIM_TTY=$WORK/gfx_$name"
   fi
   # The command goes into a script: a long line typed into the pane's shell was echoed, but never ran.
-  printf '%s\n' "cd $WORK && ${VK_OUTER:-} $VKPY -I $VK/relay.py --rec $WORK/rec_$name --ctl $WORK/ctl_$name --respond ghostty $gfxarg ${VK_RELAY_ARGS:-} -- env ${VK_ENV_OPTS:-} $gfxenv ${VK_ENV:-} XDG_STATE_HOME=$WORK/state nvim -u ${VK_INIT:-$WORK/init.lua} $nb" > "$script"
+  printf '%s\n' "cd $WORK && ${VK_OUTER:-} $VKPY -I $VK/relay.py --rec $WORK/rec_$name --ctl $WORK/ctl_$name --respond ghostty $gfxarg ${VK_RELAY_ARGS:-} -- ${VK_LINK:-} env ${VK_ENV_OPTS:-} $gfxenv ${VK_ENV:-} XDG_STATE_HOME=$WORK/state nvim -u ${VK_INIT:-$WORK/init.lua} $nb" > "$script"
   stop_session
   tmux new-session -d -s "$S" -x "${VK_COLS:-160}" -y "${VK_ROWS:-50}"
   tmux send-keys -t "$S" "sh $script" Enter
@@ -179,6 +210,129 @@ vk_quit() {
   jnv_wait_file_eq "$WORK/rec_$name/done" done 30 \
     || fail_later "vkitty $name: the recording did not finish within 30 s of :qa!"
   stop_session
+}
+
+# ---------------------------------------------------------- tmux clients ---
+# The second private tmux server that holds the relays of the clients. Its socket is the run's
+# server's with -term added (so it carries the prefix jnv-<run id>- that the suite's process finder
+# looks for), and it is recorded in the run's tmux-sockets, so a run that dies leaves nothing that
+# the next run's setup does not clean. It exits with its last session (exit-empty), and a session
+# ends with its relay, which has a time cap, so nothing outlives VK_CLIENT_CAP seconds.
+_vk_term_tmux() { jnv_tmux_aux term -f "$WORK/term_tmux.conf" "$@"; }
+
+# _vk_term_up: the second server runs
+_vk_term_up() { [ -n "$(_vk_term_tmux display-message -p '#{pid}' 2>/dev/null)" ]; }
+
+# _vk_term_record: the second server's pid and socket go into the run's tmux-sockets (once per
+# server: the server exits with its last session, and a later client starts another one)
+_vk_term_record() {
+  local out pid path
+  out="$(_vk_term_tmux display-message -p '#{pid} #{socket_path}' 2>&1)" || return 0
+  pid="${out%% *}"
+  path="${out#* }"
+  [ -n "$pid" ] && [ -z "${pid//[0-9]/}" ] \
+    || { fail_later "vkitty: the second tmux server did not report its pid: $out"; return 1; }
+  [ "$(cat "$WORK/term_pid" 2>/dev/null)" != "$pid" ] || return 0
+  printf '%s\n' "$pid" > "$WORK/term_pid"
+  printf '%s\t%s\t%s\n' "$path" "$pid" "$(jnv_proc_ident "$pid")" >> "$JNV_RUN_ROOT/tmux-sockets"
+}
+
+# _vk_term_stop [SESSION]: the processes of the session's panes (of every pane and the server
+# without one) are recorded as tests/lib/screen/tmux.sh records them, the session (or the server)
+# is killed, and the call returns once every recorded process has ended (1 when one had to be
+# stopped). Nothing to do when the server is not up.
+_vk_term_stop() {
+  local session="${1:-}" panes words snap
+  _vk_term_up || return 0
+  if [ -n "$session" ]; then
+    panes="$(_vk_term_tmux list-panes -s -t "=$session:" -F '#{pane_pid} #{pane_tty}' 2>/dev/null)"
+  else
+    panes="$(_vk_term_tmux list-panes -a -F '#{pane_pid} #{pane_tty}' 2>/dev/null)
+$(_vk_term_tmux display-message -p '#{pid}' 2>/dev/null)"
+  fi
+  words="$(_jnv_snap_words "$panes")"
+  # shellcheck disable=SC2086
+  snap="$(_jnv_procs snapshot $words)"
+  if [ -n "$session" ]; then
+    _vk_term_tmux kill-session -t "=$session" 2>/dev/null
+  else
+    _vk_term_tmux kill-server 2>/dev/null
+  fi
+  printf '%s\n' "$snap" | _jnv_procs reap --timeout 10 \
+    --label "$(basename "$0") second tmux server ${session:-server}"
+}
+
+# the server goes with the run, before the case's work dir is removed (hooks run last added first)
+_vk_term_stop_all() {
+  _vk_term_stop || echo "FAIL vkitty: the second tmux server did not stop cleanly (LEAK above)" >&2
+}
+jnv_on_exit _vk_term_stop_all
+
+_vk_client_attached() {
+  local pid
+  pid="$(cat "$WORK/clientpid_$1" 2>/dev/null)"
+  [ -n "$pid" ] || return 1
+  tmux list-clients -F '#{client_pid}' 2>/dev/null | grep -qx "$pid"
+}
+
+_vk_client_named() {
+  local pid
+  pid="$(cat "$WORK/clientpid_$1" 2>/dev/null)"
+  [ -n "$pid" ] || return 1
+  tmux list-clients -F '#{client_pid} #{client_termtype}' 2>/dev/null \
+    | awk -v p="$pid" '$1 == p && NF > 1 { found = 1 } END { exit !found }'
+}
+
+# vk_client NAME: a relay as a terminal, attached to session $S (see the top of this file)
+vk_client() {
+  local name="$1" script="$WORK/client_$1.sh" attach="$WORK/client_attach_$1.sh"
+  rm -f "$WORK/clientpid_$name" "$WORK/ctl_$name.ack"
+  [ -f "$WORK/term_tmux.conf" ] \
+    || printf '%s\n' 'set -g status off' 'set -g default-terminal xterm-256color' \
+      'set -g remain-on-exit off' 'set -g history-limit 2000' > "$WORK/term_tmux.conf"
+  # the child of the relay: a shell that writes the pid tmux will have (exec keeps it), so that
+  # vk_client_quit finds this client among the server's
+  cat > "$attach" <<EOF_ATTACH
+echo \$\$ > $WORK/clientpid_$name
+exec env -u TMUX -u TMUX_PANE TMUX_TMPDIR='${JNV_TMUX_TMPDIR:-}' tmux -u -T RGB -L $JNV_TMUX_SOCKET attach-session -t '=$S'
+EOF_ATTACH
+  printf '%s\n' "cd $WORK && exec perl -e 'alarm ${VK_CLIENT_CAP:-900}; exec @ARGV' $VKPY -I $VK/relay.py --rec $WORK/rec_$name --ctl $WORK/ctl_$name --respond ghostty --hop none --no-forward ${VK_CLIENT_ARGS:-} -- ${VK_CLIENT_LINK:-} sh $attach" > "$script"
+  _vk_term_tmux new-session -d -s "$name" -x "${VK_COLS:-160}" -y "${VK_ROWS:-50}" "sh $script" \
+    || { fail_later "vkitty $name: the client's terminal did not start"; return 1; }
+  _vk_term_record || return 1
+  _jnv_poll 30 _vk_client_attached "$name" \
+    || { fail_later "vkitty $name: no tmux client attached to $S within 30 s"; return 1; }
+  # tmux learns the terminal's name from its XTVERSION answer, which the relay gives a moment later
+  # (best effort: a relay that answers none, --respond none in VK_CLIENT_ARGS, leaves it empty)
+  _jnv_poll 10 _vk_client_named "$name" || true
+}
+
+# vk_client_quit NAME: detach that client; its relay ends with its child and finishes the recording
+vk_client_quit() {
+  local name="$1" pid client
+  pid="$(cat "$WORK/clientpid_$name" 2>/dev/null)"
+  client="$(tmux list-clients -F '#{client_pid} #{client_name}' 2>/dev/null \
+    | awk -v p="$pid" '$1 == p { print $2; exit }')"
+  [ -z "$client" ] || tmux detach-client -t "$client"
+  jnv_wait_file_eq "$WORK/rec_$name/done" done 30 || {
+    # the detach did not end it: the relay stops its child (SIGTERM) on the control FIFO's quit
+    perl -e 'alarm 10; open(my $f, ">", $ARGV[0]) or exit 1; print $f "quit\n"; close $f' \
+      "$WORK/ctl_$name"
+    jnv_wait_file_eq "$WORK/rec_$name/done" done 30 \
+      || fail_later "vkitty $name: the recording did not finish within 30 s of the detach"
+  }
+  _vk_term_stop "$name" \
+    || fail_later "vkitty $name: the client's terminal did not stop cleanly (LEAK above)"
+}
+
+# vk_pane_log NAME [TARGET]: the raw stream of the pane (what its program writes from now on) piped
+# into $WORK/pane_NAME.log; TARGET is the pane (the pane of session $S by default)
+vk_pane_log() {
+  local name="$1" target="${2:-=$S:}"
+  : > "$WORK/pane_$name.log"
+  tmux pipe-pane -O -t "$target" \
+    "exec perl -e 'alarm 900; exec @ARGV' cat >> '$WORK/pane_$name.log'" \
+    || { fail_later "vkitty $name: pipe-pane of $target failed"; return 1; }
 }
 
 # vk_grid NAME MARK: the emulator's screen at the mark against the capture, and its cursor
@@ -301,6 +455,24 @@ Image.open(sys.argv[1]).transpose(Image.Transpose.FLIP_TOP_BOTTOM).save(sys.argv
     cat "$WORK/neg_flip_$name.out" >&2
     fail_later "vkitty $name: tiles against a flipped picture exited $rc, expected 1"
   fi
+}
+
+# vk_nvim_0115_dir: the folder of a Neovim 0.11.5 (JNV_NVIM_0115 names it; else the isolated copy of a folder env/ that
+# a parent of the tree holds), or nothing. A case that runs on 0.11.5 puts it first on the PATH of its pane, and prints
+# one SKIP line when this prints nothing.
+vk_nvim_0115_dir() {
+  local p d
+  if [ -n "${JNV_NVIM_0115:-}" ]; then
+    [ -x "$JNV_NVIM_0115/nvim" ] && printf '%s' "$JNV_NVIM_0115"
+    return 0
+  fi
+  p="$ROOT"
+  while [ "$p" != "/" ] && [ -n "$p" ]; do
+    d="$p/env/nvim-0.11.5/nvim-macos-arm64/bin"
+    if [ -x "$d/nvim" ]; then printf '%s' "$d"; return 0; fi
+    p="$(dirname "$p")"
+  done
+  return 0
 }
 
 # vk_nvim_has_ui_send: the nvim that PATH gives a pane has nvim_ui_send (Neovim 0.12 and later)

@@ -112,8 +112,11 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
 - A terminal that implements the Kitty graphics protocol with Unicode
   placeholders: kitty or Ghostty 1.3+. WezTerm is not yet supported for inline
   images (its Kitty-graphics support lacks the Unicode placeholders jupynvim
-  uses), and neither is mosh or a plain xterm. On a terminal jupynvim does
-  not know to speak the protocol it draws every image as half blocks in the
+  uses), and neither is mosh or a plain xterm. Pictures are drawn only for a
+  terminal that names itself Ghostty or kitty and confirms how it reads them
+  (see [How an image reaches the terminal](#how-an-image-reaches-the-terminal)).
+  Any other terminal, and a terminal that gives no answer within 1.5 seconds
+  (mosh, a plain xterm, GNU screen), gets every image as half blocks in the
   terminal's colours instead, with nothing to install (`image_renderer =
   "text"` asks for that anywhere); the rest of the editor works the same.
 - Rust toolchain (`cargo`) only where no prebuilt binary runs. Prebuilt
@@ -150,8 +153,76 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   ```
 
   Without this, image cells render as blank space because tmux drops the
-  Kitty graphics escapes. Set `JUPYNVIM_DISABLE_TMUX_PASSTHROUGH=1` if
-  you have `TMUX` set but are not actually inside a multiplexer.
+  Kitty graphics escapes. jupynvim reads the option and does not wait for
+  that to show: with `allow-passthrough` off its images are text (half
+  blocks) at once, and it says so once per Neovim session. The message
+  line shows the form that fits the screen, `jupynvim: images show as
+  text until tmux allow-passthrough is on: run tmux set -g
+  allow-passthrough on` on a wide one and `jupynvim: images show as text
+  until tmux allow-passthrough is on` on an 80-column one, with no
+  prompt to dismiss. `:messages` holds the whole line, `jupynvim: tmux
+  passes no images to the terminal (allow-passthrough is off), so they
+  show as text. Add "set -g allow-passthrough on" to your tmux.conf, or
+  run: tmux set -g allow-passthrough on`. Running that command is
+  enough: while the option is off jupynvim asks tmux again every 3
+  seconds, and the images appear as pixels within 5 seconds of it being
+  on. Set
+  `JUPYNVIM_DISABLE_TMUX_PASSTHROUGH=1` if you have `TMUX` set but are not
+  actually inside a multiplexer.
+
+  tmux passes an image to the terminal only while it shows the pane, and a
+  terminal that attaches later was never sent what the others got. jupynvim
+  asks tmux about the pane (one `tmux` process, at most five a second) and:
+
+  - writes nothing for a pane tmux does not show, and sends what is on
+    screen when it is shown again: its window is not the current one, a
+    sibling pane is zoomed over it, or it is in copy mode (a popup over it
+    changes nothing). With `allow-passthrough all` tmux passes the images
+    of a window that is not shown, so only copy mode holds them;
+  - sends what is on screen again when a client it has not seen before
+    shows the pane: `tmux attach` from
+    another terminal (or the same one), a second terminal, or
+    `switch-client` back into the session. The terminal is asked again
+    what it is and how it reads images, and its name (the client's terminal
+    name, `ghostty` or `kitty`) is how jupynvim knows it draws images
+    inside tmux. While two or more clients show the pane, images go
+    through the terminal's stream (direct transmission) instead of shared
+    memory or a file, since the first terminal to read such an object
+    removes it for the other.
+
+  Which medium the terminal reads is asked of it, and tmux hands the
+  terminal's answers to the pane that has the focus, not to the pane that
+  asked. While another pane of the editor's window has the focus (a split
+  beside it, for one), the terminal is asked nothing, because tmux would
+  hand its answers to that pane. Images go by direct transmission when tmux
+  names the terminal Ghostty or kitty, and as text otherwise. The question
+  follows when the editor's pane gets the focus, and only the medium of
+  later images changes: nothing is drawn or sent again. tmux can also lose
+  the question on its way: it drops what a pane wrote for a terminal that
+  reads slowly and redraws that terminal from the screen. So when nothing
+  at all comes back within 1.5 seconds and tmux names every terminal
+  Ghostty or kitty, images go by direct transmission and the question is
+  asked again a few times (and whenever the editor's pane gets the focus
+  back); a terminal tmux does not name as one of those gets text.
+
+  To hear of these changes without polling, jupynvim adds one entry to each
+  of the global tmux hooks `client-attached`, `client-detached`,
+  `client-session-changed`, `session-window-changed`,
+  `window-layout-changed`, `pane-mode-changed` and `window-pane-changed`,
+  the first time an image is asked for. The entry (`run-shell -b "kill -WINCH <pid> ..."`, with the
+  Neovim process id in a trailing `: jupynvim-<pid>`) sends this Neovim a
+  window-change signal, and it is appended after your own entries and
+  leaves them alone. All of them are removed when Neovim exits (`tmux
+  show-hooks -g` and `tmux show-hooks -gw` list them while it runs); an entry left by a Neovim that
+  was killed is removed by the next one. A session with hook tables of its
+  own for one of these gets the entry there too. tmux redraws every
+  terminal after a hook is set, and while that redraw waits for a terminal
+  that reads slowly, tmux passes nothing of the pane to it. So the hooks go
+  in before anything is drawn, and the first image is sent once a small
+  request written after them is seen to reach the terminal (answered, or a
+  shared-memory object it read). `:checkhealth jupynvim`
+  shows the option, the hooks, whether tmux shows the pane and whether the
+  editor's pane has the focus.
 
   jupynvim auto-switches `image_renderer = "kitty"` to `"placeholder"`
   inside tmux because direct placement places at fixed screen coords and
@@ -738,6 +809,37 @@ Once connected:
   so. After `:bwipeout`, `:edit`, a file explorer and `:JupynvimOpen` open the
   path from this machine.
 
+### Neovim on the server: ssh, tmux and mosh
+
+The workspace above keeps the editor on your machine. You can also run Neovim
+itself on a server, in a terminal that is ssh'd in, and open notebooks there
+with the plugin installed on the server (a prebuilt library and backend for the
+server's architecture, as for any machine). Nothing is set up for it. Pictures
+work as follows, and every row is checked against a real sshd, tmux and mosh by
+the release check `bash tests/container/remote/remote_matrix.sh`:
+
+- **Over ssh.** The terminal on your desk cannot open the server's memory or
+  files, so the first two questions of [How an image reaches the
+  terminal](#how-an-image-reaches-the-terminal) are refused and the third is
+  confirmed: every picture goes through the connection once, compressed with
+  zlib, in paced pieces that leave typing alone. Scrolling, folding and window
+  splits send no image data, and only a block whose picture changed is sent
+  again. Neovim on your machine with its backend on the server (the profiles
+  above) draws with shared memory, as it does locally, and only the notebook's
+  own output data crosses the link, once.
+- **In tmux.** The picture's escapes are wrapped for
+  tmux and passed through to the terminal; the picture's cells are plain text
+  to tmux, so splits and redraws keep working, and a terminal that attaches
+  later (a detach and an attach) is sent the pictures that are on its screen. tmux needs
+  `allow-passthrough on` (see Requirements); with it off, jupynvim says so
+  once in a line that names the setting and shows the pictures as text until
+  it is on.
+- **Under mosh.** mosh does not carry Kitty graphics, and no question is
+  answered, so after 1.5 seconds jupynvim chooses text mode by itself: every
+  picture is half blocks in the terminal's colours, nothing else is written to
+  the terminal for a picture, and the rest of the editor works the same.
+
+
 ## Rich outputs and the web engine
 
 Some content only looks right in a real browser: HTML with arbitrary CSS,
@@ -1200,8 +1302,11 @@ open lays its images out at the scale they will have.
 
 ### How an image reaches the terminal
 
-When a terminal first shows Neovim, jupynvim asks it what it can read, in one
-write, and every upload takes the first of three that the terminal confirmed:
+When a terminal first shows Neovim, jupynvim asks it three questions in one
+write, one for each way below, and every upload takes the first of them that
+the terminal confirmed, once every way before it has been answered with a
+refusal or has run out of time. Next to the questions it asks the terminal for
+its name (XTVERSION).
 
 1. Shared memory: the terminal opens an object the library made and reads the
    picture from it. About 100 bytes go through the terminal however big the
@@ -1212,7 +1317,54 @@ write, and every upload takes the first of three that the terminal confirmed:
 3. Directly: the picture compressed with zlib and sent through the terminal's
    own stream, in chunks, each wrapped for tmux when Neovim runs inside it.
    Over ssh the terminal cannot open the server's memory or files, so this is
-   what a server gets, with no setting.
+   what a server gets, with no setting. The question is a one-pixel
+   transmission, which a terminal that draws images takes.
+
+Which terminal this is decides whether anything is drawn at all, because an
+answer to a question does not say that the terminal draws pictures from
+Unicode placeholders (WezTerm and Konsole answer yes and draw none). jupynvim
+takes the name from, in this order:
+
+- Inside tmux, the terminals of the clients that show the pane (tmux answers
+  XTVERSION itself, so its answer says nothing of the terminal).
+- Outside tmux, the terminal's own XTVERSION answer once it came: a name with
+  `ghostty` in it, or one that starts with `kitty`, is such a terminal, and
+  any other name is another terminal.
+- Until then, and where the terminal gives no answer, the environment:
+  `TERM_PROGRAM` or `TERM` naming Ghostty or kitty, or `KITTY_WINDOW_ID` or
+  `GHOSTTY_RESOURCES_DIR` set, names one. Another terminal is named by
+  `TERM_PROGRAM` (`Apple_Terminal`, `iTerm.app`, `vscode`, `WezTerm`,
+  `WarpTerminal`, `Hyper`, `Tabby`), `LC_TERMINAL=iTerm2`, `WEZTERM_PANE`,
+  `KONSOLE_VERSION`, `VTE_VERSION`, `WT_SESSION`, `ALACRITTY_WINDOW_ID`,
+  `TERMINAL_EMULATOR=JetBrains-JediTerm`, or a `TERM` of `linux`, `vt100`,
+  `vt220`, `dumb`, `alacritty`, `foot`, `wezterm`, `cygwin`, `rxvt*`,
+  `eterm*`, `konsole*` or `putty*`. GNU screen (`STY` set, or a `TERM` of
+  `screen*` outside tmux) takes escapes of this kind as commands of its own
+  and is never written to.
+
+A terminal the environment names as another one is not asked anything, and
+nothing is written to it: its images are half blocks at once. A terminal that
+names nothing is asked, and drawn on once it confirmed a way to read and named
+itself Ghostty or kitty.
+
+Text mode is chosen, whatever else is true, when the terminal is another one
+(at once, or as soon as its XTVERSION answer names it), when it refuses all
+three questions, when 1.5 seconds pass and no question was confirmed, or when a
+question was confirmed and the terminal had still not named itself by then.
+Inside tmux, nothing at all back while tmux names every terminal Ghostty or
+kitty is a question lost on its way, not a terminal without pictures: direct
+transmission until it is answered (see the tmux paragraph of Requirements).
+An answer that comes after the limit still counts: text mode becomes pictures
+when the terminal then confirms a way, so a slow link shows half blocks for a
+moment and the pictures once its answers arrive. Neovim 0.11 hands the editor
+no answer to an escape of this kind, so there the first two questions are
+confirmed by the terminal reading the object or the file, and the direct one is
+taken at the limit when neither was read and the terminal is Ghostty or kitty.
+A terminal that attaches later (`:detach` and `nvim --remote-ui` from another
+window) is asked again. `:checkhealth jupynvim` and `:JupynvimRenderStats` say
+whether pictures are drawn, the medium, the name taken for the terminal and
+why, and a `User JupynvimGraphics` event (data: `graphics`, `medium`) fires
+whenever that changes.
 
 Shared-memory objects are named `/jnv<pid>_<n>` and files
 `tty-graphics-protocol-jnv<pid>_<n>`, with the process id and a counter
@@ -1220,12 +1372,46 @@ written in hex. Both are private to you (mode 0600) and removed by the
 terminal when it has read them. One it has not read within 10
 seconds goes too, and so does every one when Neovim exits.
 
+A large direct upload goes in paced pieces, so that it does not hold back what
+you type. On Neovim 0.12 the stream is cut after the end of a chunk, and each
+piece is followed by a status request that the terminal answers once it has
+read the piece; the next piece goes when the answer comes. What is written and
+not yet read starts at 64 KB, doubles when an answer comes within 100 ms and
+halves when one takes over 200 ms (between 64 KB and 2 MB), so keys typed
+during a 2 MB upload over a 1 MB/s link are echoed about a tenth of a second
+after the same typing with no upload, where one write would hold every key
+back for as long as the link needs for the whole picture. Inside tmux 3.2 or
+later the request is passed through, so that the terminal answers it and not
+tmux (measured on tmux 3.2a, 3.3a and 3.5a; an earlier tmux is asked with the
+plain request, which tmux answers itself, so there the pieces are paced by
+tmux's reading and not by the terminal's), and one follows the last piece of
+each round, what the window takes at once, rather than every piece: tmux hands
+the answer to whichever pane has the focus when it comes, so a focus that
+moves to another pane hands that pane at most one. The request then in flight
+counts as lost, and the upload goes on with the plain request until the
+editor's pane has the focus again. Nothing else is written between the
+first chunk of a picture and its last: what is asked meanwhile waits behind it,
+and an upload that is cut off (Neovim quits, is suspended or is detached, the
+tmux pane is hidden, or the image is freed) is closed in the terminal and sent
+whole again later. Neovim
+0.11 writes such an upload in pieces of 16 KB, one for each turn of its main
+loop.
+
 An image is uploaded once and kept by the terminal, so scrolling, folding and
-splitting windows move text, not pixels. jupynvim uploads an image when its
-cell is in a window or within a window's height of one, and keeps under 80 %
-of the terminal's memory (`image_memory_mb`, about 320 MB for Ghostty and
-kitty): above that it frees the images farthest from the windows first, never
-one in view, and uploads them again when their cell comes back.
+splitting windows move text, not pixels. A hidden output (`<leader>nO`) keeps
+its pictures in the terminal as far ones (an animation among them stops), so
+showing it again sends nothing unless they were freed meanwhile. jupynvim
+uploads an image when its cell is in a window or within a window's height of
+one, and keeps under 80 % of the terminal's memory (`image_memory_mb`, about
+320 MB for Ghostty and kitty): above that it frees the images farthest from the
+windows first, never one in view, and uploads them again when their cell comes
+back. The images in view are prepared and sent before any near one.
+
+A terminal that attaches later (`:detach` and `nvim --remote-ui` from another
+window) and a change of the terminal's cell size (a font size change) each
+upload the images in view again, then the ones near a window, and none of the
+far ones until they come near; a resize or the focus coming back that leaves
+the cell and the size of every image as it was sends nothing.
 
 ### Text mode
 
@@ -1237,8 +1423,10 @@ for a cell Neovim has no highlight group left for (a session close to Neovim's
 20,000 groups), as a block character without colour, the shape the cell holds
 (an edge, a line) or its tone (a shade or a full block). An animation shows its
 first frame. The renderer is chosen on its own on a terminal other than kitty
-and Ghostty (WezTerm, mosh, a plain xterm), and `"chafa"` is the old name of
-`"text"`, still accepted.
+and Ghostty (WezTerm, mosh, a plain xterm, GNU screen), and on one that gives
+no answer to the questions of the section above within 1.5 seconds. With
+`image_renderer = "text"` the terminal is not asked anything at all.
+`"chafa"` is the old name of `"text"`, still accepted.
 
 ### SVG
 

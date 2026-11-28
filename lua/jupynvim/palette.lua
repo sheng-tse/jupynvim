@@ -549,13 +549,16 @@ M._fence_limit_ms = 30000
 -- then comes after the window has ended, reaches Neovim's own handler (the
 -- bug the window exists to prevent). So the question is asked behind a fence
 -- of image.lua's (status_fence): its marker is written first, and the status
--- answers read before it is answered are not ours. Returns passed, owed (see
--- there), or nothing when no frame can be in flight (the module is not
--- loaded). A seam for the tests.
+-- answers read before it is answered are not ours. Asked with `always`: the
+-- marker is written whatever is in flight, so that the limit counts from when
+-- the terminal reached the question however much was written before it (an
+-- upload on a slow link, a screen redraw), not only the frames' requests.
+-- Returns passed, owed (see there), or nothing when no frame can be in flight
+-- (the module is not loaded). A seam for the tests.
 function M._fence()
   local img = package.loaded["jupynvim.notebook.image"]
   if type(img) ~= "table" or type(img.status_fence) ~= "function" then return nil end
-  local ok, passed, owed = pcall(img.status_fence)
+  local ok, passed, owed = pcall(img.status_fence, { always = true })
   if ok and type(passed) == "function" then return passed, tonumber(owed) or 0 end
 end
 

@@ -3291,6 +3291,15 @@ else
   # the build's own default decides otherwise (conda-forge's tmux gives screen, which has no
   # italics: the ansi screen test then fails on Linux), so the run's config sets it
   chk "the run's tmux.conf sets default-terminal tmux-256color" grep -qx 'set -g default-terminal tmux-256color' "$R/tmux.conf"
+  # allow-passthrough is an option of tmux 3.3 and later: -q lets a tmux before it (3.2a) take the config with no error (it shows
+  # the error in the first client's pane, in a mode that takes keys), and a tmux that has the option still gets it set
+  chk "the run's tmux.conf sets allow-passthrough with -q (a tmux before 3.3 has no such option)" grep -qx 'set -gq allow-passthrough on' "$R/tmux.conf"
+  passthrough_set_where_known() {
+    local v
+    v="$(tmux show-options -gv allow-passthrough 2>/dev/null)" || return 0
+    [ "$v" = on ]
+  }
+  chk "a tmux that has allow-passthrough has it on in this run" passthrough_set_where_known
   chk "the pane has TERM=tmux-256color" grep -qx 'TERM=tmux-256color' "$R/iso_env"
   chk "the pane's TMPDIR is under the run dir" is_under "$(pane_var TMPDIR)" "$R"
   chk "the pane's XDG_CACHE_HOME is under the run dir" is_under "$(pane_var XDG_CACHE_HOME)" "$R"

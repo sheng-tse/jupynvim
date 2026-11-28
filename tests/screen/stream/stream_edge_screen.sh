@@ -154,7 +154,9 @@ ready:start(100, 100, vim.schedule_wrap(function()
 end))
 LUA
 
-tmux new-session -d -s "$S" -x 160 -y 50 "env -u TMUX -u TMUX_PANE PS1='SH\$ ' bash --norc --noprofile -i"
+# (behind a relay that confirms the direct question, --confirm-direct: the pane answers none about pictures, and no
+# answer within the timeout means text mode)
+tmux new-session -d -s "$S" -x 160 -y 50 "python3 -I $(printf %q "$ROOT/tests/lib/stream/tty_relay.py") --confirm-direct -- env -u TMUX -u TMUX_PANE PS1='SH\$ ' bash --norc --noprofile -i"
 tmux pipe-pane -t "=$S:" -O "cat > $(printf %q "$WORK/raw.bin")"
 CAP() { tmux capture-pane -t "=$S:" -p; }
 pane_bytes() { wc -c < "$WORK/raw.bin" 2>/dev/null | tr -d ' '; }

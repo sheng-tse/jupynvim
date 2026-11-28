@@ -537,9 +537,10 @@ pub fn run_shm_stat(input: &[u8]) -> Result<Vec<u8>, JobErr> {
 
 /// QUERY: an object of 3 bytes for the terminal to read, and the escape that asks
 /// it to (`a=q`). The request is `u32 qid, u8 flags` (bit 0 wrap, bit 1 quiet) and an optional medium byte:
-/// absent or 0, a shared-memory object; 2, a temporary file under the temp folder
+/// absent or 0, a shared-memory object; 1, the direct question (a 1 x 1 pixel in the escape itself, so
+/// nothing is made: the name is empty); 2, a temporary file under the temp folder
 /// (the question of the file step); any other is an error. The answer is the name
-/// (an object's name or a file's path), then the escape.
+/// (an object's name or a file's path; empty for the direct question), then the escape.
 pub fn run_query(input: &[u8], cx: &JobCx) -> Result<Vec<u8>, JobErr> {
     /// QUERY's own flag: the question carries `q=2`, so the terminal answers nothing.
     const QUERY_QUIET: u8 = 2;
@@ -547,23 +548,24 @@ pub fn run_query(input: &[u8], cx: &JobCx) -> Result<Vec<u8>, JobErr> {
     let qid = rd.u32()?;
     let flags = rd.u8()?;
     let medium = if rd.rest().is_empty() { MEDIUM_SHM } else { rd.u8()? };
-    let (name, file) = match medium {
+    let (name, kind) = match medium {
         MEDIUM_SHM => {
             let s = match Shm::create(3, cx.shm) {
                 Ok(s) => s,
                 Err(e) if shm::is_closed(&e) => return Err(JobErr::Cancelled),
                 Err(e) => return err(format!("QUERY: cannot make a shared-memory object: {}", os_error_text(&e))),
             };
-            (s.finish(), false)
+            (s.finish(), encode::QueryKind::Shm)
         }
         MEDIUM_FILE => match shm::write_file(&[0, 0, 0], cx.shm) {
-            Ok(path) => (path, true),
+            Ok(path) => (path, encode::QueryKind::File),
             Err(e) if shm::is_closed(&e) => return Err(JobErr::Cancelled),
             Err(e) => return err(format!("QUERY: cannot write a temporary file: {}", os_error_text(&e))),
         },
+        MEDIUM_DIRECT => (String::new(), encode::QueryKind::Direct),
         m => return err(format!("QUERY: unknown medium {m}")),
     };
-    let esc = encode::query_escape(qid, &name, file, flags & FLAG_WRAP != 0, flags & QUERY_QUIET != 0);
+    let esc = encode::query_escape(qid, &name, kind, flags & FLAG_WRAP != 0, flags & QUERY_QUIET != 0);
     let mut out = Vec::with_capacity(1 + name.len() + esc.len());
     out.push(name.len() as u8);
     out.extend_from_slice(name.as_bytes());

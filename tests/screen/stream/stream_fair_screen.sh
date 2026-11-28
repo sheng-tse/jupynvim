@@ -105,7 +105,7 @@ LUA
 q() { printf %q "$1"; }
 cat > "$WORK/run.sh" <<SH
 while [ ! -e "$WORK/go" ]; do sleep 0.02; done
-exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --out-rate 60 -- env -u TMUX -u TMUX_PANE TERM=xterm-256color \
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct --out-rate 60 -- env -u TMUX -u TMUX_PANE TERM=xterm-256color \
   XDG_STATE_HOME="$WORK/xdg" "$NVIM_BIN" -i NONE -u "$WORK/init.lua" "$WORK/two.ipynb"
 SH
 S="jupy_fair_$$"

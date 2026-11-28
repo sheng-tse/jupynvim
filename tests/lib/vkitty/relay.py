@@ -5,7 +5,7 @@
              [--profile ghostty-1.4.0|ghostty-1.3.1|kitty]
              [--hop auto|tmux|tmux-off|none] [--respond ghostty|ghostty-noxtv|plain|none]
              [--gfx-fifo PATH] [--ctl PATH] [--no-forward] [--media-unlink yes|no] [--no-shm]
-             [--no-file] [--leftover X,Y] -- CMD ARGS...
+             [--no-file] [--leftover X,Y] [--xtversion NAME] -- CMD ARGS...
 
 The child runs on a new pty. Every byte the child writes is recorded in tui.bin (and forwarded
 to this process's stdout unless --no-forward). Input from this process's stdin (in tty mode) goes
@@ -25,7 +25,13 @@ no answer to XTVERSION (a terminal behind a link that does not carry it, as unde
 --respond plain one with no graphics at all: it answers DSR and DA1 only and drops every APC, as a
 terminal that does not speak the Kitty protocol does. Without a hop through tmux (--hop none) the
 live terminal answers XTVERSION itself (ESC P > | ghostty VERSION ESC \\); behind tmux, tmux
-answers it, as it answers DSR and DA. --leftover X,Y sets the pixel size the child reads from its
+answers it, as it answers DSR and DA. --xtversion NAME makes the answer ESC P > | NAME ESC \\ (a
+terminal that is not Ghostty, with graphics under --respond ghostty, as WezTerm answers a query and
+draws no placeholder); with --respond plain it makes a terminal with no graphics that names itself
+(xterm, iTerm2), which a plain terminal does not otherwise (it answers no XTVERSION). NAME is 1 to
+200 printable ASCII characters; with no live terminal (--respond none) or one that answers no
+XTVERSION (--respond ghostty-noxtv) it is a usage error. The start event holds it as xtversion.
+--leftover X,Y sets the pixel size the child reads from its
 terminal to cells times the cell size plus X and Y pixels (Ghostty reports the grid and what is
 left of the window; the default is twice --pad on both axes). The mode of the live terminal is in
 the start event as respond, so a replay answers as the run did. It runs in a worker process of its
@@ -45,6 +51,16 @@ Control: --ctl PATH is a FIFO with lines, each acknowledged or applied in order:
                   NAME to PATH.ack (atomically). A waiter removes PATH.ack before it sends a mark:
                   an ack left by an earlier mark of the same name would look like this one.
     resize C R    drain, record the resize, then resize the pty and send SIGWINCH to the child
+    cell W H      a font size change of the terminal: drain, keep the window's pixel area (what
+                  the child reads as the pixel size now), and take as the new grid
+                  floor((pixels - leftover) / cell) columns and rows (at least 1; the leftover is
+                  twice --pad, or --leftover), record one resize event that carries the grid and
+                  the cell ("cell": [W, H]), then resize the pty to the new grid with the same
+                  pixel area and send SIGWINCH. The live terminal and a replay take the new cell
+                  for their render and placement math, so a placement with no columns and rows is
+                  sized in the new cell. The next `resize C R` has the pixel size of its grid at the
+                  new cell again, as without a font change. In tty mode (the relay inside a pane)
+                  the pane's size stays, and the child sees the new grid until the pane is resized
     reattach      drain, record a reattach: a new outer terminal (a tmux client attached from
                   somewhere else) replaces the old one. The screen text stays, as tmux redraws
                   it for the new client, and the terminal's graphics storage is empty: every
@@ -73,9 +89,12 @@ and a=q is never answered. auto is none when TMUX is not set in this process's e
 when it is set, tmux or tmux-off by the pane's allow-passthrough ("tmux show-options -Apv
 allow-passthrough": on and all mean tmux, off means tmux-off; an unreadable value means tmux)
 
-Under hop tmux the relay answers no VT query (DA, DSR): a real tmux answers those itself, and
-the relay passes tmux's answers from its stdin to the child. A headless relay under hop tmux
-has nobody to answer them, so a recording that needs those answers runs inside a tmux pane.
+Under hop tmux the relay answers no VT query (DA, DSR) that comes raw: a real tmux answers those
+itself, and the relay passes tmux's answers from its stdin to the child. A headless relay under hop
+tmux has nobody to answer them, so a recording that needs those answers runs inside a tmux pane.
+One kind of answer is the outer terminal's: tmux 3.5a hands the pane the outer terminal's answer to
+a DSR (CSI 5 n, CSI 6 n) that came out of a passthrough body (DCS tmux;), so the live terminal
+answers that one, and the answers it keeps (a wrapped DA1, DA2 or XTVERSION) stay unanswered.
 
 Known gaps: a chunked load that is open while the screen switches (Ghostty keeps one slot per
 screen) is not tracked per screen. The tap does not mirror two checks kgp makes before it loads.
@@ -182,7 +201,17 @@ def parse_args(argv):
     parser.add_argument("--no-file", action="store_true")
     parser.add_argument("--leftover", default=None,
                         help="X,Y pixels beyond the cells in the window size")
+    parser.add_argument("--xtversion", default=None,
+                        help="the name the live terminal answers XTVERSION with")
     ns = parser.parse_args(options)
+    if ns.xtversion is not None:
+        if ns.respond in ("none", "ghostty-noxtv"):
+            raise UsageError("--xtversion needs a live terminal that answers XTVERSION "
+                             "(--respond ghostty or plain), not --respond %s" % ns.respond)
+        if not 0 < len(ns.xtversion) <= vt.XTVERSION_NAME_MAX \
+                or not all(" " <= c <= "~" for c in ns.xtversion):
+            raise UsageError("--xtversion takes 1 to %d printable ASCII characters, not %r"
+                             % (vt.XTVERSION_NAME_MAX, ns.xtversion))
     ns.leftover_px = None
     if ns.leftover is not None:
         match = re.match(r"^(\d+),(\d+)$", ns.leftover)
@@ -200,13 +229,25 @@ def _tty_size(fd):
     return cols, rows
 
 
-def _winsize_bytes(cols, rows, cell, pad, leftover=None):
-    """struct winsize for a screen of cols x rows cells: the pixel size is the screen's, as Ghostty
-    reports it (cells times the cell size, plus the padding on both sides, or the leftover pixels
-    --leftover names for each axis)."""
-    extra = leftover if leftover is not None else (2 * pad, 2 * pad)
-    xpx = min(cols * cell[0] + extra[0], 65535)
-    ypx = min(rows * cell[1] + extra[1], 65535)
+def _window_extra(pad, leftover=None):
+    """The pixels the window has beyond its cells, on each axis: the leftover --leftover names,
+    else the padding on both sides."""
+    return leftover if leftover is not None else (2 * pad, 2 * pad)
+
+
+def _window_px(cols, rows, cell, pad, leftover=None):
+    """The pixel size of a window of cols x rows cells, as Ghostty reports it: cells times the
+    cell size, plus the padding on both sides, or the leftover pixels --leftover names for each
+    axis."""
+    extra = _window_extra(pad, leftover)
+    return min(cols * cell[0] + extra[0], 65535), min(rows * cell[1] + extra[1], 65535)
+
+
+def _winsize_bytes(cols, rows, cell, pad, leftover=None, window_px=None):
+    """struct winsize for a screen of cols x rows cells: the pixel size is the window's, which
+    window_px gives (a font size change keeps the window's pixels), else the screen's own
+    (_window_px)."""
+    xpx, ypx = window_px or _window_px(cols, rows, cell, pad, leftover)
     return struct.pack("HHHH", rows, cols, xpx, ypx)
 
 
@@ -440,6 +481,7 @@ class Relay:
         self.rows = opts.rows
         self.cell = (opts.cell_w, opts.cell_h)
         self.pad = opts.pad
+        self.window_px = None    # the window's pixels after a font size change (None: the grid's)
         self.child_exited = False
         self.status = None
         self.master_closed = False
@@ -484,9 +526,12 @@ class Relay:
         meta = {"cols": self.cols, "rows": self.rows, "cell": [self.cell[0], self.cell[1]],
                 "pad": self.pad, "profile": opts.profile, "hop": self.hop,
                 "tmpdir": direct._temp_dir(), "t": 0.0, "respond": opts.respond}
+        if opts.xtversion is not None:
+            meta["xtversion"] = opts.xtversion
         if opts.respond != "none":
             self.live = LiveClient(os.path.abspath(opts.rec), self.cols, self.rows, self.cell,
-                                   self.pad, opts.profile, self.hop, answers=opts.respond)
+                                   self.pad, opts.profile, self.hop, answers=opts.respond,
+                                   xtversion=opts.xtversion)
             meta["live_pid"] = self.live.pid
         self.writer = RecordingWriter(opts.rec, meta, gfx=opts.gfx_fifo is not None)
         self.direct = direct
@@ -686,6 +731,9 @@ class Relay:
         elif parts[0] == "resize" and len(parts) == 3 and parts[1].isdigit() \
                 and parts[2].isdigit() and int(parts[1]) >= 1 and int(parts[2]) >= 1:
             self._resize(int(parts[1]), int(parts[2]))
+        elif parts[0] == "cell" and len(parts) == 3 and parts[1].isdigit() \
+                and parts[2].isdigit() and int(parts[1]) >= 1 and int(parts[2]) >= 1:
+            self._cell(int(parts[1]), int(parts[2]))
         elif parts == ["reattach"]:
             self._reattach()
         elif parts == ["quit"]:
@@ -708,22 +756,40 @@ class Relay:
         self.writer.event({"e": "mark", "name": name, "t": t})
         _write_text_atomic(self.opts.ctl + ".ack", name)
 
-    def _resize(self, cols, rows):
+    def _resize(self, cols, rows, cell=None, window_px=None):
         """Everything the child wrote for the old size is recorded first; then the resize is
-        recorded; then the pty and the child learn the new size."""
+        recorded; then the pty and the child learn the new size. A font size change (_cell)
+        gives the new cell, which the event carries, and the window's pixels, which stay; a
+        resize of the window has the pixels of its own grid."""
         self._drain()
         t = self.writer.now()
-        self.writer.event({"e": "resize", "cols": cols, "rows": rows, "t": t})
+        event = {"e": "resize", "cols": cols, "rows": rows}
+        if cell is not None:
+            event["cell"] = [cell[0], cell[1]]
+            self.cell = (cell[0], cell[1])
+        event["t"] = t
+        self.writer.event(event)
         self.cols, self.rows = cols, rows
+        self.window_px = window_px
         if self.live is not None:
-            self.live.resize(cols, rows)
+            self.live.resize(cols, rows, cell)
         try:
             fcntl.ioctl(self.master, termios.TIOCSWINSZ,
                         _winsize_bytes(cols, rows, self.cell, self.pad,
-                                       getattr(self.opts, "leftover_px", None)))
+                                       getattr(self.opts, "leftover_px", None), self.window_px))
         except OSError:
             pass
         self._signal_child(signal.SIGWINCH)
+
+    def _cell(self, width, height):
+        """A font size change: the window keeps the pixels the child reads now, and its grid is
+        what fits in them at the new cell (at least one column and one row)."""
+        leftover = getattr(self.opts, "leftover_px", None)
+        xpx, ypx = self.window_px or _window_px(self.cols, self.rows, self.cell, self.pad, leftover)
+        extra = _window_extra(self.pad, leftover)
+        cols = max(1, (xpx - extra[0]) // width)
+        rows = max(1, (ypx - extra[1]) // height)
+        self._resize(cols, rows, cell=(width, height), window_px=(xpx, ypx))
 
     def _reattach(self):
         """Everything the child wrote before is recorded first; then the reattach is recorded, and

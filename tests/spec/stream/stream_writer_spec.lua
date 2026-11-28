@@ -139,7 +139,8 @@ local tty_ui, ui_send_api, ui_send_throws = false, true, false
 -- the stand-in terminal answers the marker (XTVERSION) at once, once per
 -- terminal UI; checks of the marker itself turn this off
 local auto_mark = true
-local MARK, MARK_ANSWER = "\27[>q", "\27P>|spec"
+-- (the simulated terminal names itself Ghostty: pictures are drawn only for a terminal that names itself Ghostty or kitty)
+local MARK, MARK_ANSWER = "\27[>q", "\27P>|ghostty spec"
 local tui_chan = 10
 local list_uis_n = 0
 -- like the real calls, the recorders refuse to run in a fast event

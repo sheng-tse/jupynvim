@@ -656,8 +656,10 @@ _jnv_fill_run() {
   # the pane's pid for the shell (which nvim's parent is, which owns the terminal's
   # foreground group) would look at the wrong process: `exec` makes the pane's pid
   # the interactive shell under every /bin/sh.
+  # allow-passthrough is an option of tmux 3.3 and later: -q lets a tmux before it (3.2a, which tests/container/remote/tmux_versions.sh
+  # runs the paced uploads in) take the config without the error, which it shows in the first client's pane, in a mode that takes keys
   printf '%s\n' 'set -g default-shell /bin/sh' 'set -g default-command "exec /bin/sh"' \
-    'set -g status off' 'set -g allow-passthrough on' 'set -g history-limit 5000' \
+    'set -g status off' 'set -gq allow-passthrough on' 'set -g history-limit 5000' \
     'set -g default-terminal tmux-256color' \
     > "$R/tmux.conf" || return 1
   # a server takes its environment from the client that starts it, which

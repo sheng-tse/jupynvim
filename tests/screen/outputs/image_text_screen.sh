@@ -6,8 +6,10 @@
 #
 #   renderer   image_renderer = "text": the picture is half blocks
 #   plain      the default renderer in a terminal that does not speak the Kitty graphics protocol (TERM=screen, none
-#              of the variables of Ghostty or kitty, as under mosh): the same rows, chosen without any option
-#   nokitty    the same terminal, and the escapes the terminal receives hold no graphics command at all
+#              of the variables of Ghostty or kitty, as under mosh): the terminal is asked, gives no answer, and the same
+#              rows are chosen without any option
+#   nokitty    the same terminal, and the escapes the terminal receives hold the one question (a=q) and no other
+#              graphics command
 #   switch     :JupynvimImageMode text on a notebook whose picture is up as placeholder cells: the half-block rows
 #              are the golden's; :JupynvimImageMode placeholder: the placeholder cells are back and no half block
 #   mask_ph    an SVG whose drawing lacks a face (its font pack is not there), fetch_fonts = false: the picture's
@@ -40,8 +42,10 @@ json.dump({"cells": cells, "nbformat": 4, "nbformat_minor": 5,
 PY
 }
 
-# write_init RENDERER: the editor's init. A canvas colour of the test's own, so the picture's cells never depend on a
-# colour scheme, and a recorder of what the editor writes to the terminal.
+# write_init SETUP [hand]: the editor's init. A canvas colour of the test's own, so the picture's cells never depend on a
+# colour scheme, and a recorder of what the editor writes to the terminal. With `hand` the medium is taken by hand once
+# the terminal is attached (the cases of placeholder cells: a tmux session with no client has no terminal behind it to
+# answer the questions, and no answer within the timeout means text mode, which is not what they look at).
 write_init() {
   cat > "$WORK/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$ROOT")
@@ -58,6 +62,7 @@ require("jupynvim.notebook.image").read_cell()
 -- the switch case would wait for it. Markers off is what the plugin itself does for a terminal that is known not
 -- to answer them.
 require("jupynvim.notebook.image")._mark_off = true
+$([ "${2:-}" = hand ] && echo 'do local I = require("jupynvim.notebook.image"); vim.api.nvim_create_autocmd("UIEnter", { once = true, callback = function() I.set_medium("direct") end }) end')
 _G.__graphics = 0
 do
   local real = vim.api.nvim_ui_send
@@ -175,8 +180,11 @@ run_case() {
       ;;
   esac
   if [ "$name" != renderer ]; then
-    grep -q "^graphics writes 0$" "$out/stats.txt" || fail_later "$name: the editor wrote a graphics command: $(grep 'graphics' "$out/stats.txt" | tr '\n' ' ')"
-    echo "ok $name: renderer text, supported() false, no graphics command written"
+    # a terminal that names nothing is asked, once, and the silence makes it text mode: one write, the three questions
+    # (a=q), nothing else ("No answer within the timeout means no graphics: text mode")
+    grep -q "^graphics writes 1$" "$out/stats.txt" && grep -q "^first graphics write .*a=q" "$out/stats.txt" \
+      || fail_later "$name: the editor wrote more than the one question: $(grep 'graphics' "$out/stats.txt" | tr '\n' ' ')"
+    echo "ok $name: renderer text, supported() false, the question the only graphics write"
   fi
 }
 
@@ -186,7 +194,7 @@ run_switch() {
   mkdir -p "$out"
   stop_session
   make_notebook
-  write_init ''
+  write_init '' hand
   rm -f "$WORK/poll"
   tmux new-session -d -s "$S" -x 120 -y 40
   tmux set-option -t "$S" status off
@@ -259,7 +267,7 @@ PY
   chmod 755 "$WORK/bin/curl"
   local sha
   sha="$( { shasum -a 256 "$font" 2>/dev/null || sha256sum "$font"; } | cut -d' ' -f1)"
-  write_init "$setup"
+  if [ "$name" = mask_ph ]; then write_init "$setup" hand; else write_init "$setup"; fi
   cat >> "$WORK/init.lua" <<LUA
 do
   local Job = require("jupynvim.notebook.image_job")

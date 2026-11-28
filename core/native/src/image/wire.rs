@@ -25,8 +25,9 @@
 //! UNLINK in  u16 count, per name { u8 len, bytes }      out u32 removed
 //! QUERY in   u32 query id, u8 flags (bit 0: wrap for tmux, bit 1: quiet, q=2: the terminal answers
 //!            nothing, for an editor that cannot take the answer), optional u8 medium
-//!            (absent or 0: a shared-memory object, 2: a temporary file; else an error)
-//!            out u8 name_len, name (an object's name or a file's path), then the
+//!            (absent or 0: a shared-memory object, 1: the direct question, a 1 x 1 pixel in the escape
+//!            itself, so no object and an empty name, 2: a temporary file; else an error)
+//!            out u8 name_len, name (an object's name or a file's path; empty for medium 1), then the
 //!            escape (rest of the buffer)
 //! TMUX_WRAP in bytes, out the wrapped bytes
 //! TTY_SIZE in u32 pid, out u16 rows, u16 cols, u16 xpixel, u16 ypixel

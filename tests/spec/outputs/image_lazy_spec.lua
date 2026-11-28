@@ -489,8 +489,11 @@ do
   if Fetch then Fetch._client_of = real_client; Fetch._reset() end
   pcall(Image.sync_view)
   settled(buf, 8000)
+  -- (its entry may stay, kept for when the output shows again: a far one, with no bytes)
+  local e7 = R.entries[key_of(buf, "c1")]
   chk("L7 a hidden output's stand-in is not fetched", is_lazy(nb.cells[1].outputs[1].data["image/png"])
-      and R.entries[key_of(buf, "c1")] == nil, type(nb.cells[1].outputs[1].data["image/png"]))
+      and (e7 == nil or (e7.lazy ~= nil and e7.hidden == true and Image._entry_view(key_of(buf, "c1")) == "far")),
+      type(nb.cells[1].outputs[1].data["image/png"]) .. ", entry " .. (e7 and ("lazy " .. tostring(e7.lazy ~= nil) .. " hidden " .. tostring(e7.hidden)) or "none"))
   chk("L7b the output shown below it is", type(nb.cells[2].outputs[1].data["image/png"]) == "string")
   close(buf)
 end

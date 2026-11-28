@@ -1981,6 +1981,12 @@ def _vt_passthrough_body_other():
     eq(_tmux(t.snapshot())["body_other"], 2, "the PRINT and the CSI of the body count two")
     eq(_tmux(_term(20, 2, body).snapshot())["body_other"], 0,
        "with no hop the DCS is ignored and counts nothing")
+    t = Terminal(20, 2, hop=HOP_TMUX)
+    t.feed(tokens.tmux_wrap(b"\x1b[5n"))
+    eq(_tmux(t.snapshot())["body_other"], 0,
+       "a status request (CSI 5 n) in a body counts nothing: it is the editor's pace request")
+    t.feed(tokens.tmux_wrap(b"\x1b[6n"))
+    eq(_tmux(t.snapshot())["body_other"], 1, "another request (CSI 6 n) counts one")
 
 
 @case("vt", "snapshot_stats_are_copies")
@@ -12391,13 +12397,15 @@ def _checks_run(*args):
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def _canvas_stream(image_id, cols, rows, picture, x=0, y=0, width=None, height=None):
+def _canvas_stream(image_id, cols, rows, picture, x=0, y=0, width=None, height=None,
+                   cell=(13, 33)):
     """The bytes that show a cols x rows cell picture the way the image pipeline does: a canvas
-    of cols*13 x rows*33 pixels, the picture (an RGB bytes of width x height pixels) at its top
-    left, the rest transparent, a virtual placement and the placeholder cells."""
+    of cols*cw x rows*ch pixels (the cell is 13 x 33 unless it is given), the picture (an RGB
+    bytes of width x height pixels) at its top left, the rest transparent, a virtual placement and
+    the placeholder cells."""
     import zlib
     from vkitty.unicode_place import DIACRITICS
-    cw, ch = 13, 33
+    cw, ch = cell
     width, height = width or cols * cw, height or rows * ch
     canvas = bytearray(cols * cw * rows * ch * 4)
     for py in range(height):
@@ -12511,6 +12519,50 @@ def _relay_checks_place():
                                 "--nth", "1")
         eq(code, 1, "a second box of the same image that is not whole fails (%s)" % out)
         check("the rule gives" in out, "the second box is a placement of its own: %r" % out)
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_place_cell")
+def _relay_checks_place_cell():
+    """After a font size change (a resize event that carries a cell) the checks and the renderer
+    measure in the new cell: `place` takes the box of the rule at 16 x 40 (a 30 x 40 picture is
+    2 columns by 1 row, its canvas 32 x 40 pixels) and passes a canvas made for that cell, it fails
+    the canvas of the old cell and, without the event, the canvas of the new one."""
+    from PIL import Image
+    from vkitty.recording import RecordingWriter
+    tmp = _spec_tempdir()
+    try:
+        src = Image.new("RGB", (30, 40), (200, 30, 60))
+        for px in range(15, 30):
+            for py in range(40):
+                src.putpixel((px, py), (20, 120, 220))
+        src_path = os.path.join(tmp, "src.png")
+        src.save(src_path)
+        raw = src.tobytes()
+
+        def make(name, stream, event):
+            rec_dir = os.path.join(tmp, name)
+            writer = RecordingWriter(rec_dir, _synthetic_meta(tmp, cols=20, rows=12))
+            if event:
+                writer.event({"e": "resize", "cols": 20, "rows": 12, "cell": [16, 40], "t": 0.05})
+            writer.data("tui", stream, 0.1)
+            writer.event({"e": "mark", "name": "shown", "t": 0.2})
+            writer.close(0, 0.3)
+            return rec_dir
+        new = _canvas_stream(5, 2, 1, raw, x=2, y=1, width=30, height=40, cell=(16, 40))
+        old = _canvas_stream(5, 3, 2, raw, x=2, y=1, width=30, height=40)
+        args = ("shown", "--source", src_path, "--max-cols", "40")
+        code, out = _checks_run("place", make("new", new, True), *args)
+        eq(code, 0, "a canvas made for the new cell passes (%s)" % out)
+        check("2x1 cells" in out and "cell 16x40" in out, "the box at the new cell: %r" % out)
+        code, out = _checks_run("place", make("old", old, True), *args)
+        eq(code, 1, "a canvas of the old cell fails at the new one (%s)" % out)
+        check("the rule gives 2x1" in out, "the failure names the rule at the new cell: %r" % out)
+        code, out = _checks_run("place", make("noevent", new, False), *args)
+        eq(code, 1, "the new canvas fails where the cell did not change (%s)" % out)
+        code, out = _checks_run("place", make("oldok", old, False), *args)
+        eq(code, 0, "and the old canvas passes there (%s)" % out)
     finally:
         _drop_spec_dir(tmp)
 
@@ -12689,6 +12741,845 @@ def _relay_checks_uploads():
         del base64
     finally:
         _drop_spec_dir(tmp)
+
+
+# ---------------------------------------------------------------------------------------------
+# The remote matrix (w2-remote T1): the ctl `cell`, --xtversion, a DSR out of a passthrough body,
+# and `checks.py remote`
+
+
+def _winsizes(run, names):
+    return [run["res"]["winsizes"][name] for name in names]
+
+
+def _resize_events(rec):
+    return [e for e in rec.events if e.get("e") == "resize"]
+
+
+def _errors(rec):
+    return [e for e in rec.events if e.get("e") == "error"]
+
+
+def _cell_picture():
+    """What the cell case's child writes: a 64 x 64 image, a virtual placement with no columns and
+    rows (its box is the image's size in cells of the cell at hand) and one placeholder cell."""
+    return (_rgba_img(5, 64, 64, bytes([200, 30, 40, 255]) * (64 * 64))
+            + _apc(b"a=p,i=5,U=1,q=2") + _at(2, 1, _fg_rgb(5) + _ph(0, 0)))
+
+
+def _reference_draws(cols, rows, cell, stream):
+    """The draws of a fresh terminal of this size and cell that was fed the stream."""
+    from vkitty.vt import Terminal
+    from vkitty import kgp
+    term = Terminal(cols, rows, cell=cell, profile=kgp.DEFAULT_PROFILE)
+    term.feed(stream)
+    return _draws(term.snapshot(t=1.0))
+
+
+@case("relay", "cell_ctl")
+def _relay_cell_ctl():
+    """ctl `cell W H` is a font size change of the terminal: the window keeps its pixel area, the
+    grid becomes floor((pixels - leftover) / cell), one resize event records the grid and the cell,
+    the pty and the child learn the new grid, and the live terminal and the replay both take the
+    cell for their render and placement math (a placement with no columns and rows is sized in
+    cells of the cell at hand). A later `resize C R` has the pixel size of its grid at the new cell
+    again. A cell that is not two positive numbers is an error event and changes nothing."""
+    tmp = _spec_tempdir()
+    run = None
+    try:
+        stream = _cell_picture()
+        go = [os.path.join(tmp, "go%d" % i) for i in range(1, 5)]
+        steps = [{"write_b64": _b64(stream).decode("ascii")}, {"winsize": "w0"},
+                 {"write_b64": _b64(b"READY").decode("ascii")}]
+        for i in range(4):
+            steps += [{"wait_file": go[i], "timeout": 120}, {"winsize": "w%d" % (i + 1)},
+                      {"write_b64": _b64(b"READ%d" % (i + 1)).decode("ascii")}]
+        run = _relay_start(tmp, steps, ["--hop", "none", "--respond", "ghostty"])
+        tui = os.path.join(run["rec"], "tui.bin")
+        _wait_for(lambda: b"READY" in _read_bytes(tui), "the child to read its size", run=run)
+        _mark(run, "before")
+
+        def child_reads(n):
+            _spec_path(tmp, "go%d" % n, b"")
+            _wait_for(lambda: b"READ%d" % n in _read_bytes(tui), "the child's size %d" % n,
+                      run=run)
+        _fifo_write(run["ctl"], b"cell 16 40\n")
+        _mark(run, "m1")
+        child_reads(1)
+        _fifo_write(run["ctl"], b"resize 70 20\n")
+        _mark(run, "m2")
+        child_reads(2)
+        _fifo_write(run["ctl"], b"cell 10 20\n")
+        _mark(run, "m3")
+        child_reads(3)
+        for bad in (b"cell 0 40\n", b"cell 16\n", b"cell a b\n", b"cell 16 40 7\n",
+                    b"cell -4 40\n"):
+            _fifo_write(run["ctl"], bad)
+        _mark(run, "m4")
+        child_reads(4)
+        _relay_end(run)
+        eq(run["rc"], 0, "relay exit status (stderr: %s)" % run["err"][-400:])
+        eq(run["res"].get("timeouts", []), [], "the child never gave up waiting for the case")
+        eq(_winsizes(run, ("w0", "w1", "w2", "w3", "w4")),
+           [[24, 80, 1048, 800],       # 80 x 24 cells of 13 x 33 and 2 * 4 pixels
+            [19, 65, 1048, 800],       # the same window at 16 x 40: (1048 - 8) / 16, (800 - 8) / 40
+            [20, 70, 70 * 16 + 8, 20 * 40 + 8],     # a resize: the pixel size of its own grid
+            [40, 112, 70 * 16 + 8, 20 * 40 + 8],    # the same window at 10 x 20
+            [40, 112, 70 * 16 + 8, 20 * 40 + 8]],   # the five bad lines changed nothing
+           "what the child reads from its terminal")
+        rec = _recording(run)
+        eq([(e["cols"], e["rows"], e.get("cell")) for e in _resize_events(rec)],
+           [(65, 19, [16, 40]), (70, 20, None), (112, 40, [10, 20])],
+           "one resize event per command, the cell in the events that changed it")
+        eq(len(_errors(rec)), 5, "each bad line is an error event")
+        cells = {name: (s.cell_w, s.cell_h) for name, s in
+                 ((n, rec.snapshot(at=n)) for n in ("before", "m1", "m2", "m3", "m4"))}
+        eq(cells, {"before": (13, 33), "m1": (16, 40), "m2": (16, 40), "m3": (10, 20),
+                   "m4": (10, 20)}, "the cell of the replayed terminal")
+        eq(_draws(rec.snapshot(at="before")), _reference_draws(80, 24, (13, 33), stream),
+           "before: the placement is sized in 13 x 33 cells")
+        eq(_draws(rec.snapshot(at="m1")), _reference_draws(65, 19, (16, 40), stream),
+           "m1: the same placement is sized in 16 x 40 cells")
+        check(_draws(rec.snapshot(at="before")) != _draws(rec.snapshot(at="m1")),
+              "the cell changed what the placeholder cell shows")
+        from vkitty import render
+        for mark, (cw, ch, cols, rows) in (("before", (13, 33, 80, 24)), ("m1", (16, 40, 65, 19))):
+            pixels = render.render(rec.snapshot(at=mark))
+            eq(tuple(pixels.shape), (2 * 4 + rows * ch, 2 * 4 + cols * cw, 3),
+               "%s: the render is measured in the cell of the moment" % mark)
+        _check_live_equal(run)
+        eq(_json_read(os.path.join(run["rec"], "live_final.json"))["cell"], [10, 20],
+           "the live terminal ended with the last cell")
+    finally:
+        if run is not None:
+            _relay_stop(run)
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "cell_ctl_leftover")
+def _relay_cell_ctl_leftover():
+    """`cell W H` with --leftover X,Y: the window is the cells of the start size at the start cell
+    plus the leftover pixels, and the new grid is floor((pixels - leftover) / cell), where the
+    division does not come out whole; going back to the start cell gives the start grid back, with
+    the start pixel size. The pixel size the child reads is the window's, never the new grid's."""
+    tmp = _spec_tempdir()
+    run = None
+    try:
+        go = [os.path.join(tmp, "go%d" % i) for i in range(1, 3)]
+        steps = [{"winsize": "w0"}, {"write_b64": _b64(b"READY").decode("ascii")}]
+        for i in range(2):
+            steps += [{"wait_file": go[i], "timeout": 120}, {"winsize": "w%d" % (i + 1)},
+                      {"write_b64": _b64(b"READ%d" % (i + 1)).decode("ascii")}]
+        run = _relay_start(tmp, steps, ["--hop", "none", "--respond", "none", "--size", "80x24",
+                                        "--leftover", "9,30"])
+        _wait_for(lambda: b"READY" in _read_bytes(os.path.join(run["rec"], "tui.bin")),
+                  "the child to read its size", run=run)
+        tui = os.path.join(run["rec"], "tui.bin")
+
+        def child_reads(n):
+            _spec_path(tmp, "go%d" % n, b"")
+            _wait_for(lambda: b"READ%d" % n in _read_bytes(tui), "the child's size %d" % n,
+                      run=run)
+        _fifo_write(run["ctl"], b"cell 15 37\n")
+        _mark(run, "m1")
+        child_reads(1)
+        _fifo_write(run["ctl"], b"cell 13 33\n")
+        _mark(run, "m2")
+        child_reads(2)
+        _relay_end(run)
+        eq(run["rc"], 0, "relay exit status (stderr: %s)" % run["err"][-400:])
+        eq(_winsizes(run, ("w0", "w1", "w2")),
+           [[24, 80, 1049, 822],
+            [21, 69, 1049, 822],       # (1049 - 9) / 15 = 69.3, (822 - 30) / 37 = 21.4
+            [24, 80, 1049, 822]],
+           "what the child reads from its terminal")
+        eq([(e["cols"], e["rows"], e["cell"]) for e in _resize_events(_recording(run))],
+           [(69, 21, [15, 37]), (80, 24, [13, 33])], "the events")
+    finally:
+        if run is not None:
+            _relay_stop(run)
+        _drop_spec_dir(tmp)
+
+
+_XTV_STEPS = [{"write_b64": _b64(b"\x1b[>q\x1b[5n\x1b[c"
+                                 + _apc(b"a=q,i=31,s=1,v=1,f=24,t=d;AAAA")).decode("ascii")},
+              {"sleep": 0.5}]
+
+
+@case("relay", "xtversion_option")
+def _relay_xtversion_option():
+    """--xtversion NAME: the live terminal answers XTVERSION with NAME. With --respond ghostty it
+    is that terminal under another name (WezTerm's answer, with graphics), with --respond plain a
+    terminal with no graphics that names itself (xterm, iTerm2): it answers DSR, DA1 and XTVERSION
+    and no APC. The start event holds the name and the replay answers as the run did. Without
+    --xtversion nothing changes; no live terminal, one that answers no XTVERSION, and a name that
+    is no printable text are usage errors. Behind tmux (the hop) tmux answers XTVERSION itself, so
+    the name changes nothing there."""
+    import base64
+    tmp = _spec_tempdir()
+    try:
+        runs = {}
+        for mode, name in (("ghostty", "WezTerm 20240203-110809-5046fc22"),
+                           ("plain", "XTerm(390)"), ("plain", "iTerm2 3.5.0")):
+            run = _relay_once(tmp, _XTV_STEPS, ["--hop", "none", "--respond", mode,
+                                                "--size", "20x4", "--xtversion", name])
+            eq(run["rc"], 0, "%s %s: relay exit status (stderr: %s)"
+               % (mode, name, run["err"][-300:]))
+            rec = _recording(run)
+            eq(rec.meta.get("xtversion"), name, "%s: the start event names the terminal" % mode)
+            resp = [base64.b64decode(e["b64"]) for e in rec.events if e.get("e") == "resp"]
+            runs[(mode, name)] = resp
+            eq(rec.snapshot().responses, resp, "%s: the replay answers as the run did" % mode)
+            check(not any("responses differ" in w for w in rec.snapshot().warnings),
+                  "%s: no difference warning: %r" % (mode, rec.snapshot().warnings))
+            _check_live_equal(run)
+        xtv = lambda n: b"\x1bP>|" + n.encode("ascii") + b"\x1b\\"   # noqa: E731
+        eq(runs[("ghostty", "WezTerm 20240203-110809-5046fc22")],
+           [xtv("WezTerm 20240203-110809-5046fc22"), b"\x1b[0n", b"\x1b[?62;22;52c", _ok(31)],
+           "ghostty: the name, and the graphics answer as before")
+        eq(runs[("plain", "XTerm(390)")], [xtv("XTerm(390)"), b"\x1b[0n", b"\x1b[?62;22;52c"],
+           "plain: the name, DSR and DA1, and no APC answer")
+        eq(runs[("plain", "iTerm2 3.5.0")], [xtv("iTerm2 3.5.0"), b"\x1b[0n", b"\x1b[?62;22;52c"],
+           "plain: another name")
+        run = _relay_once(tmp, _XTV_STEPS, ["--hop", "none", "--respond", "plain",
+                                            "--size", "20x4"])
+        eq(run["rc"], 0, "plain without a name: relay exit status")
+        eq(["xtversion" in _recording(run).meta], [False], "no name, no key in the start event")
+        eq([base64.b64decode(e["b64"]) for e in _recording(run).events if e.get("e") == "resp"],
+           [b"\x1b[0n", b"\x1b[?62;22;52c"], "plain without a name answers no XTVERSION")
+        # behind tmux, tmux answers XTVERSION: the live terminal answers none, named or not
+        from vkitty.vt import HOP_TMUX
+        steps = [{"write_b64": _b64(b"\x1b[>q").decode("ascii")},
+                 {"read_until": 1, "timeout": 0.4, "save": "xtv"}, {"sleep": 0.05}]
+        run = _relay_once(tmp, steps, ["--hop", HOP_TMUX, "--respond", "plain", "--size", "20x4",
+                                       "--xtversion", "XTerm(390)"])
+        eq(run["rc"], 0, "hop tmux: relay exit status (stderr: %s)" % run["err"][-300:])
+        eq(_read_b64(run, "xtv"), b"", "hop tmux: no XTVERSION answer from the live terminal")
+        for extra, why in ((["--xtversion", "XTerm(390)"], "no live terminal (the default)"),
+                           (["--respond", "none", "--xtversion", "XTerm(390)"], "--respond none"),
+                           (["--respond", "ghostty-noxtv", "--xtversion", "XTerm(390)"],
+                            "a terminal that answers no XTVERSION"),
+                           (["--respond", "plain", "--xtversion", ""], "an empty name"),
+                           (["--respond", "plain", "--xtversion", "a\x1b\\b"],
+                            "an escape in the name"),
+                           (["--respond", "plain", "--xtversion", "caf\u00e9"],
+                            "a name beyond ASCII"),
+                           (["--respond", "plain", "--xtversion", "x" * 300],
+                            "a name of 300 bytes")):
+            run = _relay_once(tmp, _XTV_STEPS[:1], ["--hop", "none", "--size", "20x4"] + extra)
+            eq(run["rc"], 2, "usage error for %s (stderr: %s)" % (why, run["err"][-200:]))
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("vt", "tmux_passthrough_dsr")
+def _vt_tmux_passthrough_dsr():
+    """tmux 3.5a hands the pane the outer terminal's answer to a DSR that came out of a passthrough
+    body (probe tmux_answers.py of the plan) and answers a raw DSR itself: behind tmux (hop tmux)
+    the terminal answers CSI 5 n and CSI 6 n inside a DCS tmux; body, and no raw VT query. The
+    model leaves a DA1, DA2 and XTVERSION inside a body unanswered (the probe: tmux keeps the
+    outer terminal's answers while its own start-up queries are pending), a raw one is tmux's own
+    to answer. Without tmux a raw DSR is the terminal's; with allow-passthrough off the body is
+    dropped."""
+    from vkitty.tokens import tmux_wrap
+    from vkitty.vt import HOP_NONE, HOP_TMUX, HOP_TMUX_OFF, Terminal
+
+    def answers(hop, data):
+        got = []
+        term = Terminal(20, 4, hop=hop, respond=got.append)
+        term.feed(data)
+        return got
+
+    wrapped_dsr = tmux_wrap(b"\x1b[5n")
+    eq(answers(HOP_TMUX, wrapped_dsr), [b"\x1b[0n"], "tmux: a wrapped DSR is answered")
+    eq(answers(HOP_TMUX, tmux_wrap(b"ab\x1b[6n")), [b"\x1b[1;3R"],
+       "tmux: a wrapped cursor report names the cursor of the outer terminal")
+    eq(answers(HOP_TMUX, b"\x1b[5n\x1b[6n"), [], "tmux: a raw DSR is tmux's to answer")
+    eq(answers(HOP_TMUX, b"\x1b[c\x1b[>c\x1b[>q\x1b[=c"), [], "tmux: no raw DA or XTVERSION")
+    eq(answers(HOP_TMUX, tmux_wrap(b"\x1b[c\x1b[>c\x1b[>q\x1b[=c")), [],
+       "tmux: a wrapped DA and XTVERSION are not answered (modelled as kept)")
+    eq(answers(HOP_TMUX, tmux_wrap(b"\x1b[?6n\x1b[?996n\x1b[5;1n")), [],
+       "tmux: a DSR the terminal does not answer is not answered inside a body either")
+    eq(answers(HOP_TMUX, b"\x1b[5n" + wrapped_dsr + b"\x1b[5n" + wrapped_dsr),
+       [b"\x1b[0n", b"\x1b[0n"], "tmux: raw and wrapped mixed, only the wrapped ones")
+    eq(answers(HOP_TMUX, tmux_wrap(b"\x1b[5n\x1b[6n") + b"\x1b[5n"), [b"\x1b[0n", b"\x1b[1;1R"],
+       "tmux: two requests in one body, then a raw one")
+    eq(answers(HOP_TMUX, tmux_wrap(_apc(b"a=q,i=31,s=1,v=1,f=24,t=d;AAAA"))), [_ok(31)],
+       "tmux: a wrapped query is answered, as before")
+    eq(answers(HOP_NONE, b"\x1b[5n"), [b"\x1b[0n"], "no tmux: a raw DSR is the terminal's")
+    eq(answers(HOP_TMUX_OFF, wrapped_dsr + b"\x1b[5n"), [],
+       "allow-passthrough off: the body is dropped and a raw DSR is tmux's")
+
+
+@case("relay", "tmux_wrapped_dsr")
+def _relay_tmux_wrapped_dsr():
+    """Under hop tmux the live terminal answers a DSR that came out of a passthrough body, the
+    answer reaches the child as the pane's input and is recorded, and the relay still answers no
+    raw VT query (tmux does) and, as modelled, no wrapped DA1 or XTVERSION. The replay answers as
+    the run did."""
+    from vkitty.tokens import tmux_wrap
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        def step(data, save, size, timeout):
+            return [{"write_b64": _b64(data).decode("ascii")},
+                    {"read_until": size, "timeout": timeout, "save": save}]
+        steps = (step(b"\x1b[5n", "raw_dsr", 4, 0.3)
+                 + step(b"\x1b[c\x1b[>q", "raw_da", 1, 0.3)
+                 + step(tmux_wrap(b"\x1b[c\x1b[>q"), "wrapped_da", 1, 0.3)
+                 + step(tmux_wrap(b"\x1b[5n"), "wrapped_dsr", 4, 5)
+                 + step(tmux_wrap(b"\x1b[6n"), "wrapped_cpr", 6, 5)
+                 + step(b"\x1b[5n", "raw_after", 1, 0.3)
+                 + [{"sleep": 0.05}])
+        run = _relay_once(tmp, steps, ["--hop", HOP_TMUX, "--respond", "ghostty", "--size", "20x4"])
+        eq(run["rc"], 0, "relay exit status (stderr: %s)" % run["err"][-400:])
+        eq(_read_b64(run, "raw_dsr"), b"", "a raw DSR is tmux's to answer")
+        eq(_read_b64(run, "raw_da"), b"", "a raw DA1 and XTVERSION are tmux's to answer")
+        eq(_read_b64(run, "wrapped_da"), b"", "a wrapped DA1 and XTVERSION are not answered")
+        eq(_read_b64(run, "wrapped_dsr"), b"\x1b[0n", "a wrapped DSR is answered, to the pane")
+        eq(_read_b64(run, "wrapped_cpr"), b"\x1b[1;1R", "and a wrapped cursor report")
+        eq(_read_b64(run, "raw_after"), b"", "a raw DSR after them is still not answered")
+        rec = _recording(run)
+        resp = [__import__("base64").b64decode(e["b64"]) for e in rec.events
+                if e.get("e") == "resp"]
+        eq(resp, [b"\x1b[0n", b"\x1b[1;1R"], "the recorded answers")
+        eq(rec.snapshot().responses, resp, "the replay answers as the run did")
+        check(not any("responses differ" in w for w in rec.snapshot().warnings),
+              "no difference warning: %r" % (rec.snapshot().warnings,))
+        _check_live_equal(run)
+    finally:
+        _drop_spec_dir(tmp)
+
+
+# ------------------------------------------------------------------ checks.py remote ---
+
+def _rq(medium, qid=31, wrapped=False):
+    """A query of the medium question (a=q, t=s, t=t or t=d) as the editor writes it."""
+    pay = {"s": b"L2puYl8xX2Fh", "t": b"L3RtcC90dHktZ3A=", "d": b"AAAA"}[medium]
+    cmd = _apc(b"a=q,i=%d,s=1,v=1,f=24,t=%s,q=2;" % (qid, medium.encode("ascii")) + pay)
+    from vkitty.tokens import tmux_wrap
+    return tmux_wrap(cmd) if wrapped else cmd
+
+
+def _rtx(image_id, medium="d", more=False, payload=b"AAAA", action=b"t", wrapped=False):
+    """The first command of a transmission of the image; the direct medium carries `payload` and
+    m=1 when more chunks follow."""
+    keys = b"a=%s,f=24,s=1,v=1,i=%d,q=2" % (action, image_id)
+    if medium != "d":
+        keys += b",t=" + medium.encode("ascii")
+        payload = b"L2puYl8xX2Fh"
+    if more:
+        keys += b",m=1"
+    from vkitty.tokens import tmux_wrap
+    cmd = _apc(keys + b";" + payload)
+    return tmux_wrap(cmd) if wrapped else cmd
+
+
+def _rchunk(more, payload=b"AAAA", wrapped=False):
+    """A continuation chunk of a direct transmission."""
+    from vkitty.tokens import tmux_wrap
+    cmd = _apc((b"m=1" if more else b"m=0") + b",q=2;" + payload)
+    return tmux_wrap(cmd) if wrapped else cmd
+
+
+def _rput(image_id, wrapped=False):
+    """A virtual placement of the image."""
+    from vkitty.tokens import tmux_wrap
+    cmd = _apc(b"a=p,i=%d,U=1,c=2,r=1,q=2" % image_id)
+    return tmux_wrap(cmd) if wrapped else cmd
+
+
+def _rdel(image_id, wrapped=False):
+    from vkitty.tokens import tmux_wrap
+    cmd = _apc(b"a=d,d=I,i=%d,q=2" % image_id)
+    return tmux_wrap(cmd) if wrapped else cmd
+
+
+_XTV = b"\x1b[>q"
+_DSR = b"\x1b[5n"
+
+
+def _remote_rec(tmp, name, parts, hop="none"):
+    """A recording the case writes: bytes are one write of the editor each (one data event), a str
+    is a mark, a float sets the time of the next event and the tuple ("reattach",) is a reattach."""
+    from vkitty.recording import RecordingWriter
+    rec_dir = os.path.join(tmp, name)
+    writer = RecordingWriter(rec_dir, _synthetic_meta(tmp, cols=20, rows=4, hop=hop))
+    t = 0.1
+    for part in parts:
+        if isinstance(part, str):
+            writer.event({"e": "mark", "name": part, "t": t})
+        elif isinstance(part, float):
+            t = part
+        elif isinstance(part, tuple):
+            writer.event({"e": "reattach", "t": t})
+        else:
+            writer.data("tui", part, t)
+            t += 0.1
+    writer.close(0, t)
+    return rec_dir
+
+
+def _remote(rec, *args):
+    return _checks_run("remote", rec, *args)
+
+
+def _passes(rec, args, what):
+    code, out = _remote(rec, *args)
+    eq(code, 0, "%s passes (%s)" % (what, out.strip()[-300:]))
+    check("ok remote" in out, "%s: the verdict line: %r" % (what, out))
+    return out
+
+
+def _fails(rec, args, what, text=None):
+    code, out = _remote(rec, *args)
+    eq(code, 1, "%s fails (%s)" % (what, out.strip()[-300:]))
+    check(out.count("FAIL remote") >= 1, "%s: a FAIL line: %r" % (what, out))
+    if text is not None:
+        check(text in out, "%s: the line names %r: %r" % (what, text, out))
+    return out
+
+
+@case("relay", "checks_remote_queries")
+def _relay_checks_remote_queries():
+    """`checks.py remote --queries LIST`: the first graphics commands are a=q with these t= in
+    order, all in one write, with nothing but an XTVERSION request among them; raw or wrapped
+    (each in a DCS of its own or all in one). Each way to break it fails: the wrong order, the
+    queries in two writes, another graphics command or other bytes among them, a transmission
+    first, fewer queries than listed. Deletes before the first question are allowed (the editor
+    starts with one), among the questions they are not. `none` means no graphics command at all.
+    --since and --until cut the stream at marks."""
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        s, t, d = _rq("s", 31), _rq("t", 32), _rq("d", 33)
+        mk = lambda name, parts, hop="none": _remote_rec(tmp, name, parts, hop)   # noqa: E731
+        good = mk("good", [_XTV + s + t + d])
+        _passes(good, ["--queries", "s,t,d"], "the questions in order, one write")
+        _passes(good, ["--queries", "s,t"], "a prefix of the questions")
+        _passes(mk("xtv_between", [_XTV + s + _XTV + t + _XTV + d + _XTV]), ["--queries", "s,t,d"],
+                "XTVERSION requests among the questions")
+        _passes(mk("more", [_XTV + s + t + d + b"text", s, _rtx(1)]), ["--queries", "s,t,d"],
+                "other writes after the questions")
+        wrap = lambda m, q: _rq(m, q, wrapped=True)   # noqa: E731
+        each = _XTV + wrap("s", 31) + wrap("t", 32) + wrap("d", 33)
+        _passes(mk("wrapped_each", [each], HOP_TMUX), ["--queries", "s,t,d"],
+                "each question in a DCS of its own")
+        from vkitty.tokens import tmux_wrap
+        _passes(mk("wrapped_one", [_XTV + tmux_wrap(s + t + d)], HOP_TMUX), ["--queries", "s,t,d"],
+                "all the questions in one DCS")
+        _passes(mk("none", [b"hello", _XTV, b"world"]), ["--queries", "none"],
+                "no graphics command at all")
+        _fails(mk("none_asked", [_XTV + s]), ["--queries", "none"],
+               "a question where none is expected")
+        _fails(mk("order", [_XTV + t + s + d]), ["--queries", "s,t,d"], "the wrong order", "order")
+        _fails(good, ["--queries", "s,d,t"], "the list in another order")
+        _fails(mk("two_writes", [_XTV + s + t, d]), ["--queries", "s,t,d"], "two writes",
+               "one write")
+        _fails(mk("three_writes", [s, t, d]), ["--queries", "s,t,d"], "three writes")
+        _fails(mk("text_between", [_XTV + s + b"x" + t + d]), ["--queries", "s,t,d"],
+               "text among the questions", "among")
+        _fails(mk("csi_between", [_XTV + s + b"\x1b[H" + t + d]), ["--queries", "s,t,d"],
+               "a cursor move among the questions", "among")
+        _fails(mk("dsr_between", [_XTV + s + _DSR + t + d]), ["--queries", "s,t,d"],
+               "a status request among the questions")
+        _fails(mk("put_between", [_XTV + s + _rput(5) + t + d]), ["--queries", "s,t,d"],
+               "another graphics command among the questions")
+        _fails(mk("del_between", [_XTV + s + _rdel(5) + t + d]), ["--queries", "s,t,d"],
+               "a delete among the questions")
+        _passes(mk("del_first", [_rdel(1) + b"text", _rdel(2), _XTV + s + t + d]),
+                ["--queries", "s,t,d"], "deletes before the questions, as the editor starts")
+        _fails(mk("del_then_tx", [_rdel(1), _rtx(1) + s + t + d]), ["--queries", "s,t,d"],
+               "a transmission after a delete and before the questions")
+        _fails(mk("del_none", [_rdel(1), b"text"]), ["--queries", "none"],
+               "a delete where no graphics command is expected")
+        _fails(mk("tx_first", [_XTV + _rtx(1) + s + t + d]), ["--queries", "s,t,d"],
+               "a transmission before the questions", "first")
+        _fails(mk("short", [_XTV + s + t]), ["--queries", "s,t,d"], "fewer questions than listed")
+        _fails(mk("empty", [b"text"]), ["--queries", "s,t,d"], "no graphics command")
+        _fails(mk("no_t", [_XTV + _apc(b"a=q,i=1,s=1,v=1,f=24;AAAA") + t + d]),
+               ["--queries", "s,t,d"], "a question without a medium")
+        _fails(mk("not_q", [_XTV + _rtx(31, "s") + t + d]), ["--queries", "s,t,d"],
+               "a transmission in place of the first question")
+        # the stream is cut at marks: only what is after --since and before --until counts
+        cut = mk("cut", [_XTV + t + s + d, "m1", _XTV + s + t + d, "m2", t + s + d])
+        _passes(cut, ["--since", "m1", "--until", "m2", "--queries", "s,t,d"],
+                "the second set of questions, cut at the marks")
+        _fails(cut, ["--queries", "s,t,d"], "the first set, uncut")
+        _fails(cut, ["--since", "m2", "--queries", "s,t,d"], "the third set")
+        _fails(cut, ["--until", "m1", "--queries", "s,t,d"], "the first set, cut before m1")
+        # the list: a word that is no medium, an empty member and the none mixed in are usage errors
+        for bad in ("x", "s,,t", "s,none", "", "s t"):
+            code, out = _remote(good, "--queries", bad)
+            eq(code, 2, "--queries %r is a usage error (%s)" % (bad, out.strip()[-200:]))
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_remote_media")
+def _relay_checks_remote_media():
+    """`checks.py remote --medium s|t|d|none`: every transmission of the stream (a=t, a=T or a=f,
+    not a question) uses that medium, and there is at least one; `none` means there is no
+    transmission. --no-graphics-after-queries: no a=t, a=T, a=f, a=p or a=d after the questions (the
+    first listed ones, or the leading run of questions when none are listed); a later question
+    is allowed."""
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        s, t, d = _rq("s", 31), _rq("t", 32), _rq("d", 33)
+        mk = lambda name, parts, hop="none": _remote_rec(tmp, name, parts, hop)   # noqa: E731
+        shm = mk("shm", [_XTV + s + t + d, _rtx(1, "s"), _rtx(2, "s", action=b"T"), _rput(1)])
+        _passes(shm, ["--medium", "s"], "two shared memory transmissions")
+        _fails(shm, ["--medium", "t"], "the file medium asked of shared memory", "medium")
+        _fails(shm, ["--medium", "d"], "the direct medium asked of shared memory")
+        _fails(shm, ["--medium", "none"], "none asked of transmissions")
+        file_rec = mk("file", [_XTV + s + t + d, _rtx(1, "t"), _rtx(2, "t")])
+        _passes(file_rec, ["--medium", "t"], "two file transmissions")
+        _fails(file_rec, ["--medium", "s"], "shared memory asked of files")
+        direct = mk("direct", [_XTV + s + t + d, _rtx(1, more=True), _rchunk(True), _rchunk(False),
+                               _rtx(2)])
+        _passes(direct, ["--medium", "d"], "a chunked direct transmission and a whole one")
+        _fails(direct, ["--medium", "s"], "shared memory asked of direct")
+        mixed = mk("mixed", [_rtx(1, "s"), _rtx(2)])
+        _fails(mixed, ["--medium", "s"], "shared memory and direct mixed, asked s")
+        _fails(mixed, ["--medium", "d"], "shared memory and direct mixed, asked d")
+        quiet = mk("quiet", [_XTV + s + t + d, _rput(1), _rdel(1)])
+        _passes(quiet, ["--medium", "none"], "no transmission at all")
+        _fails(quiet, ["--medium", "d"], "a medium asked where nothing was transmitted",
+               "no transmission")
+        # --since and --until
+        cut = mk("cut", [_rtx(1, "s"), "m1", _rtx(2), "m2", _rtx(3, "t")])
+        _passes(cut, ["--since", "m1", "--until", "m2", "--medium", "d"], "the middle transmission")
+        _fails(cut, ["--until", "m2", "--medium", "d"], "the first two")
+        # nothing but the questions
+        text = mk("text", [_XTV + s + t + d, b"half blocks", _rq("d", 40), _XTV])
+        lead = mk("lead", [_rdel(1), _XTV + s + t + d, b"half blocks"])
+        _passes(lead, ["--queries", "s,t,d", "--no-graphics-after-queries"],
+                "the editor's first delete, then the questions and nothing else")
+        _passes(lead, ["--no-graphics-after-queries"], "the same, none listed")
+        _fails(mk("lead_late", [_rdel(1), _XTV + s + t + d, _rdel(2)]),
+               ["--no-graphics-after-queries"], "a delete after the questions")
+        _passes(text, ["--queries", "s,t,d", "--no-graphics-after-queries", "--medium", "none"],
+                "nothing but the questions, a later question allowed")
+        _passes(text, ["--no-graphics-after-queries"], "the leading questions, none listed")
+        for what, after in (("a transmission", _rtx(1)),
+                            ("a transmit and display", _rtx(1, action=b"T")),
+                            ("a frame", _apc(b"a=f,i=1,s=1,v=1,f=24;AAAA")),
+                            ("a placement", _rput(1)), ("a delete", _rdel(1))):
+            bad = mk("after_" + what.split()[-1], [_XTV + s + t + d, b"x", after])
+            _fails(bad, ["--queries", "s,t,d", "--no-graphics-after-queries"],
+                   "%s after the questions" % what, "after the questions")
+            _fails(bad, ["--no-graphics-after-queries"],
+                   "%s after the questions, none listed" % what)
+        wrapped = mk("after_wrapped", [_XTV + _rq("s", 31, True) + _rq("t", 32, True)
+                                       + _rq("d", 33, True), _rtx(1, wrapped=True)], HOP_TMUX)
+        _fails(wrapped, ["--queries", "s,t,d", "--no-graphics-after-queries"],
+               "a wrapped transmission after the questions")
+        # a transmission between the listed questions is not after them
+        _fails(mk("tx_inside", [_XTV + s + _rtx(1) + t + d]),
+               ["--queries", "s,t,d", "--no-graphics-after-queries"], "a transmission among them")
+        # nothing was asked and nothing sent
+        _passes(mk("silent", [b"half blocks"]), ["--queries", "none", "--no-graphics-after-queries",
+                                                 "--medium", "none"], "text mode writes nothing")
+    finally:
+        _drop_spec_dir(tmp)
+
+
+def _placeholders(image_id, x=1, y=1, cols=2):
+    from vkitty.unicode_place import DIACRITICS
+    return _at(x, y, _fg_rgb(image_id) + "".join(
+        "\U0010EEEE" + chr(DIACRITICS[0]) + chr(DIACRITICS[c]) for c in range(cols)))
+
+
+@case("relay", "checks_remote_resolve")
+def _relay_checks_remote_resolve():
+    """`checks.py remote --resolve MARK`: every placeholder cell on the screen at MARK names an
+    image the terminal holds and a placement that draws it, and every a=p U=1 of the stream names an
+    image that was transmitted. Each way to break it fails: a cell that names an image nobody sent,
+    a placement of an image nobody sent, images lost at a reattach and not sent again, a screen with
+    no placeholder at all. A reattach clears what was transmitted before it."""
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        mk = lambda name, parts, hop="none": _remote_rec(tmp, name, parts, hop)   # noqa: E731
+        up = lambda i: _rgba_img(i, 1, 1) + _rput(i)     # noqa: E731
+        good = mk("good", [up(5) + _placeholders(5), "m1", up(6) + _placeholders(6, y=2), "m2"])
+        out = _passes(good, ["--resolve", "m1"], "one image on the screen")
+        check("1 placeholder" in out, "the count: %r" % out)
+        _passes(good, ["--resolve", "m2"], "two images on the screen")
+        _passes(good, ["--since", "m1", "--resolve", "m2"], "the second image, after m1")
+        _fails(mk("no_image", [up(5) + _placeholders(5) + _placeholders(7, y=2), "m1"]),
+               ["--resolve", "m1"], "a cell that names an image nobody sent", "7")
+        _fails(mk("no_place", [_rgba_img(5, 1, 1) + _placeholders(5), "m1"]), ["--resolve", "m1"],
+               "an image with no placement", "placement")
+        _fails(mk("put_only", [up(5) + _placeholders(5) + _rput(9), "m1"]), ["--resolve", "m1"],
+               "a placement of an image nobody sent", "9")
+        _fails(mk("no_cells", [up(5), "m1"]), ["--resolve", "m1"],
+               "no placeholder cell at the mark", "no placeholder")
+        # a reattach: the terminal holds nothing, the cells stay
+        re_lost = mk("reattach", [up(5) + _placeholders(5), "m1", ("reattach",), "m2",
+                                  up(5), "m3"])
+        _passes(re_lost, ["--resolve", "m1"], "before the reattach")
+        _fails(re_lost, ["--resolve", "m2"], "after the reattach, nothing sent again", "5")
+        _passes(re_lost, ["--resolve", "m3"], "after the reattach and the images sent again")
+        # a placement after a reattach names an image sent before it
+        stale = mk("stale", [up(5) + _placeholders(5), ("reattach",), _rput(5), "m1"])
+        _fails(stale, ["--since", "m1", "--resolve", "m1"],
+               "a placement after a reattach, nothing sent")
+        _fails(mk("stale2", [up(5) + _placeholders(5), "a", ("reattach",), "b", _rput(5), "m1"]),
+               ["--since", "b", "--resolve", "m1"], "a placement of an image the reattach dropped")
+        # wrapped under tmux
+        from vkitty.tokens import tmux_wrap
+        wup = lambda i: tmux_wrap(_rgba_img(i, 1, 1) + _rput(i))   # noqa: E731
+        _passes(mk("wrapped", [wup(5) + _placeholders(5), "m1"], HOP_TMUX), ["--resolve", "m1"],
+                "wrapped transmissions and placements under tmux")
+        # a=p U=1 only: a placement that is not virtual is not looked at
+        plain = mk("plain", [up(5) + _placeholders(5) + _apc(b"a=p,i=8,c=1,r=1,q=2"), "m1"])
+        _passes(plain, ["--resolve", "m1"], "a cursor placement of another image is not virtual")
+        code, out = _remote(good, "--resolve", "nosuch")
+        eq(code, 2, "an unknown mark is a usage error (%s)" % out.strip()[-200:])
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_remote_counts")
+def _relay_checks_remote_counts():
+    """`checks.py remote --image-bytes-max N` (the payload bytes of every transmit command and
+    chunk in the stream are at most N), `--uploaded-ids A,B` (exactly these ids were transmitted,
+    each once), `--order-first A,B` (the first transmissions are these ids in this order)."""
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        mk = lambda name, parts, hop="none": _remote_rec(tmp, name, parts, hop)   # noqa: E731
+        sent = mk("sent", [_rtx(1, more=True, payload=b"AAAA"), _rchunk(True, b"BBBBBBBB"),
+                           _rchunk(False, b"CC=="), "m1", _rtx(2, "s"), "m2"])
+        _passes(sent, ["--until", "m1", "--image-bytes-max", "16"], "16 payload bytes, at most 16")
+        _fails(sent, ["--until", "m1", "--image-bytes-max", "15"], "16 payload bytes, at most 15",
+               "16")
+        _passes(sent, ["--until", "m2", "--image-bytes-max", "28"], "a shared memory name counts")
+        _fails(sent, ["--until", "m2", "--image-bytes-max", "27"], "the name is counted")
+        _passes(sent, ["--since", "m1", "--until", "m2", "--image-bytes-max", "12"], "after m1")
+        # scrolling: placements, deletes and questions send no image byte
+        scroll = mk("scroll", [_rput(1), _rdel(2), _rq("s"), _XTV, _DSR, b"text"])
+        _passes(scroll, ["--image-bytes-max", "0"], "no image byte")
+        _fails(sent, ["--image-bytes-max", "0"], "image bytes where none are allowed")
+        _fails(mk("one_more", [_rput(1), _rtx(3, payload=b"AAAA")]), ["--image-bytes-max", "0"],
+               "one transmission among the placements")
+        wrapped = mk("wrapped", [_rtx(1, more=True, wrapped=True), _rchunk(False, wrapped=True)],
+                     HOP_TMUX)
+        _passes(wrapped, ["--image-bytes-max", "8"], "wrapped chunks, counted by their payload")
+        _fails(wrapped, ["--image-bytes-max", "7"], "wrapped chunks, one byte short")
+        # ids
+        ids = mk("ids", [_rtx(1), _rtx(2), "m1", _rtx(3), _rput(3)])
+        _passes(ids, ["--until", "m1", "--uploaded-ids", "1,2"], "exactly the two ids")
+        _passes(ids, ["--until", "m1", "--uploaded-ids", "2,1"], "the ids in another order")
+        _passes(ids, ["--since", "m1", "--uploaded-ids", "3"], "the id after the mark")
+        _fails(ids, ["--uploaded-ids", "1,2"], "one more id than listed", "3")
+        _fails(ids, ["--until", "m1", "--uploaded-ids", "1,2,3"], "one id fewer than listed", "3")
+        _fails(ids, ["--until", "m1", "--uploaded-ids", "1"], "an id that is not listed", "2")
+        _fails(mk("twice", [_rtx(1), _rtx(2), _rtx(1)]), ["--uploaded-ids", "1,2"],
+               "an id transmitted twice", "2 times")
+        _passes(mk("none_sent", [_rput(1)]), ["--uploaded-ids", ""], "no id sent, none listed")
+        _passes(mk("t_and_T", [_rtx(1, "s"), _rtx(2, action=b"T")]), ["--uploaded-ids", "1,2"],
+                "a transmit and a transmit and display of any medium")
+        # order
+        first = mk("order", [_rtx(7), _rtx(3), _rtx(9)])
+        _passes(first, ["--order-first", "7,3"], "the first two ids in order")
+        _passes(first, ["--order-first", "7,3,9"], "all three ids in order")
+        _passes(first, ["--order-first", "7"], "the first id")
+        _fails(first, ["--order-first", "3,7"], "the first two ids swapped", "order")
+        _fails(first, ["--order-first", "7,9"], "an id that is not second")
+        _fails(first, ["--order-first", "7,3,9,1"], "more ids than were transmitted")
+        _passes(first, ["--order-first", "7,3", "--uploaded-ids", "9,7,3"], "both together")
+        for bad in ("a,b", "1,,2", "1 2", "-1", "0x1"):
+            code, out = _remote(first, "--uploaded-ids", bad)
+            eq(code, 2, "--uploaded-ids %r is a usage error (%s)" % (bad, out.strip()[-200:]))
+            code, out = _remote(first, "--order-first", bad)
+            eq(code, 2, "--order-first %r is a usage error (%s)" % (bad, out.strip()[-200:]))
+        code, out = _remote(first, "--image-bytes-max", "-1")
+        eq(code, 2, "a negative bound is a usage error (%s)" % out.strip()[-200:])
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_remote_pace")
+def _relay_checks_remote_pace():
+    """`checks.py remote --pace-after-each` prints each direct transmission's segments (the chunks
+    between two status requests) and their sizes, and fails when a segment is not followed by a
+    status request before the next graphics command or the end; the request is a raw ESC [ 5 n or
+    the same inside a DCS tmux. A transmission by shared memory or file is not looked at.
+    --segment-max N bounds the size of a segment (its bytes from the first chunk's first byte to
+    the last chunk's last byte). --no-gfx-between-chunks: no graphics command with an action
+    between the first and last chunk of a chunked transmission (a status request, an XTVERSION
+    request and text are allowed)."""
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        mk = lambda name, parts, hop="none": _remote_rec(tmp, name, parts, hop)   # noqa: E731
+        seg = _rtx(1, more=True, payload=b"A" * 100)
+        mid = _rchunk(True, b"B" * 100)
+        end = _rchunk(False, b"C" * 100)
+        one = len(seg)
+        good = mk("good", [seg + mid + _DSR, mid + end + _DSR, _rtx(2, payload=b"D" * 40) + _DSR,
+                           _rput(1) + _rput(2)])
+        out = _passes(good, ["--pace-after-each"], "three segments, a status request after each")
+        check("image 1" in out and "2 segments" in out, "the segments are printed: %r" % out)
+        check(str(one + len(mid)) in out, "the size of a segment is printed: %r" % out)
+        _passes(good, ["--pace-after-each", "--segment-max", str(one + len(mid))],
+                "every segment within the bound")
+        _fails(good, ["--pace-after-each", "--segment-max", str(one + len(mid) - 1)],
+               "a segment over the bound", "segment")
+        _fails(mk("no_pace", [seg + mid + _DSR, end, _rtx(2) + _DSR]), ["--pace-after-each"],
+               "a transmission not followed by a status request before the next one", "status")
+        _fails(mk("put_then_tx", [_rtx(1) + _rput(1), _rtx(2) + _DSR]), ["--pace-after-each"],
+               "a placement does not stand in for the status request", "status")
+        _fails(mk("no_pace_end", [seg + end + _DSR, _rtx(2)]), ["--pace-after-each"],
+               "the last transmission not followed by one", "status")
+        _passes(mk("put_first", [_rtx(1) + _rput(1) + _DSR]), ["--pace-after-each"],
+                "a placement between the transmission and its status request")
+        _passes(mk("one", [_rtx(1) + _DSR]), ["--pace-after-each"], "one whole transmission")
+        _passes(mk("dsr_later", [_rtx(1), _DSR, _rput(1)]), ["--pace-after-each"],
+                "the request in a write of its own")
+        from vkitty.tokens import tmux_wrap
+        wdsr = tmux_wrap(_DSR)
+        parts = [_rtx(1, more=True, wrapped=True) + wdsr, _rchunk(False, wrapped=True) + wdsr]
+        _passes(mk("wrapped", parts, HOP_TMUX), ["--pace-after-each"],
+                "wrapped chunks and wrapped requests")
+        _fails(mk("cpr", [_rtx(1) + b"\x1b[6n"]), ["--pace-after-each"],
+               "a cursor report is no status request")
+        _passes(mk("shm", [_rtx(1, "s"), _rtx(2, "t"), _rtx(3) + _DSR]), ["--pace-after-each"],
+                "shared memory and files are not looked at")
+        _fails(mk("no_direct", [_rput(1), _rtx(1, "s")]), ["--pace-after-each"],
+               "no direct transmission to look at", "no direct")
+        # the chunks of a transmission and what may sit among them
+        _passes(mk("chunks_ok", [seg + _DSR + _XTV + b"text" + mid + end]),
+                ["--no-gfx-between-chunks"], "status requests, XTVERSION and text between chunks")
+        frame = _apc(b"a=f,i=1,s=1,v=1;AAAA")
+        for what, other in (("a delete", _rdel(9)), ("a placement", _rput(9)),
+                            ("a question", _rq("d")), ("another transmission", _rtx(2)),
+                            ("a frame", frame)):
+            bad = mk("between_" + what.split()[-1], [seg + other + end])
+            _fails(bad, ["--no-gfx-between-chunks"], "%s between the chunks" % what, "between")
+        _fails(mk("between_wrapped", [_rtx(1, more=True, wrapped=True) + _rdel(9, wrapped=True)
+                                      + _rchunk(False, wrapped=True)], HOP_TMUX),
+               ["--no-gfx-between-chunks"], "a wrapped delete between wrapped chunks")
+        _passes(mk("after", [seg + end + _rdel(9) + _rput(1)]), ["--no-gfx-between-chunks"],
+                "a delete after the last chunk")
+        _passes(mk("whole", [_rtx(1) + _rdel(9) + _rtx(2)]), ["--no-gfx-between-chunks"],
+                "whole transmissions have no chunks")
+        # a transmission cut open and closed: the close chunk ends it before the next command
+        closed = mk("closed", [seg + mid + _DSR, _rchunk(False, b"") + _rdel(1) + _rtx(2)])
+        _passes(closed, ["--no-gfx-between-chunks"], "a close chunk, then the delete")
+        # a transmission that is never closed and then something else
+        _fails(mk("open", [seg + mid + _rput(1)]), ["--no-gfx-between-chunks"],
+               "a placement while the transmission is open")
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_remote_wrapped")
+def _relay_checks_remote_wrapped():
+    """`checks.py remote --wrapped all|none --stream FILE`: every graphics command in a raw pane
+    stream (what the program wrote to its tmux pane) is inside a DCS tmux (all) or none is
+    (none); a stream with no graphics command fails both ways, and a raw APC among wrapped ones
+    fails all. Without --stream the editor's stream of the recording (between --since and --until)
+    is read."""
+    from vkitty.vt import HOP_TMUX
+    tmp = _spec_tempdir()
+    try:
+        from vkitty.tokens import tmux_wrap
+        mk = lambda name, parts, hop="none": _remote_rec(tmp, name, parts, hop)   # noqa: E731
+        rec = mk("rec", [_XTV + _rq("s")])
+        wrapped = _spec_path(tmp, "wrapped.log", _XTV + _rq("s", wrapped=True)
+                             + _rtx(1, wrapped=True) + b"text" + _rput(1, wrapped=True))
+        raw = _spec_path(tmp, "raw.log", _XTV + _rq("s") + _rtx(1) + b"text" + _rput(1))
+        mixed = _spec_path(tmp, "mixed.log", _rq("s", wrapped=True) + _rtx(1)
+                           + _rput(1, wrapped=True))
+        none = _spec_path(tmp, "none.log", _XTV + b"half blocks" + tmux_wrap(b"\x1b[5n"))
+        both = _spec_path(tmp, "both.log", tmux_wrap(_rq("s") + _rtx(1)))
+        _passes(rec, ["--wrapped", "all", "--stream", wrapped], "every command wrapped")
+        _passes(rec, ["--wrapped", "none", "--stream", raw], "no command wrapped")
+        _passes(rec, ["--wrapped", "all", "--stream", both], "two commands in one DCS")
+        _fails(rec, ["--wrapped", "all", "--stream", raw], "raw commands where all are wrapped",
+               "raw")
+        _fails(rec, ["--wrapped", "none", "--stream", wrapped], "wrapped commands where none are",
+               "wrapped")
+        _fails(rec, ["--wrapped", "all", "--stream", mixed], "a raw APC among wrapped ones", "raw")
+        _fails(rec, ["--wrapped", "none", "--stream", mixed], "a wrapped APC among raw ones")
+        _fails(rec, ["--wrapped", "all", "--stream", none], "no graphics command (all)",
+               "no graphics")
+        _fails(rec, ["--wrapped", "none", "--stream", none], "no graphics command (none)")
+        # without --stream the recording's own stream is read, cut at the marks
+        own = mk("own", [_rq("s", wrapped=True), "m1", _rtx(1), "m2", _rtx(2, wrapped=True)],
+                 HOP_TMUX)
+        _passes(own, ["--until", "m1", "--wrapped", "all"], "the recording's wrapped part")
+        _passes(own, ["--since", "m1", "--until", "m2", "--wrapped", "none"], "its raw part")
+        _fails(own, ["--wrapped", "all"], "the whole recording, with a raw command")
+        # usage: --stream needs --wrapped and a file that exists; --wrapped takes all or none
+        code, out = _remote(rec, "--stream", wrapped)
+        eq(code, 2, "--stream alone is a usage error (%s)" % out.strip()[-200:])
+        code, out = _remote(rec, "--wrapped", "all", "--stream", os.path.join(tmp, "nosuch.log"))
+        eq(code, 2, "a stream that is not there is a usage error (%s)" % out.strip()[-200:])
+        code, out = _remote(rec, "--wrapped", "some", "--stream", wrapped)
+        eq(code, 2, "--wrapped some is a usage error (%s)" % out.strip()[-200:])
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_remote_usage")
+def _relay_checks_remote_usage():
+    """`checks.py remote` alone describes the stream and passes; an unknown mark, a recording that
+    is not there, a bad medium, a bound that is not a number and a mark order that cannot be are
+    usage errors (rc 2); the options of the other subcommands are not its options."""
+    tmp = _spec_tempdir()
+    try:
+        rec = _remote_rec(tmp, "rec", [_XTV + _rq("s"), "m1", _rtx(1), "m2", _rput(1)])
+        out = _passes(rec, [], "no check asked")
+        check("graphics commands" in out, "the stream is described: %r" % out)
+        _passes(rec, ["--since", "m1"], "a stream cut at a mark")
+        for args, why in ((["--since", "nosuch"], "an unknown --since"),
+                          (["--until", "nosuch"], "an unknown --until"),
+                          (["--since", "m2", "--until", "m1"], "--until before --since"),
+                          (["--medium", "x"], "a medium that is none of s, t, d, none"),
+                          (["--image-bytes-max", "many"], "a bound that is no number"),
+                          (["--segment-max", "-1"], "a negative segment bound"),
+                          (["--resolve"], "--resolve with no mark"),
+                          (["--once"], "an option of uploads")):
+            code, out = _remote(rec, *args)
+            eq(code, 2, "%s is a usage error (%s)" % (why, out.strip()[-200:]))
+        code, out = _remote(os.path.join(tmp, "nosuch"))
+        eq(code, 2, "a recording that is not there is a usage error (%s)" % out.strip()[-200:])
+        code, out = _checks_run("remote")
+        eq(code, 2, "no recording is a usage error")
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("meta", "readme_remote")
+def _meta_readme_remote():
+    """tests/lib/vkitty/README.md documents every addition of the remote matrix: the ctl `cell`,
+    --xtversion, the DSR out of a passthrough body, every option of `checks.py remote`, and the
+    variables and helpers of vk_screen.sh. The docstring of checks.py names the subcommand and
+    its options too."""
+    with open(os.path.join(VK_DIR, "README.md"), encoding="utf-8") as fh:
+        readme = fh.read()
+    with open(os.path.join(VK_DIR, "checks.py"), encoding="utf-8") as fh:
+        checks_doc = fh.read().split('"""')[1]
+    names = ["`cell W H`", "--xtversion", "checks.py remote", "--queries", "--medium",
+             "--no-graphics-after-queries", "--resolve", "--image-bytes-max", "--uploaded-ids",
+             "--order-first", "--pace-after-each", "--segment-max", "--no-gfx-between-chunks",
+             "--wrapped", "--stream", "--since", "--until", "VK_LINK", "VK_CLIENT_ARGS",
+             "VK_CLIENT_LINK", "vk_client", "vk_client_quit", "vk_pane_log", "passthrough body"]
+    missing = [n for n in names if n not in readme]
+    check(not missing, "the README does not mention: %s" % ", ".join(missing))
+    absent = [n for n in names[2:17] if n not in checks_doc]
+    check(not absent, "the docstring of checks.py does not mention: %s" % ", ".join(absent))
+    with open(os.path.join(HERE, "..", "..", "lib", "screen", "vk_screen.sh"),
+              encoding="utf-8") as fh:
+        shell = fh.read()
+    for name in ("VK_LINK", "VK_CLIENT_ARGS", "VK_CLIENT_LINK", "vk_client()", "vk_client_quit()",
+                 "vk_pane_log()"):
+        check(name in shell, "vk_screen.sh has no %s" % name)
 
 
 @case("meta", "no_bytecode")

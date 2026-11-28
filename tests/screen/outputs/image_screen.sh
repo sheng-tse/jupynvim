@@ -39,8 +39,9 @@
 #   17 anim_big         a 150-frame 640 x 480 GIF: 150 uploads once, no APC byte over 10 s of play, no frame
 #                       evicted in the terminal (G4-003)
 #   18 noxtv            a terminal that answers DSR but not XTVERSION: the first frame change within 2 s of the
-#                       open and :qa within 500 ms; a terminal with no graphics (text mode): no APC, no
-#                       XTVERSION request, :qa within 500 ms (G3-107, G3-113)
+#                       open and :qa within 500 ms; a terminal with no graphics that answers nothing about pictures
+#                       (text mode after 1500 ms): the question once (three a=q, at most one XTVERSION request) and no
+#                       graphics command after it, :qa within 500 ms (G3-107, G3-113)
 #   19 scheme           an SVG that follows the colour scheme under a dark then a light colorscheme: one
 #                       re-upload; a PNG output in the same notebook keeps its picture through both switches
 #   20 local_file       a terminal that reads no shared memory (--no-shm) takes plot.png, wide.png and anim.gif
@@ -435,7 +436,7 @@ apcs = [(m.group(1).decode("ascii", "replace"), m.group(2)) for m in
 queries = [(k, p) for k, p in apcs if re.search(r"(^|,)a=q(,|$)", k)]
 sends = [(k, p) for k, p in apcs if re.search(r"(^|,)a=t(,|$)", k)]
 qmed = sorted(re.search(r"(^|,)t=(\w)", k).group(2) for k, _p in queries)
-check(qmed == ["s", "t"], "two questions, shared memory and a file (t=s, t=t): %r" % qmed)
+check(qmed == ["d", "s", "t"], "three questions, shared memory, a file and direct (t=s, t=t, t=d): %r" % qmed)
 check(len(sends) >= 1, "the editor sent the plot (%d transmit commands)" % len(sends))
 first_keys = sends[0][0] if sends else ""
 payload = sends[0][1] if sends else b""
@@ -944,7 +945,11 @@ case_12() {
   VK_RAN=$((VK_RAN + 1))
   local name=grid i dims mark marker grid_want
   ic_nb "$WORK/nb_grid.ipynb" "png=$IMG/plot.png" "png=$IMG/wide.png" "png=$IMG/tall.png" || return 0
-  ic_init
+  # (no terminal behind the pane answers the questions, and no answer within the timeout means text mode: the case is
+  # about the grid of placeholders the cell gives, so the medium is taken by hand, as a terminal that took direct. Nor does
+  # one answer the status request that follows each piece of an upload when it is wrapped for it: the raw one, which tmux
+  # answers itself, is what goes, as it would after the editor had waited 3 s for the wrapped one)
+  ic_init "" 'local I = require("jupynvim.notebook.image"); vim.api.nvim_create_autocmd("UIEnter", { once = true, callback = function() I.set_medium("direct"); I._registry.up.raw = true end })'
   # no relay and no terminal behind the pane: tmux's own cell, 16 x 32 pixels, is what the editor reads
   stop_session
   tmux new-session -d -s "$S" -x 160 -y 50
@@ -1200,7 +1205,10 @@ case_18() {
   ic_timed "$name: the GIF starts within 2 s of the open" "image $name: the GIF did not start within 2 s of the open (checks.py anim)" \
     "$VKPY" -I -B "$VK/checks.py" anim "$WORK/rec_$name" --from open0 --to play1 --first-change-max-ms 2000 --changes-min 50
   # no answer to XTVERSION was recorded as the terminal's: the model never gave one and the link took tmux's away
-  # a terminal with no graphics: text mode, nothing of the protocol at all
+  # a terminal with no graphics that answers nothing about pictures (--respond plain, no XTVERSION answer either) and
+  # that the environment does not name: the question is asked once (three a=q, at most one XTVERSION request), and
+  # when nothing confirms within 1500 ms it is text mode, with no graphics command after the questions ("No answer
+  # within the timeout means no graphics: text mode")
   name=plain
   VK_RELAY_ARGS="--respond plain"
   VK_ENV_OPTS="-u KITTY_WINDOW_ID -u GHOSTTY_RESOURCES_DIR"
@@ -1214,19 +1222,23 @@ case_18() {
   ic_quit_within $name 500
   VK_RELAY_ARGS=""
   VK_ENV_OPTS=""
-  "$VKPY" -I -B - "$WORK/rec_$name" "$ROOT/tests/lib" <<'PY' || fail_later "image $name: the editor wrote graphics or asked XTVERSION in text mode"
+  "$VKPY" -I -B - "$WORK/rec_$name" "$ROOT/tests/lib" <<'PY' || fail_later "image $name: the editor wrote more than the one question in text mode"
 import re
 import sys
 sys.path.insert(0, sys.argv[2])
 from vkitty.recording import Recording
 rec = Recording.load(sys.argv[1])
 raw = rec._data["tui"]
-snap = rec.snapshot()
-apc = snap.stats["apc"]
+# what the editor wrote before :qa! (the drain at quit asks the terminal once more, as it always did)
+idx = rec.marks["quit0"]
+cut = sum(ev["n"] for ev in rec.events[:idx] if ev.get("e") == "data" and ev.get("ch") == "tui")
+raw = raw[:cut]
 xt = len(re.findall(rb"\x1b\[>0?q", raw))
-gfx = raw.count(b"\x1b_G")
-print("text mode: %d APC, %d graphics commands, %d XTVERSION requests in %d bytes" % (apc, gfx, xt, len(raw)))
-sys.exit(0 if apc == 0 and gfx == 0 and xt == 0 else 1)
+cmds = [m.group(1).decode("ascii", "replace") for m in re.finditer(rb"\x1b_G([^;\x1b]*)", raw)]
+kinds = ["q" if re.search(r"(^|,)a=q(,|$)", k) else "other" for k in cmds]
+print("text mode: %d graphics commands %s, %d XTVERSION requests in %d bytes" % (len(cmds), kinds, xt, len(raw)))
+# the question once: three a=q and at most one XTVERSION request, and no other graphics command at all
+sys.exit(0 if kinds == ["q", "q", "q"] and xt <= 1 else 1)
 PY
 }
 

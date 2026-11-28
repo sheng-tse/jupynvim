@@ -175,6 +175,12 @@ source "$(dirname "$0")/../../lib/screen/screen_lib.sh"
 # from a capture with escapes; screen_lib's init.lua otherwise as it is.
 { echo 'vim.o.termguicolors = true'; cat "$WORK/init.lua"; } > "$WORK/init.lua.new" \
   && mv "$WORK/init.lua.new" "$WORK/init.lua"
+# (no terminal behind the pane answers the questions about pictures, and no answer within the timeout means text mode:
+# the cases look at the rows of pictures, so the medium is taken by hand once the terminal is attached, as a terminal
+# that took direct)
+cat >> "$WORK/init.lua" <<'LUA'
+do local I = require("jupynvim.notebook.image"); vim.api.nvim_create_autocmd("UIEnter", { once = true, callback = function() I.set_medium("direct") end }) end
+LUA
 
 # nbgen MODE FILE: the notebook MODE names, as nbformat 4.5 with a python3
 # kernelspec. Every case of this file makes its notebook here.

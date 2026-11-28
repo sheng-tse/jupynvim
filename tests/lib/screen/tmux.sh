@@ -28,6 +28,16 @@
 # stopped, and its socket removed, by the run's owner (or, when the owner
 # was killed too, by the next run's setup).
 #
+#   jnv_tmux_aux NAME ARGS... tmux on a second private server of this script's
+#                             own, for a terminal that is itself a tmux pane
+#                             (vk_client of tests/lib/screen/vk_screen.sh): its
+#                             socket is the first server's with -NAME added (so
+#                             it too carries the run's prefix), in the same
+#                             socket dir and with the same environment rules.
+#                             ARGS are the tmux arguments, a config (-f FILE)
+#                             among them. The caller records the server in
+#                             $JNV_RUN_ROOT/tmux-sockets and stops it; nothing
+#                             here does. Plain `tmux` stays the first server's
 #   jnv_stop_session [NAME]   stop session NAME (default $S) and wait until
 #                             every process that ran in it is gone
 #   jnv_tmux_stop             the same for the whole server, then its socket
@@ -64,6 +74,11 @@ JNV_TMUX_SOCKET="jnv-${JNV_RUN_ID}-${_JNV_MY_PID}"
 # default for the caller), not the run's TMUX_TMPDIR, whose deeper path a
 # socket name may not fit in.
 _jnv_tmux() { TMUX_TMPDIR="${JNV_TMUX_TMPDIR:-}" command tmux -u -L "$JNV_TMUX_SOCKET" "$@"; }
+jnv_tmux_aux() {
+  local name="$1"
+  shift
+  TMUX_TMPDIR="${JNV_TMUX_TMPDIR:-}" command tmux -u -L "${JNV_TMUX_SOCKET}-$name" "$@"
+}
 tmux() { _jnv_tmux -f "$JNV_RUN_ROOT/tmux.conf" "$@"; }
 _jnv_procs() { python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" "$@"; }
 

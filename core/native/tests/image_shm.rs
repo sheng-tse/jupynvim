@@ -967,8 +967,9 @@ fn a_query_for_a_file_makes_three_bytes_and_asks_t() {
     let mut bad = 323u32.to_le_bytes().to_vec();
     bad.extend_from_slice(&[0, 7]);
     assert!(matches!(query_on_thread(&bad), Err(JobErr::Err(_))), "medium 7");
-    bad[5] = 1;
-    assert!(matches!(query_on_thread(&bad), Err(JobErr::Err(_))), "medium 1 (direct) has no object to ask about");
+    // (medium 1 is the direct question since the third question: a pixel in the escape, no object)
+    bad[5] = 3;
+    assert!(matches!(query_on_thread(&bad), Err(JobErr::Err(_))), "medium 3");
     // a folder that cannot take the file: an error, and nothing is left
     shm::force_fail_file_on_this_thread(true);
     let failed = query_on_thread(&req);

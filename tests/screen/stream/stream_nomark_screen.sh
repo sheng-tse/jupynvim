@@ -125,7 +125,7 @@ LUA
 q() { printf %q "$1"; }
 cat > "$WORK/run.sh" <<SH
 while [ ! -e "$WORK/go" ]; do sleep 0.02; done
-exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --drop-xtversion -- \
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct --drop-xtversion -- \
   env -u TMUX -u TMUX_PANE PS1='SH\$ ' PROMPT_COMMAND='python3 -I "$WORK/pending.py" "$WORK/shellin" 2' \
   bash --norc --noprofile -i
 SH

@@ -181,7 +181,7 @@ phase() {
   mkdir -p "$P/state"
   cat > "$P/run.sh" <<SH
 while [ ! -e "$P/go" ]; do sleep 0.02; done
-exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" $* -- \
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct $* -- \
   env -u TMUX -u TMUX_PANE PS1='SH\$ ' PROMPT_COMMAND='python3 -I "$WORK/pending.py" "$P/shellin" $pend' \
   bash --norc --noprofile -i
 SH

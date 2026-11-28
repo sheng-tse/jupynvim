@@ -172,11 +172,13 @@ local OUT_INDENT = "  "
 -- render kept only the first while the live path kept overwriting it with the
 -- latest. Image.first_image picks the type within one output (gif, svg, png,
 -- jpeg, webp, bmp), so a bundle carrying both animates.
-local function image_outputs(nb, cell)
+-- A hidden output shows no image: the list is empty, unless `hidden_too`
+-- asks for the images it keeps (place_images: they stay in the terminal as
+-- far pictures, Image.hide, so showing the output again draws them with
+-- nothing sent).
+local function image_outputs(nb, cell, hidden_too)
   local list = {}
-  -- a hidden output shows no image and holds none in the terminal, where a
-  -- gif would go on animating with nobody to see it
-  if cell._output_hidden then return list end
+  if cell._output_hidden and not hidden_too then return list end
   for i, o in ipairs(cell.outputs or {}) do
     if o.output_type == "execute_result" or o.output_type == "display_data" then
       local m, v = image.first_image(o.data)
@@ -959,6 +961,13 @@ end
 -- first two, the nearest first, and keeps the terminal's storage by the
 -- third, the farthest going first (Image.sync_view).
 function M.output_view(nb, cell_id, markdown, key)
+  -- (a hidden output's pictures are far wherever its cell is: place_images marks them, Image.hide, and this holds
+  -- in the views asked before it does)
+  if not markdown then
+    local idx = cell_index(nb, cell_id)
+    local c = idx and nb.cells[idx]
+    if c and c._output_hidden then return "far" end
+  end
   if M.output_on_screen(nb, cell_id, markdown, key) then return "visible", 0 end
   local near, dist = anchor_near(nb, cell_id, markdown)
   return near and "near" or "far", dist
@@ -1026,6 +1035,21 @@ function M.place_images(nb, cell, range, win, gut)
   local imgs = image_outputs(nb, cell)
   local keep = {}
   for _, img in ipairs(imgs) do keep[img.key] = true end
+  -- The pictures of a hidden output (<leader>nO) stay, in the registry and
+  -- in the terminal, as far pictures: no row shows them, an animation among
+  -- them stops, and the memory budget evicts them among the first; showing
+  -- the output again asks for them (render's request clears the mark) and
+  -- their placeholders draw them with nothing sent, unless they were evicted
+  -- meanwhile. Not with the kitty renderer, whose placement is made once at
+  -- a screen position and would stay on the screen: they go there, as before.
+  if cell._output_hidden and image.renderer() ~= "kitty" then
+    local hidden = {}
+    for _, img in ipairs(image_outputs(nb, cell, true)) do
+      keep[img.key] = true
+      hidden[#hidden + 1] = img.key
+    end
+    image.hide(hidden)
+  end
   for _, key in ipairs(image.clear_outputs_for_cell(image.output_owner(nb.buf, cell.id), keep)) do
     nb.image_ids[key] = nil
     if nb.image_hooks then nb.image_hooks[key] = nil end

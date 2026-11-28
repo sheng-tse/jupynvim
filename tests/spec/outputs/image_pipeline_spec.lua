@@ -18,6 +18,7 @@
 -- C  equal bytes upload once            D  lazy loading: visible and near (D11)
 -- E  the terminal's storage (D11)       F  writes held (G3-109)
 -- G  a terminal UI attaching            H  shared-memory names (D7)
+-- G6 what is in view goes up before what is near it (families.md F5)
 -- I  image ids                          J  no process for an image
 -- K  without the library (D15)          L  one notebook's images (release_buffer)
 -- M  the library's tmux wrap            N  text mode after :colorscheme
@@ -27,6 +28,8 @@
 -- V  other plugins' virtual lines (G3-111), a wrapped anchor line (V8)
 -- W  the order of the backend's writes  Y  the kitty renderer at each image's box
 -- X  stats, commands and health         K8 the library still opening
+-- QD the three questions (shared memory, a file, direct), the terminal's identity, and text mode when
+--    nothing confirms (the proposal: no answer within the timeout means no graphics)
 -- Z  the temporary-file medium and the three-step question (D6, D7): shared memory, a file,
 --    direct; each upload takes the first the terminal confirmed and the library can make
 -- T  the highlight groups of text mode are a pool, a picture the pool has no
@@ -101,7 +104,8 @@ local ui_out = {}
 local tty_ui = true
 local term = { files_read = 0, file_refused = {}, shm = true, file = true, answer_q = true, reads = true, images = {}, queries = {}, qmedia = {}, qquiet = {}, direct = 0,
                auto = true, unlink_q_after = nil }
-local function reset() ui_out = {} end
+fx.ui_win = {}          -- the window of the uploads (R.up.win) when each write of ui_out was made
+local function reset() ui_out = {}; fx.ui_win = {} end
 
 -- read a shared-memory object the way the terminal does: open, copy, unlink
 ffi.cdef([[
@@ -126,6 +130,24 @@ local function read_shm(name, len, keep)
   return bytes
 end
 local function answer(seq) vim.api.nvim_exec_autocmds("TermResponse", { data = { sequence = seq } }) end
+-- The window of the direct uploads (R.up.win) holds one whole upload and a little more, which is what a window of room
+-- for one write at a time was before uploads went in segments: `fx.one_window(true)` has every answer of the library set
+-- it as the answer is taken in, `fx.one_window(false)` puts the library's call and the window back.
+function fx.one_window(on)
+  if on then
+    fx.prep0 = fx.prep0 or Job.prepare
+    local prep = fx.prep0
+    Job.prepare = function(src, r, cb, o)
+      return prep(src, r, function(res, err)
+        if res and res.frames and res.frames[1] and R.up then R.up.win = #res.frames[1].bytes + 500 end
+        return cb(res, err)
+      end, o)
+    end
+  else
+    if fx.prep0 then Job.prepare = fx.prep0; fx.prep0 = nil end
+    if R.up then R.up.win = 64 * 1024 end
+  end
+end
 -- tmux's passthrough, as tmux 3.5 hands it on: ESC P tmux ; <the body, each ESC doubled> ESC \ is the body
 function fx.unwrap(s)
   if not s:find("\27Ptmux;", 1, true) then return s end
@@ -151,7 +173,27 @@ function fx.unwrap(s)
 end
 -- the files of this library the terminal can read: Ghostty's rules, as the model has them (a path under
 -- $TMPDIR, the marker in the name, no S or O key; the whole file is read, then removed)
+-- Image.graphics(), told apart from a tree that has none (a check says so instead of the run stopping)
+function fx.graphics() if not Image.graphics then return "no Image.graphics" end return Image.graphics() end
 function fx.here() return vim.fn.glob(fx.dir .. "/tty-graphics-protocol-jnv*", false, true) end
+-- set environment variables for a while (false unsets one): the terminal's identity reads them; returns what puts them back
+function fx.env(vars)
+  local saved = {}
+  for k, v in pairs(vars) do
+    saved[#saved + 1] = { k, vim.env[k] }       -- (a list: a variable that was unset is a nil to put back)
+    vim.env[k] = v or nil
+  end
+  return function() for _, kv in ipairs(saved) do vim.env[kv[1]] = kv[2] end end
+end
+-- every variable the identity reads, unset, and a TERM that names nothing: a terminal that tells nothing of itself
+fx.PLAIN = { TERM = "xterm-256color", TERM_PROGRAM = false, KITTY_WINDOW_ID = false, GHOSTTY_RESOURCES_DIR = false, STY = false,
+             LC_TERMINAL = false, WEZTERM_PANE = false, KONSOLE_VERSION = false, VTE_VERSION = false, WT_SESSION = false,
+             ALACRITTY_WINDOW_ID = false, TERMINAL_EMULATOR = false }
+function fx.plain(extra)
+  local v = vim.deepcopy(fx.PLAIN)
+  for k, x in pairs(extra or {}) do v[k] = x end
+  return v
+end
 function fx.read(path, k, keep)
   local dir = (vim.env.TMPDIR or ""):gsub("/+$", "")
   if k.S or k.O then return nil, "S or O" end
@@ -174,7 +216,15 @@ local function terminal_reads(s)
       term.queries[#term.queries + 1] = tonumber(k.i)
       term.qmedia[#term.qmedia + 1] = k.t
       term.qquiet[#term.qquiet + 1] = k.q == "2"
-      if k.t == "t" then
+      if k.t == "d" then
+        -- the direct question: one pixel in the escape itself, which every terminal that draws images takes
+        -- (term.refuse_d: one that does not; term.answer_q false: no answer reaches the editor)
+        term.qdirect = (term.qdirect or 0) + 1
+        if term.auto and term.answer_q then
+          if term.refuse_d then answer(("\27_Gi=%s;EINVAL:cannot read\27\\"):format(k.i))
+          else answer(("\27_Gi=%s;OK\27\\"):format(k.i)) end
+        end
+      elseif k.t == "t" then
         -- a file: the one question the file step asks
         if term.file and term.reads then
           if fx.read(base64_decode(payload), k, term.keep_q) then
@@ -216,7 +266,15 @@ local real_ui_send, real_list_uis = vim.api.nvim_ui_send, vim.api.nvim_list_uis
 vim.api.nvim_ui_send = function(s)
   if vim.in_fast_event() then error("E5560: nvim_ui_send must not be called in a fast event context") end
   ui_out[#ui_out + 1] = s
-  if s == "\27[>q" then if term.xtv ~= false then answer("\27P>|spec 1\27\\") end
+  fx.ui_win[#ui_out] = R.up and R.up.win or 0
+  if term.xt_pending then local a = term.xt_pending; term.xt_pending = nil; answer(a) end
+  if s == "\27[>q" then
+    -- the stand-in names itself as Ghostty (term.xtname: another terminal; term.xt_defer: the answer comes
+    -- with the next write, after the questions, as a real terminal's does; term.xtv false: none)
+    if term.xtv ~= false then
+      local a = "\27P>|" .. (term.xtname or "ghostty 1.3.1") .. "\27\\"
+      if term.xt_defer then term.xt_pending = a else answer(a) end
+    end
   elseif s == "\27[5n" and term.dsr ~= false then answer("\27[0n") end
   terminal_reads(s)
 end
@@ -242,6 +300,8 @@ local function fresh_state()
   term.shm, term.file, term.answer_q, term.reads, term.auto = true, true, true, true, true
   term.images, term.queries, term.qmedia, term.qquiet, term.direct = {}, {}, {}, {}, 0
   term.files_read, term.file_refused = 0, {}
+  term.qdirect, term.refuse_d, term.xtname, term.xt_defer, term.xt_pending = 0, nil, nil, nil, nil
+  Image._xtversion = nil
   tty_ui = true
   Image.set_medium("shm")
   reset()
@@ -1273,13 +1333,14 @@ do
   chk("B1 the first upload waits for the terminal's answer to the medium question",
       wait(function() return Image.medium() == "shm" end, 4000), tostring(Image.medium()))
   -- (adapted for the three-step question, Z1 and Z3: both a=q go out in one write, shared memory first)
-  chk("B2 it asked once: XTVERSION, then both questions in one write (a=q of 3 bytes of shared memory, then a=q of a 3-byte file)",
-      #term.queries == 2 and count_out("a=q") == 1 and term.qmedia[1] == "s" and term.qmedia[2] == "t", vim.inspect(term.queries))
+  -- (adapted for the direct question, QD1: the third step, a=q with t=d, goes out in the same write)
+  chk("B2 it asked once: XTVERSION, then the three questions in one write (a=q of 3 bytes of shared memory, a=q of a 3-byte file, a=q of a pixel sent direct)",
+      #term.queries == 3 and count_out("a=q") == 1 and term.qmedia[1] == "s" and term.qmedia[2] == "t" and term.qmedia[3] == "d", vim.inspect(term.qmedia))
   -- an editor that is not handed the terminal's APC answers (Neovim 0.11) asks quietly: an answer it cannot read
   -- would be typed into the buffer as keys; one that is handed them (0.12) asks for them
   local quiet_want = not Image._apc_answers
   chk("B2b the questions ask for no answer exactly where the editor is handed none (q=2: " .. tostring(quiet_want) .. ")",
-      #term.qquiet == 2 and term.qquiet[1] == quiet_want and term.qquiet[2] == quiet_want, vim.inspect(term.qquiet))
+      #term.qquiet == 3 and term.qquiet[1] == quiet_want and term.qquiet[2] == quiet_want and term.qquiet[3] == quiet_want, vim.inspect(term.qquiet))
   chk("B3 after OK the image is up", up("b1"))
   vim.base64.decode = real_decode
   local up_writes = {}
@@ -1301,6 +1362,7 @@ do
   reset()
   Image.request("b2", PLOT, opts_for({ mime = "image/png" }))
   Image.sync_view()
+  -- (the scripted terminal answers the direct question, QD1: it reads neither shared memory nor files, and takes direct)
   chk("B7 an EINVAL answer means direct", wait(function() return Image.medium() == "direct" end, 4000), tostring(Image.medium()))
   chk("B8 the image goes up in zlib chunks (o=z), 4096 bytes at most per APC",
       up("b2") and term.direct >= 1 and count_out("o=z") >= 1, tostring(term.direct))
@@ -1324,9 +1386,13 @@ do
   vim.wait(60)
   chk("B10 at 1000 ms with the object there it is still asked", Image.medium() == nil, tostring(Image.medium()))
   clock = clock + 600
-  chk("B11 at 1500 ms with the object present: direct", wait(function() return Image.medium() == "direct" end, 4000), tostring(Image.medium()))
-  chk("B12 and the question's object, there until then, is unlinked", up("b3") and there3 and Job.shm_stat({ q3 }) == 0,
-      tostring(q3) .. " there before: " .. tostring(there3))
+  -- (proposal: "No answer within the timeout means no graphics: text mode"; QD4)
+  chk("B11 at 1500 ms with the object present and no answer to any question: no graphics, text mode, no medium",
+      wait(function() return fx.graphics() == false end, 4000) and Image.medium() == nil, tostring(fx.graphics()) .. " " .. tostring(Image.medium()))
+  Image.request("b3", PLOT, opts_for({ mime = "image/png" }))      -- (the notebook asks again, as text now)
+  Image.sync_view()
+  chk("B12 and the question's object, there until then, is unlinked, the picture comes up as text", up("b3") and there3 and Job.shm_stat({ q3 }) == 0
+      and count_out("a=t") == 0, tostring(q3) .. " there before: " .. tostring(there3))
   if q3 then pcall(Job.unlink, { q3 }) end
   Image.release("b3")
   Image._now_ms = real_now
@@ -1433,6 +1499,10 @@ do
   for i = 1, 40 do Image.request("d" .. i, srcs[i], opts_for({ mime = "image/png", view = view_for(i) })) end
   local order = {}
   Image.sync_view()
+  -- (what is in view first, the near ones once those have landed: G6)
+  chk("D1a 40 entries: the 3 in view are prepared at once, the near ones are not yet", R.stat.prepares - p0 == 3, tostring(R.stat.prepares - p0))
+  wait(function() return R.stat.prepares - p0 >= 7 end, 5000)
+  vim.wait(100)
   chk("D1 40 entries: 3 visible and 4 near are prepared, 7 PREPAREs", R.stat.prepares - p0 == 7, tostring(R.stat.prepares - p0))
   for i = 1, 3 do if not up("d" .. i) then break end end
   chk("D2 the visible ones come up", Image.image_state("d1") == "up" and Image.image_state("d3") == "up")
@@ -1444,7 +1514,8 @@ do
   first_view = 10
   Image.sync_view()
   chk("D5 scrolling prepares the 7 that moved into view or near it", wait(function() return Image.image_state("d10") == "up" end, 5000)
-      and R.stat.prepares - p1 == 7, tostring(R.stat.prepares - p1))
+      and wait(function() return R.stat.prepares - p1 >= 7 end, 5000) and (vim.wait(100) or true) and R.stat.prepares - p1 == 7,
+      tostring(R.stat.prepares - p1))
   for i = 1, 40 do Image.release("d" .. i) end
 end
 
@@ -1510,13 +1581,15 @@ do
     Image.request("e8_" .. i, e8[i], opts_for({ mime = "image/png", view = function() return i <= 2 and "visible" or "near" end }))
   end
   Image.sync_view()
-  local started = R.stat.prepares - p8
+  -- (the 2 in view first: the near ones start when those have landed, and the budget holds for one of them)
+  local started_first = R.stat.prepares - p8
   wait(function() return Image.image_state("e8_1") == "up" and Image.image_state("e8_2") == "up" and Image.image_state("e8_3") == "up" end, 8000)
   vim.wait(300)
+  local started = R.stat.prepares - p8
   Image.sync_view()
   vim.wait(100)
   chk("E8 one sync_view starts no more than the budget holds: with room for 3, of 2 visible and 2 near, 3 PREPAREs and no eviction after",
-      started == 3 and R.stat.evictions == ev8 and Image.image_state("e8_4") == "sized",
+      started_first == 2 and started == 3 and R.stat.prepares - p8 == 3 and R.stat.evictions == ev8 and Image.image_state("e8_4") == "sized",
       ("%d PREPAREs, %d evictions, e8_4 %s"):format(started, R.stat.evictions - ev8, tostring(Image.image_state("e8_4"))))
   for i = 1, 4 do Image.release("e8_" .. i) end
   -- with room for one of the images near the window only, the nearest one is
@@ -1667,6 +1740,83 @@ do
   Image._storage_override = nil
 end
 
+-- ══ HO. a hidden output's picture stays in the terminal, as a far one (RM-07) ═
+-- render.lua names the keys of an output the user hid (<leader>nO) to Image.hide: the image stays in the terminal under
+-- its id and its view is far, so the output shown again (its key asked for again) draws it with nothing sent; the memory
+-- budget evicts it among the far ones, before anything in view; an animation of it stops while it is hidden, in swap mode
+-- and in replace mode, and goes on when it shows. (The tree before has no Image.hide: a stand-in that does nothing, so the
+-- checks fail one by one.)
+do
+  fresh_state()
+  local hide = Image.hide or function() end
+  local canvas = 13 * 13 * 4 * 33 * 4    -- a 160 x 120 picture at 13 x 33: 13 x 4 cells
+  Image._storage_override = math.floor(canvas * 2 / 0.8) + 10     -- a budget for 2 canvases
+  local s1, s2, s3 = fresh(160, 120), fresh(160, 120), fresh(160, 120)
+  local function vis() return "visible", 0 end
+  Image.request("ho1", s1, opts_for({ mime = "image/png", view = vis }))
+  Image.request("ho2", s2, opts_for({ mime = "image/png", view = vis }))
+  Image.sync_view()
+  local up2 = wait(function() return Image.image_state("ho1") == "up" and Image.image_state("ho2") == "up" end, 8000)
+  local id1, n_up = Image.image_id_of("ho1"), Image.stats().uploads
+  reset()
+  hide({ "ho1" })
+  Image.sync_view()
+  vim.wait(100)
+  chk("HO1 a hidden output's picture stays in the terminal: up under its id, no delete written, its view far",
+      up2 and id1 ~= nil and Image.image_state("ho1") == "up" and Image.image_id_of("ho1") == id1 and count_out("a=d") == 0
+        and Image._entry_view("ho1") == "far",
+      ("up %s, %s, id %s (was %s), %d deletes, view %s"):format(tostring(up2), tostring(Image.image_state("ho1")),
+        tostring(Image.image_id_of("ho1")), tostring(id1), count_out("a=d"), tostring(Image._entry_view("ho1"))))
+  Image.request("ho1", s1, opts_for({ mime = "image/png", view = vis }))
+  Image.sync_view()
+  vim.wait(100)
+  chk("HO2 shown again (its key asked for again): the same id, nothing transmitted, the view asked again",
+      Image.image_id_of("ho1") == id1 and Image.stats().uploads == n_up and count_out("a=t") == 0 and Image._entry_view("ho1") == "visible",
+      ("id %s, %d uploads (were %d), %d transmissions, view %s"):format(tostring(Image.image_id_of("ho1")), Image.stats().uploads, n_up,
+        count_out("a=t"), tostring(Image._entry_view("ho1"))))
+  -- hidden again, and a third picture in view needs the room of one: the hidden one goes, never one in view
+  hide({ "ho1" })
+  Image.request("ho3", s3, opts_for({ mime = "image/png", view = vis }))
+  Image.sync_view()
+  wait(function() return Image.image_state("ho3") == "up" end, 8000)
+  chk("HO3 a picture in view that needs room evicts the hidden one (a far image), not the one in view",
+      Image.image_state("ho3") == "up" and Image.image_state("ho2") == "up" and Image.image_state("ho1") == "sized",
+      ("ho1 %s, ho2 %s, ho3 %s"):format(tostring(Image.image_state("ho1")), tostring(Image.image_state("ho2")), tostring(Image.image_state("ho3"))))
+  Image.request("ho1", s1, opts_for({ mime = "image/png", view = vis }))
+  Image.sync_view()
+  chk("HO3a shown again after it was evicted, it is prepared again", wait(function() return Image.image_state("ho1") == "up" end, 8000))
+  for _, k in ipairs({ "ho1", "ho2", "ho3" }) do Image.release(k) end
+  -- an animation, in swap mode (it fits) and in replace mode
+  for _, mode in ipairs({ "swap", "replace" }) do
+    fresh_state()
+    Image._anim_mode = mode == "replace" and "replace" or nil
+    local key = "hog" .. mode
+    Image.request(key, GIF, opts_for({ mime = "image/gif", view = vis }))
+    Image.sync_view()
+    local function img_of() local e = R.entries[key]; return e and e.img end
+    local playing = wait(function() local g = img_of(); return g ~= nil and g.state == "up" and g.timer ~= nil end, 8000)
+    local gid, gup = Image.image_id_of(key), Image.stats().uploads
+    hide({ key })
+    Image.sync_view()
+    -- (the timer of replace mode stops at its next tick)
+    local stopped = wait(function() local g = img_of(); return g ~= nil and g.timer == nil end, 2000)
+    vim.wait(300)
+    local g = img_of()
+    chk(("HO4 %s mode: a gif that plays stops while its output is hidden, and stays in the terminal"):format(mode),
+        playing and stopped and g and g.timer == nil and g.state == "up" and Image.image_id_of(key) == gid,
+        ("playing %s, stopped %s, timer %s, %s"):format(tostring(playing), tostring(stopped), tostring(g and g.timer), tostring(g and g.state)))
+    Image.request(key, GIF, opts_for({ mime = "image/gif", view = vis }))
+    Image.sync_view()
+    local again = wait(function() local h = img_of(); return h ~= nil and h.timer ~= nil end, 2000)
+    chk(("HO4a %s mode: shown again it plays again, the same id, nothing uploaded again"):format(mode),
+        again and Image.image_id_of(key) == gid and Image.stats().uploads == gup,
+        ("playing %s, id %s (was %s), %d uploads (were %d)"):format(tostring(again), tostring(Image.image_id_of(key)), tostring(gid), Image.stats().uploads, gup))
+    Image.release(key)
+    Image._anim_mode = nil
+  end
+  fresh_state()
+end
+
 -- ══ F. writes held: nothing, then only what is in view or near it (G3-109) ═
 do
   fresh_state()
@@ -1691,7 +1841,8 @@ do
   fresh_state()
   Image.set_medium("direct")
   term.dsr = false                             -- the status answers come when the spec says
-  Image._frame_window = 1                      -- room for one write at a time
+  Image._frame_window = 1
+  fx.one_window(true)                          -- room for one write at a time (the window of the uploads, R.up.win)
   Image._mark_seen = true
   local a, b = fresh(160, 120), fresh(160, 120)
   reset()
@@ -1705,7 +1856,8 @@ do
   chk("F3 a direct upload waits for room in the terminal's window: of two, one is written and the other waits for its answer",
       first_writes == 1 and ups == 1, ("writes %d, up %d (f7 %s, f8 %s)"):format(first_writes, ups, tostring(Image.image_state("f7")),
         tostring(Image.image_state("f8"))))
-  answer("\27[0n")
+  -- (an upload of more than 64 KB is more than one segment, each with its own request: the terminal answers all of them)
+  for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
   chk("F4 once the terminal answers, the other goes", wait(function() return Image.image_state("f7") == "up" and Image.image_state("f8") == "up" end, 5000))
   -- an error while an upload that waited for room is taken in fails that
   -- image: it does not stay queued (here the counters are gone when it lands)
@@ -1723,7 +1875,11 @@ do
   local id9 = waiting and Image._placements[waiting] and Image._placements[waiting].image_id
   local stat9 = R.stat
   R.stat = nil
-  answer("\27[0n")                              -- room: the one that waited is written, and taking it in raises
+  -- room: the one that waited is written (an upload of more than 64 KB is more than one segment, each answered), and taking it in raises
+  for _ = 1, 20 do
+    if waiting == nil or Image.image_state(waiting) ~= "queued" then break end
+    answer("\27[0n")
+  end
   R.stat = stat9
   chk("F5 an error while an upload that waited for room is taken in fails that image: it is not left queued, and what was written of it is deleted in the terminal",
       waiting ~= nil and Image.image_state(waiting) == "failed" and id9 ~= nil
@@ -1733,6 +1889,7 @@ do
   answer("\27[0n")
   term.dsr = true
   Image._frame_window = 64 * 1024
+  fx.one_window(false)
   Image.release("f9"); Image.release("f10")
 end
 
@@ -1791,9 +1948,11 @@ do
   chk("G4 until the terminal that attached answers the medium question no image is sent to it",
       count_out("a=t,") == 0 and count_out("a=q") == 1 and Image.medium() == nil and Image.image_state("g4") ~= "up",
       ("%d uploads, %d a=q, medium %s, g4 %s"):format(count_out("a=t,"), count_out("a=q"), tostring(Image.medium()), tostring(Image.image_state("g4"))))
-  -- (each question is answered, in the order they were asked)
-  for k = #term.queries - 1, #term.queries do
-    answer(("\27_Gi=%d;EINVAL:cannot read\27\\"):format(term.queries[k] or 0))
+  -- (each question is answered, in the order they were asked: this terminal reads neither shared memory nor files and
+  -- takes direct)
+  for k = #term.queries - 2, #term.queries do
+    if term.qmedia[k] == "d" then answer(("\27_Gi=%d;OK\27\\"):format(term.queries[k] or 0))
+    else answer(("\27_Gi=%d;EINVAL:cannot read\27\\"):format(term.queries[k] or 0)) end
   end
   wait(function() return Image.image_state("g4") == "up" end, 8000)
   local shm4 = 0
@@ -1803,6 +1962,59 @@ do
       ("medium %s, g4 %s, %d o=z, %d shm uploads"):format(tostring(Image.medium()), tostring(Image.image_state("g4")), count_out("o=z"), shm4))
   Image.release("g4")
   term.shm, term.file, term.auto = true, true, true
+end
+
+-- ══ G6. what is in view goes up before what is near it (families.md F5) ══
+-- The library prepares in parallel, so a near picture started beside the pictures in view can land, and be written,
+-- before them (a small one beside large ones: always). It starts once no picture in view is being prepared, and the
+-- last of those to land asks for the sync that starts it. The library's answers are held here until the spec hands
+-- them over, so that the order they land in is the spec's.
+do
+  fresh_state()
+  local kv, kn = fresh(), fresh()
+  local started, held = {}, {}
+  local real_prepare_g6 = Job.prepare
+  Job.prepare = function(src, r, cb, o)
+    started[#started + 1] = r.ids and r.ids[1]
+    return real_prepare_g6(src, r, function(res, err) held[#held + 1] = function() cb(res, err) end end, o)
+  end
+  local ok, err = pcall(function()
+    Image.request("g6v", kv, opts_for({ mime = "image/png", view = function() return "visible" end }))
+    Image.request("g6n", kn, opts_for({ mime = "image/png", view = function() return "near" end }))
+    reset()
+    Image.sync_view()
+    wait(function() return #held >= 1 end, 5000)
+    vim.wait(150)
+    chk("G6a while the picture in view is prepared only it is: the near one has not started", #started == 1 and #held == 1,
+        ("%d started, %d answered"):format(#started, #held))
+    Image.sync_view()
+    chk("G6b another sync_view while it runs starts no near picture either", #started == 1, tostring(#started))
+    held[1]()
+    wait(function() return #started == 2 end, 5000)
+    chk("G6c once the one in view has landed the near one starts, with no other sync asked for", #started == 2 and #held == 1,
+        ("%d started, %d answered"):format(#started, #held))
+    wait(function() return #held >= 2 end, 5000)
+    held[2]()
+    wait(function() return Image.image_state("g6v") == "up" and Image.image_state("g6n") == "up" end, 8000)
+    local ids = ids_of(ui_out)
+    local vid, nid = Image._placements.g6v and Image._placements.g6v.image_id, Image._placements.g6n and Image._placements.g6n.image_id
+    chk("G6d the picture in view is written to the terminal first, the near one after it",
+        #ids == 2 and ids[1] == vid and ids[2] == nid, vim.inspect({ ids, vid, nid }))
+    -- nothing in view is being prepared: a near picture starts at once
+    Image.release("g6v"); Image.release("g6n")
+    started, held = {}, {}
+    Image.request("g6m", fresh(), opts_for({ mime = "image/png", view = function() return "near" end }))
+    Image.sync_view()
+    chk("G6e with no picture in view being prepared a near one starts at once", #started == 1, tostring(#started))
+    wait(function() return #held >= 1 end, 5000)
+    held[1]()
+    up("g6m")
+    Image.release("g6m")
+  end)
+  Job.prepare = real_prepare_g6
+  for _, h in ipairs(held) do pcall(h) end
+  chk("G6 the group ran", ok, tostring(err))
+  Image.release("g6v"); Image.release("g6n"); Image.release("g6m")
 end
 
 -- ══ H. shared-memory names (D7) ══════════════════════════════════════════
@@ -3366,11 +3578,36 @@ do
   vim.wait(60)
   chk("P3 not read: still asked at 1000 ms", Image.medium() == nil)
   clock = clock + 1600
-  chk("P4 not read at 1500 ms: direct", wait(function() return Image.medium() == "direct" end, 4000), tostring(Image.medium()))
+  -- (no answer is delivered here, so the direct question is taken at the limit when the identity is kitty (TERM
+  -- is xterm-kitty): the proposal's "No answer within the timeout means no graphics: text mode" holds for P4b)
+  chk("P4 not read at 1500 ms with the identity kitty: direct", wait(function() return Image.medium() == "direct" end, 4000), tostring(Image.medium()))
   chk("P5 and the image goes up direct, the question's object (there until then) unlinked",
       up("p2") and count_out("o=z") >= 1 and there_p and Job.shm_stat({ qp }) == 0, tostring(qp) .. " there before: " .. tostring(there_p))
   if qp then pcall(Job.unlink, { qp }) end
   Image.release("p2")
+  -- P4b: the same silence from a terminal that names nothing (the variables of a plain xterm, no XTVERSION answer):
+  -- no graphics, text mode, and nothing but the question was written ("No answer within the timeout means no
+  -- graphics: text mode")
+  fresh_state(); Image.set_medium(nil)
+  Image._apc_answers = false
+  term.reads, term.answer_q, term.xtv = false, false, false
+  local back_p = fx.env(fx.plain())
+  clock = clock + 100000
+  Image._now_ms = function() return clock end
+  reset()
+  Image.request("p3", fresh(), opts_for({ mime = "image/png" }))
+  Image.sync_view()
+  wait(function() return #term.queries >= 3 end, 3000)
+  clock = clock + 1000
+  vim.wait(60)
+  chk("P4b with the identity unknown, still asked at 1000 ms", Image.medium() == nil and fx.graphics() == nil, tostring(fx.graphics()))
+  clock = clock + 600
+  chk("P4b not read at 1500 ms with the identity unknown: no graphics, text mode", wait(function() return fx.graphics() == false end, 4000)
+      and Image.medium() == nil, tostring(fx.graphics()) .. " " .. tostring(Image.medium()))
+  chk("P5b and no picture went to the terminal: no transmit, no o=z", count_out("a=t") == 0 and count_out("o=z") == 0)
+  back_p()
+  term.xtv = nil
+  Image.release("p3")
   Image._now_ms = real_now
   Image._apc_answers = vim.api.nvim_ui_send ~= nil
   Image._stat_ms = 50
@@ -4355,6 +4592,9 @@ do
   Image._storage_override = math.floor(canvas7 * (n_vis + 1) / 0.8) + 10
   local p7 = R.stat.prepares
   Image.sync_view()
+  -- (the images in view are prepared at once; the nearest near one starts when those have landed)
+  wait(function() return R.stat.prepares - p7 >= n_vis + 1 end, 8000)
+  vim.wait(300)
   local started7 = R.stat.prepares - p7
   local came7 = {}
   for i = 1, 40 do
@@ -4751,7 +4991,8 @@ do
     Job.query, Job.prepare = real_q, real_prep
     Job.query = function(qid, wrap, medium)
       local name, esc = real_q(qid, wrap, medium)
-      if name then
+      -- (the direct question makes no object: its name is empty)
+      if name and name ~= "" then
         if medium == "file" then fn[#fn + 1] = name else qn[#qn + 1] = name end
       end
       return name, esc
@@ -4790,8 +5031,8 @@ do
   Image.sync_view()
   chk("Z1 the terminal refuses shared memory and reads files: the medium is file", wait(function() return Image.medium() == "file" end, 4000),
       tostring(Image.medium()))
-  chk("Z1a both questions went out in one write, shared memory first, and the file step settled the question",
-      #term.queries == 2 and count_out("a=q") == 1 and term.qmedia[1] == "s" and term.qmedia[2] == "t" and Image._file_ok == true,
+  chk("Z1a the three questions went out in one write, shared memory first, then the file, then direct, and the file step settled the question",
+      #term.queries == 3 and count_out("a=q") == 1 and term.qmedia[1] == "s" and term.qmedia[2] == "t" and term.qmedia[3] == "d" and Image._file_ok == true,
       vim.inspect(term.qmedia) .. " " .. tostring(Image._file_ok))
   chk("Z1b the image is up", up("z1"))
   local ups = writes_with("a=t,")
@@ -4845,7 +5086,7 @@ do
       vim.inspect({ qn, fn, files_here() }))
   Image.release("z2")
 
-  -- Z2b: nothing answers and nothing is removed: direct at 1500 ms, both unlinked
+  -- Z2b: nothing answers and nothing is removed: text mode at 1500 ms, both unlinked
   fresh_state(); Image.set_medium(nil); watch()
   term.reads, term.answer_q = false, false
   fake_clock(); reset()
@@ -4857,9 +5098,10 @@ do
   vim.wait(60)
   chk("Z2c at 1000 ms with both objects there, both are still asked", both_there and Image.medium() == nil, tostring(Image.medium()))
   clock = clock + 600
-  chk("Z2d at 1500 ms: direct, and both objects are unlinked", wait(function() return Image.medium() == "direct" end, 4000)
-      and Job.shm_stat({ qn[1], fn[1] }) == 0 and not exists(fn[1]) and Image._file_ok == false, tostring(Image.medium()))
-  up("z2b")
+  -- (proposal: "No answer within the timeout means no graphics: text mode"; QD4)
+  chk("Z2d at 1500 ms with no answer to any question: no graphics, text mode, and both objects are unlinked", wait(function() return fx.graphics() == false end, 4000)
+      and Image.medium() == nil and Job.shm_stat({ qn[1], fn[1] }) == 0 and not exists(fn[1]) and Image._file_ok == false,
+      tostring(fx.graphics()) .. " " .. tostring(Image.medium()))
   Image.release("z2b")
   real_clock()
   term.reads, term.answer_q = true, true
@@ -4956,19 +5198,24 @@ do
   reset()
   Image.request("z5", PLOT, opts_for({ mime = "image/png" }))
   Image.sync_view()
-  chk("Z5 with no shared-memory object to ask about one escape goes out (t=t) and its OK makes the medium file",
-      wait(function() return Image.medium() == "file" end, 4000) and #term.queries == 1 and term.qmedia[1] == "t" and count_out("a=q") == 1,
+  chk("Z5 with no shared-memory object to ask about the file and direct are asked (t=t, t=d, one write) and the OK of the file makes the medium file",
+      wait(function() return Image.medium() == "file" end, 4000) and #term.queries == 2 and term.qmedia[1] == "t" and term.qmedia[2] == "d" and count_out("a=q") == 1,
       vim.inspect(term.qmedia) .. " " .. tostring(Image.medium()))
   chk("Z5a and the picture goes by that file", up("z5") and #writes_with("t=t") >= 2)
   Image.release("z5")
   -- neither can be made: direct at once, nothing written
   fresh_state(); Image.set_medium(nil); watch()
-  Job.query = function() return nil, "QUERY: nothing can be made" end
+  -- (neither an object nor a file can be made: the direct question needs none)
+  Job.query = function(qid, wrap, medium, quiet)
+    if medium == "direct" then return real_q(qid, wrap, medium, quiet) end
+    return nil, "QUERY: nothing can be made"
+  end
   reset()
   Image.request("z5b", PLOT, opts_for({ mime = "image/png" }))
   Image.sync_view()
-  chk("Z5b when neither object can be made the medium is direct at once and nothing is written to ask", Image.medium() == "direct"
-      and count_out("a=q") == 0 and #term.queries == 0 and Image._file_ok == false, tostring(Image.medium()))
+  chk("Z5b when neither object can be made only the direct question is asked (no object is needed for it) and its OK makes the medium direct",
+      wait(function() return Image.medium() == "direct" end, 4000) and count_out("a=q") == 1 and #term.queries == 1 and term.qmedia[1] == "d"
+        and Image._file_ok == false, tostring(Image.medium()) .. " " .. vim.inspect(term.qmedia))
   chk("Z5c and the image goes up direct", up("z5b") and term.direct >= 1)
   Image.release("z5b")
   -- a temp folder the library cannot use (a path over 200 bytes): only shared memory is asked
@@ -4977,8 +5224,8 @@ do
   reset()
   Image.request("z5d", PLOT, opts_for({ mime = "image/png" }))
   Image.sync_view()
-  chk("Z5d a folder of over 200 bytes gives no file step: one question, shared memory, and its OK makes the medium shm",
-      wait(function() return Image.medium() == "shm" end, 4000) and #term.queries == 1 and term.qmedia[1] == "s" and Image._file_ok == false,
+  chk("Z5d a folder of over 200 bytes gives no file step: two questions, shared memory and direct, and the OK of shared memory makes the medium shm",
+      wait(function() return Image.medium() == "shm" end, 4000) and #term.queries == 2 and term.qmedia[1] == "s" and term.qmedia[2] == "d" and Image._file_ok == false,
       vim.inspect(term.qmedia) .. " " .. tostring(Image._file_ok))
   vim.env.TMPDIR = FILES
   up("z5d"); Image.release("z5d")
@@ -5108,6 +5355,7 @@ vim.cmd("qa!")
   term.dsr = false
   Image._frame_window = 1
   Image._mark_seen = true
+  fx.one_window(true)
   local rp8 = Job.prepare
   Job.prepare = function(src, r, cb, o) r.medium = "direct"; return rp8(src, r, cb, o) end   -- (what the library answers for a canvas that does not fit)
   reset()
@@ -5120,12 +5368,13 @@ vim.cmd("qa!")
   local up8 = (Image.image_state("z8a") == "up" and 1 or 0) + (Image.image_state("z8b") == "up" and 1 or 0)
   chk("Z8 an answer that names no object, asked in shared memory, waits for room in the terminal's window: one is written, the other waits",
       w8 == 1 and up8 == 1, ("writes %d, up %d"):format(w8, up8))
-  answer("\27[0n")
+  for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
   chk("Z8a once the terminal answers, the other goes", wait(function() return Image.image_state("z8a") == "up" and Image.image_state("z8b") == "up" end, 5000))
   answer("\27[0n")
   term.dsr = true
   Image._frame_window = 64 * 1024
   Job.prepare = rp8
+  fx.one_window(false)
   Image.release("z8a"); Image.release("z8b")
 
   -- Z9: writes held when the answer is taken in: the upload goes back to sized and its file is unlinked
@@ -5159,10 +5408,10 @@ vim.cmd("qa!")
   Image.request("z10", PLOT, opts_for({ mime = "image/png" }))
   Image.sync_view()
   local qw = writes_with("a=q")[1] or ""
-  chk("Z10 the two questions are one write of two DCS tmux, each holding one APC (every ESC doubled)",
-      count_of(qw, "\27Ptmux;") == 2 and count_of(qw, "\27\27_Ga=q") == 2 and count_of(qw, "\27\27\\\27\\") == 2,
+  chk("Z10 the three questions are one write of three DCS tmux, each holding one APC (every ESC doubled)",
+      count_of(qw, "\27Ptmux;") == 3 and count_of(qw, "\27\27_Ga=q") == 3 and count_of(qw, "\27\27\\\27\\") == 3,
       vim.inspect(qw:sub(1, 120)))
-  chk("Z10a the terminal behind tmux read both and the medium is file", wait(function() return Image.medium() == "file" end, 4000) and #term.queries == 2)
+  chk("Z10a the terminal behind tmux read the file and the direct pixel and the medium is file", wait(function() return Image.medium() == "file" end, 4000) and #term.queries == 3)
   up("z10")
   local uw = writes_with("a=t,")[1] or ""
   chk("Z10b the transmit and the placement of the upload are wrapped each on its own", count_of(uw, "\27Ptmux;") == 2 and count_of(uw, "\27\27_Ga=t") == 1
@@ -5193,6 +5442,409 @@ vim.cmd("qa!")
   chk("Z12 the section leaves no file in $TMPDIR", #files_here() == 0, vim.inspect(files_here()))
 end
 
+
+-- ══ QD. the three questions, the terminal's identity, and text mode when nothing confirms (families.md F2) ══
+-- Graphics are drawn only for a terminal that names itself Ghostty or kitty and confirms a medium. The question
+-- is three a=q in one write (shared memory, a file, direct), the terminal's name comes from the environment or
+-- from its XTVERSION answer, and no answer within 1500 ms, three refusals, or another terminal's name mean
+-- text mode (the proposal: "No answer within the timeout means no graphics: text mode"). Group Q of the
+-- plan; the name QD is because Q above is the cell's pixels.
+do
+  local clock = 800000
+  local real_now = Image._now_ms
+  local function fake_clock() clock = clock + 100000; Image._now_ms = function() return clock end; Image._stat_ms = 10 end
+  local function real_clock() Image._now_ms = real_now; Image._stat_ms = 50 end
+  -- (the API of the identity and the decision; the tree before it has none, and each check says so instead of the run stopping)
+  local function G() if not Image.graphics then return "no Image.graphics" end return Image.graphics() end
+  local function IDENT() if not Image.identity then return "no Image.identity" end return Image.identity() end
+  local function WHY() if not Image.why then return "no Image.why" end return Image.why() end
+  local function SETNAMES(l) if Image._set_client_names then return Image._set_client_names(l) end end
+  local events = {}
+  vim.api.nvim_create_autocmd("User", { pattern = "JupynvimGraphics", callback = function(ev) events[#events + 1] = vim.deepcopy(ev.data) end })
+  local function ask(key)
+    Image.request(key, fresh(), opts_for({ mime = "image/png" }))
+    Image.sync_view()
+  end
+  local function writes_with(pat)
+    local l = {}
+    for _, w in ipairs(ui_out) do if w:find(pat, 1, true) then l[#l + 1] = w end end
+    return l
+  end
+  local function nothing_graphic()
+    for _, w in ipairs(ui_out) do if w:find("\27_G", 1, true) or w:find("\27[>q", 1, true) then return false end end
+    return true
+  end
+  local KITTY = fx.plain({ TERM = "xterm-kitty" })
+  local function state() return tostring(G()) .. " " .. tostring(Image.medium()) end
+  local function ev_text() return vim.inspect(events):gsub("%s+", " ") end
+  local real_refresh = Image._refresh_all
+  local refreshes = 0
+  Image._refresh_all = function(...) refreshes = refreshes + 1; return real_refresh(...) end
+
+  -- QD1: the terminal answers everything: three questions, one write, in order; shared memory wins
+  fresh_state(); Image.set_medium(nil)
+  local back = fx.env(KITTY)
+  fake_clock(); events = {}; refreshes = 0; reset()
+  ask("qd1")
+  -- (the stand-in answers at once: the medium is known in the tick of the answer, with no timer to wait for)
+  chk("QD1 shared memory confirmed by a Ghostty-named terminal is the medium in the tick its answer comes", Image.medium() == "shm" and G() == true, state())
+  chk("QD1a three questions in one write: a=q of shared memory, of a file and of a pixel sent direct, in that order",
+      #term.queries == 3 and count_out("a=q") == 1 and term.qmedia[1] == "s" and term.qmedia[2] == "t" and term.qmedia[3] == "d", vim.inspect(term.qmedia))
+  chk("QD1b their ids are the base and 0x100 and 0x200 above it", #term.queries == 3 and term.queries[2] - term.queries[1] == 0x100 and term.queries[3] - term.queries[2] == 0x100,
+      vim.inspect(term.queries))
+  local qi
+  for i, w in ipairs(ui_out) do if w:find("a=q", 1, true) then qi = i; break end end
+  chk("QD1c the XTVERSION request is written just before them", qi and qi > 1 and ui_out[qi - 1] == "\27[>q", tostring(qi))
+  chk("QD1d the direct question is the escape the library makes: t=d and a pixel of three zero bytes, no object",
+      (function()
+        local w = ui_out[qi] or ""
+        return w:find("a=q,i=%d+,s=1,v=1,f=24,t=d;AAAA\27\\") ~= nil and not w:find("t=d,q=2", 1, true)
+      end)(), (ui_out[qi] or ""):gsub("\27", "<ESC>"))
+  chk("QD1e one User JupynvimGraphics, with graphics true and the medium shm", #events == 1 and events[1].graphics == true and events[1].medium == "shm", ev_text())
+  chk("QD1f WHY() says why in one line, and identity names the terminal", type(WHY()) == "string" and #WHY() > 0 and not WHY():find("\n", 1, true)
+      and select(1, IDENT()) == "kitty", tostring(WHY()) .. " / " .. tostring(select(1, IDENT())))
+  chk("QD1g the picture goes up by shared memory", up("qd1") and count_out("t=s") >= 2)
+  chk("QD1h a terminal that is Ghostty and answers draws no refresh of every notebook (the renderer did not change)", refreshes == 0, tostring(refreshes))
+  Image.release("qd1")
+
+  -- QD2: shared memory and the file refused, the direct question answered OK: direct
+  fresh_state(); Image.set_medium(nil)
+  term.shm, term.file = false, false
+  events = {}; reset()
+  ask("qd2")
+  chk("QD2 direct answered OK after shared memory and the file were refused: the medium is direct", wait(function() return Image.medium() == "direct" end, 4000)
+      and G() == true and #term.queries == 3 and term.qdirect == 1, state() .. " " .. vim.inspect(term.qmedia))
+  chk("QD2a and the picture goes up in zlib chunks", up("qd2") and term.direct >= 1)
+  chk("QD2b the event says direct", #events == 1 and events[1].graphics == true and events[1].medium == "direct", ev_text())
+  Image.release("qd2")
+
+  -- QD3: all three refused: text mode, nothing of the picture is sent
+  fresh_state(); Image.set_medium(nil)
+  term.shm, term.file, term.refuse_d = false, false, true
+  events = {}; refreshes = 0; reset()
+  ask("qd3")
+  chk("QD3 all three questions refused: no graphics, no medium", wait(function() return G() == false end, 4000) and Image.medium() == nil, state())
+  chk("QD3a and the renderer is text, and a picture asked for again comes up as half blocks with no transmit",
+      Image.renderer() == "text" and (function() ask("qd3b"); return up("qd3b") end)() and count_out("a=t") == 0 and term.direct == 0)
+  chk("QD3b the event says no graphics, once, and the notebooks are drawn again as text", #events == 1 and events[1].graphics == false and refreshes >= 1, ev_text() .. " " .. refreshes)
+  chk("QD3c the reason names the refusal", WHY():find("refused", 1, true) ~= nil, WHY())
+  chk("QD3d nothing is asked again by the next request", (function() local n = #term.queries; ask("qd3c"); return #term.queries == n end)())
+  Image.release("qd3"); Image.release("qd3b"); Image.release("qd3c")
+
+  -- QD4: no answer at all: still asked at 1000 ms (boxes, nothing drawn), text at 1500 ms
+  fresh_state(); Image.set_medium(nil)
+  term.reads, term.answer_q = false, false
+  events = {}; refreshes = 0; reset()
+  local t0 = clock
+  ask("qd4")
+  wait(function() return #term.queries >= 3 end, 3000)
+  clock = t0 + 1000
+  vim.wait(60)
+  chk("QD4 at 1000 ms nothing is decided: G() is nil and the boxes are reserved (supported)", G() == nil and Image.supported() == true
+      and Image.medium() == nil and #events == 0, state())
+  clock = t0 + 1450
+  vim.wait(60)
+  chk("QD4a at 1450 ms still nothing", G() == nil)
+  clock = t0 + 1500
+  chk("QD4b at 1500 ms with no answer to any question: no graphics, text mode (no medium)", wait(function() return G() == false end, 4000)
+      and Image.medium() == nil and Image.supported() == false and Image.renderer() == "text", state())
+  chk("QD4c the event says so once, and the notebooks are drawn again as text", #events == 1 and events[1].graphics == false and refreshes >= 1, ev_text() .. " " .. refreshes)
+  chk("QD4d the reason names the missing answer", WHY():find("no answer", 1, true) ~= nil, WHY())
+  chk("QD4e nothing but the question was written: no transmit, no placement, no delete", count_out("a=t") == 0 and count_out("a=p") == 0 and count_out("a=d") == 0)
+  do
+    local n = #term.queries
+    ask("qd4b")
+    vim.wait(60)
+    chk("QD4f the next request does not ask again (asked once until a terminal attaches)", #term.queries == n and count_out("a=q") == 1, tostring(#term.queries))
+  end
+  -- QD4g: the question's objects went at 1500 ms
+  chk("QD4g the shared-memory object and the file of the question are gone", #fx.here() == 0)
+
+  -- QD6: the terminal answers after the limit: text, then graphics when the OK comes
+  term.reads, term.auto = true, false           -- (it reads now; its answers are sent by hand below)
+  events = {}; refreshes = 0
+  local late_q = term.queries[1] or 0
+  clock = t0 + 2000
+  answer(("\27_Gi=%d;OK\27\\"):format(late_q))
+  chk("QD6 an OK at 2000 ms after text mode decides again: graphics, medium shared memory", G() == true and Image.medium() == "shm", state())
+  chk("QD6a the event says graphics true, medium shm, and the notebooks are drawn again", #events == 1 and events[1].graphics == true and events[1].medium == "shm"
+      and refreshes >= 1, ev_text() .. " " .. refreshes)
+  chk("QD6b and the picture goes up by shared memory", Image.renderer() == "placeholder" and (function() ask("qd6"); return up("qd6") end)() and count_out("t=s") >= 2)
+  do
+    -- a later answer changes nothing once graphics are decided
+    answer(("\27_Gi=%d;OK\27\\"):format(term.queries[3] or 0))
+    chk("QD6c an answer after graphics were decided leaves the medium as it is", Image.medium() == "shm" and #events == 1, state())
+  end
+  Image.release("qd4"); Image.release("qd4b"); Image.release("qd6")
+  term.auto = true
+  real_clock()
+
+  -- QD6d: a confirmed step with the identity still unknown at 1500 ms is text; the XTVERSION answer that names
+  -- Ghostty after it decides graphics
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(fx.plain())
+  term.xtv = false
+  fake_clock(); events = {}; reset()
+  local t1 = clock
+  ask("qd6d")
+  chk("QD6d a step confirmed by a terminal that has not named itself waits for its name", wait(function() return term.qdirect == 1 end, 3000)
+      and G() == nil and Image.medium() == nil, state())
+  clock = t1 + 1600
+  chk("QD6e at 1500 ms still unnamed: text mode", wait(function() return G() == false end, 4000) and Image.medium() == nil, state())
+  chk("QD6f the reason names the missing name", WHY():find("name", 1, true) ~= nil, WHY())
+  answer("\27P>|ghostty 1.3.1\27\\")
+  chk("QD6g its XTVERSION answer, late, names Ghostty: graphics, shared memory (the first step confirmed)", G() == true and Image.medium() == "shm",
+      state() .. " " .. ev_text())
+  chk("QD6h two events: false, then true", #events == 2 and events[1].graphics == false and events[2].graphics == true and events[2].medium == "shm", ev_text())
+  Image.release("qd6d")
+  term.xtv = nil
+  Image._mark_off, Image._mark_seen = false, true      -- (an answer to our question with no XTVERSION answer before it turned the markers off)
+  real_clock()
+
+  -- QD5: another terminal's name by XTVERSION, with every a=q answered OK (WezTerm and Konsole answer OK and draw
+  -- no placeholders): text
+  fresh_state(); Image.set_medium(nil)
+  term.xtname, term.xt_defer = "WezTerm 20240203-110809-5046fc22", true
+  events = {}; reset()
+  ask("qd5")
+  chk("QD5 named WezTerm by XTVERSION, a=q answered OK: no graphics, text mode, no medium", wait(function() return G() == false end, 4000)
+      and Image.medium() == nil, state())
+  chk("QD5a the three questions were written (the environment names nothing), and the answer's name decided", #term.queries == 3 and select(1, IDENT()) == "other"
+      and WHY():find("WezTerm", 1, true) ~= nil, tostring(#term.queries) .. " " .. WHY())
+  chk("QD5b the event says no graphics once", #events == 1 and events[1].graphics == false, ev_text())
+  chk("QD5c nothing but the question was written", count_out("a=t") == 0)
+  Image.release("qd5")
+  term.xtname, term.xt_defer = nil, nil
+  -- a plain xterm that names itself: text at its answer, long before 1500 ms
+  fresh_state(); Image.set_medium(nil)
+  term.xtname, term.xt_defer, term.reads, term.answer_q = "XTerm(390)", true, false, false
+  fake_clock(); events = {}; reset()
+  local t2 = clock
+  ask("qd5d")
+  chk("QD5d XTVERSION XTerm(390) and no answer to a=q: text at the XTVERSION answer, with no wait for the limit",
+      wait(function() return G() == false end, 3000) and clock == t2, state())
+  Image.release("qd5d")
+  term.xtname, term.xt_defer, term.reads, term.answer_q = nil, nil, true, true
+  real_clock()
+
+  -- QD7: the environment names another terminal: text at once, nothing is written (M7, M17)
+  local others = {
+    { "iTerm2 by TERM_PROGRAM", { TERM_PROGRAM = "iTerm.app" } },
+    { "Apple Terminal by TERM_PROGRAM", { TERM_PROGRAM = "Apple_Terminal" } },
+    { "VS Code by TERM_PROGRAM", { TERM_PROGRAM = "vscode" } },
+    { "WezTerm by WEZTERM_PANE", { WEZTERM_PANE = "1" } },
+    { "GNU screen by STY", { STY = "123.pts-0.host", TERM = "screen" } },
+    { "GNU screen by TERM", { TERM = "screen-256color" } },
+    { "a Linux console", { TERM = "linux" } },
+  }
+  for _, row in ipairs(others) do
+    fresh_state(); Image.set_medium(nil)
+    back()
+    back = fx.env(fx.plain(row[2]))
+    events = {}; refreshes = 0; reset()
+    ask("qd7")
+    vim.wait(80)
+    chk("QD7 " .. row[1] .. ": text at once, nothing written, no wait", G() == false and Image.medium() == nil and Image.supported() == false
+        and Image.renderer() == "text" and #ui_out == 0 and nothing_graphic(), state() .. " " .. #ui_out)
+    chk("QD7a " .. row[1] .. ": the picture is half blocks", up("qd7") and count_out("a=t") == 0)
+    Image.release("qd7")
+  end
+  -- a terminal that attaches (UIEnter) while the environment names another terminal: nothing is asked, the value is set
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(fx.plain({ TERM_PROGRAM = "iTerm.app" }))
+  events = {}; reset()
+  vim.api.nvim_exec_autocmds("UIEnter", {})
+  vim.wait(60)
+  chk("QD7b a UIEnter on a terminal the environment names as another: nothing written, one event with graphics false",
+      nothing_graphic() and #term.queries == 0 and G() == false and #events == 1 and events[1].graphics == false and WHY():find("iTerm", 1, true) ~= nil,
+      #ui_out .. " " .. ev_text() .. " " .. WHY())
+
+  -- QD8: image_renderer = "text": no question, with a request or a terminal attaching
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(KITTY)
+  J.config.image_renderer = "text"
+  events = {}; reset()
+  vim.api.nvim_exec_autocmds("UIEnter", {})
+  ask("qd8")
+  vim.wait(80)
+  chk("QD8 with image_renderer = text nothing is asked: no XTVERSION request, no a=q", nothing_graphic() and #term.queries == 0, #ui_out .. " " .. #term.queries)
+  chk("QD8a G() says false (text mode) and the picture is half blocks", G() == false and up("qd8"), tostring(G()))
+  Image.release("qd8")
+  J.config.image_renderer = "placeholder"
+
+  -- QD9: no terminal UI (headless, nothing could read an object): no question, the environment decides
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(KITTY)
+  tty_ui = false
+  Image._ui_changed("leave")                    -- (the module forgets the UI it had)
+  events = {}; reset()
+  ask("qd9")
+  vim.wait(80)
+  chk("QD9 with no terminal UI nothing is asked", #ui_out == 0 and #term.queries == 0 and Image.medium() == nil, #ui_out .. " " .. #term.queries)
+  chk("QD9a and G() is what the environment says (kitty: true)", G() == true, tostring(G()))
+  back()
+  back = fx.env(fx.plain())
+  chk("QD9b with a plain environment it says false (nothing can be asked, so nothing is drawn)", G() == false and Image.supported() == false, tostring(G()))
+  tty_ui = true
+  Image._ui_changed("enter")
+  Image.release("qd9")
+
+  -- QD10: a terminal that attaches asks again: the decided value, XTVERSION and the medium are cleared first
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(KITTY)
+  term.reads, term.answer_q, term.xtv = false, false, false
+  fake_clock(); events = {}; reset()
+  local t3 = clock
+  ask("qd10")
+  wait(function() return #term.queries >= 3 end, 3000)
+  clock = t3 + 1600
+  wait(function() return G() == false end, 3000)
+  Image._xtversion = "WezTerm 20240203"
+  local n = #term.queries
+  vim.api.nvim_exec_autocmds("UIEnter", {})
+  chk("QD10 after UIEnter the old XTVERSION answer, the decided value and the medium are cleared", Image._xtversion == nil and G() == nil and Image.medium() == nil
+      and Image.supported() == true, tostring(Image._xtversion) .. " " .. state())
+  wait(function() return #term.queries >= n + 3 end, 3000)
+  chk("QD10a and the three questions are asked again", #term.queries == n + 3 and term.qmedia[n + 1] == "s" and term.qmedia[n + 2] == "t" and term.qmedia[n + 3] == "d",
+      #term.queries .. " " .. vim.inspect(term.qmedia))
+  clock = t3 + 3300
+  chk("QD10b and silence again is text after another 1500 ms", wait(function() return G() == false end, 3000))
+  term.reads, term.answer_q, term.xtv = true, true, nil
+  answer("\27P>|ghostty 1.3.1\27\\")             -- (the answer our marker waited for: the next question asks for a new one)
+  Image._mark_off, Image._mark_seen = false, true
+  Image.release("qd10")
+  real_clock()
+
+  -- QD11: inside tmux the terminal is named by the clients' terminal names, not by tmux's own XTVERSION answer
+  fresh_state(); Image.set_medium(nil)
+  Image._in_tmux = true
+  back()
+  back = fx.env(fx.plain())
+  Image._xtversion = "tmux 3.5a"
+  chk("QD11 inside tmux nothing names the terminal (tmux's own XTVERSION answer is not it): unknown", select(1, IDENT()) == "unknown", tostring(select(1, IDENT())))
+  SETNAMES({ "ghostty 1.3.1" })
+  chk("QD11a a client named ghostty: kitty", select(1, IDENT()) == "kitty", tostring(select(1, IDENT())))
+  SETNAMES({ "iTerm2 3.5.0" })
+  chk("QD11b a client named iTerm2: other", select(1, IDENT()) == "other", tostring(select(1, IDENT())))
+  SETNAMES({ "ghostty 1.3.1", "WezTerm 20240203" })
+  chk("QD11c two clients, one of them another terminal: other", select(1, IDENT()) == "other")
+  SETNAMES({ "kitty(0.35.2)", "ghostty 1.3.1" })
+  chk("QD11d every client Ghostty or kitty: kitty", select(1, IDENT()) == "kitty")
+  SETNAMES({ "tmux 3.5a" })
+  chk("QD11e a client that is tmux itself says nothing: the environment (unknown here)", select(1, IDENT()) == "unknown")
+  SETNAMES({})
+  chk("QD11f no client names a terminal: unknown", select(1, IDENT()) == "unknown")
+  back()
+  back = fx.env(KITTY)
+  chk("QD11g no client names a terminal and the environment has a kitty variable: kitty", select(1, IDENT()) == "kitty")
+  back()
+  back = fx.env(fx.plain({ TERM_PROGRAM = "iTerm.app" }))
+  chk("QD11h inside tmux the environment's other terminal is not trusted (a leak from where the server started): unknown", select(1, IDENT()) == "unknown")
+  -- the questions are wrapped for tmux and decided from the clients' names
+  SETNAMES({ "ghostty 1.3.1" })
+  Image._xtversion = nil
+  term.xtv = false
+  events = {}; reset()
+  ask("qd11")
+  chk("QD11i inside tmux with a Ghostty client the questions go out wrapped (ESC P tmux ;) and shared memory is the medium",
+      wait(function() return Image.medium() == "shm" end, 4000) and #writes_with("\27Ptmux;") >= 1 and #term.queries == 3 and #events == 1 and events[1].graphics == true,
+      state() .. " " .. #writes_with("\27Ptmux;") .. " " .. ev_text())
+  Image.release("qd11")
+  term.xtv = nil
+  answer("\27P>|ghostty 1.3.1\27\\")
+  Image._mark_off, Image._mark_seen = false, true
+  SETNAMES(nil)
+  Image._in_tmux = false
+
+  -- QD12: outside tmux the XTVERSION answer is the name once it came, the environment before
+  Image._xtversion = "WezTerm 20240203-110809-5046fc22"
+  back()
+  back = fx.env(KITTY)
+  chk("QD12 the XTVERSION answer comes before the environment: WezTerm in a window of kitty variables is other", select(1, IDENT()) == "other")
+  Image._xtversion = "ghostty 1.3.1"
+  back()
+  back = fx.env(fx.plain({ TERM_PROGRAM = "iTerm.app" }))
+  chk("QD12a and Ghostty by XTVERSION in a window the environment names iTerm2 is kitty", select(1, IDENT()) == "kitty")
+  Image._xtversion = nil
+  chk("QD12b without an answer the environment names iTerm2: other", select(1, IDENT()) == "other")
+  -- a second XTVERSION answer, another layer's own (tmux answers it too, when the editor is not told it is in tmux),
+  -- does not take the terminal's name away
+  back()
+  back = fx.env(KITTY)
+  answer("\27P>|XTerm(390)\27\\")
+  answer("\27P>|tmux 3.5a\27\\")
+  chk("QD12c an XTVERSION answer of tmux after the terminal's own: the terminal's name stands (XTerm: other, in a window of kitty variables)",
+      select(1, IDENT()) == "other" and Image._xtversion == "tmux 3.5a", tostring(select(1, IDENT())) .. " " .. tostring(Image._xtversion))
+  Image._xtversion = nil
+
+  -- QD13: Neovim 0.11 over ssh: no answer is delivered, the terminal names itself by XTVERSION as Ghostty: direct at 1500 ms
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(fx.plain())
+  Image._apc_answers = false
+  term.reads, term.answer_q = false, false
+  fake_clock(); events = {}; reset()
+  local t4 = clock
+  ask("qd13")
+  wait(function() return #term.queries >= 3 end, 3000)
+  chk("QD13 on 0.11 the three questions are asked quietly (q=2) so no answer is typed into a buffer", term.qquiet[1] and term.qquiet[2] and term.qquiet[3] and #term.queries == 3, vim.inspect(term.qquiet))
+  clock = t4 + 1000
+  vim.wait(60)
+  chk("QD13a on 0.11 at 1000 ms nothing is decided", G() == nil)
+  clock = t4 + 1600
+  chk("QD13b on 0.11 at the limit with neither read and a Ghostty XTVERSION answer: direct", wait(function() return Image.medium() == "direct" end, 4000)
+      and G() == true, state())
+  chk("QD13c and the picture goes up direct", up("qd13") and count_out("o=z") >= 1)
+  Image.release("qd13")
+  Image._apc_answers = vim.api.nvim_ui_send ~= nil
+  term.reads, term.answer_q = true, true
+  real_clock()
+
+  -- QD14: what the user sees: :JupynvimRenderStats and :checkhealth say whether pictures are drawn, the medium, the
+  -- terminal's name and why, for each state of the decision
+  local function shown()
+    local said, lines = {}, {}
+    local real_notify = vim.notify
+    vim.notify = function(m) said[#said + 1] = tostring(m) end
+    vim.cmd("JupynvimRenderStats")
+    vim.notify = real_notify
+    local h = { start = function() end, ok = function(m) lines[#lines + 1] = m end, info = function(m) lines[#lines + 1] = m end,
+                warn = function(m) lines[#lines + 1] = m end, error = function(m) lines[#lines + 1] = m end }
+    require("jupynvim.health")._images(h)
+    return table.concat(said, "\n"), table.concat(lines, "\n")
+  end
+  fresh_state(); Image.set_medium(nil)
+  back()
+  back = fx.env(KITTY)
+  reset()
+  ask("qd14")
+  local stats_text, health_text = shown()
+  chk("QD14 :JupynvimRenderStats says graphics yes, the medium, the terminal and the reason",
+      stats_text:find("graphics: yes, terminal: kitty, why: the terminal confirmed shared memory", 1, true) ~= nil and stats_text:find("medium: shm", 1, true) ~= nil, stats_text)
+  chk("QD14a :checkhealth says it too", health_text:find("graphics: yes; terminal: kitty; the terminal confirmed shared memory", 1, true) ~= nil
+      and health_text:find("medium: shm", 1, true) ~= nil, health_text)
+  Image.release("qd14")
+  fresh_state(); Image.set_medium(nil)
+  term.shm, term.file, term.refuse_d = false, false, true
+  reset()
+  ask("qd14b")
+  wait(function() return G() == false end, 3000)
+  stats_text, health_text = shown()
+  chk("QD14b with every medium refused :JupynvimRenderStats says graphics no (text mode) and why",
+      stats_text:find("graphics: no (text mode), terminal: kitty, why: the terminal refused", 1, true) ~= nil, stats_text)
+  chk("QD14c and :checkhealth says text mode and why", health_text:find("graphics: no, text mode; terminal: kitty; the terminal refused", 1, true) ~= nil, health_text)
+  Image.release("qd14b")
+
+  Image._refresh_all = real_refresh
+  back()
+  Image._xtversion = nil
+  fresh_state()
+end
 
 -- ══ TX. Text mode (D14): half blocks in the picture's colours over the canvas, and nothing of the graphics path ═
 -- Every colour is read from the groups a chunk resolves to (nvim_get_hl), never from a group's name. The rule of
@@ -5863,6 +6515,1367 @@ do
     Image.set_svg_renderer(nil)
   end
   fresh_state()
+end
+
+-- ══ SG. direct uploads go in paced segments (D5; families.md F4) ══════════
+-- A direct upload is cut after the ESC \ that ends a chunk (wrapped: before the next ESC P), each segment within the
+-- window R.up.win and followed by a status request (wrapped under tmux 3.3 or later); the terminal's answer to it makes
+-- room for the next. No other graphics command goes between the first chunk and the last, and one that is cut off
+-- (the UI leaves, the editor is suspended or quits, the pane is hidden, the image is freed, a terminal attaches) is
+-- closed first and goes up whole later. The terminal is the scripted one: it answers a request when the spec says.
+do
+  -- (the tree before this feature has no R.up: a table with no fields stands in, so the checks fail one by one and the
+  -- spec still ends with its completion line)
+  local up = R.up or { win = 0, book = {}, bytes = 0, after = {}, dangling = {}, gone = {}, note_sent = function() end, answer = function() end }
+  local function ainfo()
+    local i = Image._acks_info()
+    i.up = i.up or { n = 0, win = 0, bytes = 0 }
+    return i
+  end
+  local PACE_RAW, PACE_WRAP = "\27[5n", "\27Ptmux;\27\27[5n\27\\"
+  local last_stream
+  local streams = {}      -- the stream the library made for a source (the bytes of the picture)
+  local prep_sg = Job.prepare
+  Job.prepare = function(src, r, cb, o)
+    return prep_sg(src, r, function(res, err)
+      if res and res.frames and res.frames[1] then last_stream = res.frames[1].bytes; streams[src] = last_stream end
+      return cb(res, err)
+    end, o)
+  end
+  -- a picture of random pixels: its upload is as large as its canvas
+  local function rnd_png(w, h, seed)
+    math.randomseed(seed)
+    return png(w, h, seed, function() return math.random(0, 0xFFFFFF) end)
+  end
+  -- a clean slate with the terminal that answers when told: the window at its start, the books empty
+  local function base()
+    fresh_state()
+    Image.set_medium("direct")
+    fx.one_window(false)
+    term.dsr = false
+    Image._mark_seen = true
+    Image._ack_timeout_ms, Image._ack_lost_ms = 200, 30000
+    Image._ui_changed("resume")
+    up.win, up.epoch, up.after, up.dangling, up.gone, up.cur = 64 * 1024, 0, {}, {}, {}, nil
+    if up.timer then pcall(up.timer.close, up.timer); up.timer = nil end
+    last_stream = nil
+    reset()
+  end
+  local function is_pace(w) return w == PACE_RAW or w == PACE_WRAP end
+  local function is_data(w) return (w:sub(1, 3) == "\27_G" or w:sub(1, 7) == "\27Ptmux;") and not is_pace(w) end
+  local function whole_chunks(s, wrapped)
+    local pos, n = 1, #s
+    while pos <= n do
+      local a, b
+      if wrapped then a, b = s:find("^\27Ptmux;\27\27_G[^\27]*\27\27\\\27\\", pos)
+      else a, b = s:find("^\27_G[^\27]*\27\\", pos) end
+      if not a then return false end
+      pos = b + 1
+    end
+    return true
+  end
+  local function segments() local t = {} for _, w in ipairs(ui_out) do if is_data(w) and w:sub(1, 16) ~= "\27_Gm=0,q=2;\27\\" then t[#t + 1] = w end end return t end
+  local function answers(k) for _ = 1, k do answer("\27[0n") end end
+  -- the terminal answers every request as it comes, until the image is up (or `limit` answers)
+  local function drive(key, limit)
+    local n = 0
+    while Image.image_state(key) ~= "up" and n < (limit or 600) do
+      if #up.book > 0 then answer("\27[0n"); n = n + 1 else vim.wait(15) end
+    end
+    return n
+  end
+  local src_of = {}
+  local function start(key, w, h, seed)
+    src_of[key] = rnd_png(w, h, seed)
+    Image.request(key, src_of[key], opts_for({ mime = "image/png", max_cols = 80 }))
+    Image.sync_view()
+    return wait(function() return up.cur ~= nil or #up.book > 0 end, 20000)
+  end
+  local function index_of(pred, from)
+    for i = from or 1, #ui_out do if pred(ui_out[i]) then return i end end
+  end
+
+  -- SG1: raw, about a megabyte
+  base()
+  chk("SG1 a direct upload of about a megabyte starts", start("sg1", 580, 430, 7))
+  local first = segments()[1]
+  local win0 = up.win
+  drive("sg1")
+  local segs = segments()
+  local bad, big, unpaced, between = 0, 0, 0, 0
+  for k, w in ipairs(ui_out) do
+    if is_data(w) then
+      if not whole_chunks(w, false) then bad = bad + 1 end
+      if #w > math.min(fx.ui_win[k], 65536) then big = big + 1 end
+      if not (ui_out[k + 1] and ui_out[k + 1] == PACE_RAW) then unpaced = unpaced + 1 end
+    elseif not (is_pace(w) or w == "\27[>q") then between = between + 1 end
+  end
+  chk("SG1a the stream is about a megabyte and goes in at least ten segments",
+      last_stream ~= nil and #last_stream > 700000 and #segs >= 10, ("%s bytes, %d segments"):format(tostring(last_stream and #last_stream), #segs))
+  chk("SG1b every segment is a whole number of chunks, each ESC _ G ... ESC \\", bad == 0 and #segs > 0, bad .. " not")
+  chk("SG1c no segment is larger than 64 KB or than the window as it was when the segment was written (64 KB at the start)", big == 0 and #first <= win0 and win0 == 65536,
+      ("%d larger, first %d, window %d"):format(big, #first, win0))
+  chk("SG1d every segment is followed at once by a status request, and nothing else is written between them", unpaced == 0 and between == 0,
+      ("%d unpaced, %d other writes"):format(unpaced, between))
+  chk("SG1e the segments are the library's stream, in order, and the image is up", table.concat(segs) == last_stream and Image.image_state("sg1") == "up",
+      tostring(Image.image_state("sg1")))
+  answers(#up.book)
+  chk("SG1f nothing is left open or waiting, and the terminal's answers to every request are taken", up.cur == nil and #up.after == 0 and #up.book == 0 and up.bytes == 0,
+      tostring(up.cur) .. " " .. #up.after .. " " .. #up.book .. " " .. up.bytes)
+  Image.release("sg1")
+
+  -- SG2: inside tmux 3.5, 3.3 and 3.2 (wrapped chunks, each wrapped on its own, cut before the next ESC P; the request
+  -- wrapped too, so that the terminal answers it and not tmux: measured on 3.2a, 3.3a and 3.5a in containers,
+  -- tests/container/remote/tmux_versions.sh), and inside tmux 3.1 (the request raw: tmux answers it). A raw request
+  -- follows each segment; a wrapped one follows the last segment of a round (what the room takes at once) and pays for
+  -- the whole round, so the book never holds two wrapped requests: a focus that moves to another pane hands that pane
+  -- at most one status answer (families.md F10).
+  for _, ver in ipairs({ "3.5a", "3.3a", "3.2a", "3.1c" }) do
+    base()
+    local was_st = R.tmux.state
+    R.tmux.state = vim.tbl_extend("force", was_st, { known = true, version = ver, pane_active = true, answers = true })
+    Image._in_tmux = true
+    local k2 = "sg2" .. ver
+    local note_real, most_w = up.note_sent, 0
+    up.note_sent = function(...)
+      note_real(...)
+      local w = 0
+      for _, a in ipairs(up.book) do if a[4] then w = w + 1 end end
+      most_w = math.max(most_w, w)
+    end
+    start(k2, 300, 220, 11)
+    drive(k2)
+    up.note_sent = note_real
+    local wrapped_pace = ver ~= "3.1c"
+    local bad2, unpaced2, n2, rounds2 = 0, 0, 0, 0
+    for k, w in ipairs(ui_out) do
+      if is_data(w) then
+        n2 = n2 + 1
+        if not whole_chunks(w, true) then bad2 = bad2 + 1 end
+        local nxt = ui_out[k + 1]
+        if nxt == (wrapped_pace and PACE_WRAP or PACE_RAW) then rounds2 = rounds2 + 1
+        elseif not (wrapped_pace and nxt and is_data(nxt)) then unpaced2 = unpaced2 + 1 end
+      end
+    end
+    if wrapped_pace then
+      chk(("SG2 tmux %s: %d segments, each whole wrapped chunks cut before the next ESC P, in %d rounds, each round's last segment followed by one wrapped status request and none between"):format(
+          ver, n2, rounds2), n2 >= 3 and bad2 == 0 and unpaced2 == 0 and rounds2 >= 2 and rounds2 < n2 and most_w == 1 and Image.image_state(k2) == "up",
+          ("%d bad, %d unpaced, %d rounds of %d segments, at most %d wrapped in flight, %s"):format(bad2, unpaced2, rounds2, n2, most_w, tostring(Image.image_state(k2))))
+    else
+      chk(("SG2 tmux %s: %d segments, each whole wrapped chunks cut before the next ESC P, each followed by a raw status request"):format(ver, n2),
+          n2 >= 3 and bad2 == 0 and unpaced2 == 0 and rounds2 == n2 and most_w == 0 and Image.image_state(k2) == "up",
+          ("%d bad, %d unpaced, %d requests, %s"):format(bad2, unpaced2, rounds2, tostring(Image.image_state(k2))))
+    end
+    Image._in_tmux = false
+    R.tmux.state = was_st
+    Image.release(k2)
+    answers(#up.book)
+  end
+
+  -- SG2c: with another pane of the window focused tmux gives the terminal's answer to that pane, so the request is raw
+  base()
+  do
+    local was_st = R.tmux.state
+    R.tmux.state = vim.tbl_extend("force", was_st, { known = true, version = "3.5a", pane_active = false, answers = false,
+                                                      clients = { { key = "c1", termtype = "ghostty 1.3.1" } } })
+    Image._in_tmux = true
+    start("sg2c", 300, 220, 12)
+    drive("sg2c")
+    local wrapped_n, raw_n = 0, 0
+    for _, w in ipairs(ui_out) do
+      if w == PACE_WRAP then wrapped_n = wrapped_n + 1 elseif w == PACE_RAW then raw_n = raw_n + 1 end
+    end
+    chk("SG2c inside tmux 3.5 with another pane focused every request is the raw one (the terminal's answer would go to the focused pane)",
+        wrapped_n == 0 and raw_n >= 3 and Image.image_state("sg2c") == "up", ("%d wrapped, %d raw, %s"):format(wrapped_n, raw_n, tostring(Image.image_state("sg2c"))))
+    Image._in_tmux = false
+    R.tmux.state = was_st
+    Image.release("sg2c")
+    answers(#up.book)
+  end
+
+  -- SG3: the window doubles when an answer comes within 100 ms and halves when it takes over 200 ms (never below 64 KB,
+  -- never above 2 MB); a round of segments moves it once
+  base()
+  start("sg3", 300, 220, 13)
+  chk("SG3 the window starts at 64 KB, and one segment is out", up.win == 65536 and #up.book == 1, ("%d, %d"):format(up.win, #up.book))
+  answers(1)
+  chk("SG3a an answer within 100 ms doubles it", up.win == 131072, tostring(up.win))
+  local n_in = #up.book
+  vim.wait(260)
+  answers(1)
+  chk("SG3b an answer that took over 200 ms halves it", n_in >= 1 and up.win == 65536, ("%d in flight, window %d"):format(n_in, up.win))
+  Image.release("sg3")
+  answers(#up.book)
+  up.book, up.bytes, up.cur = {}, 0, nil
+  up.sent, up.got, up.paid, up.epoch, up.uis = 0, 0, 0, 0, 1
+  up.win = 2 * 1024 * 1024
+  up.note_sent(1000); up.answer()
+  chk("SG3c it stays at 2 MB when the answers are fast", up.win == 2 * 1024 * 1024, tostring(up.win))
+  up.win = 65536
+  up.note_sent(1000); vim.wait(260); up.answer()
+  chk("SG3d it stays at 64 KB when the answers are slow", up.win == 65536, tostring(up.win))
+  up.win = 65536
+  up.note_sent(1000); up.note_sent(1000); up.note_sent(1000)
+  up.answer(); up.answer(); up.answer()
+  chk("SG3e three fast answers of one round move it once, to 128 KB", up.win == 131072, tostring(up.win))
+  base()
+
+  -- SG4: every other writer waits behind the open upload and goes after its last chunk, in the order it was asked
+  do
+    -- images that are up already, whose deletes and placements are asked while the upload is open
+    for _, k in ipairs({ "sg4c", "sg4d" }) do Image.request(k, fresh(60, 40), opts_for({ mime = "image/png" })) end
+    Image.sync_view()
+    wait(function() return Image.image_state("sg4c") == "up" and Image.image_state("sg4d") == "up" end, 8000)
+    J.config.image_renderer = "kitty"
+    Image.request("sg4e", fresh(60, 40), opts_for({ mime = "image/png" }))
+    Image.sync_view()
+    wait(function() return Image.image_state("sg4e") == "up" end, 8000)
+    J.config.image_renderer = "placeholder"
+    -- (the images asked again for the renderer now chosen go up, and are read, before the writes are counted)
+    Image.sync_view()
+    vim.wait(400)
+    drive("sg4c"); drive("sg4d"); drive("sg4e")
+    for _ = 1, 40 do if #up.book > 0 then answer("\27[0n") else vim.wait(10) end end
+    local id_c, id_d, id_e = Image._placements.sg4c.image_id, Image._placements.sg4d.image_id, Image._placements.sg4e.image_id
+    reset()
+    local n0 = #ui_out
+    start("sg4", 300, 220, 17)
+    local stream4 = streams[src_of.sg4]
+    Image.request("sg4b", fresh(60, 40), opts_for({ mime = "image/png" }))     -- 1 another upload (upload_q)
+    Image.sync_view()
+    vim.wait(300)
+    Image.release("sg4c")                                                       -- 2 kitty_clear_image
+    Image.clear_visible_placements()                                            -- 3 kitty_clear_visible
+    Image.set_medium(nil)                                                       -- 4 the medium question (probe_medium)
+    Image._probe_ms = 400
+    pcall(Image.probe_medium)
+    pcall(function() Image._A.fence({ image_id = 4242, cols = 4, rows = 3, anim = {} }) end)   -- 5 the animation fence (A.fence)
+    Image.invalidate_placements()                                               -- 6 kitty_place_virtual (reassert_virtual_placements)
+    Image.reassert_virtual_placements()
+    Image.force_replace("sg4e")                                                 -- 7 kitty_place (a direct placement)
+    Image.place_at_screen_row("sg4e", 5, 7, 3, 10)
+    local held_n, open_now = #up.after, up.cur ~= nil
+    -- the question's time limit counts from when it is written, not from when it was asked: 500 ms later (the limit is
+    -- 400 ms) it has not been written and the editor has not decided on silence
+    vim.wait(500)
+    local still_asking = fx.graphics() == nil
+    -- what was written while it is open: only its own segments and requests
+    local acc, between, last4 = 0, 0, nil
+    local function scan(from)
+      for k = from, #ui_out do
+        local w = ui_out[k]
+        if acc < #stream4 and stream4:sub(acc + 1, acc + #w) == w then acc = acc + #w; if acc == #stream4 then last4 = k end
+        elseif not is_pace(w) and w ~= "\27[>q" and last4 == nil then between = between + 1 end
+      end
+    end
+    scan(n0 + 1)
+    chk("SG4 while the upload is open every other writer waits: nothing but its chunks and requests is written, and the seven writers are held",
+        open_now and between == 0 and held_n >= 6, ("open %s, %d other writes, %d held"):format(tostring(open_now), between, held_n))
+    -- the terminal reads on, and the upload ends
+    local seen = #ui_out
+    local guard = 0
+    while (up.cur ~= nil or #up.book > 0 or #up.after > 0) and guard < 800 do
+      -- (the scripted terminal answered the medium question's marker inside the write that asked it, so no answer follows
+      -- to wake the upload; a real terminal's comes later and does)
+      if #up.book > 0 then answer("\27[0n") else vim.wait(15); pcall(Image._catch_up) end
+      guard = guard + 1
+      scan(seen + 1); seen = #ui_out
+    end
+    local function after_last(pat) return index_of(function(w) return w:find(pat, 1, true) ~= nil end, (last4 or math.huge) + 1) end
+    local order = {
+      { "kitty_clear_image", ("a=d,d=I,i=%d"):format(id_c) },
+      { "kitty_clear_visible", "a=d,d=a" },
+      { "the medium question", "a=q" },
+      { "the fence", "i=4242,p=1" },
+      { "kitty_place_virtual", ("a=d,d=i,i=%d"):format(id_d) },
+      { "kitty_place", ("a=p,i=%d,p=%d,c=10,r=3"):format(id_e, id_e) },
+    }
+    local prev, wrong = 0, {}
+    for _, o in ipairs(order) do
+      local i = after_last(o[2])
+      if not i then wrong[#wrong + 1] = o[1] .. " never written"
+      elseif i <= prev then wrong[#wrong + 1] = o[1] .. " out of order"
+      else prev = i end
+    end
+    chk("SG4c a medium question that waited behind the upload is not given up for silence meanwhile (its limit counts from its write)",
+        still_asking and fx.graphics() == true, ("asking after 500 ms %s, decided %s"):format(tostring(still_asking), tostring(fx.graphics())))
+    Image._probe_ms = 1500
+    chk("SG4a each is written after the last chunk of the upload, in the order it was asked (clear image, clear visible, medium question, fence, virtual placement, direct placement)",
+        last4 ~= nil and #wrong == 0, table.concat(wrong, "; ") .. " (last chunk at " .. tostring(last4) .. ")")
+    chk("SG4b the other upload (an upload_q entry) starts after the last chunk too, and the image is up",
+        (after_last("a=t,f=32") ~= nil or after_last("a=t,") ~= nil) and wait(function()
+          if Image.image_state("sg4b") ~= "up" and #up.book > 0 then answer("\27[0n") end
+          return Image.image_state("sg4b") == "up"
+        end, 10000))
+    Image.set_medium("direct")
+    for _, k in ipairs({ "sg4", "sg4b", "sg4d", "sg4e" }) do Image.release(k) end
+    answers(#up.book)
+  end
+
+  -- SG5: a status answer pays the frames' book first (their requests were sent before the upload's, and answers come
+  -- in order), then the upload's
+  base()
+  do
+    Image.ensure_transmitted("sg5g", vim.base64.encode(fresh(40, 30)), function() end, { renderer = "placeholder" })
+    wait(function() return Image.image_state("sg5g") == "up" end, 8000)
+    drive("sg5g"); answers(#up.book)
+    local p = Image._placements.sg5g
+    pcall(Image.set_visible_probe, "sg5g", function() return true end)
+    p.frames, p.delays = { string.rep("K", 1000), string.rep("K", 1000) }, { 60000, 60000 }
+    Image.resume_animations()
+    p.frame_idx, p.stale = 2, true
+    Image._catch_up()
+    local frames_book = ainfo().n
+    up.win = 64 * 1024
+    start("sg5", 300, 220, 19)
+    local i0 = ainfo()
+    answers(1)
+    local i1 = ainfo()
+    answers(1)
+    local i2 = ainfo()
+    chk("SG5 an answer pays the frames before the upload: with one frame request and one segment in flight the first answer takes the frame's (the window does not move), the second the segment's (it does)",
+        frames_book == 1 and i0.n == 1 and i0.up.n == 1 and i1.n == 0 and i1.up.n == 1 and i1.up.win == i0.up.win and i2.up.win == 2 * i1.up.win,
+        ("frame requests %d; before %d and %d segment(s); after one answer %d and %d; after two window %d -> %d -> %d"):format(
+          frames_book, i0.n, i0.up.n, i1.n, i1.up.n, i0.up.win, i1.up.win, i2.up.win))
+    chk("SG5a and no frame goes while the upload is open or its requests are unread", (function()
+      local n = Image._frames_sent or 0
+      p.frame_idx, p.stale = 1, true
+      Image._catch_up()
+      return (Image._frames_sent or 0) == n
+    end)())
+    drive("sg5")
+    answers(#up.book)
+    local n_after = Image._frames_sent or 0
+    p.frame_idx, p.stale = 2, true
+    Image._catch_up()
+    chk("SG5b once the upload is over and read, the frame goes", (Image._frames_sent or 0) == n_after + 1, tostring((Image._frames_sent or 0) - n_after))
+    Image.release("sg5"); Image.release("sg5g")
+    answers(#up.book + 2)
+  end
+
+  -- SG6: each place where the transmission is cut off. What reaches the terminal first is the empty last chunk and the
+  -- delete of the image's id, in one write, and the image goes up whole again later (the same stream, from its first
+  -- chunk), where the terminal still takes writes.
+  do
+    local seed6 = 100
+    local function open_big(key)
+      base()
+      seed6 = seed6 + 1
+      start(key, 300, 220, seed6)
+      local id = up.cur and up.cur.id
+      return id, #ui_out, streams[src_of[key]]
+    end
+    local function close_for(id) if not id then return "(no upload is open)" end return ("\27_Gm=0,q=2;\27\\\27_Ga=d,d=I,i=%d,q=2\27\\"):format(id) end
+    -- the first graphics write after index `i` (a status request is none)
+    local function next_gfx(i)
+      for k = (i or math.huge) + 1, #ui_out do
+        local w = ui_out[k]
+        if not is_pace(w) and (w:find("\27_G", 1, true) or w:find("\27Ptmux;", 1, true)) then return k, w end
+      end
+    end
+    -- the upload that follows the cut: its segments from the first chunk on make the whole stream
+    local function whole_again(from, stream)
+      if not from or not stream then return false end
+      local acc, started = "", false
+      for k = from + 1, #ui_out do
+        local w = ui_out[k]
+        if not started and w:find("^\27_Ga=t,f=") then started = true end
+        if started and not is_pace(w) and stream:sub(#acc + 1, #acc + #w) == w then acc = acc .. w end
+      end
+      return acc == stream
+    end
+    local function finish(key) drive(key, 800); answers(#up.book); end
+
+    -- a. :detach while another terminal UI stays (UILeave)
+    local id, i0, stream = open_big("sg6a")
+    vim.api.nvim_exec_autocmds("UILeave", { group = "jupynvim_image_ui" })
+    local k, w = next_gfx(i0)
+    chk("SG6a UILeave: the close and the delete of the open image are the first graphics write", w == close_for(id) and up.cur == nil, tostring(w and w:sub(1, 60)))
+    finish("sg6a")
+    chk("SG6a2 and the image goes up whole again", Image.image_state("sg6a") == "up" and whole_again(k, stream))
+    Image.release("sg6a"); answers(#up.book)
+
+    -- b. :detach of the only UI (the writes are held), a terminal attaches (UIEnter): the close goes before anything
+    id, i0, stream = open_big("sg6b")
+    tty_ui = false
+    vim.api.nvim_exec_autocmds("UILeave", { group = "jupynvim_image_ui" })
+    tty_ui = true
+    reset()
+    term.shm, term.file = false, false              -- (the terminal that attaches reads neither: it is asked again, and the answer is direct)
+    vim.api.nvim_exec_autocmds("UIEnter", { group = "jupynvim_image_ui" })
+    k, w = next_gfx(0)
+    chk("SG6b a UI that attaches after the only one left gets the close and the delete before any other graphics command", w == close_for(id), tostring(w and w:sub(1, 80)))
+    wait(function() return Image.medium() ~= nil end, 5000)
+    finish("sg6b")
+    chk("SG6b2 and the image goes up whole again", Image.image_state("sg6b") == "up" and whole_again(k, stream))
+    Image.release("sg6b"); answers(#up.book)
+
+    -- c. CTRL-Z (VimSuspend): written before the writes are held, the shell gets a terminal with nothing open
+    id, i0, stream = open_big("sg6c")
+    vim.api.nvim_exec_autocmds("VimSuspend", { group = "jupynvim_image_ui" })
+    k, w = next_gfx(i0)
+    local held_after = Image._writes_held()
+    chk("SG6c VimSuspend: the close and the delete are the first graphics write, before the writes are held", w == close_for(id) and held_after, tostring(w and w:sub(1, 60)))
+    local n_susp = #ui_out
+    vim.wait(100)
+    chk("SG6c2 nothing more is written while suspended", next_gfx(n_susp) == nil)
+    vim.api.nvim_exec_autocmds("VimResume", { group = "jupynvim_image_ui" })
+    wait(function() return Image.image_state("sg6c") == "up" or #up.book > 0 end, 8000)
+    finish("sg6c")
+    chk("SG6c3 and after the resume the image goes up whole", Image.image_state("sg6c") == "up" and whole_again(k, stream))
+    Image.release("sg6c"); answers(#up.book)
+
+    -- d. the tmux pane hidden (the hold), a delete asked meanwhile, the pane shown again
+    id, i0, stream = open_big("sg6d")
+    Image.request("sg6d2", fresh(60, 40), opts_for({ mime = "image/png" }))
+    Image.sync_view()
+    wait(function() return Image.image_state("sg6d2") == "queued" or Image.image_state("sg6d2") == "up" end, 3000)
+    Image._tmux_state({ hidden = true })
+    local n_hid = #ui_out
+    Image.release("sg6d2")                                -- held: a delete asked while hidden
+    vim.wait(100)
+    chk("SG6d the hold stops the upload: nothing more is written while the pane is hidden, and the open one is dropped", next_gfx(n_hid) == nil and up.cur == nil)
+    Image._tmux_state({ hidden = false })
+    k, w = next_gfx(n_hid)
+    chk("SG6d2 when the pane is shown the close and the delete of the open image go first", w == close_for(id), tostring(w and w:sub(1, 80)))
+    finish("sg6d")
+    chk("SG6d3 and the image goes up whole again", Image.image_state("sg6d") == "up" and whole_again(k, stream))
+    Image.release("sg6d"); answers(#up.book)
+
+    -- e. :qa (VimLeavePre)
+    id, i0, stream = open_big("sg6e")
+    vim.api.nvim_exec_autocmds("VimLeavePre", { group = "jupynvim_image_ui" })
+    k, w = next_gfx(i0)
+    chk("SG6e VimLeavePre: the close and the delete are the first graphics write, and nothing else follows", w == close_for(id) and next_gfx(k) == nil and Image._leaving, tostring(w and w:sub(1, 60)))
+    Image._leaving = false
+    Image.release("sg6e")
+
+    -- f. the image freed while its upload is open
+    id, i0, stream = open_big("sg6f")
+    Image.release("sg6f")
+    k, w = next_gfx(i0)
+    chk("SG6f the image freed: the close and the delete of its id are the first graphics write, and no chunk follows", w == close_for(id) and up.cur == nil
+        and (function() for j = k + 1, #ui_out do if is_data(ui_out[j]) and ui_out[j]:find("m=1", 1, true) then return false end end return true end)(),
+        tostring(w and w:sub(1, 60)))
+
+    -- g. a terminal attaches (UIEnter) while the upload is open
+    id, i0, stream = open_big("sg6g")
+    term.shm, term.file = false, false
+    vim.api.nvim_exec_autocmds("UIEnter", { group = "jupynvim_image_ui" })
+    k, w = next_gfx(i0)
+    chk("SG6g UIEnter: the close and the delete go first (the other terminals hold half of it)", w == close_for(id), tostring(w and w:sub(1, 80)))
+    wait(function() return Image.medium() ~= nil end, 5000)
+    finish("sg6g")
+    chk("SG6g2 and the image goes up whole again", Image.image_state("sg6g") == "up" and whole_again(k, stream))
+    Image.release("sg6g"); answers(#up.book)
+
+    -- h. the images are cleared (clear_all)
+    id, i0, stream = open_big("sg6h")
+    Image.clear_all()
+    k, w = next_gfx(i0)
+    local k2, w2 = next_gfx(k)
+    chk("SG6h clear_all: the close and the delete of the open image, then the clear of everything, and no chunk follows",
+        w == close_for(id) and w2 and w2:find("a=d,d=A", 1, true) ~= nil, tostring(w and w:sub(1, 60)) .. " / " .. tostring(w2 and w2:sub(1, 40)))
+    base()
+  end
+
+  -- SG7: the first segment waits for the marker when one is due, as the whole upload did
+  base()
+  Image._mark_seen = false
+  Image._ui_changed("resume")
+  term.xtv = false
+  start("sg7", 300, 220, 29)
+  local before = 0
+  for _, w in ipairs(ui_out) do if is_data(w) then before = before + 1 end end
+  local marks = count_out("\27[>q")
+  vim.api.nvim_exec_autocmds("TermResponse", { data = { sequence = "\27P>|ghostty 1.3.1\27\\" } })
+  chk("SG7 the first segment is written only after the marker is answered", before == 0 and marks >= 1 and wait(function() return count_out("\27_Ga=t,") >= 1 end, 5000),
+      ("%d segments before, %d markers"):format(before, marks))
+  term.xtv = nil
+  Image.release("sg7")
+  base()
+
+  -- SG8: no answer for M._ack_lost_ms: the book is emptied and the upload goes on
+  base()
+  Image._ack_lost_ms = 300
+  start("sg8", 300, 220, 31)
+  local sent_before = #segments()
+  local timeouts0 = Image._ack_timeouts or 0
+  -- (no answer, no key, no event at all: the upload looks again by itself when the limit has passed)
+  chk("SG8 with no answer for the lost limit the segments in flight are given up and the next goes, with nothing else to wake the upload",
+      wait(function() return #segments() > sent_before end, 3000) and (Image._ack_timeouts or 0) > timeouts0,
+      ("%d segments before, %d now, %d timeouts"):format(sent_before, #segments(), (Image._ack_timeouts or 0) - timeouts0))
+  Image._ack_lost_ms = 30000
+  drive("sg8")
+  Image.release("sg8")
+  base()
+
+  -- SG10: a terminal that answers no status request (nothing behind a tmux pane, or one that ignores them): the request
+  -- the terminal would answer is given up after M._ack_timeout_ms, the raw one (tmux answers that itself) goes next, and
+  -- when that is not answered either the rest of the upload is written without requests, so a picture is not left at
+  -- 64 KB for the lost limit
+  do
+    base()
+    local was_st = R.tmux.state
+    R.tmux.state = vim.tbl_extend("force", was_st, { known = true, version = "3.5a", pane_active = true, answers = true })
+    Image._in_tmux = true
+    Image._ack_timeout_ms = 300
+    start("sg10", 300, 220, 41)
+    local t0 = vim.uv.now()
+    local ok10 = wait(function() return Image.image_state("sg10") == "up" end, 8000)
+    local took = vim.uv.now() - t0
+    local wrapped_n, raw_n = 0, 0
+    for _, w in ipairs(ui_out) do
+      if w == PACE_WRAP then wrapped_n = wrapped_n + 1 elseif w == PACE_RAW then raw_n = raw_n + 1 end
+    end
+    chk("SG10 with no answer to the wrapped request the upload goes on after M._ack_timeout_ms with the raw request, and with no request when that is not answered: it completes, in a few timeouts and not in the lost limit",
+        ok10 and wrapped_n >= 1 and raw_n >= 1 and took < 3000 and up.cur == nil, ("up %s, %d wrapped, %d raw requests, %d ms"):format(tostring(ok10), wrapped_n, raw_n, took))
+    Image.release("sg10")
+    Image._in_tmux = false
+    R.tmux.state = was_st
+    -- inside tmux the answers of the terminal can stop coming (a popup or another pane has them): after one of them
+    -- the next that is not answered in time is given up for the raw request too
+    base()
+    R.tmux.state = vim.tbl_extend("force", was_st, { known = true, version = "3.5a", pane_active = true, answers = true })
+    Image._in_tmux = true
+    Image._ack_timeout_ms = 300
+    start("sg10c", 300, 220, 45)
+    answers(1)
+    local t2 = vim.uv.now()
+    local ok10c = wait(function() return Image.image_state("sg10c") == "up" end, 8000)
+    local wr, rw = 0, 0
+    for _, w in ipairs(ui_out) do
+      if w == PACE_WRAP then wr = wr + 1 elseif w == PACE_RAW then rw = rw + 1 end
+    end
+    chk("SG10c inside tmux, one wrapped request answered and the next not: after M._ack_timeout_ms the raw request goes and the upload completes, not at the lost limit",
+        ok10c and wr >= 2 and rw >= 1 and vim.uv.now() - t2 < 3000, ("up %s, %d wrapped, %d raw, %d ms"):format(tostring(ok10c), wr, rw, vim.uv.now() - t2))
+    Image.release("sg10c")
+    Image._in_tmux = false
+    R.tmux.state = was_st
+    -- and outside tmux (the raw request is the first): unpaced after one timeout
+    base()
+    Image._ack_timeout_ms = 300
+    start("sg10b", 300, 220, 43)
+    local t1 = vim.uv.now()
+    local ok10b = wait(function() return Image.image_state("sg10b") == "up" end, 8000)
+    chk("SG10b outside tmux, no answer to the raw request: after one M._ack_timeout_ms the rest goes whole", ok10b and vim.uv.now() - t1 < 2500 and #segments() >= 2,
+        ("up %s, %d ms, %d segments"):format(tostring(ok10b), vim.uv.now() - t1, #segments()))
+    Image.release("sg10b")
+    Image._ack_timeout_ms = 3000
+    base()
+  end
+
+  -- SG11: inside tmux the focus moves to another pane of the window while an upload's wrapped request is in flight
+  -- (families.md F10): tmux hands the terminal's answer to that pane, and image_tmux tells the editor (M._tmux_answers).
+  -- The wrapped request is paid as lost at once (R.up.lose_wrapped) and the upload goes on with raw requests, which tmux
+  -- answers itself: within M._ack_timeout_ms, not after the lost limit, and without the raw request for the rest of the
+  -- session (up.raw stays off). When the focus comes back the next request is wrapped again, and the upload does not wait.
+  do
+    base()
+    local was_st = R.tmux.state
+    R.tmux.state = vim.tbl_extend("force", was_st, { known = true, version = "3.5a", pane_active = true, answers = true,
+                                                      clients = { { key = "c1", termtype = "ghostty 1.3.1" } } })
+    Image._in_tmux = true
+    Image._ack_timeout_ms, Image._ack_lost_ms = 3000, 30000
+    local function count(want, from)
+      local n = 0
+      for k = from or 1, #ui_out do if ui_out[k] == want then n = n + 1 end end
+      return n
+    end
+    chk("SG11 a direct upload of about a megabyte starts inside tmux 3.5a", start("sg11", 580, 430, 47))
+    answers(1)
+    -- the second round: two segments or more (a window of 128 KB) and one wrapped request after them
+    local in_flight = wait(function() return #up.book == 1 and up.book[1][4] == true end, 3000)
+    local segs_before = #segments()
+    local wrapped_before = count(PACE_WRAP)
+    chk("SG11a the second round is out: one wrapped request in flight for its two segments or more (what a focus change can hand another pane)",
+        in_flight and segs_before >= 3 and wrapped_before == 2 and count(PACE_RAW) == 0,
+        ("in flight %s, %d segments, %d wrapped, %d raw"):format(tostring(in_flight), segs_before, wrapped_before, count(PACE_RAW)))
+    -- the focus moves to another pane
+    local mark = #ui_out
+    local t0 = vim.uv.now()
+    R.tmux.state = vim.tbl_extend("force", R.tmux.state, { answers = false, pane_active = false })
+    Image._tmux_answers(false)
+    local raw_at
+    local ok11 = wait(function()
+      if not raw_at and count(PACE_RAW, mark + 1) > 0 then raw_at = vim.uv.now() - t0 end
+      -- (tmux answers the raw requests itself; the terminal's answer to the wrapped one went to the other pane)
+      if #up.book > 0 and not up.book[1][4] then answer("\27[0n") end
+      return Image.image_state("sg11") == "up"
+    end, 6000)
+    chk("SG11b the focus moves: the next segments go with raw requests within M._ack_timeout_ms (not after the lost limit), and the upload completes",
+        ok11 and raw_at ~= nil and raw_at < Image._ack_timeout_ms and count(PACE_WRAP, mark + 1) == 0,
+        ("up %s, first raw request %s ms after the focus moved, %d wrapped after it"):format(tostring(ok11), tostring(raw_at), count(PACE_WRAP, mark + 1)))
+    -- (tmux answers the raw requests still in flight)
+    local left = #up.book
+    for _ = 1, left do answer("\27[0n") end
+    chk("SG11c the raw request is for the time the answers go elsewhere: up.raw stays off, and tmux's answers to the raw requests pay the book",
+        up.raw == false and #up.book == 0 and up.bytes == 0, ("raw %s, %d in the book (%d before tmux answered), %d bytes"):format(tostring(up.raw), #up.book, left, up.bytes))
+    -- the focus comes back: the next upload's requests are wrapped and it goes up without a wait
+    R.tmux.state = vim.tbl_extend("force", R.tmux.state, { answers = true, pane_active = true })
+    Image._tmux_answers(true)
+    local mark2 = #ui_out
+    local t2 = vim.uv.now()
+    start("sg11b", 300, 220, 48)
+    drive("sg11b")
+    chk("SG11d the focus is back: the next upload's requests are wrapped again and it is up at once (no wait for the lost limit)",
+        Image.image_state("sg11b") == "up" and count(PACE_WRAP, mark2 + 1) >= 1 and count(PACE_RAW, mark2 + 1) == 0 and vim.uv.now() - t2 < 5000,
+        ("%s, %d wrapped, %d raw, %d ms"):format(tostring(Image.image_state("sg11b")), count(PACE_WRAP, mark2 + 1), count(PACE_RAW, mark2 + 1), vim.uv.now() - t2))
+    Image.release("sg11")
+    Image.release("sg11b")
+    answers(#up.book)
+    Image._in_tmux = false
+    R.tmux.state = was_st
+    base()
+  end
+
+  -- SG9: Neovim 0.11 has no nvim_ui_send: segments of 16 KB, one for each turn of the main loop, no status request
+  do
+    base()
+    local ui_send_real = vim.api.nvim_ui_send
+    local sent = {}
+    local chan_real = vim.api.nvim_chan_send
+    local job = { img = { image_id = 77, names = nil }, direct = true }
+    local stream = rnd_png(100, 100, 3)  -- (any bytes: the stream is made of chunks of a known shape)
+    local chunks = {}
+    for i = 1, 20 do chunks[i] = (i == 1 and "\27_Ga=t,f=32,s=1,v=1,o=z,i=77,q=2,m=1;" or "\27_Gm=1,q=2;") .. string.rep("A", 4096) .. "\27\\" end
+    chunks[20] = "\27_Gm=0,q=2;" .. string.rep("A", 100) .. "\27\\"
+    local bytes = table.concat(chunks)
+    vim.api.nvim_ui_send = nil
+    vim.api.nvim_chan_send = function(_, s) sent[#sent + 1] = s; return #s end
+    local ok, res = pcall(function()
+      local turns, r = 0, nil
+      r = up.send_slow(job.img, bytes, job)
+      local first_turn = #sent
+      local r2 = up.send_slow(job.img, bytes, job)      -- the same turn: nothing
+      local same_turn = #sent
+      for _ = 1, 40 do
+        if r == true then break end
+        vim.wait(20)
+        turns = turns + 1
+        r = up.send_slow(job.img, bytes, job)
+      end
+      return { first = first_turn, same = same_turn, r2 = r2, r = r, turns = turns }
+    end)
+    vim.api.nvim_ui_send = ui_send_real
+    vim.api.nvim_chan_send = chan_real
+    local small, whole_ok = true, true
+    for _, w in ipairs(sent) do
+      if #w > 16 * 1024 + 4200 then small = false end
+      if not whole_chunks(w, false) then whole_ok = false end
+    end
+    chk("SG9 without nvim_ui_send an upload goes in segments of at most 16 KB (whole chunks), one a turn, and no status request",
+        ok and res.first == 1 and res.same == 1 and res.r2 == nil and res.r == true and #sent >= 5 and small and whole_ok and table.concat(sent) == bytes
+          and not table.concat(sent):find("\27[5n", 1, true) and up.cur == nil,
+        ok and ("first turn %d writes, same turn %d, %d segments, small %s, whole %s, result %s"):format(res.first, res.same, #sent, tostring(small), tostring(whole_ok), tostring(res.r)) or tostring(res))
+    base()
+  end
+
+  -- ══ TF. inside tmux the terminal is asked only while its answers come to this pane (D8; families.md F10) ═
+  -- tmux hands the outer terminal's answer to a wrapped a=q or a wrapped DSR to the active pane of the window, and never to
+  -- the pane that asked while another pane is active (that pane reads it as typed text). The scripted tmux state says whether
+  -- they come here (R.tmux.state.answers, what image_tmux.answers_of makes of tmux's state): with a sibling in focus nothing
+  -- is asked and a stand-in decision is taken (direct transmission when tmux names a Ghostty or kitty client, text
+  -- otherwise); the question follows when the pane gets the focus, and its verdict replaces the stand-in, changing only the
+  -- medium of later uploads when graphics stays (nothing drawn or sent again: B6).
+  do
+    local TFK = fx.plain({ TERM = "xterm-kitty", KITTY_WINDOW_ID = "1" })
+    local events, refreshes = {}, 0
+    local ev_group = vim.api.nvim_create_augroup("tf_events", { clear = true })
+    vim.api.nvim_create_autocmd("User", { group = ev_group, pattern = "JupynvimGraphics", callback = function(ev) events[#events + 1] = vim.deepcopy(ev.data) end })
+    local real_refresh = Image._refresh_all
+    Image._refresh_all = function(...) refreshes = refreshes + 1; return real_refresh(...) end
+    local was_st = R.tmux.state
+    local back = function() end
+    local function G() return fx.graphics() end
+    local function why() return Image.why and Image.why() or "no Image.why" end
+    local function asks() return Image._probe_asks or 0 end
+    local function tf_up(key) return wait(function() return Image.image_state(key) == "up" end, 10000) end
+    local function tf_ask(key, seed)
+      Image.request(key, rnd_png(300, 220, seed), opts_for({ mime = "image/png", max_cols = 80 }))
+      Image.sync_view()
+    end
+    -- the state tmux told the editor: one client for each name (one that names nothing for none), and whether the answers
+    -- come to this pane; the names are the identity
+    local function tf_tmux(names, answers)
+      local clients = {}
+      for i, n in ipairs(names) do clients[i] = { key = "c" .. i, termtype = n } end
+      if #clients == 0 then clients[1] = { key = "c1", termtype = "" } end
+      R.tmux.state = { known = true, version = "3.5a", passthrough = "on", clients = clients, names = names, unnamed = #names == 0 and 1 or 0,
+                       wac = 1, zoomed = false, pane_active = answers, in_mode = false, window_active = true, hidden = false,
+                       visible = true, answers = answers }
+      Image._set_client_names(names)
+    end
+    -- image_tmux's _apply at a change of who is answered (the tree before this feature has no such call: the checks fail
+    -- one by one and the spec still ends with its completion line)
+    local function tf_answers(on)
+      R.tmux.state = vim.tbl_extend("force", R.tmux.state, { answers = on, pane_active = on })
+      if Image._tmux_answers then Image._tmux_answers(on) end
+    end
+    local function tf_base(names, answers, env)
+      base()
+      Image.set_medium(nil)
+      term.dsr = nil
+      back()
+      back = fx.env(env or fx.plain())
+      Image._in_tmux = true
+      tf_tmux(names, answers)
+      events, refreshes = {}, 0
+      Image._probe_asks = 0
+      reset()
+    end
+    local function tf_end()
+      back(); back = function() end
+      Image._in_tmux = false
+      Image._set_client_names(nil)
+      R.tmux.state = was_st
+      Image._apc_answers = vim.api.nvim_ui_send ~= nil
+      term.dsr, term.shm, term.file, term.refuse_d = false, true, true, nil
+      Image._probe_ms = 1500
+    end
+
+    -- TF1: Neovim 0.12, the clients are Ghostty, a sibling pane has the focus: the first image request asks nothing
+    tf_base({ "ghostty 1.3.1" }, false)
+    tf_ask("tf1", 61)
+    local up1 = tf_up("tf1")
+    chk("TF1 a sibling pane has the focus: the first image request writes no question (its answer would go to the sibling)",
+        count_out("a=q") == 0 and asks() == 0 and #term.queries == 0, ("%d a=q, %d questions"):format(count_out("a=q"), asks()))
+    chk("TF1a and the images are pixels by direct transmission at once: graphics true, the medium direct, the reason names the focus",
+        G() == true and Image.medium() == "direct" and why():find("another pane has the focus", 1, true) ~= nil,
+        tostring(G()) .. " " .. tostring(Image.medium()) .. " " .. why())
+    chk("TF1b the picture goes up direct (zlib chunks), and nothing of the three questions is written",
+        up1 and count_out("o=z") >= 1 and count_out("t=s") == 0 and count_out("t=t") == 0, tostring(up1) .. " " .. count_out("o=z"))
+    chk("TF1c the stand-in is told once: User JupynvimGraphics with graphics true and medium direct",
+        #events == 1 and events[1].graphics == true and events[1].medium == "direct", vim.inspect(events))
+
+    -- TF3: the focus comes to the editor's pane: the question is written, once; the verdict changes only the medium
+    reset()
+    local ev0, rf0 = #events, refreshes
+    tf_answers(true)
+    chk("TF3 the focus comes: the question is written once, three a=q in one write (shared memory, a file, direct)",
+        count_out("a=q") == 1 and #term.queries == 3 and term.qmedia[1] == "s" and term.qmedia[2] == "t" and term.qmedia[3] == "d" and asks() == 1,
+        ("%d writes, %d queries, %d asks"):format(count_out("a=q"), #term.queries, asks()))
+    chk("TF3a a Ghostty that reads shared memory: the medium is shm, graphics stays true, nothing stands in any more",
+        wait(function() return Image.medium() == "shm" end, 3000) and G() == true and R.provisional == nil and R.ask_owed == nil,
+        tostring(Image.medium()) .. " " .. tostring(R.provisional) .. " " .. tostring(R.ask_owed))
+    vim.wait(150)
+    chk("TF3b it changed only the medium: no User JupynvimGraphics, no notebook drawn again, the picture is not uploaded again",
+        #events == ev0 and refreshes == rf0 and count_out("a=t") == 0 and Image.image_state("tf1") == "up",
+        ("%d events, %d refreshes, %d a=t, %s"):format(#events - ev0, refreshes - rf0, count_out("a=t"), tostring(Image.image_state("tf1"))))
+    reset()
+    tf_ask("tf3c", 62)
+    chk("TF3c the next picture goes up by shared memory", tf_up("tf3c") and count_out("t=s") >= 1 and count_out("o=z") == 0, tostring(count_out("t=s")))
+    chk("TF3d and the question is not asked again", #term.queries == 3 and asks() == 1)
+    Image.release("tf1"); Image.release("tf3c")
+    tf_end()
+
+    -- TF2: no client names its terminal and the environment has no marker: nothing is asked, text mode
+    tf_base({}, false)
+    Image._probe_ms = 150
+    tf_ask("tf2", 63)
+    -- (a client that has attached and not told its terminal's name yet: the name is on its way, so the decision waits for it,
+    -- at most the limit of a question, with the boxes reserved and nothing drawn)
+    chk("TF2w the client has no name yet: nothing is decided at once (the boxes are reserved), nothing is written, the question is owed",
+        G() == nil and count_out("a=q") == 0 and R.ask_owed == true and R.provisional == nil and #events == 0,
+        ("%s, %d a=q, %s, %d events"):format(tostring(G()), count_out("a=q"), tostring(R.ask_owed), #events))
+    chk("TF2x and when the limit passes with no name: text", wait(function() return G() == false end, 3000), tostring(G()))
+    local up2 = tf_up("tf2")
+    chk("TF2 no name and no marker with a sibling focused: no question, text mode, no medium",
+        count_out("a=q") == 0 and asks() == 0 and G() == false and Image.medium() == nil and why():find("text mode until the terminal can be asked", 1, true) ~= nil,
+        ("%d a=q, %s, %s, %s"):format(count_out("a=q"), tostring(G()), tostring(Image.medium()), why()))
+    -- (the picture asked for before the decision is drawn again by the notebook that asked: _refresh_all; one asked after it is text at once)
+    tf_ask("tf2b", 64)
+    chk("TF2a a picture asked for now is half blocks: no transmission at all", tf_up("tf2b") and count_out("a=t") == 0 and Image.renderer() == "text", tostring(up2))
+    Image.release("tf2b")
+    chk("TF2b the stand-in is told once: graphics false", #events == 1 and events[1].graphics == false, vim.inspect(events))
+    Image.release("tf2")
+    tf_end()
+
+    -- TF4: after TF2 the pane gets the focus, the terminal turns out to be a kitty by the environment and confirms direct
+    -- transmission: pixels, and every notebook is drawn again
+    tf_base({}, false)
+    Image._probe_ms = 150
+    tf_ask("tf4", 64)
+    tf_up("tf4")
+    back(); back = fx.env(TFK)
+    term.shm, term.file = false, false
+    rf0 = refreshes
+    tf_answers(true)
+    chk("TF4 the focus comes: the question is written once", count_out("a=q") == 1 and #term.queries == 3, ("%d a=q, %d queries"):format(count_out("a=q"), #term.queries))
+    chk("TF4a direct confirmed: graphics true, the medium direct, nothing stands in any more",
+        wait(function() return G() == true end, 3000) and Image.medium() == "direct" and R.provisional == nil and R.ask_owed == nil,
+        tostring(G()) .. " " .. tostring(Image.medium()))
+    chk("TF4b text mode turned to pixels: every notebook is drawn again, and the event says graphics true, direct",
+        refreshes > rf0 and events[#events] and events[#events].graphics == true and events[#events].medium == "direct", ("%d refreshes, %s"):format(refreshes - rf0, vim.inspect(events)))
+    Image.release("tf4")
+    tf_end()
+
+    -- TF4c: a confirmed step while no client has named its terminal decides nothing until the name comes
+    tf_base({}, false)
+    Image._probe_ms = 150
+    tf_ask("tf4c", 65)
+    tf_up("tf4c")
+    tf_answers(true)
+    chk("TF4c the question is asked, a confirmed step and no name: still the stand-in (text)", count_out("a=q") == 1 and G() == false and R.provisional == true,
+        tostring(G()) .. " " .. tostring(R.provisional))
+    Image._set_client_names({ "ghostty 1.3.1" })
+    chk("TF4d the client's name comes: Ghostty, graphics true, the medium shared memory, nothing stands in",
+        wait(function() return G() == true and Image.medium() == "shm" end, 3000) and R.provisional == nil and R.ask_owed == nil,
+        tostring(G()) .. " " .. tostring(Image.medium()))
+    Image.release("tf4c")
+    tf_end()
+
+    -- TF5: an upload is open when the focus comes: the question is not queued behind it, it follows the close, once
+    tf_base({ "ghostty 1.3.1" }, false)
+    term.dsr = false
+    local started5 = start("tf5", 580, 430, 66)
+    chk("TF5 an upload of the stand-in is open and nothing was asked", started5 and up.cur ~= nil and Image.medium() == "direct" and count_out("a=q") == 0 and R.ask_owed == true,
+        ("%s, open %s, %s"):format(tostring(started5), tostring(up.cur ~= nil), tostring(R.ask_owed)))
+    tf_answers(true)
+    chk("TF5a the answers come here with the upload open: no question is written or queued behind it (the focus can move before the queue goes)",
+        count_out("a=q") == 0 and #up.after == 0 and up.cur ~= nil and R.ask_owed == true and asks() == 0, ("%d a=q, %d after, %d asks"):format(count_out("a=q"), #up.after, asks()))
+    drive("tf5")
+    chk("TF5b the upload closes: the owed question is written once", wait(function() return count_out("a=q") == 1 end, 3000) and #term.queries == 3 and asks() == 1 and R.ask_owed == nil,
+        ("%d a=q, %d queries, %d asks, %s"):format(count_out("a=q"), #term.queries, asks(), tostring(R.ask_owed)))
+    chk("TF5c and its verdict is the medium of later uploads: shared memory, graphics true", wait(function() return Image.medium() == "shm" end, 3000) and G() == true)
+    Image.release("tf5")
+    tf_end()
+
+    -- TF5d: the answers go away again before the upload closes: no question then, still owed; one when they come back
+    tf_base({ "ghostty 1.3.1" }, false)
+    term.dsr = false
+    start("tf5d", 580, 430, 67)
+    tf_answers(true)
+    tf_answers(false)
+    drive("tf5d")
+    chk("TF5d the answers went away while the upload was open: when it closes no question is written, and it is still owed",
+        Image.image_state("tf5d") == "up" and count_out("a=q") == 0 and R.ask_owed == true and R.provisional == true and Image.medium() == "direct",
+        ("%s, %d a=q, %s"):format(tostring(Image.image_state("tf5d")), count_out("a=q"), tostring(R.ask_owed)))
+    tf_answers(true)
+    chk("TF5e they come back: the question is written once", count_out("a=q") == 1 and #term.queries == 3 and asks() == 1, ("%d a=q, %d queries"):format(count_out("a=q"), #term.queries))
+    Image.release("tf5d")
+    tf_end()
+
+    -- TF6: the animation fence is a request for an answer: written only while the answers come here
+    tf_base({ "ghostty 1.3.1" }, false)
+    reset()
+    local f0 = Image._fences or 0
+    Image._A.fence({ image_id = 4242, cols = 4, rows = 3, anim = {} })
+    chk("TF6 a sibling pane has the focus: the animation fence writes nothing", #ui_out == 0 and (Image._fences or 0) == f0 and Image._A.fq.cur == nil,
+        ("%d writes"):format(#ui_out))
+    tf_answers(true)
+    reset()
+    Image._A.fence({ image_id = 4242, cols = 4, rows = 3, anim = {} })
+    chk("TF6a the answers come here: the fence's two escapes (the placement with q=1 and the query), each wrapped for tmux",
+        #ui_out == 2 and ui_out[1]:find("i=4242,p=1", 1, true) and ui_out[2]:find("a=q", 1, true) and ui_out[1]:sub(1, 7) == "\27Ptmux;" and ui_out[2]:sub(1, 7) == "\27Ptmux;"
+          and (Image._fences or 0) == f0 + 1, ("%d writes"):format(#ui_out))
+    tf_end()
+
+    -- TF7: the wrapped pace request goes only where the answers come: not with the pane the active one of a window nobody shows
+    do
+      local st = { known = true, version = "3.5a", clients = { { key = "c1", termtype = "ghostty 1.3.1" } }, names = { "ghostty 1.3.1" }, unnamed = 0,
+                   wac = 0, window_active = false, zoomed = false, pane_active = true, in_mode = false }
+      st.answers = R.tmux.answers_of and R.tmux.answers_of(st)
+      Image._in_tmux = true
+      R.tmux.state = st
+      local w0 = up.wrap_pace()
+      st.wac, st.window_active = 1, true
+      st.answers = R.tmux.answers_of and R.tmux.answers_of(st)
+      local w1 = up.wrap_pace()
+      st.in_mode = true
+      st.answers = R.tmux.answers_of and R.tmux.answers_of(st)
+      local w2 = up.wrap_pace()
+      st.in_mode, st.pane_active = false, false
+      st.answers = R.tmux.answers_of and R.tmux.answers_of(st)
+      local w3 = up.wrap_pace()
+      chk("TF7 the request is wrapped only while the answers come here: not with the window not shown (pane_active, wac 0), not in copy mode, not with a sibling active; wrapped when they do",
+          w0 == false and w1 == true and w2 == false and w3 == false, ("%s %s %s %s"):format(tostring(w0), tostring(w1), tostring(w2), tostring(w3)))
+      tf_end()
+    end
+
+    -- TF8: Neovim 0.11 asks with q=2, so nothing is answered, to the sibling or anyone: asked as before
+    tf_base({ "ghostty 1.3.1" }, false)
+    Image._apc_answers = false
+    tf_ask("tf8", 68)
+    chk("TF8 Neovim 0.11 with a sibling focused asks as it did: the three questions, quiet (q=2), no stand-in",
+        count_out("a=q") == 1 and #term.queries == 3 and term.qquiet[1] and term.qquiet[2] and term.qquiet[3] and asks() == 1 and R.provisional == nil and R.ask_owed == nil,
+        ("%d a=q, %d queries, %d asks, %s"):format(count_out("a=q"), #term.queries, asks(), tostring(R.provisional)))
+    chk("TF8a and its verdict comes as on any terminal", wait(function() return Image.medium() == "shm" end, 3000) and G() == true, tostring(Image.medium()))
+    Image.release("tf8")
+    tf_end()
+
+    -- TF9: a terminal attaches (a reattach) while a sibling has the focus: decided again without a question
+    tf_base({ "ghostty 1.3.1" }, false)
+    tf_ask("tf9", 69)
+    tf_up("tf9")
+    reset()
+    Image._probe_asks = 0
+    Image._ui_enter()
+    chk("TF9 a terminal attaches with a sibling focused: the decision is taken again (direct, a stand-in) and no question is written",
+        count_out("a=q") == 0 and asks() == 0 and G() == true and Image.medium() == "direct" and R.provisional == true and R.ask_owed == true,
+        ("%d a=q, %d asks, %s, %s, %s"):format(count_out("a=q"), asks(), tostring(G()), tostring(Image.medium()), tostring(R.provisional)))
+    tf_answers(true)
+    chk("TF9a the focus comes to the editor's pane: the question is written once", count_out("a=q") == 1 and asks() == 1 and #term.queries == 3,
+        ("%d a=q, %d asks"):format(count_out("a=q"), asks()))
+    Image.release("tf9")
+    tf_end()
+
+    -- TF9b: the stand-in is text (no name yet, the limit passed) when a terminal attaches: nothing of the old stand-in is left, the
+    -- decision waits for the new terminal's name again and is text at its limit
+    tf_base({}, false)
+    Image._probe_ms = 150
+    tf_ask("tf9b", 78)
+    tf_up("tf9b")
+    chk("TF9b setup: the stand-in is text", G() == false and R.provisional == true)
+    reset()
+    Image._ui_enter()
+    chk("TF9b a terminal attaches while the stand-in is text: it is not kept (nothing decided, nothing asked), and the new terminal's name is waited for",
+        G() == nil and R.provisional == nil and count_out("a=q") == 0, ("%s %s %d a=q"):format(tostring(G()), tostring(R.provisional), count_out("a=q")))
+    chk("TF9c and when its limit passes with no name: text again", wait(function() return G() == false end, 3000) and R.provisional == true and count_out("a=q") == 0, tostring(G()))
+    Image.release("tf9b")
+    tf_end()
+
+    -- TF10: the stand-in was direct and every step is refused: text, and no medium is left over from the stand-in
+    tf_base({ "ghostty 1.3.1" }, false)
+    tf_ask("tf10", 70)
+    tf_up("tf10")
+    term.shm, term.file, term.refuse_d = false, false, true
+    rf0 = refreshes
+    tf_answers(true)
+    chk("TF10 the terminal refuses all three: text mode, no medium (the stand-in's direct is not left), notebooks drawn again, the event says graphics false",
+        wait(function() return G() == false end, 3000) and Image.medium() == nil and refreshes > rf0 and events[#events] and events[#events].graphics == false and R.provisional == nil,
+        ("%s %s %d refreshes %s"):format(tostring(G()), tostring(Image.medium()), refreshes - rf0, vim.inspect(events[#events])))
+    Image.release("tf10")
+    tf_end()
+
+    -- TF11: tmux cannot be asked (no answer, no pane to name): nothing says another pane has the focus, so it is asked as before
+    tf_base({ "ghostty 1.3.1" }, true)
+    R.tmux.state = { known = false, passthrough = "", clients = {}, names = {}, visible = true, hidden = false }
+    tf_ask("tf11", 71)
+    chk("TF11 the state of tmux unknown (it cannot be asked): the question is written as before, and answered",
+        count_out("a=q") == 1 and wait(function() return Image.medium() == "shm" end, 3000) and G() == true and R.provisional == nil,
+        ("%d a=q, %s"):format(count_out("a=q"), tostring(Image.medium())))
+    Image.release("tf11")
+    tf_end()
+
+    -- TF12: no client is attached: no terminal answers and none can be handed to another pane, so what asks is written as it
+    -- always was (an editor under a relay inside a tmux pane, with no client, is asked and answered on its own terminal)
+    tf_base({ "ghostty 1.3.1" }, false)
+    R.tmux.state = vim.tbl_extend("force", R.tmux.state, { clients = {}, names = {}, answers = false, pane_active = true })
+    tf_ask("tf12", 72)
+    chk("TF12 no client attached: the question is written, three a=q, and its answer is the verdict (no stand-in)",
+        count_out("a=q") == 1 and wait(function() return Image.medium() == "shm" end, 3000) and G() == true and R.provisional == nil and R.ask_owed == nil,
+        ("%d a=q, %s, %s"):format(count_out("a=q"), tostring(Image.medium()), tostring(R.provisional)))
+    chk("TF12a and the pace request is wrapped as before (tmux 3.5)", (function() Image._in_tmux = true; return up.wrap_pace() end)() == true)
+    Image.release("tf12")
+    tf_end()
+
+    -- TF13: the stand-in is text (no client has named its terminal yet), then a name arrives while the sibling still has the
+    -- focus: decided again from the name, direct, and still no question
+    tf_base({}, false)
+    Image._probe_ms = 150
+    tf_ask("tf13", 73)
+    tf_up("tf13")
+    local ev13 = #events
+    tf_tmux({ "ghostty 1.3.1" }, false)
+    chk("TF13 a Ghostty client is named while a sibling has the focus: the stand-in is taken again from the name (direct), no question is written",
+        wait(function() return G() == true end, 3000) and Image.medium() == "direct" and R.provisional == true and R.ask_owed == true and count_out("a=q") == 0 and asks() == 0,
+        ("%s, %s, %s, %s, %d a=q"):format(tostring(G()), tostring(Image.medium()), tostring(R.provisional), tostring(R.ask_owed), count_out("a=q")))
+    chk("TF13a and its event says graphics true", #events > ev13 and events[#events].graphics == true and events[#events].medium == "direct", vim.inspect(events[#events]))
+    tf_answers(true)
+    chk("TF13b the focus comes: the question is written once", count_out("a=q") == 1 and #term.queries == 3, ("%d a=q"):format(count_out("a=q")))
+    Image.release("tf13")
+    tf_end()
+
+    -- TF13c: the name that arrives is another terminal's: text, and nothing is owed (there is no one to ask)
+    tf_base({}, false)
+    Image._probe_ms = 150
+    tf_ask("tf13c", 74)
+    tf_up("tf13c")
+    tf_tmux({ "iTerm2 3.5.0" }, false)
+    chk("TF13c an iTerm2 client is named while a sibling has the focus: text mode, nothing stands in or is owed",
+        G() == false and R.provisional == nil and R.ask_owed == nil and count_out("a=q") == 0, ("%s %s %s"):format(tostring(G()), tostring(R.provisional), tostring(R.ask_owed)))
+    tf_answers(true)
+    chk("TF13d and the focus coming asks nothing", count_out("a=q") == 0 and asks() == 0)
+    Image.release("tf13c")
+    tf_end()
+
+    -- TF16: the name comes while the decision waits for it (a client that has just attached): direct at once, text never
+    tf_base({}, false)
+    tf_ask("tf16", 77)
+    chk("TF16 the client has no name yet: nothing is decided", G() == nil and R.ask_owed == true and #events == 0, tostring(G()))
+    local syncs16, real_sync = 0, Image._sync_soon
+    Image._sync_soon = function(...) syncs16 = syncs16 + 1; return real_sync(...) end
+    tf_tmux({ "ghostty 1.3.1" }, false)
+    Image._sync_soon = real_sync
+    chk("TF16s the name asks for a sync at once (the decision that waited for it is taken by it, not by a timer or another event)", syncs16 >= 1, tostring(syncs16))
+    chk("TF16a its name arrives: direct transmission at once (well before the limit of 1500 ms), a stand-in, no question, and text mode was never decided",
+        wait(function() return G() == true end, 600) and Image.medium() == "direct" and R.provisional == true and count_out("a=q") == 0 and asks() == 0
+          and #events == 1 and events[1].graphics == true, ("%s %s %d a=q %s"):format(tostring(G()), tostring(Image.medium()), count_out("a=q"), vim.inspect(events)))
+    chk("TF16b the picture goes up direct", tf_up("tf16") and count_out("o=z") >= 1)
+    Image.release("tf16")
+    tf_end()
+
+    -- TF14: a medium taken by hand while the question is owed: nothing is owed any more
+    tf_base({ "ghostty 1.3.1" }, false)
+    tf_ask("tf14", 75)
+    tf_up("tf14")
+    Image.set_medium("direct")
+    tf_answers(true)
+    chk("TF14 a medium set by hand ends what stood in and what was owed: the focus coming asks nothing", count_out("a=q") == 0 and asks() == 0 and R.provisional == nil and R.ask_owed == nil,
+        ("%d a=q, %s, %s"):format(count_out("a=q"), tostring(R.provisional), tostring(R.ask_owed)))
+    Image.release("tf14")
+    tf_end()
+
+    -- TF15: the editor is suspended when the focus comes: the question stays owed (the writes are held) and is written when it
+    -- is resumed (the UI change closes nothing and flushes what waits: R.up.cut, which asks it)
+    tf_base({ "ghostty 1.3.1" }, false)
+    tf_ask("tf15", 76)
+    tf_up("tf15")
+    Image._suspended = true
+    Image._ui_changed("suspend")
+    tf_answers(true)
+    chk("TF15 the focus comes while the editor is suspended: nothing is written, the question is still owed", count_out("a=q") == 0 and R.ask_owed == true and asks() == 0,
+        ("%d a=q, %s"):format(count_out("a=q"), tostring(R.ask_owed)))
+    Image._suspended = false
+    Image._ui_changed("resume")
+    chk("TF15a it is resumed: the question is written once", wait(function() return count_out("a=q") == 1 end, 3000) and #term.queries == 3 and R.ask_owed == nil,
+        ("%d a=q, %s"):format(count_out("a=q"), tostring(R.ask_owed)))
+    Image.release("tf15")
+    tf_end()
+
+    -- TF16: inside tmux, a question lost on its way (tmux drops what the pane wrote for a client that reads its output
+    -- slowly, and redraws that client from the screen, which holds no question): nothing at all comes back within the
+    -- limit. tmux names the client Ghostty, so this is no terminal without graphics: direct transmission stands in (D8)
+    -- and the question stays owed, asked again after M._reask_ms; a change of the clients' names decides nothing on the
+    -- lost question; the answer to the next one picks the medium (nothing drawn or uploaded again). The tree before
+    -- decides text mode at the limit.
+    tf_base({ "ghostty 1.3.1" }, true)
+    Image._probe_ms, Image._reask_ms = 300, 1200
+    term.auto, term.reads = false, false
+    tf_ask("tf16", 81)
+    chk("TF16 the question is written once", wait(function() return count_out("a=q") == 1 end, 2000), tostring(count_out("a=q")))
+    local decided16 = wait(function() return G() ~= nil end, 2000)
+    chk("TF16a nothing comes back within the limit: pixels by direct transmission, not text mode; the question is owed and the reason says it was lost",
+        decided16 and G() == true and Image.medium() == "direct" and R.provisional == true and R.ask_owed == true and why():find("lost", 1, true) ~= nil,
+        ("graphics %s, medium %s, provisional %s, owed %s, why %s"):format(tostring(G()), tostring(Image.medium()), tostring(R.provisional), tostring(R.ask_owed), why()))
+    local up16 = wait(function()
+      if #up.book > 0 then answer("\27[0n") end
+      return Image.image_state("tf16") == "up"
+    end, 8000)
+    chk("TF16b the picture goes up by direct transmission (zlib chunks)", up16 and count_out("o=z") >= 1, ("up %s, %d o=z"):format(tostring(up16), count_out("o=z")))
+    Image._set_client_names({ "ghostty 1.3.1", "kitty(0.35.2)" })
+    chk("TF16c a change of the clients' names decides nothing on the lost question: still pixels by direct transmission",
+        G() == true and Image.medium() == "direct" and R.provisional == true, ("graphics %s, medium %s"):format(tostring(G()), tostring(Image.medium())))
+    Image._set_client_names({ "ghostty 1.3.1" })
+    term.auto, term.reads = true, true
+    local n16, q16 = Image.stats().uploads, count_out("a=q")
+    chk("TF16d the question is asked again after M._reask_ms", wait(function() return count_out("a=q") > q16 end, 4000), ("%d questions, %d before"):format(count_out("a=q"), q16))
+    chk("TF16e its answer picks the medium: shared memory, graphics stays, nothing stands in or is owed, nothing uploaded again",
+        wait(function() return Image.medium() == "shm" end, 3000) and G() == true and R.provisional == nil and R.ask_owed == nil and Image.stats().uploads == n16,
+        ("medium %s, graphics %s, provisional %s, owed %s, %d uploads (were %d)"):format(tostring(Image.medium()), tostring(G()), tostring(R.provisional),
+          tostring(R.ask_owed), Image.stats().uploads, n16))
+    Image.release("tf16")
+    tf_end()
+
+    -- TF16f: a question that is never answered is asked again M._reask_max times, then only at a change (the answers coming
+    -- to this pane, a UI change); the stand-in stays
+    tf_base({ "ghostty 1.3.1" }, true)
+    Image._probe_ms, Image._reask_ms = 200, 100
+    term.auto, term.reads = false, false
+    tf_ask("tf16f", 82)
+    local max16 = (Image._reask_max or 0) + 1
+    wait(function() return count_out("a=q") >= max16 end, 6000)
+    vim.wait(2500)
+    chk("TF16f never answered: asked once and again M._reask_max times, no more; pixels by direct transmission all along",
+        count_out("a=q") == max16 and G() == true and Image.medium() == "direct" and R.ask_owed == true,
+        ("%d questions (%d expected), graphics %s, medium %s"):format(count_out("a=q"), max16, tostring(G()), tostring(Image.medium())))
+    tf_answers(false)
+    term.auto, term.reads = true, true
+    tf_answers(true)
+    chk("TF16g the answers come to this pane again: it is asked at once, and answered", wait(function() return Image.medium() == "shm" end, 3000)
+        and count_out("a=q") == max16 + 1, ("%d questions, medium %s"):format(count_out("a=q"), tostring(Image.medium())))
+    Image.release("tf16f")
+    tf_end()
+
+    -- TF16h: a client tmux does not name keeps text mode on silence, as before
+    tf_base({}, true)
+    Image._probe_ms = 300
+    term.auto, term.reads = false, false
+    tf_ask("tf16h", 83)
+    chk("TF16h silence with a client tmux names nothing for: text mode", wait(function() return G() == false end, 3000),
+        ("graphics %s, why %s"):format(tostring(G()), why()))
+    -- TF16i: then tmux names the client Ghostty (its answer to tmux's own request came late too): the silence was a lost
+    -- question, and the stand-in is taken
+    Image._set_client_names({ "ghostty 1.3.1" })
+    chk("TF16i the client is named Ghostty after the silence: pixels by direct transmission, the question owed",
+        G() == true and Image.medium() == "direct" and R.provisional == true and R.ask_owed == true,
+        ("graphics %s, medium %s, provisional %s, owed %s, why %s"):format(tostring(G()), tostring(Image.medium()), tostring(R.provisional), tostring(R.ask_owed), why()))
+    Image.release("tf16h")
+    tf_end()
+    Image._reask_ms = 2000
+
+    Image._refresh_all = real_refresh
+    vim.api.nvim_del_augroup_by_name("tf_events")
+  end
+
+  -- ══ TS. tmux's redraw after the editor sets a hook (image.lua, M._tmux_settle and M._tmux_fence) ═
+  -- tmux redraws every client after each set-hook, and while a client's redraw waits for the terminal to read what tmux
+  -- holds for it, tmux drops the pane's passthrough to that client. image_tmux holds every graphics write from the start
+  -- of its install and lets the first picture go once a fence written after its last set-hook is seen at the terminal.
+  -- The scripted terminal stands in for tmux too: term.auto and term.reads false is a redraw that still waits (nothing
+  -- of the round reaches the terminal), true is the redraw over. The tree before this has no hold and no fence: the
+  -- checks fail one by one and the spec still ends with its completion line.
+  do
+    local was_st = R.tmux.state
+    local back = fx.env(fx.plain())
+    local defaults = { Image._tfence_round_ms, Image._tfence_ms, Image._tfence_quiet_ms, Image._tfence_late_ms, Image._tfence_cap_ms }
+    local has = type(Image._tmux_fence) == "function" and type(Image._tmux_settle) == "function"
+    local function ts_state(answers, over)
+      R.tmux.state = vim.tbl_extend("force", { known = true, version = "3.5a", passthrough = "on", names = { "ghostty 1.3.1" },
+        clients = { { key = "c1", termtype = "ghostty 1.3.1" } }, unnamed = 0, wac = 1, zoomed = false, pane_active = answers,
+        in_mode = false, window_active = true, hidden = false, visible = true, answers = answers }, over or {})
+      Image._set_client_names(R.tmux.state.names)
+    end
+    local function ts_base(answers, over)
+      base()
+      Image._in_tmux = true
+      if Image._tmux_pass then Image._tmux_pass("on", nil) end
+      ts_state(answers, over)
+      term.auto, term.reads, term.answer_q = true, true, true
+      reset()
+    end
+    -- the fence's requests in ui_out from index `from`: { id, t, quiet, wrapped, at (index) }
+    local function fence_writes(from)
+      local out = {}
+      for k = from or 1, #ui_out do
+        local w = ui_out[k]
+        local plain = fx.unwrap(w)
+        for keys in plain:gmatch("\27_G([^;\27]*)") do
+          local id = tonumber(keys:match("i=(%d+)"))
+          if keys:find("a=q", 1, true) and id and id >= 0x4d4e00 and id <= 0x4d4fff then
+            out[#out + 1] = { id = id, t = keys:match("t=(%a)"), quiet = keys:find("q=2", 1, true) ~= nil,
+                              wrapped = w:find("\27Ptmux;", 1, true) ~= nil, at = k }
+          end
+        end
+      end
+      return out
+    end
+    local function transmissions(from)
+      local n = 0
+      for k = from or 1, #ui_out do
+        local plain = fx.unwrap(ui_out[k])
+        for keys in plain:gmatch("\27_G([^;\27]*)") do
+          if keys:find("a=T", 1, true) or keys:find("a=t", 1, true) then n = n + 1 end
+        end
+      end
+      return n
+    end
+    local function ts_request(key, seed)
+      Image.request(key, rnd_png(300, 220, seed), opts_for({ mime = "image/png", max_cols = 80 }))
+      Image.sync_view()
+    end
+    local function ts_end()
+      if has then Image._tmux_fence(nil); Image._tmux_settle(false) end
+      Image._tfence_round_ms, Image._tfence_ms, Image._tfence_quiet_ms, Image._tfence_late_ms, Image._tfence_cap_ms = unpack(defaults)
+      term.auto, term.reads, term.answer_q = true, true, true
+      Image._in_tmux = false
+      Image._set_client_names(nil)
+      R.tmux.state = was_st
+    end
+    chk("TS0 the image module has the hold and the fence of a hooks' redraw", has)
+
+    -- TS1: Neovim 0.12, the pane has the focus: an answered request and a quiet one each round; the rounds written while
+    -- the redraw waits are dropped, and an upload asked meanwhile writes nothing; the first answered round ends the fence
+    if has then
+      ts_base(true)
+      Image._tfence_round_ms = 60
+      term.auto, term.reads = false, false
+      Image._tmux_settle(true, 1000)
+      local done1 = {}
+      Image._tmux_fence(function(v, how) done1 = { v = v, how = how } end)
+      local w1 = fence_writes()
+      chk("TS1 the first round: one wrapped a=q of the answered kind (t=d, answered) and one of the quiet kind (t=s, q=2), in the fence's ids, and nothing else",
+        #w1 == 2 and w1[1].t == "d" and not w1[1].quiet and w1[1].id < 0x4d4f00 and w1[2].t == "s" and w1[2].quiet and w1[2].id >= 0x4d4f00
+          and w1[1].wrapped and w1[2].wrapped and #ui_out == 1, vim.inspect({ w1, #ui_out }))
+      ts_request("ts1", 91)
+      vim.wait(400)
+      local w1b = fence_writes()
+      local ids = {}
+      for _, x in ipairs(w1b) do ids[x.id] = true end
+      chk("TS1a while nothing comes through it is written again every round, with new ids, and the picture asked meanwhile writes nothing (held)",
+        #w1b >= 6 and vim.tbl_count(ids) == #w1b and transmissions() == 0 and done1.v == nil,
+        ("%d fence requests, %d ids, %d transmissions, done %s"):format(#w1b, vim.tbl_count(ids), transmissions(), tostring(done1.v)))
+      local rounds_before = #w1b / 2
+      term.auto, term.reads = true, true
+      chk("TS1b the redraw is over: the next round is answered and the fence ends, proven, at the first round that passed (the earlier ones were dropped)",
+        wait(function() return done1.v ~= nil end, 2000) and done1.v == true and Image.stats().tmux_fence.kind == "answered"
+          and Image.stats().tmux_fence.round > rounds_before,
+        vim.inspect({ done1, Image.stats().tmux_fence, rounds_before }))
+      local mark = #ui_out
+      vim.wait(300)
+      chk("TS1c an ended fence writes no more rounds", #fence_writes(mark + 1) == 0, tostring(#fence_writes(mark + 1)))
+      Image._tmux_settle(false)
+      local up1 = wait(function()
+        if #up.book > 0 then answer("\27[0n") end
+        return Image.image_state("ts1") == "up"
+      end, 10000)
+      chk("TS1d the hold let go: the picture goes up, after the fence", up1 and transmissions(mark + 1) >= 1 and transmissions(1) == transmissions(mark + 1),
+        ("up %s, %d transmissions after the fence, %d in all"):format(tostring(up1), transmissions(mark + 1), transmissions(1)))
+      Image.release("ts1")
+      ts_end()
+    end
+
+    -- TS2: another pane has the focus (its answers would go there): no answered request at all, the quiet one only, and
+    -- the object read by the terminal proves the round
+    if has then
+      ts_base(false)
+      -- (a limit well past the wait below: the object read ends it, not the limit)
+      Image._tfence_round_ms, Image._tfence_quiet_ms = 60, 3000
+      term.auto, term.reads = false, false
+      Image._tmux_settle(true, 1000)
+      local done2 = {}
+      Image._tmux_fence(function(v, how) done2 = { v = v, how = how } end)
+      vim.wait(250)
+      term.reads = true
+      local ok2 = wait(function() return done2.v ~= nil end, 2000)
+      local w2 = fence_writes()
+      local answered = 0
+      for _, x in ipairs(w2) do if not x.quiet then answered = answered + 1 end end
+      chk("TS2 another pane has the focus: only quiet requests (q=2, nothing a sibling could read), and the object the terminal read ends the fence, proven",
+        ok2 and done2.v == true and answered == 0 and #w2 >= 3 and Image.stats().tmux_fence.kind == "quiet",
+        vim.inspect({ done2, answered, #w2, Image.stats().tmux_fence }))
+      ts_end()
+    end
+
+    -- TS3: nothing comes through within the limit (a terminal on another machine cannot read the object, another pane has
+    -- the answers): the first picture goes; a round seen later, while an earlier quiet one was not, says the redraw still
+    -- waited after the picture went: it counts as not sent and goes again
+    if has then
+      ts_base(false)
+      Image._tfence_round_ms, Image._tfence_quiet_ms, Image._tfence_late_ms = 60, 200, 80
+      term.auto, term.reads = false, false
+      Image._tmux_settle(true, 1000)
+      local done3 = {}
+      local t3 = vim.uv.now()
+      Image._tmux_fence(function(v, how) done3 = { v = v, how = how, ms = vim.uv.now() - t3 } end)
+      chk("TS3 no round seen: the first picture may go at the limit of the quiet kind (not seen, false)",
+        wait(function() return done3.v ~= nil end, 2000) and done3.v == false and done3.ms >= 180 and done3.ms < 1500,
+        vim.inspect(done3))
+      Image._tmux_settle(false)
+      ts_request("ts3", 93)
+      local up3 = wait(function()
+        if #up.book > 0 then answer("\27[0n") end
+        return Image.image_state("ts3") == "up"
+      end, 10000)
+      local tx3 = transmissions()
+      local resent0 = Image.stats().tmux_fence_resent or 0
+      chk("TS3a the picture goes up meanwhile", up3 and tx3 >= 1, ("up %s, %d transmissions"):format(tostring(up3), tx3))
+      term.reads = true
+      local seen3 = wait(function() return (Image.stats().tmux_fence_resent or 0) > resent0 end, 3000)
+      local again3 = wait(function()
+        if #up.book > 0 then answer("\27[0n") end
+        return transmissions() > tx3 and Image.image_state("ts3") == "up"
+      end, 10000)
+      chk("TS3b a round seen late after quiet rounds that were not: what was sent since the picture went counts as not sent, and the picture goes up again",
+        seen3 and again3 and Image.stats().tmux_fence.late == true and Image.stats().tmux_fence.dropped == true,
+        vim.inspect({ seen3, again3, Image.stats().tmux_fence, transmissions(), tx3 }))
+      Image.release("ts3")
+      ts_end()
+    end
+
+    -- TS3c: the same limit, then the focus comes to the pane: an answered round, the first of its kind, is seen. Nothing says
+    -- an earlier round of its kind was dropped (there was none), so nothing is sent again
+    if has then
+      ts_base(false)
+      Image._tfence_round_ms, Image._tfence_quiet_ms, Image._tfence_late_ms = 60, 200, 80
+      term.auto, term.reads = false, false
+      Image._tmux_settle(true, 1000)
+      local done4 = {}
+      Image._tmux_fence(function(v) done4.v = v end)
+      wait(function() return done4.v ~= nil end, 2000)
+      Image._tmux_settle(false)
+      ts_request("ts3c", 94)
+      local up4 = wait(function()
+        if #up.book > 0 then answer("\27[0n") end
+        return Image.image_state("ts3c") == "up"
+      end, 10000)
+      local tx4, resent4 = transmissions(), Image.stats().tmux_fence_resent or 0
+      ts_state(true)
+      term.auto = true
+      local seen4 = wait(function() local t = Image.stats().tmux_fence or {}; return t.kind == "answered" end, 3000)
+      vim.wait(300)
+      chk("TS3c the focus comes after the limit: the first answered round is seen, and nothing is sent again (no earlier round of its kind)",
+        up4 and seen4 and Image.stats().tmux_fence.late == true and Image.stats().tmux_fence.dropped == nil
+          and (Image.stats().tmux_fence_resent or 0) == resent4 and transmissions() == tx4,
+        vim.inspect({ up4, seen4, Image.stats().tmux_fence, transmissions(), tx4 }))
+      Image.release("ts3c")
+      ts_end()
+    end
+
+    -- TS4: no fence where a redraw drops nothing or nothing is drawn: no client attached, allow-passthrough all, the pane
+    -- hidden; and a late fence stops at its cap
+    if has then
+      local function skipped(label, setup)
+        ts_base(true)
+        setup()
+        local d
+        Image._tmux_fence(function(v, how) d = { v = v, how = how } end)
+        chk("TS4 " .. label .. ": no fence (ended at once, nothing written)", d ~= nil and d.v == nil and #fence_writes() == 0,
+          vim.inspect({ d, #fence_writes() }))
+        ts_end()
+      end
+      skipped("no client attached", function() ts_state(true, { clients = {}, names = {} }) end)
+      skipped("allow-passthrough all", function() Image._tmux_pass("all", "on") end)
+      skipped("the pane hidden", function() Image._tmux_state({ hidden = true }) end)
+      Image._tmux_state({ hidden = false })
+      ts_base(false)
+      Image._tfence_round_ms, Image._tfence_quiet_ms, Image._tfence_late_ms, Image._tfence_cap_ms = 50, 100, 50, 400
+      term.auto, term.reads = false, false
+      Image._tmux_fence(function() end)
+      vim.wait(800)
+      local mark = #ui_out
+      vim.wait(300)
+      chk("TS4d a fence never seen stops writing at its cap", #fence_writes() >= 4 and #fence_writes(mark + 1) == 0,
+        ("%d in all, %d after the cap"):format(#fence_writes(), #fence_writes(mark + 1)))
+      ts_end()
+    end
+
+    -- TS5: the hold of the install (and the pane hidden and shown) changes only whether the writes go: the requests in
+    -- flight are given up with the books, but the terminal is the one it was, so what it showed of itself while an
+    -- upload was paced stays: it left the wrapped request unanswered (up.raw: the raw one goes, which tmux answers
+    -- itself) or the raw one too (up.unpaced). Forgotten, the next upload waits M._ack_timeout_ms for a wrapped answer
+    -- that does not come (image screen case 12, a pane with no client: the plot came up seconds late). A terminal that
+    -- is new to the pane (a client attaches, M._ui_enter) is not the one that showed it: both go.
+    if has then
+      ts_base(true)
+      local function learned()
+        up.raw, up.unpaced = true, true
+        up.note_sent(4096, true)
+      end
+      local function seen() return ("raw %s, unpaced %s, %d in the book"):format(tostring(up.raw), tostring(up.unpaced), #up.book) end
+      learned()
+      Image._tmux_settle(true, 1000)
+      local on = up.raw == true and up.unpaced == true and #up.book == 0 and Image._writes_held()
+      local on_seen = seen()
+      Image._tmux_settle(false)
+      chk("TS5 the install's hold on and off keeps up.raw and up.unpaced (the requests in flight are given up)",
+        on and up.raw == true and up.unpaced == true and not Image._writes_held(), on_seen .. "; after: " .. seen())
+      learned()
+      Image._tmux_state({ hidden = true })
+      local hid = up.raw == true and up.unpaced == true and #up.book == 0
+      Image._tmux_state({ hidden = false })
+      chk("TS5a the pane hidden and shown again keeps them too", hid and up.raw == true and up.unpaced == true, seen())
+      learned()
+      Image._tmux_state({ hidden = false, enter = true })
+      chk("TS5b a terminal that attaches to the pane forgets them", up.raw == false and up.unpaced == false, seen())
+      ts_end()
+    end
+    back()
+    base()
+  end
+  fresh_state()
+  Job.prepare = prep_sg
 end
 
 fx.T.finish(fails, "ALL IMAGE-PIPELINE CHECKS PASSED (part 2)", "IMAGE-PIPELINE")

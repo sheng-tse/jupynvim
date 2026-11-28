@@ -170,12 +170,22 @@ do
   chk("the key to show it follows the line",
       hint(buf, range(buf, "plot").out_sep + 1) == " <leader>nO to show", tostring(hint(buf, range(buf, "plot").out_sep + 1)))
   chk("no rows are kept for the image", plot_rows(buf) == 0, plot_rows(buf) .. " rows")
-  chk("the terminal lets the image go", not plot_sent(false))
+  -- the picture stays in the terminal under its id, as a far one (RM-07: only a changed block is sent again)
+  vim.wait(300)
+  local hid_id, uploads_hidden = Image.image_id_of(plot_key(buf)), Image.stats().uploads
+  chk("the terminal keeps the image as a far one: still up under its id, its view far, no row shows it",
+      hid_id ~= nil and Image._entry_view(plot_key(buf)) == "far" and plot_rows(buf) == 0,
+      ("id %s, view %s"):format(tostring(hid_id), tostring(Image._entry_view(plot_key(buf)))))
   chk("<leader>no on a hidden output points at <leader>nO",
       expand(buf, "plot") == "jupynvim: output is hidden, <leader>nO shows it", said())
   chk("<leader>nO shows it again", hide(buf, "plot") == "jupynvim: output shown" and region(buf, "plot") == nil,
       said())
-  chk("the image is sent again", plot_sent(true) and plot_rows(buf) == ROWS, plot_rows(buf) .. " rows")
+  vim.wait(300)
+  chk("its placeholders draw it again with nothing sent: the same image id, no upload",
+      plot_sent(true) and plot_rows(buf) == ROWS and Image.image_id_of(plot_key(buf)) == hid_id
+        and Image.stats().uploads == uploads_hidden,
+      ("%d rows, id %s (was %s), %d uploads (were %d)"):format(plot_rows(buf), tostring(Image.image_id_of(plot_key(buf))),
+        tostring(hid_id), Image.stats().uploads, uploads_hidden))
 
   chk("<leader>nO hides a long print", hide(buf, "long") == "jupynvim: output hidden")
   rows = region(buf, "long")

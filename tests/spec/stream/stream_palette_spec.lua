@@ -24,6 +24,13 @@
 -- D  markers off (a terminal that answers no XTVERSION): the status answers
 --    owed are skipped
 -- E  a reset of the books while the question waits ends the fence
+-- F  asked with `always` (the palette's way): a marker is written with nothing in flight, the question's limit counts
+--    from its answer however long the terminal needs for what came before, a marker not proved answered is not waited
+--    for, markers off write none, and the status answers owed to an upload's segments are counted like the frames'
+-- G  Neovim 0.11 (no nvim_ui_send): the marker goes through the editor's stderr (tty_write), also past an upload that is
+--    open, and the palette's limit counts from its DCS answer
+-- H  an upload in segments (Neovim 0.12) is in flight when the palette asks: its segments' status answers come before
+--    the marker's, and the question's limit counts from the marker's
 
 package.path = "./lua/?.lua;./lua/?/init.lua;./tests/lib/outputs/?.lua;" .. package.path
 
@@ -231,6 +238,13 @@ local function run(o)
   P._msgs_waiting = function() return false end
   P._osc_timeout_ms = o.timeout or 1000
   P._grace_ms = 100
+  local sent_q = {}
+  if o.v011 then
+    -- Neovim 0.11 writes the question to its own stdout, which is not this spec's to write to: a recorder that also says
+    -- how much the editor's stderr had been given when the question went (the marker is in front of it or not)
+    P._has_tty_ui = function() return true end
+    P._send = function(s) sent_q[#sent_q + 1] = { s, #chan_out }; return 1 end
+  end
   vim.api.nvim_set_hl(0, "Normal", {})
   ui_changed(); reset()
   Image._mark_off = o.mark_off or false
@@ -248,14 +262,18 @@ local function run(o)
   end
   local inflight = acks_n()
   local f0 = P._stats.fallbacks
-  local m0 = marks_out()
+  local m0 = marks_out() + count(chan_out, is_mark)
+  local n0 = #ui_out
+  if o.unproven then Image._mark_seen = false end
   P.setup({})                                  -- asks OSC 11 and DSR
+  Image._mark_seen = true
   local asked = P._stats.queries
-  local fence_marker = marks_out() - m0
+  local fence_marker = marks_out() + count(chan_out, is_mark) - m0
   -- the order the writes went out in: the marker is before the question
   local pos_mark, pos_q
-  for i, x in ipairs(ui_out) do
-    if x == MARK and i > 1 then pos_mark = pos_mark or i end
+  for i = n0 + 1, #ui_out do
+    local x = ui_out[i]
+    if x == MARK then pos_mark = pos_mark or i end
     if x:find("\27]11;?", 1, true) then pos_q = pos_q or i end
   end
   for _, step in ipairs(o.steps) do
@@ -265,17 +283,20 @@ local function run(o)
   local info = P.info and P.info() or {}
   local r = { inflight = inflight, queries = asked, fallbacks = P._stats.fallbacks - f0, nv = #nv_calls,
               fence_marker = fence_marker, marker_first = pos_mark and pos_q and pos_mark < pos_q,
-              answers = P._stats.answers, reason = info.reason }
+              answers = P._stats.answers, reason = info.reason,
+              -- (0.11) the marker was in the editor's stderr when the question was written
+              marker_first_tty = sent_q[1] ~= nil and sent_q[1][2] >= 1 and chan_out[1] == MARK }
   if p then Image.clear_for_cell("pal_gif") end
   pcall(vim.api.nvim_del_augroup_by_name, "jupynvim_palette")
   return r
 end
 
--- A: no gif in flight
+-- A: no gif in flight, the terminal not (yet) seen to answer XTVERSION: the marker is written for the next question and
+-- not waited for, so the question answered late is the palette's alone, as before `always` (control)
 do
-  local r = run({ steps = { 150, OSC11, DSR_ANSWER } })
-  chk("A with no gif frame in flight the question answered 150 ms late is the palette's alone: Neovim's handler gets nothing, no fallback",
-    r.queries == 1 and r.nv == 0 and r.fallbacks == 0 and r.fence_marker == 0,
+  local r = run({ unproven = true, steps = { 150, OSC11, DSR_ANSWER } })
+  chk("A with no gif frame in flight and no XTVERSION answer seen yet the question answered 150 ms late is the palette's alone: Neovim's handler gets nothing, no fallback, and the marker (written for the next question) is not waited for",
+    r.queries == 1 and r.nv == 0 and r.fallbacks == 0 and r.fence_marker == 1,
     vim.inspect(r))
 end
 -- B: a frame in flight, the order of a terminal: the frame's status answer, the marker's answer, then the question's
@@ -290,6 +311,12 @@ do
   local r3 = run({ frames = true, two_frames = true, steps = { DSR_ANSWER, DSR_ANSWER, 150, MARK_ANSWER, 5, OSC11, DSR_ANSWER } })
   chk("B ...two frames in flight: the same", r3.inflight == 2 and r3.nv == 0 and r3.fallbacks == 0 and r3.fence_marker == 1,
     vim.inspect(r3))
+end
+-- B4: ...and with no XTVERSION answer seen yet (the first gif of a session): requests in flight still fence the question
+do
+  local r = run({ frames = true, unproven = true, steps = { DSR_ANSWER, 150, MARK_ANSWER, 5, OSC11, DSR_ANSWER } })
+  chk("B4 a gif frame in flight and no XTVERSION answer seen yet: the question is still fenced by a marker (the frame's answer is not taken for the question's), as without `always`",
+    r.inflight == 1 and r.fence_marker == 1 and r.marker_first and r.nv == 0 and r.fallbacks == 0, vim.inspect(r))
 end
 -- C: the terminal reads the frames longer than the question's limit
 do
@@ -329,6 +356,183 @@ do
     tostring(#vim.api.nvim_get_autocmds({ group = "nvim.tty", event = "TermResponse" })) .. " " .. tostring(P._stats.answers) .. " " .. #nv_calls)
   Image.clear_for_cell("pal_gif_e")
   pcall(vim.api.nvim_del_augroup_by_name, "jupynvim_palette")
+end
+
+-- F: asked with `always` (what the palette does), nothing in flight
+local R = Image._registry
+-- the escapes of an upload of `n` chunks of 4096 bytes (about 4 KB each) of image `id`, as the library makes them
+local function chunk_stream(id, n)
+  local parts = {}
+  for i = 1, n do
+    local head = i == 1 and ("a=t,f=100,i=%d,q=2,m=%d"):format(id, n > 1 and 1 or 0) or (i == n and "m=0" or "m=1")
+    parts[#parts + 1] = "\27_G" .. head .. ";" .. string.rep("A", 4096) .. "\27\\"
+  end
+  return table.concat(parts)
+end
+local function marker_count() return marks_out() + count(chan_out, is_mark) end
+-- clean books: a marker in flight when they were reset leaves a note (flight_note) until a marker is answered
+local function settle_books()
+  Image._mark_off = false; Image._mark_seen = true
+  ui_changed()
+  local _ = Image.status_fence({ always = true })
+  answer_mark()
+  ui_changed(); reset()
+end
+do
+  settle_books()
+  local p0, o0 = Image.status_fence()
+  chk("F1 without opts, with nothing in flight, the fence is passed at once and nothing is written",
+    p0() and o0 == 0 and marker_count() == 0, vim.inspect({ passed = p0(), owed = o0, ui = ui_out }))
+  local passed, owed = Image.status_fence({ always = true })
+  chk("F2 always, nothing in flight, the terminal known to answer XTVERSION: a marker is written, and `passed` holds until its answer",
+    marker_count() == 1 and not passed() and owed == 0, vim.inspect({ n = marker_count(), passed = passed(), owed = owed }))
+  local again = Image.status_fence({ always = true })
+  chk("F3 a second call while the marker is on its way uses it and writes no other", marker_count() == 1 and not again(), tostring(marker_count()))
+  answer_mark()
+  chk("F4 the marker's answer passes the fence, and the next call writes another marker",
+    passed() and again() and select(1, Image.status_fence({ always = true })) ~= nil and marker_count() == 2, tostring(marker_count()))
+  answer_mark()
+  -- the terminal not seen to answer XTVERSION: the question is asked as before, and the request for the terminal's name
+  -- goes in front of it once, outside the books (nothing waits for it, not even the editor at quit)
+  settle_books(); reset(); Image._mark_seen = false
+  local pu = Image.status_fence({ always = true })
+  local pu2 = Image.status_fence({ always = true })
+  chk("F5 no XTVERSION answer seen yet: the request for the terminal's name is written once, the fence is passed at once, and the books hold nothing for it (a terminal that never answers it holds neither the question nor the quit)",
+    marker_count() == 1 and pu() and pu2() and Image._acks_info().mark == 0 and Image._acks_info().n == 0,
+    vim.inspect({ n = marker_count(), a = pu(), b = pu2(), info = Image._acks_info() }))
+  answer_mark()
+  chk("F6 once an answer was seen, the next question is fenced by its own marker",
+    Image._mark_seen == true and (function() local pf = Image.status_fence({ always = true }); return marker_count() == 2 and not pf() and Image._acks_info().mark == 1 end)(),
+    tostring(marker_count()))
+  answer_mark()
+  -- a new terminal (a UI change) asks again
+  ui_changed(); reset(); Image._mark_seen = false
+  local _ = Image.status_fence({ always = true })
+  chk("F6b a UI change starts over: the request for the terminal's name is written again", marker_count() == 1, tostring(marker_count()))
+  answer_mark()
+  -- markers off (given up with none ever answered): nothing is written
+  ui_changed(); reset(); Image._mark_off = true; Image._mark_seen = false
+  local po, oo = Image.status_fence({ always = true })
+  chk("F7 markers off: always writes nothing and the fence is passed at once", marker_count() == 0 and po() and oo == 0, tostring(marker_count()))
+  Image._mark_off = false; Image._mark_seen = true
+  -- no terminal UI (headless): nothing is written
+  tty_ui = false; ui_changed(); reset()
+  local pn = Image.status_fence({ always = true })
+  chk("F8 with no terminal UI nothing is written and the fence is passed", marker_count() == 0 and pn(), tostring(marker_count()))
+  tty_ui = true; ui_changed(); reset()
+  -- the backend writes the escapes itself (local mode, a headless editor with a tty): nothing is written from here
+  Image._remote_mode = false
+  local pb = Image.status_fence({ always = true })
+  chk("F8b with the backend writing the escapes itself (local mode) nothing is written from the editor and the fence is passed",
+    marker_count() == 0 and pb(), tostring(marker_count()))
+  Image._remote_mode = true
+  -- the limit counts from the marker's answer: a terminal that needs 400 ms (the limit is 150) to read what came before
+  local r = run({ timeout = 150, steps = { 400, MARK_ANSWER, 5, OSC11, DSR_ANSWER } })
+  chk("F9 nothing in flight: the terminal reads what was written before the question for longer than its limit, and the question's answers after the marker's are still the palette's (no fallback, Neovim's handler gets nothing)",
+    r.queries == 1 and r.fence_marker == 1 and r.marker_first and r.nv == 0 and r.fallbacks == 0 and r.answers == 1, vim.inspect(r))
+  local r2 = run({ timeout = 150, steps = { 400, MARK_ANSWER, 5, OSC11, DSR_ANSWER }, unproven = true })
+  chk("F10 ...but with no XTVERSION answer seen the limit counts from the write (the status quo): the question is given up at its limit",
+    r2.fallbacks == 1 or r2.nv == 1, vim.inspect(r2))
+  -- the DSR answers owed to an upload's segments: counted like the frames'
+  ui_changed(); reset(); Image._mark_off = true
+  R.up.note_sent(60000); R.up.note_sent(60000)
+  local pm, om = Image.status_fence({ always = true })
+  chk("F11 markers off: the status answers owed to the segments of an upload in flight are counted as owed, like the frames'",
+    pm() and om == 2 and marker_count() == 0, vim.inspect({ owed = om, n = marker_count() }))
+  Image._mark_off = false
+  ui_changed(); reset()
+  R.up.note_sent(60000); R.up.note_sent(60000)
+  local pk, ok2 = Image.status_fence({ always = true })
+  tr(DSR_ANSWER); tr(DSR_ANSWER)
+  local before = pk()
+  answer_mark()
+  chk("F12 markers on: with an upload's requests in flight a marker is written, the segments' status answers before it do not pass the fence, and its answer does (and settles the upload's book)",
+    marker_count() == 1 and ok2 == 0 and not before and pk() and Image._acks_info().up.n == 0,
+    vim.inspect({ n = marker_count(), before = before, after = pk(), up = Image._acks_info().up }))
+  ui_changed(); reset()
+end
+
+-- G: Neovim 0.11 has no nvim_ui_send: nothing is paced, so no marker is written for the frames; the fence's marker goes
+-- through the editor's stderr (tty_write), raw, and its answer is a DCS that TermResponse is handed
+do
+  ui_send_api = false; install(); ui_changed(); reset()
+  Image._mark_off = false; Image._mark_seen = true
+  local p0, o0 = Image.status_fence()
+  chk("G1 Neovim 0.11, no opts: nothing is written and the fence is passed (nothing is paced)",
+    p0() and o0 == 0 and #chan_out == 0 and #ui_out == 0, vim.inspect({ chan = chan_out, ui = ui_out }))
+  local passed = Image.status_fence({ always = true })
+  chk("G2 always: the marker goes through the editor's stderr, raw (an XTVERSION request) and once, and `passed` holds until its answer",
+    count(chan_out, is_mark) == 1 and #chan_out == 1 and #ui_out == 0 and not passed(), vim.inspect({ chan = chan_out, ui = ui_out }))
+  answer_mark()
+  chk("G3 the DCS answer passes the fence", passed())
+  settle_books(); reset(); Image._mark_seen = false
+  local pu = Image.status_fence({ always = true })
+  chk("G4 no XTVERSION answer seen: the request for the terminal's name is written (through stderr), not waited for, and not in the books",
+    count(chan_out, is_mark) == 1 and pu() and Image._acks_info().mark == 0, vim.inspect({ chan = chan_out, info = Image._acks_info() }))
+  answer_mark()
+  Image._mark_seen = true
+  -- tmux: the marker is raw (tmux answers it)
+  -- the palette: the marker is in the editor's stderr before the question, the limit counts from its answer
+  local r = run({ v011 = true, timeout = 150, steps = { 400, MARK_ANSWER, 5, OSC11 } })
+  chk("G5 the palette asks on Neovim 0.11: the marker is written first, the terminal needs 400 ms (the limit is 150) to read what was written before, and the question is still answered in its limit (no fallback, Neovim's handler gets nothing)",
+    r.queries == 1 and r.fence_marker == 1 and r.marker_first_tty and r.nv == 0 and r.fallbacks == 0 and r.answers == 1, vim.inspect(r))
+  -- an upload that is open (16 KB pieces, one a turn of the main loop): the marker goes at once, not after its last piece
+  ui_changed(); reset()
+  local U = R.up
+  local bytes, job = chunk_stream(901, 40), {}
+  local function drive()
+    for _ = 1, 400 do
+      local r = U.send_slow({}, bytes, job)
+      if r ~= nil then return r end
+      vim.wait(5)
+    end
+  end
+  local r0 = U.send_slow({}, bytes, job)
+  local pieces0 = #chan_out
+  local open = Image._acks_info().up.open
+  local pk = Image.status_fence({ always = true })
+  chk("G6 an upload that is open (16 KB pieces, one a turn of the main loop): the marker is written at once, between its pieces, and not after the last one",
+    r0 == nil and open and count(chan_out, is_mark) == 1 and chan_out[pieces0 + 1] == MARK and not pk() and #U.after == 0,
+    vim.inspect({ r0 = r0, open = open, pieces = pieces0, marks = count(chan_out, is_mark), waiting = #U.after }))
+  answer_mark()
+  local done = drive()
+  local sent = {}
+  for _, x in ipairs(chan_out) do if x:find("\27_G", 1, true) == 1 then sent[#sent + 1] = x end end
+  chk("G7 the upload that was open goes on after the marker and ends whole (nothing was cut or closed)",
+    done == true and not Image._acks_info().up.open and table.concat(sent) == bytes, vim.inspect({ done = done, pieces = #sent }))
+  ui_send_api = true; install(); ui_changed(); reset()
+end
+
+-- H: an upload in segments (Neovim 0.12) is in flight when the palette asks
+do
+  tty_ui = true; ui_send_api = true; install(); ui_changed(); reset()
+  settle_books()
+  R.up.win = 64 * 1024
+  local U = R.up
+  local bytes, job = chunk_stream(902, 40), {}
+  -- the books are settled with a marker first, and the segments wait for its answer
+  local r0 = U.send({}, bytes, job)
+  answer_mark()
+  local r1 = U.send({}, bytes, job)
+  local info = Image._acks_info().up
+  chk("H1 the upload goes in paced segments: the first (at most 64 KB) is written and followed by its status request, and the window is full",
+    r0 == nil and r1 == nil and info.open and info.n == 1 and #ui_out >= 2 and ui_out[#ui_out] == REQ, vim.inspect({ r0 = r0, r1 = r1, up = info }))
+  local m0 = marks_out()
+  local passed, owed = Image.status_fence({ always = true })
+  chk("H2 the palette's fence with the upload open: a marker is written between the segments and not queued behind them, and `passed` holds",
+    marks_out() == m0 + 1 and not passed() and owed == 0 and #U.after == 0, vim.inspect({ marks = marks_out() - m0, owed = owed, waiting = #U.after }))
+  tr(DSR_ANSWER)
+  chk("H3 the status answer to the segment is not the marker's answer: the fence is still held", not passed())
+  answer_mark()
+  chk("H4 the marker's answer passes the fence (and settles the segment's request)", passed() and Image._acks_info().up.n == 0)
+  local done
+  for _ = 1, 40 do
+    done = U.send({}, bytes, job)
+    if done ~= nil then break end
+    tr(DSR_ANSWER)
+  end
+  chk("H5 the upload goes on after the marker and ends once the terminal answers", done == true and not Image._acks_info().up.open, tostring(done))
+  ui_changed(); reset()
 end
 
 vim.fn.delete(tmp, "rf")

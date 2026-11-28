@@ -14,7 +14,8 @@ the answers it got, as the relay (relay.py) saw them. The layout is:
       done          written last, atomically: the word "done" and a newline
 
 The start event holds the metadata of the run, and with a live terminal its pid as live_pid; the
-mode of the live terminal (--respond) is `respond`, and a replay answers as that mode does
+mode of the live terminal (--respond) is `respond` and the name it gives XTVERSION (--xtversion),
+when it has one, is `xtversion`, and a replay answers as that mode does
 (Recording.walk, Recording.snapshot). It is flushed at once, so it is on disk before the child
 runs.
 
@@ -26,7 +27,8 @@ child exited is recorded and not delivered; a failure of the live terminal is an
 where "live", after which the recording has no live_final.json.
 
 RecordingWriter writes it. Recording reads it back and replays it into a vt.Terminal: a data
-event is fed on its channel with its arrival time, a resize calls Terminal.resize, a reattach
+event is fed on its channel with its arrival time, a resize calls Terminal.resize (with the new
+cell when the event carries one: a font size change), a reattach
 calls Terminal.reattach (a new outer terminal: empty graphics storage), a blob is the media the
 terminal asks for (RecordedMedia), and a resp event is the answer the child got. A mark
 names a point in the events; a mark used more than once resolves to its last occurrence.
@@ -243,7 +245,8 @@ class Recording:
                         pad=meta.get("pad", 4), profile=profile or meta.get("profile"),
                         hop=hop or meta.get("hop", "none"),
                         answers=meta.get("respond", "ghostty") if meta.get("respond") in (
-                            "ghostty", "ghostty-noxtv", "plain") else "ghostty")
+                            "ghostty", "ghostty-noxtv", "plain") else "ghostty",
+                        xtversion=meta.get("xtversion"))
         term.media = RecordedMedia(self.blobs, warnings=term.warnings)
         target = None
         if at is not None:
@@ -272,7 +275,7 @@ class Recording:
                     term.feed(chunk, ev["ch"], ev["t"])
                 t_seen = ev["t"]
             elif kind == "resize":
-                term.resize(ev["cols"], ev["rows"])
+                term.resize(ev["cols"], ev["rows"], cell=ev.get("cell"))
             elif kind == "reattach":
                 term.reattach()
             elif kind == "mark":
@@ -299,7 +302,8 @@ class Recording:
                         pad=meta.get("pad", 4), profile=profile or meta.get("profile"),
                         hop=hop or meta.get("hop", "none"),
                         answers=meta.get("respond") if meta.get("respond") in (
-                            "ghostty", "ghostty-noxtv", "plain") else "ghostty")
+                            "ghostty", "ghostty-noxtv", "plain") else "ghostty",
+                        xtversion=meta.get("xtversion"))
         term.media = RecordedMedia(self.blobs, warnings=term.warnings)
         return term
 
@@ -320,7 +324,7 @@ class Recording:
             if kind == "data":
                 term.feed(self._chunk(ev), ev["ch"], ev["t"])
             elif kind == "resize":
-                term.resize(ev["cols"], ev["rows"])
+                term.resize(ev["cols"], ev["rows"], cell=ev.get("cell"))
             elif kind == "reattach":
                 term.reattach()
             elif kind == "mark":

@@ -139,7 +139,7 @@ CLAIMS = [
     ("checkhealth", r":checkhealth jupynvim", [("lua/jupynvim/health.lua", r'h\.start\("jupynvim: images"\)')]),
     ("kitty in tmux", r"JUPYNVIM_FORCE_KITTY_IN_TMUX", [("lua/jupynvim/init.lua", r"JUPYNVIM_FORCE_KITTY_IN_TMUX")]),
     ("text mode on its own", r"chosen on its own on a terminal other than kitty and Ghostty", [
-        ("lua/jupynvim/notebook/image.lua", r'term:find\("ghostty", 1, true\) or term:find\("kitty", 1, true\)'),
+        ("lua/jupynvim/notebook/image_term.lua", r'l:find\("ghostty", 1, true\) or l:find\("kitty", 1, true\)'),
         ("lua/jupynvim/notebook/image.lua", r'if r ~= "text" and not M\.supported\(\) then return "text" end'),
     ]),
 ]

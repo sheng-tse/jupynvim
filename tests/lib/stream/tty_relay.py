@@ -3,7 +3,7 @@
 usage: python3 -I tests/lib/stream/tty_relay.py [--read BYTES] [--delay-ms MS] [--stall-ms MS]
        [--pause PERIOD_MS:PAUSE_MS] [--answer-delay-ms MS [--answer-gap-ms MS]] [--out-rate KBPS]
        [--hold-answers-ms MS [--hold-until-frame-request | --hold-from-marker] [--hold-log FILE]]
-       [--drop-xtversion] -- cmd args...
+       [--drop-xtversion] [--confirm-direct] -- cmd args...
 
 Stands in for a terminal that does not drain the pty instantly (Ghostty
 parses kitty graphics and decodes each PNG on its I/O thread before it reads
@@ -37,7 +37,15 @@ the input was passed on, in ms). With
 --out-rate the output is instead read as soon as the program writes it and
 passed on at that rate from a buffer of any size, as over a link with large
 buffers (SSH): the program's writes finish at once, and the terminal gets
-them seconds later. With --drop-xtversion the terminal's answers to an
+them seconds later. With --confirm-direct the relay answers the program's
+graphics questions (a=q) as a terminal behind an ssh link does: the shared
+memory and file questions are refused (EINVAL) and the direct one is
+confirmed (OK), so the program has a medium at once instead of waiting
+1500 ms for the answer of a terminal that gives none (no answer within the
+timeout means text mode); a question that asks for no answer (q=2) gets none. As a
+terminal's answers do, they come in order: an answer waits behind the answer to an
+XTVERSION request the terminal was sent before the question (at most 0.5 s).
+With --drop-xtversion the terminal's answers to an
 XTVERSION request (ESC P > | name ESC \\) never reach the program, standing
 in for a terminal that answers status requests but not that (tmux before 3.2,
 Apple Terminal).
@@ -70,6 +78,8 @@ ap.add_argument("--hold-log", default="",
                 help="with --hold-answers-ms: append one line here when the held input is passed on")
 ap.add_argument("--drop-xtversion", action="store_true",
                 help="drop the terminal's answers to XTVERSION (ESC P > | ... ESC \\) before they reach the child")
+ap.add_argument("--confirm-direct", action="store_true",
+                help="answer the program's a=q questions: t=s and t=t refused, t=d confirmed")
 ap.add_argument("--out-rate", type=float, default=0.0,
                 help="KB/s: read the program's output at once and pass it on at this rate")
 ap.add_argument("cmd", nargs=argparse.REMAINDER)
@@ -204,6 +214,34 @@ def drop_xtversion(d):
             out_b.append(0x1b)
             i = j + 1
     return bytes(out_b)
+import re
+QUERY_RE = re.compile(rb"\x1b_Ga=q,([^;\x1b]*);[A-Za-z0-9+/=]*\x1b\\")
+XTV_REQ = rb"\x1b\[>0?q"
+q_tail = b""  # --confirm-direct: the end of the output, a question may be cut by a read
+xt_pending = 0  # XTVERSION requests passed on to the terminal that no answer has come back for
+confirm_q = []  # answers to the program's questions: [time asked, bytes], oldest first
+def confirm_direct(d):
+    # queue an answer to each a=q question in the output (also one wrapped for tmux: its doubled ESCs are undone for
+    # the look), and count the XTVERSION requests the terminal was sent (their answers come first)
+    global q_tail, xt_pending
+    buf = (q_tail + d).replace(b"\x1b\x1b", b"\x1b")
+    end = 0
+    for m in re.finditer(XTV_REQ + b"|" + QUERY_RE.pattern, buf):
+        end = m.end()
+        if m.group(0).startswith(b"\x1b[>"):
+            xt_pending += 1
+            continue
+        q = QUERY_RE.match(m.group(0))
+        keys = dict(p.split(b"=", 1) for p in q.group(1).split(b",") if b"=" in p)
+        if keys.get(b"q") == b"2" or b"i" not in keys:
+            continue
+        ans = b"OK" if keys.get(b"t") == b"d" else b"EINVAL:cannot read"
+        confirm_q.append([time.monotonic(), b"\x1b_Gi=" + keys[b"i"] + b";" + ans + b"\x1b\\"])
+    q_tail = buf[end:][-600:]
+def flush_confirms():
+    # the answers whose turn it is: none is waiting behind an XTVERSION answer still to come (or 0.5 s went by)
+    while confirm_q and (xt_pending <= 0 or time.monotonic() - confirm_q[0][0] > 0.5):
+        os.write(master, confirm_q.pop(0)[1])
 out = bytearray()  # with --out-rate: output read, not passed on yet
 rate = a.out_rate * 1024.0
 tokens, last_t = 0.0, time.monotonic()
@@ -222,6 +260,8 @@ def pass_out(final=False):
             while v:
                 n = os.write(1, v)
                 v = v[n:]
+            if a.confirm_direct:
+                confirm_direct(bytes(out[:k]))
             del out[:k]
             tokens -= k
         if not final:
@@ -235,6 +275,8 @@ try:
             release_held()
         while held and held[0][0] <= time.monotonic():
             os.write(master, held.pop(0)[1])
+        if confirm_q:
+            flush_confirms()
         if out:
             pass_out()
         else:
@@ -243,7 +285,7 @@ try:
         if not hold_done:
             w = max(0.0, hold_until - time.monotonic())
             wait = w if wait is None else min(wait, w)
-        if out:
+        if out or confirm_q:
             wait = 0.005 if wait is None else min(wait, 0.005)
         try:
             r, _, _ = select.select([0, master], [], [], wait)
@@ -253,6 +295,8 @@ try:
             d = os.read(0, 4096)
             if not d:
                 break
+            if a.confirm_direct:
+                xt_pending = max(0, xt_pending - d.count(b"\x1bP>|"))
             if a.drop_xtversion:
                 d = drop_xtversion(d)
                 if not d:
@@ -280,6 +324,8 @@ try:
             while v:
                 n = os.write(1, v)
                 v = v[n:]
+            if a.confirm_direct:
+                confirm_direct(d)
             if a.delay_ms > 0:
                 time.sleep(a.delay_ms / 1000.0)
             if a.stall_ms > 0 and (b"m=0;" in d or b"m=0,q=2;" in d):

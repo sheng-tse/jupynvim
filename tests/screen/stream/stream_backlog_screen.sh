@@ -188,7 +188,7 @@ phase() {
   mkdir -p "$P/state"
   cat > "$P/run.sh" <<SH
 while [ ! -e "$P/go" ]; do sleep 0.02; done
-exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" $* -- env -u TMUX -u TMUX_PANE JNV_PHASE=$name \
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct $* -- env -u TMUX -u TMUX_PANE JNV_PHASE=$name \
   TERM=xterm-256color XDG_STATE_HOME="$P/state" "$NVIM_BIN" -i NONE -u "$WORK/init.lua" "$WORK/nb.ipynb"
 SH
   tmux new-session -d -s "$S" -x 160 -y 50 "sh $(q "$P/run.sh")"
