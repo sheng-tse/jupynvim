@@ -207,7 +207,8 @@ local function ensure_provisioned(alias, cmd, cb)
       if err then
         -- run RPC itself failed (old backend without `run`, dead client, ...)
         step(cache_key, "probe", "run RPC error: " .. tostring(err))
-        vim.notify("jupynvim: LSP probe failed on " .. alias .. ": " .. tostring(err), vim.log.levels.WARN)
+        require("jupynvim")._call_failed(alias, "LSP probe", err, client, {
+          line = "jupynvim: LSP probe failed on " .. alias .. ": " .. tostring(err), level = vim.log.levels.WARN })
         return cb(nil)  -- not cached: retried on next open
       end
       local abs = (res and tonumber(res.code) == 0)
@@ -475,7 +476,8 @@ local function start_one(buf, alias, path, spec)
        local sok, serr = pcall(function()
         if err or not res or not res.lsp_id then
           step(skey, "state", "lsp_start FAILED: " .. tostring(err))
-          vim.notify("jupynvim: lsp_start " .. spec.name .. " failed: " .. tostring(err), vim.log.levels.ERROR)
+          require("jupynvim")._call_failed(alias, "lsp_start", err, client, {
+            line = "jupynvim: lsp_start " .. spec.name .. " failed: " .. tostring(err) })
           servers[key] = nil
           return
         end

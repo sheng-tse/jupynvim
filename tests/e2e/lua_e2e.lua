@@ -722,6 +722,270 @@ test_pcall("stale linux cross-build is detected", function()
            tostring(missing), tostring(when_old), tostring(when_new), tostring(baked), tostring(want)))
 end)
 
+-- A kernel start or restart answered for a notebook that was closed
+-- meanwhile reports nothing. The backend answers a start for a closed session
+-- with an error (or a restart with "session not found"); the frontend drops
+-- every such reply, because the notebook it would report on is gone.
+
+-- Records vim.notify calls until the returned function puts the real one back.
+-- Each case restores it on every path, failures included.
+local function capture_notify()
+  local seen, real = {}, vim.notify
+  vim.notify = function(msg, level)
+    table.insert(seen, { msg = tostring(msg), level = level })
+  end
+  return seen, function() vim.notify = real end
+end
+local function notify_text(seen)
+  local t = {}
+  for _, n in ipairs(seen) do t[#t + 1] = n.msg end
+  return table.concat(t, " | ")
+end
+
+test_pcall("a kernel start answered after its notebook was closed reports nothing", function()
+  local name = "a kernel start answered after its notebook was closed reports nothing"
+  -- earlier cases settle their own kernel starts first
+  wait_until(function() return J.client == nil or next(J.client.pending) == nil end, 30000)
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local buf = J.open(p)
+  local nb = NB.get(buf)
+  -- the start that M.open sends about 50 ms after the open
+  local sent = wait_until(function() return nb.kernel_starting == true end, 5000)
+  local sid = nb.session_id
+  local seen, restore = capture_notify()
+  local ok, err = pcall(function()
+    vim.api.nvim_buf_delete(buf, { force = true })
+    -- the reply clears kernel_starting first, whatever it then does
+    local answered = wait_until(function() return nb.kernel_starting == nil end, 30000)
+    local noisy = {}
+    for _, n in ipairs(seen) do
+      if (sid and n.msg:find(sid, 1, true)) or n.level == vim.log.levels.ERROR then
+        noisy[#noisy + 1] = n.msg
+      end
+    end
+    report(name,
+      sent and answered and #noisy == 0 and nb.kernel_error == nil and nb.kernel_started ~= true,
+      ("sent=%s answered=%s kernel_error=%s kernel_started=%s notifies=[%s]"):format(
+        tostring(sent), tostring(answered), tostring(nb.kernel_error), tostring(nb.kernel_started),
+        notify_text(seen)))
+  end)
+  restore()
+  os.remove(p)
+  if not ok then error(err, 0) end
+end)
+
+test_pcall("a kernel restart answered after its notebook was closed reports nothing", function()
+  local name = "a kernel restart answered after its notebook was closed reports nothing"
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local buf = J.open(p)
+  local nb = NB.get(buf)
+  local started = wait_kernel(buf)
+  -- note when the restart's reply has run its callback
+  local cl = J.client
+  local real_call = cl.call
+  local answered = false
+  cl.call = function(self, method, params, cb)
+    if method == "restart_kernel" then
+      local inner = cb
+      cb = function(...) inner(...); answered = true end
+    end
+    return real_call(self, method, params, cb)
+  end
+  local sid = nb.session_id
+  local seen, restore = capture_notify()
+  local ok, err = pcall(function()
+    J.restart_kernel(buf)
+    vim.api.nvim_buf_delete(buf, { force = true })
+    wait_until(function() return answered end, 30000)
+    local noisy = {}
+    for _, n in ipairs(seen) do
+      if n.msg:find("restart", 1, true) or (sid and n.msg:find(sid, 1, true)) then
+        noisy[#noisy + 1] = n.msg
+      end
+    end
+    report(name, started and answered and #noisy == 0,
+      ("started=%s answered=%s notifies=[%s]"):format(
+        tostring(started), tostring(answered), notify_text(seen)))
+  end)
+  cl.call = nil
+  restore()
+  os.remove(p)
+  if not ok then error(err, 0) end
+end)
+
+test_pcall("a kernel start asked with buffer 0 lands after the current buffer changed", function()
+  local name = "a kernel start asked with buffer 0 lands after the current buffer changed"
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local buf = J.open(p)
+  local nb = NB.get(buf)
+  local started = wait_kernel(buf)
+  vim.api.nvim_set_current_buf(buf)
+  -- record where the reply refreshes the frames and which buffer it syncs the
+  -- language server for; both are put back whatever happens
+  local Render = require("jupynvim.notebook.render")
+  local real_refresh, real_sync = Render.refresh, J._sync_lsp_python_path
+  local refreshes, syncs = {}, {}
+  Render.refresh = function(n, win, ...)
+    if n == nb then
+      local shows = win == nil or win == -1
+        or (vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == nb.buf)
+      refreshes[#refreshes + 1] = { win = win, shows = shows }
+    end
+    return real_refresh(n, win, ...)
+  end
+  J._sync_lsp_python_path = function(b, ...)
+    syncs[#syncs + 1] = b
+    return real_sync(b, ...)
+  end
+  local seen, restore = capture_notify()
+  local ok, err = pcall(function()
+    -- The language server is told of an interpreter only when it was not
+    -- given that one already (the probe cache, v0.5.0 w2-fastopen): forget
+    -- what it was given, so this start's reply tells it, and the buffer that
+    -- reply is for can be checked.
+    nb._lsp_py, nb._lsp_extra = nil, nil
+    -- buffer 0 is the current buffer when the call is made; an explicit kernel
+    -- name starts a kernel even though one runs
+    J.start_kernel(0, "python3")
+    local sent = nb.kernel_starting == true
+    -- the current buffer is now an empty one; the notebook stays in a window.
+    -- Two splits, so the buffer 0 stands for (the alternate buffer, when a
+    -- function takes 0 as a buffer) is shown in a window that is not the
+    -- notebook's, and a refresh aimed by buffer 0 lands in the wrong window.
+    vim.cmd("vsplit | enew")
+    local first_other = vim.api.nvim_get_current_buf()
+    vim.cmd("vsplit | enew")
+    local other = vim.api.nvim_get_current_buf()
+    local nb_win = vim.fn.bufwinid(buf)
+    local answered = wait_until(function() return nb.kernel_starting == nil end, 30000)
+    local landed = false
+    for _, n in ipairs(seen) do
+      if n.msg:find("kernel 'python3' started", 1, true) then landed = true end
+    end
+    -- the language server is told about the interpreter when the python is here
+    local py = nb.kernel_python_path
+    local py_here = type(py) == "string" and vim.fn.executable(py) == 1
+    if py_here then wait_until(function() return #syncs > 0 end, 10000) end
+    local in_nb_win, stray = false, false
+    for _, r in ipairs(refreshes) do
+      if r.win == nb_win then in_nb_win = true end
+      if not r.shows then stray = true end
+    end
+    local sync_ok = true
+    if py_here then
+      sync_ok = #syncs > 0
+      for _, b in ipairs(syncs) do
+        if b ~= buf then sync_ok = false end
+      end
+    end
+    local shown = {}
+    for _, r in ipairs(refreshes) do shown[#shown + 1] = tostring(r.win) .. (r.shows and "" or "!") end
+    report(name,
+      started and sent and answered and landed and nb.kernel_error == nil and other ~= buf
+        and in_nb_win and not stray and sync_ok,
+      ("started=%s sent=%s answered=%s landed=%s kernel_error=%s refreshed_windows=[%s] nb_win=%s synced_buffers=[%s] buf=%s notifies=[%s]"):format(
+        tostring(started), tostring(sent), tostring(answered), tostring(landed),
+        tostring(nb.kernel_error), table.concat(shown, ","), tostring(nb_win),
+        table.concat(vim.tbl_map(tostring, syncs), ","), tostring(buf), notify_text(seen)))
+    pcall(vim.cmd, "bwipeout! " .. other)
+    pcall(vim.cmd, "bwipeout! " .. first_other)
+    pcall(vim.cmd, "silent! only")
+  end)
+  Render.refresh, J._sync_lsp_python_path = real_refresh, real_sync
+  restore()
+  pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  os.remove(p)
+  if not ok then error(err, 0) end
+end)
+
+test_pcall("a kernel start that succeeded after its notebook was closed reports nothing", function()
+  local name = "a kernel start that succeeded after its notebook was closed reports nothing"
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local buf = J.open(p)
+  local nb = NB.get(buf)
+  local started = wait_kernel(buf)
+  -- the reply of a start that works: close the notebook as it arrives, then
+  -- let the real callback see it
+  local cl = J.client
+  local real_call = cl.call
+  local answered, got_err = false, "unset"
+  cl.call = function(self, method, params, cb)
+    if method == "start_kernel" then
+      local inner = cb
+      cb = function(err, res)
+        got_err = err
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        inner(err, res)
+        answered = true
+      end
+    end
+    return real_call(self, method, params, cb)
+  end
+  local seen, restore = capture_notify()
+  local ok, err = pcall(function()
+    -- an explicit name starts a kernel although one runs
+    J.start_kernel(buf, "python3")
+    wait_until(function() return answered end, 30000)
+    report(name,
+      started and answered and got_err == nil and #seen == 0 and nb.kernel_error == nil,
+      ("started=%s answered=%s start_err=%s kernel_error=%s notifies=[%s]"):format(
+        tostring(started), tostring(answered), tostring(got_err), tostring(nb.kernel_error),
+        notify_text(seen)))
+  end)
+  cl.call = nil
+  restore()
+  pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  os.remove(p)
+  if not ok then error(err, 0) end
+end)
+
+test_pcall("a kernel restart that succeeded after its notebook was closed reports nothing", function()
+  local name = "a kernel restart that succeeded after its notebook was closed reports nothing"
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local buf = J.open(p)
+  local started = wait_kernel(buf)
+  local cl = J.client
+  local real_call = cl.call
+  local answered, got_err = false, "unset"
+  cl.call = function(self, method, params, cb)
+    if method == "restart_kernel" then
+      local inner = cb
+      cb = function(err, res)
+        got_err = err
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        inner(err, res)
+        answered = true
+      end
+    end
+    return real_call(self, method, params, cb)
+  end
+  local seen, restore = capture_notify()
+  local ok, err = pcall(function()
+    -- the notebook is open, so the backend's restart works
+    J.restart_kernel(buf)
+    wait_until(function() return answered end, 30000)
+    local noisy = {}
+    for _, n in ipairs(seen) do
+      if n.msg:find("restart", 1, true) or n.level == vim.log.levels.ERROR then
+        noisy[#noisy + 1] = n.msg
+      end
+    end
+    report(name, started and answered and got_err == nil and #noisy == 0,
+      ("started=%s answered=%s restart_err=%s notifies=[%s]"):format(
+        tostring(started), tostring(answered), tostring(got_err), notify_text(seen)))
+  end)
+  cl.call = nil
+  restore()
+  pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  os.remove(p)
+  if not ok then error(err, 0) end
+end)
+
 -- ============================================================
 print(string.format("\nlua e2e: %d/%d passed\n", PASS, PASS + FAIL))
 if FAIL > 0 then

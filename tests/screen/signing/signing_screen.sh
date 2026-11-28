@@ -149,8 +149,10 @@
 #       the backend exited; :messages has it once
 #   G17d G17 with a backend placed by hand that answers, then a typed
 #       :JupynvimUseJob for a job that has ended (the remote's srun exits
-#       1): what exited is srun, so the held row has the exit alone and no
-#       row, nor :messages, says anything of auto_install
+#       1): what exited is srun, a start that failed before it answered, so
+#       the held row has the start failure line alone (its whole line, with
+#       srun's code and error, is in the log) and no row, nor :messages,
+#       says anything of auto_install
 #   G18 G11 in the snacks picker explorer, which has no row of its own for
 #       a listing that failed (the stand-in for Snacks.picker of
 #       tests/spec/remote/explorer_list_spec.lua): a typed :JupynvimConnect at 80 columns
@@ -163,7 +165,8 @@
 #       the exit beats the call, and only the dead client's line runs), each
 #       command after a :JupynvimDisconnect so that it deploys: the tampered
 #       release at 50, 80 and 100 columns, one not published at 120. The
-#       call's failure goes to the log; within LIM s the held row has the
+#       call's failure is not said again, the start of the backend said it
+#       (the log has that); within LIM s the held row has the
 #       refusal in the longest form that fits, the cause first (at 50 and 80
 #       :messages has the whole line, saying no backend started), and for
 #       1 s it stays with no hit-enter prompt and no row saying the call
@@ -180,20 +183,28 @@
 #       and library it serves passes codesign --verify, the tampered ones too
 #   G21 a notice inside the BufWriteCmd or BufReadCmd of a remote file. A
 #       file open and edited, then the link goes (every ssh exits 255) and
-#       the backend dies: within LIM s the held row says why, and for 1 s
-#       it stays, with no hit-enter prompt and no row holding Neovim's
-#       error head, for a :w (the buffer stays modified), an :edit, a
-#       quickfix jump (no "(1 of 1)" over it), :JupynvimEdit and <CR> in the
-#       explorer (which go through vim.cmd: no error raised at them). A
-#       vim.notify of the user's that hands the line on to Neovim's own: the
-#       reason stays at the hit-enter prompt. Then a first use through a
-#       typed :edit with a tampered release and a working old backend: the
-#       file opens and the refusal is on the held row, and stays
+#       the backend dies: its exit (SIGKILL) is on the held row. The next
+#       call starts a backend through the dead link; that start fails and
+#       its one line (jupynvim: fake did not start; :JupynvimConnect fake at
+#       80 columns, the whole line in :messages and the log, where the call's
+#       own line is said not to be said again) is said within LIM s and
+#       stays for 1 s, with no hit-enter prompt and no row holding Neovim's
+#       error head: on the last row for a :w, an ERROR in ErrorMsg's color
+#       said after the write, as every failed write's line is (the buffer
+#       stays modified), on the held row for an :edit, a quickfix
+#       jump (no "(1 of 1)" over it), :JupynvimEdit and <CR> in the explorer
+#       (which go through vim.cmd: no error raised at them). A vim.notify of
+#       the user's that only hands the line on: the fitted line on the last
+#       row, an ERROR, no prompt. Then a first use through a typed :edit with a
+#       tampered release and a working old backend: the file opens and the
+#       refusal is on the held row, and stays
 #   G22 G21 under 'cmdheight' 0 (no message line until a message comes),
 #       where a repaint wipes what a command said: the link gone, a :edit, a
-#       quickfix jump, :JupynvimEdit and a :w; a first use through a typed
-#       :edit with a tampered release. Within LIM s the held row says why,
-#       and for 1 s it stays, with no hit-enter prompt. The same first use
+#       quickfix jump, :JupynvimEdit, a :w and a :silent w (which have no row
+#       of their own to say their line on, so they hold it like the others,
+#       an ERROR that :silent does not hide); a first use through
+#       a typed :edit with a tampered release. Within LIM s the held row says
+#       why, and for 1 s it stays, with no hit-enter prompt. The same first use
 #       with auto_install = false: the old backend serves the file and for
 #       1 s no row says anything of auto_install, nor does :messages; the log
 #       has the line. And the good release's update notice, an INFO, which at
@@ -201,7 +212,11 @@
 #   G23 a literal :silent around a connect or a :w, which hides a plain line
 #       but keeps errors, as Vim's own do: nothing at core_path from a
 #       mapping, a working backend typed, a :silent w with the link gone: the
-#       ERROR is on the held row and once in :messages. A WARN (a working
+#       line of the failed start is why the write failed, an ERROR, which
+#       :silent does not hide: the last row shows it after the write,
+#       :messages has it once, the buffer stays modified. A :silent w whose
+#       backend dies while the write waits: the exit's own WARN is hidden,
+#       the write's line, an ERROR, shows the same way. A WARN (a working
 #       backend in a directory that cannot be written) stays hidden, as
 #       :silent says, and the log has it; it was not told, so the next
 #       deploy with no :silent then says it on the held row. Control: the
@@ -213,7 +228,7 @@
 #       directory that cannot be written: the WARN is held and the jump's own
 #       line keeps the last line, and :messages has each once. A
 #       vim.notify that rewrites the line and hands it on to Neovim's own:
-#       the rewritten line stays at the hit-enter prompt
+#       the rewritten whole line stays at the hit-enter prompt
 #   G25 'cmdheight' 0: a notice is held until a key is typed past its
 #       grace, past what paints after it. A typed :JupynvimConnect and the
 #       same from a <Cmd> mapping, each with a tampered release (the remote
@@ -710,17 +725,44 @@ connect() {
 }
 # the ping's answer (or what came instead), once the mapping wrote one
 ping_answer() { jnv_wait_lines "$WORK/ping" 0 25; cat "$WORK/ping" 2>/dev/null; }
+# tree_runs PID BIN: the pids of PID and of what runs under it whose command
+# begins with the path BIN, one a line. The process nvim spawned is ssh (the
+# stand-in under test); the remote's shell under it waits for the backend,
+# which is a process of its own: the wrapper of M._build_ssh_cmd runs the
+# command word from a sh that stays, so ssh's end ends the session.
+tree_runs() {
+  ps -axo pid=,ppid=,command= | awk -v root="$1" -v bin="$2" '
+    { pid = $1; ppid = $2; $1 = ""; $2 = ""; sub(/^ +/, ""); par[pid] = ppid; cmd[pid] = $0 }
+    END {
+      for (p in cmd) {
+        q = p
+        while (q != "" && q != 0 && !(q in seen)) {
+          if (q == root) { if (index(cmd[p], bin) == 1) print p; break }
+          q = par[q]
+        }
+      }
+    }'
+}
 # backend_runs LABEL NAME: the backend nvim spawned runs case NAME's remote
-# binary. It is the process nvim spawned (ssh, the remote's shells and the
-# backend each exec the next), so its pid is the one the mapping wrote.
+# binary: a process under the one the mapping wrote (PID), whose command is
+# that binary. Its pids are kept for backend_gone.
 backend_runs() {
   PID="$(cat "$WORK/corepid" 2>/dev/null)"
   RBIN="$WORK/home-$2/.local/bin/jupynvim-core"
-  holds "$1 the backend runs the remote's binary (pid ${PID:-none})" \
-    '[ -n "$PID" ] && ps -p "$PID" -o command= 2>/dev/null | grep -qF "$RBIN"'
+  BPIDS=""
+  [ -z "$PID" ] || BPIDS="$(tree_runs "$PID" "$RBIN" | tr '\n' ' ')"
+  holds "$1 the backend runs the remote's binary (pid ${PID:-none}, the binary ${BPIDS:-none})" \
+    '[ -n "$PID" ] && [ -n "$BPIDS" ]'
 }
-# quit_case LABEL: :qa!, then no backend is left within 10 s
-backend_gone() { [ -n "$PID" ] && ! ps -p "$PID" >/dev/null 2>&1; }
+# quit_case LABEL: :qa!, then no backend is left within 10 s: neither the
+# process nvim spawned nor the binary under it
+backend_gone() {
+  [ -n "$PID" ] || return 1
+  ps -p "$PID" >/dev/null 2>&1 && return 1
+  local b
+  for b in ${BPIDS:-}; do ps -p "$b" >/dev/null 2>&1 && return 1; done
+  return 0
+}
 quit_case() {
   quit_nvim
   T0="$(now)"
@@ -816,8 +858,23 @@ auto_messages() {
 # run's own cleanup removes it)
 readonly_bin() { chmod a-w "$WORK/home-$1/.local/bin"; }
 writable_bin() { chmod u+w "$WORK/home-$1/.local/bin"; }
-WFAIL="jupynvim: fs_write failed; see the log"
-RFAIL="jupynvim: fs_read failed; see the log"
+# The link goes (link_gone: the backend that answered is killed) and the next
+# call starts a backend through a link that is down. That start fails, and its
+# exit says one line (recover.lua, the start failure of an alias with no
+# notebook): the line of what the call needed (a write, a read) is not said
+# again (M._call_failed branch 1), it goes to the log. At 80 columns the held
+# row has the third form of the line, and the log the whole one.
+NOSTART_LINK="jupynvim: fake did not start; :JupynvimConnect fake"
+NOSTART_LINK_WHOLE="jupynvim: the fake backend could not be started (connection failed: ssh: connect to host fake.invalid port 22: Operation timed out). :JupynvimConnect fake if the connection is gone"
+# what the log has for a call whose backend did not start, that exit said
+NOTSAID="not said again, the start of the fake backend said it: "
+WFAIL="$NOSTART_LINK"
+RFAIL="$NOSTART_LINK"
+# A backend that answered and dies while a write waits for it (G23f): the
+# write fails with the editor's own line for that exit (recover.lua, a remote
+# call in flight at the exit), fitted at 80 columns, the whole line in the log
+WEXIT="jupynvim: the fake backend exited (SIGKILL); :JupynvimConnect fake"
+WEXIT_WHOLE="jupynvim: the fake backend exited (SIGKILL); :JupynvimConnect fake if the connection is gone"
 # info_has TEXT: an INFO of ours shows TEXT where it shows: the held row at
 # 'cmdheight' 0, else the last line
 info_has() { if [ -n "$CH0" ]; then held_has "$1"; else last_has "$1"; fi; }
@@ -847,7 +904,7 @@ link_gone() {
   local pid; pid="$(backend_pid fake)"
   [ -z "$pid" ] || kill -9 "$pid"
   T0="$(now)"
-  poll "$LIM" held_shows "exited (code="
+  poll "$LIM" held_shows "exited (SIGKILL)"
   holds "$CASE $1: the backend's exit is held (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
 }
 no_head() { ! cap | grep -qF "Autocommands for"; }
@@ -861,6 +918,34 @@ says() {
   holds "$CASE $1: for 1 s after it stays, no hit-enter prompt, no error head, nothing raised" \
     'steady 1 held_has "$WANT" && no_prompt && no_head && no_raise'
   cap | grep -v '^ *$' | tail -n 3
+}
+# says_plain LABEL LINE: a line of the editor's own a write at 'cmdheight' 1
+# in Normal mode says on the message row (M._say_own; why the write failed is
+# an ERROR, said after the write): on the last row, not a held one. Within LIM
+# s the last line is LINE, and so it stays, with no hit-enter prompt, no error
+# head, nothing raised
+says_plain() {
+  WANT="$2"
+  poll "$LIM" last_has "$WANT"
+  holds "$CASE $1: within $LIM s the last line shows: $WANT (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
+  holds "$CASE $1: for 1 s after it stays, no hit-enter prompt, no error head, nothing raised" \
+    'steady 1 last_has "$WANT" && no_prompt && no_head && no_raise'
+  cap | grep -v '^ *$' | tail -n 3
+}
+# err_sgr: the foreground tmux writes for ErrorMsg in this Neovim, as the
+# parameters of its escape (38;2;R;G;B with 'termguicolors', else the cterm
+# color's). rec types a line, which takes the last row: read it before what it
+# is compared with is on screen.
+err_sgr() {
+  rec "(function() local h = vim.api.nvim_get_hl(0, { name = 'ErrorMsg', link = false }) if vim.o.termguicolors then return h.fg and ('38;2;%d;%d;%d'):format(math.floor(h.fg / 65536), math.floor(h.fg / 256) % 256, h.fg % 256) or '' end local c = h.ctermfg if not c then return '' end if c < 8 then return 30 + c elseif c < 16 then return 82 + c end return '38;5;' .. c end)()"
+}
+# last_painted SGR: the last row is drawn in that foreground (an ERROR's
+# color, not a WARN's); held_painted SGR: the held row is
+last_painted() {
+  [ -n "$1" ] && tmux capture-pane -e -p -t "=$S:" | tail -n 1 | grep -qE -- "(\[|;)$1(m|;)"
+}
+held_painted() {
+  [ -n "$1" ] && tmux capture-pane -e -p -t "=$S:" | sed -n "${HROW}p" | grep -qE -- "(\[|;)$1(m|;)"
 }
 # says_info LABEL LINE: an INFO of ours, which is never held: within LIM s
 # it shows LINE where an INFO shows (info_has), and so it stays; at
@@ -935,7 +1020,8 @@ log_count() { cat "$(cache_of "$NAME")/lua.log" 2>/dev/null | grep -cF -- "$1"; 
 logged_more() { [ "$(log_count "$1")" -gt "$2" ]; }
 no_call_row() { ! cap | tail -n 2 | grep -qE " failed: |backend not running|exited \(code="; }
 # route LABEL LOGGED DO...: DO runs a command with the remote's backend out of
-# reach, and LOGGED, the line the caller has for that, goes to the log; then
+# reach, and LOGGED, the line the log has for that (the caller's failure is not
+# said again, the start of the backend said it), goes to the log; then
 # the last line is $WANT and stays
 # (WANT and WHOLE, or for the explorer's / RWANT and RWHOLE): when WHOLE is
 # set, :messages has one more WHOLE after it, the whole line of what the
@@ -972,19 +1058,19 @@ g19() {
   LOGINSH="$WORK/loginsh-slow"
   launch_case "$NAME" "$2" "$3"
   LOGINSH=
-  route ":JupynvimOpenRemote" "jupynvim open failed: " typed "JupynvimOpenRemote fake:nb.ipynb"
+  route ":JupynvimOpenRemote" "$NOTSAID" typed "JupynvimOpenRemote fake:nb.ipynb"
   redeploy
-  route ":edit of a remote notebook" "jupynvim open failed: " typed "edit jupynvim://fake/nb.ipynb"
+  route ":edit of a remote notebook" "$NOTSAID" typed "edit jupynvim://fake/nb.ipynb"
   redeploy
-  route ":edit of a remote file" "jupynvim: fs_read failed: " typed "edit jupynvim://fake/a.py"
+  route ":edit of a remote file" "$NOTSAID" typed "edit jupynvim://fake/a.py"
   typing "G19 $NAME"
   redeploy
-  route ":JupynvimGrep" "jupynvim: search failed: " typed "JupynvimGrep fake needle"
+  route ":JupynvimGrep" "$NOTSAID" typed "JupynvimGrep fake needle"
   redeploy
   typed "JupynvimConnect fake"
   poll "$LIM" screen_has "[fake] error"
   holds "G19 $NAME :JupynvimConnect: within $LIM s the explorer says its listing failed (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
-  RWANT="${G19_SLASH_WANT:-}" RWHOLE="${G19_SLASH_WHOLE:-}" route "/ in the explorer" "jupynvim: find_files failed: " keys "/"
+  RWANT="${G19_SLASH_WANT:-}" RWHOLE="${G19_SLASH_WHOLE:-}" route "/ in the explorer" "$NOTSAID" keys "/"
   quit_nvim
 }
 # At 80 columns the line for a backend that could not start after the
@@ -1528,13 +1614,17 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> '\''%s'\''\nwhile [ $# -gt 0 ]; do ca
   "$WORK/srun.log" > "$WORK/rbin/srun"
 chmod 755 "$WORK/rbin/srun"
 JOB="jupynvim: fake -> job 4242"
+# the notice before it, from the start of the backend in the job (use_job): its
+# two forms, the whole line first
+JOBSTART80="jupynvim: starting the fake backend in job 4242"
+JOBSTART50="jupynvim: starting in job 4242"
 srun_ran() { grep -q -- "^--jobid=4242 --overlap --unbuffered " "$WORK/srun.log" 2>/dev/null; }
 echo "-- G9 :JupynvimUseJob fake 4242, the master up, 50 columns"
 seed_connect g9a
 rm -f "$WORK/srun.log"
 launch_case g9a 50 "$WORK/rel-good" "" "$WORK/rbin:/usr/bin:/bin"
 typed "JupynvimUseJob fake 4242"
-connected G9a g9a fake "$JOB" "$DL80 | $DL50 | $UP80 | $UP50 | $UPDATED | $UPD50 | $JOB"
+connected G9a g9a fake "$JOB" "$DL80 | $DL50 | $UP80 | $UP50 | $UPDATED | $UPD50 | $JOBSTART80 | $JOBSTART50 | $JOB"
 holds "G9a the backend started through srun --jobid=4242 ($(head -n 1 "$WORK/srun.log" 2>/dev/null))" srun_ran
 quit_case G9a
 echo "-- G9 :JupynvimUseJob fake 4242, the master down, 80 columns"
@@ -2050,10 +2140,16 @@ PREPATH=
 typed "edit jupynvim://fake$R/x.txt"
 poll "$LIM" screen_has "hello there"
 holds "G21 the file opens (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
+EMSG="$(err_sgr)"
+holds "G21 ErrorMsg has a foreground (${EMSG:-none})" '[ -n "$EMSG" ]'
 send -l "Oedited"; send Escape
 link_gone ":w"
 typed "w"
-says ":w" "$WFAIL"
+# a write at 'cmdheight' 1 in Normal mode says the start failure's line on the
+# last row after the write, an ERROR as every failed write's line is (the
+# backend's exit above it is the held row)
+says_plain ":w" "$WFAIL"
+holds "G21 :w: an ERROR: the last row is painted in ErrorMsg's color ($EMSG)" 'last_painted "$EMSG"'
 holds "G21 :w: the buffer stays modified" '[ "$(rec "vim.bo.modified")" = true ]'
 # the held lines cover the right end of the statusline row at 'cmdheight' 1
 # until a key typed past their grace ends them
@@ -2065,18 +2161,18 @@ holds "G21 :w: once a key past the grace ends the hold, the statusline says modi
 
 msgs="$(messages)"
 holds "G21 :w: :messages has it" 'printf "%s\n" "$msgs" | grep -qF -- "$WFAIL"'
-holds "G21 :w: the log has the whole line" 'grep -qF "jupynvim: fs_write failed: " "$(cache_of g21)/lua.log"'
+holds "G21 :w: the log has the whole line" 'grep -qF -- "$NOSTART_LINK_WHOLE" "$(cache_of g21)/lua.log"'
+holds "G21 :w: the log has that the write's own line was not said again" 'grep -qF -- "$NOTSAID" "$(cache_of g21)/lua.log"'
 # a vim.notify of the user's that filters some lines and hands the rest on
 typed "lua _G.__own = vim.notify; vim.notify = function(m, l, o) return _G.__own(m, l, o) end"
 nv_sync
 typed "w"
-reason_at_prompt() { screen_has "$WFAIL" && ! no_prompt; }
-poll "$LIM" reason_at_prompt
-holds "G21 :w with a vim.notify that hands it on: within $LIM s the reason is at the hit-enter prompt (${SEEN_AT:-never} s)" \
-  '[ -n "$SEEN_AT" ]'
-holds "G21 :w with a vim.notify that hands it on: and it stays there for 1 s" 'steady 1 reason_at_prompt'
-cap | grep -v '^ *$' | tail -n 3
-send Enter
+# a notifier that only passes the line on (it reaches Neovim's own as it was
+# fitted, M._say_own) leaves the fitted line on the last row, an ERROR, with
+# no prompt
+says_plain ":w with a vim.notify that hands it on" "$WFAIL"
+holds "G21 :w with a vim.notify that hands it on: an ERROR: the last row is painted in ErrorMsg's color ($EMSG)" \
+  'last_painted "$EMSG"'
 typed "lua vim.notify = _G.__own"
 nv_sync
 typed "edit jupynvim://fake$R/y.txt"
@@ -2166,7 +2262,7 @@ holds "G18 at 80: for 1 s after, it stays on the held row, no row says the backe
   'steady 1 held_has "$NOSTART" && no_exit_row && no_prompt'
 cap | grep -v '^ *$' | tail -n 2
 C="$(cache_of g18)"
-holds "G18 at 80: the log has the listing's failure" 'grep -qF "jupynvim: fs_list failed: " "$C/lua.log"'
+holds "G18 at 80: the log has that the listing's failure was not said again" 'grep -qF -- "$NOTSAID" "$C/lua.log"'
 n="$(messages_has "$WHOLE80")"
 holds "G18 at 80: :messages has the whole line, saying no backend started ($n)" '[ "$n" -ge 1 ]'
 # the reconnect on a screen where the whole notice fits, and where the
@@ -2203,10 +2299,21 @@ PREPATH=
 typed "edit jupynvim://fake$R/x.txt"
 poll "$LIM" screen_has "hello there"
 holds "G22 the file opens (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
+EMSG="$(err_sgr)"
+holds "G22 ErrorMsg has a foreground (${EMSG:-none})" '[ -n "$EMSG" ]'
 send -l "Oedited"; send Escape
 link_gone ":w"
 typed "w"
+# the line is why the write failed: an ERROR, held (H0747)
 says ":w" "$WFAIL"
+holds "G22 :w: an ERROR: the held row is painted in ErrorMsg's color ($EMSG)" 'held_painted "$EMSG"'
+# a :silent w: the same ERROR, which :silent does not hide
+clear_held
+typed "silent w"
+says ":silent w" "$WFAIL"
+holds "G22 :silent w: an ERROR: the held row is painted in ErrorMsg's color ($EMSG)" 'held_painted "$EMSG"'
+holds "G22 :silent w: the buffer stays modified" '[ "$(rec "vim.bo.modified")" = true ]'
+clear_held
 typed "edit jupynvim://fake$R/y.txt"
 says ":edit" "$RFAIL"
 clear_held
@@ -2331,11 +2438,43 @@ holds "G23 the file opens (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
 send -l "Oedited"; send Escape
 link_gone ":silent w"
 typed "silent w"
-says ":silent w" "$WFAIL"
+# The write's line is the start failure's, why the write failed: an ERROR,
+# said after the write, which a literal :silent does not hide (H0747; MAIN's
+# held ERROR before the restart work). The log has it whole.
+says_plain ":silent w" "$WFAIL"
 holds "G23 :silent w: the buffer stays modified" '[ "$(rec "vim.bo.modified")" = true ]'
 n="$(messages_has "$WFAIL")"
 holds "G23 :silent w: :messages has it exactly once ($n)" '[ "$n" = 1 ]'
+holds "G23 :silent w: the log has the start failure's whole line" 'grep -qF -- "$NOSTART_LINK_WHOLE" "$(cache_of g23e)/lua.log"'
 quit_nvim
+echo "-- G23 a remote file edited, its backend dies while :silent w waits, 80x24"
+R="$WORK/home-g23f"
+seed_home g23f "$BIN"
+printf 'hello there\n' > "$R/x.txt"
+launch_case g23f 80 "$WORK/rel-good"
+typed "edit jupynvim://fake$R/x.txt"
+poll "$LIM" screen_has "hello there"
+holds "G23 the file opens (${SEEN_AT:-never} s)" '[ -n "$SEEN_AT" ]'
+send -l "Oedited"; send Escape
+backend_pid fake > /dev/null
+backend_runs G23f g23f
+# the backend stops answering (as a link that is gone but not yet noticed),
+# the write goes out and waits, and the backend dies under it
+for b in $BPIDS; do kill -STOP "$b"; done
+send -l ":silent w"; send Enter
+T0="$(now)"
+perl -e 'select undef, undef, undef, 0.6'
+for b in $BPIDS; do kill -9 "$b"; done
+# The exit's own line is a WARN, which :silent hides; the write's line names
+# the way back and is why the write failed: an ERROR said after the write,
+# which :silent does not hide.
+says_plain ":silent w, the backend dead while it waits" "$WEXIT"
+holds "G23 :silent w, the backend dead while it waits: the buffer stays modified" '[ "$(rec "vim.bo.modified")" = true ]'
+n="$(messages_has "$WEXIT")"
+holds "G23 :silent w, the backend dead while it waits: :messages has it exactly once ($n)" '[ "$n" = 1 ]'
+n="$(grep -cF -- "$WEXIT_WHOLE" "$(cache_of g23f)/lua.log" 2>/dev/null)"
+holds "G23 :silent w, the backend dead while it waits: the log has the whole line ($n)" '[ "$n" -ge 1 ]'
+quit_case G23f
 
 # ── G24 'cmdheight' 1, the command's own line ───────────
 CASE=G24
@@ -2396,9 +2535,11 @@ link_gone ":w"
 typed "lua _G.__own = vim.notify; vim.notify = function(m, l, o) return _G.__own('[app] ' .. m, l, o) end"
 nv_sync
 typed "w"
-reason_at_prompt() { screen_has "[app] $WFAIL" && ! no_prompt; }
+# a notifier that is not Neovim's own gets the whole line, which wraps
+NOSTART_APP="[app] jupynvim: the fake backend could not be started"
+reason_at_prompt() { screen_has "$NOSTART_APP" && ! no_prompt; }
 poll "$LIM" reason_at_prompt
-holds "G24 a vim.notify that rewrites and hands on: within $LIM s [app] $WFAIL is at the hit-enter prompt (${SEEN_AT:-never} s)" \
+holds "G24 a vim.notify that rewrites and hands on: within $LIM s $NOSTART_APP is at the hit-enter prompt (${SEEN_AT:-never} s)" \
   '[ -n "$SEEN_AT" ]'
 holds "G24 a vim.notify that rewrites and hands on: and it stays there for 1 s" 'steady 1 reason_at_prompt'
 cap | grep -v '^ *$' | tail -n 3
@@ -2799,7 +2940,8 @@ AUTO_OFF=
 connect
 ans="$(ping_answer)"
 holds "G17d the backend placed by hand answers the ping ($ans)" '[ "$ans" = pong ]'
-JOBEXIT="jupynvim-core (fake) exited (code=1)"
+JOBEXIT="jupynvim: fake did not start; :JupynvimUseJob fake <new jobid>"
+JOBEXIT_WHOLE="jupynvim: the fake backend could not be started (code=1: srun: error: Unable to confirm allocation for job 4242: Invalid job id specified). :JupynvimUseJob fake <new jobid> if its job ended, :JupynvimConnect fake if the connection is gone"
 typed "JupynvimUseJob fake 4242"
 poll "$LIM" held_has "$JOBEXIT"
 holds "G17d :JupynvimUseJob, its srun exits 1: within $LIM s the held row shows: $JOBEXIT (${SEEN_AT:-never} s)" \
@@ -2808,6 +2950,7 @@ holds "G17d for half a second after, the held row keeps it, no row says anything
   'steady 0.5 held_has "$JOBEXIT" && no_auto_said'
 m="$(auto_messages)"
 holds "G17d :messages has nothing of auto_install ($m)" '[ "$m" = 0 ]'
+holds "G17d the log has the whole line, with the srun's code" 'grep -qF -- "$JOBEXIT_WHOLE" "$(cache_of g17d)/lua.log"'
 quit_nvim
 
 # ── G30 a failed download, then :JupynvimConnect ────────

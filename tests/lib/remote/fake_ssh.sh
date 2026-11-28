@@ -59,7 +59,7 @@
 #
 # env, head, perl and rm are named by path, so a test may give the caller a
 # PATH without them. Besides the log, JNV_FAKE_MASTER and JNV_FAKE_REFUSE it
-# touches no file, and it sets no trap.
+# touches no file, and it sets no trap. It runs a backend's wrapper as a child (see the end).
 
 log() {
   if [ -n "${JNV_FAKE_SSH_LOG:-}" ]; then printf '%s\n' "$1" >> "$JNV_FAKE_SSH_LOG"; fi
@@ -160,4 +160,16 @@ if [ -n "${JNV_FAKE_FLIP:-}" ]; then
     }' "$JNV_FAKE_FLIP" | /usr/bin/env -i "$@" "${JNV_FAKE_SHELL:-/bin/sh}" -c "$command"
   exit $?
 fi
+# The backend's own command (the waiting sh of _build_ssh_cmd: `exec env
+# JNV_CMD=...`) is a session on the remote, with the ssh client a process of its
+# own beside it: a signal to the client (Client:stop sends SIGTERM) ends the
+# client alone, and the session ends as sshd ends it, by the close of its stdin,
+# which the backend reads to its end. Run by exec, the client and the waiting sh
+# would be one process, and the sh, which traps TERM to wait for its child's
+# status, would outlive the stop. Every other command is exec'd as before.
+case $command in
+  "exec env JNV_CMD="*)
+    /usr/bin/env -i "$@" "${JNV_FAKE_SHELL:-/bin/sh}" -c "$command"
+    exit $? ;;
+esac
 exec /usr/bin/env -i "$@" "${JNV_FAKE_SHELL:-/bin/sh}" -c "$command"

@@ -116,6 +116,18 @@ RPC.spawn = function(o)
     end
     return call(self, method, params, cb)
   end
+  -- a plain start asks for a call that carries a check (Client:call_checked): the same record
+  local call_checked = c.call_checked
+  c.call_checked = function(self, method, params, cb, check)
+    calls[#calls + 1] = { side = side, method = method, params = params or {}, sync = false }
+    local inj = INJECT[method]
+    if inj and inj.side == side and inj.n > 0 then
+      inj.n = inj.n - 1
+      vim.schedule(function() if cb then cb(inj.err, nil) end end)
+      return
+    end
+    return call_checked(self, method, params, cb, check)
+  end
   c.call_sync = function(self, method, params, timeout)
     calls[#calls + 1] = { side = side, method = method, params = params or {}, sync = true }
     local d = DURING[method]
@@ -2844,6 +2856,11 @@ end)
 
 section("with its backend gone, a remote notebook spawns nothing", function()
   local stub = J.clients.stub
+  -- As :JupynvimDisconnect stops it: the notebooks on it wait for a connection
+  -- and nothing starts the backend again. A backend that is only stopped comes
+  -- back at once with its notebooks restored (tests/spec/restart/restart_spec.lua), and
+  -- this section is about what a notebook does while no backend is there.
+  stub.detach_only = J._notice_text.disconnected:format("stub", "stub")
   local sp0, t0 = spawned.remote, vim.uv.hrtime()
   stub:stop()
   wait(10000, function() return J.clients.stub == nil end)

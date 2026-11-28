@@ -10,7 +10,10 @@
 #   2. closed terminal  the tmux session is killed, so the pane hangs up
 #   3. killed backend   kill -9 of the backend: the kernel guard process
 #                       stops the kernel and removes the dir, and nvim keeps
-#                       the notebook on screen
+#                       the notebook on screen. The editor starts a new
+#                       backend and the notebook's kernel at once; once it
+#                       quits, the new backend's kernel, guard, dir and file
+#                       are gone too
 #   4. killed nvim      kill -9 of nvim: the backend reads the end of its
 #                       input and exits as after :qa
 #
@@ -223,6 +226,18 @@ record() {
   esac
 }
 
+# in_use FILE: the file is below the dir of a backend that runs and is not the
+# recorded one: the editor started it after the recorded backend died (the
+# recovery), and its kernel's file is in use, not left over. The case that
+# quits the editor afterwards checks that those files go too.
+in_use() {
+  local dir name pid
+  dir="${1%/kernel-*}"; name="${dir##*/}"
+  case "$name" in core-*-*-*) ;; *) return 1 ;; esac
+  pid="${name#core-*-}"; pid="${pid%%-*}"
+  [ -n "$pid" ] && [ "$pid" != "$CORE" ] && alive "$pid" && is_core "$(cmd_of "$pid")"
+}
+
 # left: what of the recorded case is still there, one line each
 left() {
   local f seen=" "
@@ -234,6 +249,7 @@ left() {
     [ -n "$f" ] && { [ -e "$f" ] || [ -L "$f" ]; } || continue
     case "$seen" in *" $f "*) continue ;; esac
     seen="$seen$f "
+    in_use "$f" && continue
     echo "connection file $f"
   done
 }
@@ -285,7 +301,19 @@ case_closed() {
   check_gone "$L" 5
 }
 
-# 3. a killed backend: nvim keeps the notebook on screen
+# recovered: a backend other than the recorded one runs under the pane with a
+# kernel (CORE is then that backend, else it is left as it was)
+recovered() {
+  local old="$CORE" c k=""
+  find_core && [ "$CORE" != "$old" ] || { CORE="$old"; return 1; }
+  for c in $(pgrep -P "$CORE"); do
+    case "$(cmd_of "$c")" in *ipykernel_launcher*) k="$c" ;; esac
+  done
+  [ -n "$k" ] || { CORE="$old"; return 1; }
+}
+
+# 3. a killed backend: nvim keeps the notebook on screen, starts a new backend
+# and the notebook's kernel at once, and leaves nothing of them either
 case_backend() {
   local L="killed backend"
   launch "$L" && run_cell "$L" && record "$L" || return
@@ -298,7 +326,13 @@ case_backend() {
   else
     fail "$L: nvim no longer shows the notebook"
   fi
-  quit_nvim "$L"
+  if poll 40 recovered && record "$L, restarted"; then
+    quit_nvim "$L"
+    check_gone "$L, restarted" 5
+  else
+    fail "$L: no new backend with a kernel within 40s of the kill"
+    quit_nvim "$L"
+  fi
 }
 
 # 4. a killed nvim: the backend reads the end of its input

@@ -5,7 +5,8 @@ use serde_json::{json, Value as Json};
 use uuid::Uuid;
 
 use super::{arg_path, Server};
-use crate::notebook::CellType;
+use crate::notebook::fileform;
+use crate::notebook::{CellType, Notebook};
 use crate::session::Session;
 
 impl Server {
@@ -18,6 +19,47 @@ impl Server {
         self.sessions.insert(id.clone(), session.clone());
         let snap = session.snapshot();
         Ok(json!({ "session_id": id, "snapshot": snap }))
+    }
+
+    /// Recreate a session from the editor's copy of a notebook, so unsaved
+    /// edits and outputs survive a backend restart. Every value is the
+    /// editor's. The file at the path is read once, only to keep its form for
+    /// what the editor did not change (key order, 1.0 against 1, the line
+    /// breaks and list form of image data; see fileform.rs). The cells pair
+    /// with the file's by id, else by the `file_index` the editor sends for
+    /// each cell (the place it had in the file it read, carried through the
+    /// user's inserts, deletes and moves). A missing or blank file, or one
+    /// that is not a JSON object, is not used, and the log line says which.
+    /// Only a regular file is read, and the read never waits (a pipe or a
+    /// device at the path is not used). The file is written by the next save,
+    /// as with any session.
+    pub(super) async fn restore_session(&self, p: Json) -> Result<Json> {
+        let started = std::time::Instant::now();
+        let path = arg_path(&p, "path")?;
+        let file_index = fileform::file_indexes(&p);
+        let (mut nb, ids) = Notebook::from_model(p)?;
+        let cells = nb.cells.len();
+        let form_started = std::time::Instant::now();
+        let form = match fileform::read_regular_file(&path).await {
+            Ok(None) => "none".to_string(),
+            Err(why) => format!("not used ({why})"),
+            Ok(Some(bytes)) if bytes.iter().all(u8::is_ascii_whitespace) => "none".to_string(),
+            Ok(Some(bytes)) => match serde_json::from_slice::<Json>(&bytes) {
+                Err(e) => format!("not used ({e})"),
+                Ok(v) if !v.is_object() => "not used (not a JSON object)".to_string(),
+                Ok(v) => format!("kept for {} cells", fileform::keep_file_form(&mut nb, v, file_index.as_deref())),
+            },
+        };
+        let form_ms = form_started.elapsed().as_secs_f64() * 1000.0;
+        let id = Uuid::new_v4().to_string();
+        let session = Session::restore(id.clone(), path.clone(), nb);
+        self.sessions.insert(id.clone(), session);
+        tracing::info!(
+            "restore_session {}: {cells} cells in {:.1} ms; file form: {form} in {form_ms:.1} ms",
+            path.display(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(json!({ "session_id": id, "ids": ids }))
     }
 
     pub(super) async fn close(&self, p: Json) -> Result<Json> {

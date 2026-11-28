@@ -379,6 +379,25 @@ do
   pcall(vim.cmd, "bwipeout!")
 end
 
+-- ── a read that fails leaves a notebook-aware server its document ────────
+do
+  local p = write_nb("ty-failed-read", {
+    kernelspec = { display_name = "P", language = "python", name = "python3" } })
+  nbmsgs = {}
+  local buf = edit(p)
+  vim.wait(300)
+  local before = names(clients(buf))
+  local f = io.open(p, "w"); f:write("<<<<<<< HEAD\nnot json at all\n"); f:close()
+  pcall(vim.cmd, "edit!")
+  vim.wait(1500)
+  chk("through a read that fails the server keeps its one notebook document",
+      vim.deep_equal(nbmsgs, { "notebookDocument/didOpen" }), vim.inspect(nbmsgs))
+  chk("and the clients stay attached", vim.deep_equal(names(clients(buf)), before),
+      vim.inspect(names(clients(buf))) .. " / " .. vim.inspect(before))
+  chk("and none is started again", running("tyfake", tmp) == 1, running("tyfake", tmp) .. " running")
+  pcall(vim.cmd, "bwipeout!")
+end
+
 -- ── what a kernel start does depends on the kernel that started ──────────
 do
   -- a .venv beside the notebook, with a python in it
@@ -398,10 +417,13 @@ do
 
   local calls = {}
   local function fake(started)
-    return { job = 1, call = function(_, method, params, cb)
+    local client = { job = 1, call = function(_, method, params, cb)
       calls[#calls + 1] = { method = method, params = params }
       if method == "start_kernel" and cb then cb(nil, started) end
     end }
+    -- a plain start asks the client for a call that carries a check; nothing is held here
+    client.call_checked = function(self, method, params, cb) return self.call(self, method, params, cb) end
+    return client
   end
   local real = J._ensure_client
   local function start(started)

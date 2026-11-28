@@ -543,7 +543,7 @@ case("L9 core.log: the backend's own lines", function()
   local res, ms = run_core(dir)
   local s = read_file(dir .. "/core.log") or ""
   chk("L9 the backend started, logged and ended", fine(res) and s:find("jupynvim-core starting", 1, true) ~= nil
-      and s:find("jupynvim-core exiting cleanly", 1, true) ~= nil, show(res))
+      and s:find("jupynvim-core exiting (Clean, code 0)", 1, true) ~= nil, show(res))
   chk("L9 core.log was emptied before the first new line: it holds only this run's lines",
       #s <= 4096 and s:find(" O line ", 1, true) == nil and s:sub(-1) == "\n", #s)
   local old, oerr, osize = parse(dir .. "/core.log.1")

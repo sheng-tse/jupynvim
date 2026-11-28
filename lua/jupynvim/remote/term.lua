@@ -557,7 +557,8 @@ function M.open(alias, opts)
     }, 10000)
   end
   local err, res = spawn(shell)
-  if err and shell ~= "bash" and not client.dead then
+  -- a line of the editor's own says no backend answered, not that a shell is missing
+  if err and shell ~= "bash" and not client.dead and not J._own_line(err) then
     -- configured shell missing on this remote: never lock the user out
     vim.notify("jupynvim: shell '" .. shell .. "' unavailable on " .. alias ..
                " (" .. tostring(err) .. "); using bash.\n" ..

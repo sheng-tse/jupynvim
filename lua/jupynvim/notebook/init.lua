@@ -6,7 +6,7 @@
 --   • for each cell: line ranges in buffer, extmark ids for header/footer/outputs
 --
 -- The buffer text is the concatenation of cell sources separated by single
--- "marker" lines (CELL_SEP). Cell ids are NOT stored in the buffer text — we
+-- "marker" lines (CELL_SEP). Cell ids are NOT stored in the buffer text; we
 -- recover them by walking marker positions in order against our `cells` list.
 
 local HtmlTable = require("jupynvim.notebook.html_table")
@@ -797,11 +797,29 @@ end
 -- (which runs per keystroke) never rescans or rejoins it. The backend keeps
 -- its own copy of every output for saving, so the .ipynb is untouched.
 local B64_IMAGE = { "image/png", "image/jpeg", "image/gif" }
+-- The same three types are listed twice more: B64_IMAGE in ipynb.lua (a set;
+-- the Lua writer keeps the file's form of these values) and in
+-- core/src/notebook/fileform.rs (the backend's restore). A test keeps the lists equal.
+M._B64_IMAGE = B64_IMAGE
+-- Whether v is a list of strings (and nothing else in it).
+local function string_list(v)
+  local n = 0
+  for k, x in pairs(v) do
+    if type(k) ~= "number" or type(x) ~= "string" then return false end
+    n = n + 1
+  end
+  return n == #v
+end
+
+-- Only a string or a list of strings is image data this can clean. Any other
+-- value (a number, a list that holds one) is left as it is: it is neither
+-- joined into a string nor dropped.
 function M.normalize_output_data(data)
   if type(data) ~= "table" then return end
   local clean = require("jupynvim.notebook.image").clean_b64
   for _, mime in ipairs(B64_IMAGE) do
-    if data[mime] ~= nil then data[mime] = clean(data[mime]) end
+    local v = data[mime]
+    if type(v) == "string" or (type(v) == "table" and string_list(v)) then data[mime] = clean(v) end
   end
 end
 
@@ -811,7 +829,7 @@ local function replace_display(outputs, ev)
   local n = 0
   for _, o in ipairs(outputs) do
     if o.transient and o.transient.display_id == ev.display_id then
-      o.data, o.metadata = ev.data, ev.metadata or {}
+      o.data, o.metadata = ev.data, ev.metadata or vim.empty_dict()
       -- the rev bumps the output memo, which keys on lengths and would miss
       -- a same-length update
       o._rev = (o._rev or 0) + 1
@@ -843,13 +861,13 @@ function M.apply_output_event(outputs, ev)
       output_type = "execute_result",
       execution_count = ev.execution_count,
       data = ev.data,
-      metadata = ev.metadata or {},
+      metadata = ev.metadata or vim.empty_dict(),
     })
   elseif kind == "display_data" then
     table.insert(outputs, {
       output_type = "display_data",
       data = ev.data,
-      metadata = ev.metadata or {},
+      metadata = ev.metadata or vim.empty_dict(),
       -- display_id lives here in memory only, for update_display_data
       transient = (type(ev.transient) == "table" and ev.transient.display_id) and ev.transient or nil,
     })
@@ -877,6 +895,11 @@ function M.create(buf, path, session_id, snapshot)
     buf = buf,
     path = path,
     session_id = session_id,
+    -- What a restore needs and the editor never shows: the file's notebook
+    -- metadata and format, and per cell its metadata and unknown fields.
+    metadata = type(snapshot.metadata) == "table" and snapshot.metadata or vim.empty_dict(),
+    nbformat = tonumber(snapshot.nbformat) or 4,
+    nbformat_minor = tonumber(snapshot.nbformat_minor) or 5,
     cells = {},
     cell_state = {},
     border_ns = vim.api.nvim_create_namespace("jupynvim.border:" .. buf),
@@ -902,6 +925,17 @@ function M.create(buf, path, session_id, snapshot)
       source = source,
       execution_count = c.execution_count,
       outputs = c.outputs or {},
+      metadata = type(c.metadata) == "table" and c.metadata or nil,
+      extra = type(c.extra) == "table" and c.extra or nil,
+      -- The place this cell has in the file it was read from (0-based; the
+      -- cells before it are already in nb.cells). A cell is a table that
+      -- inserts, deletes and moves carry along, so it still names the file's
+      -- cell after them, and a cell the editor makes has none. A restore pairs
+      -- cells with the file's by it where an id cannot (a notebook without
+      -- cell ids, or a file whose cells repeat one: the open gives the later
+      -- ones fresh ids), so the file keeps its own form for every cell nobody
+      -- touched.
+      file_index = #nb.cells,
     })
     -- restore the execution bar's duration from saved timing metadata,
     -- so "[n] ✓ 0.3s" survives :wq + reopen like VSCode
@@ -1070,6 +1104,90 @@ function Notebook:get_cell(cell_id)
   end
 end
 
+-- The model restore_session takes: what the backend needs to rebuild the
+-- session without the file. Metadata and extra fields are the editor's own
+-- tables, not copies (the metadata is a shallow copy only while widget models
+-- are exported into it, below). Outputs are shallow copies without the editor's `_`
+-- keys, so _rev never leaves the editor (the in-memory transient display id
+-- stays, for update_display_data after a restore; the backend drops it on save).
+-- file_index is the place the cell had in the file the notebook was read from
+-- (see M.create); it is never refreshed and matters only for a cell whose id
+-- names no single file cell. It only decides which of the file's cells a cell
+-- is paired with to keep the file's own form, and no value comes from it.
+function Notebook:to_model()
+  local Embedded = require("jupynvim.notebook.embedded")
+  local cells = {}
+  for i, c in ipairs(self.cells) do
+    local src = c.source or ""
+    if c.cell_type == "markdown" then src = Embedded.postprocess(c.id, src) end
+    local outputs
+    if c.cell_type == "code" then
+      outputs = {}
+      for j, o in ipairs(c.outputs or {}) do
+        local copy = {}
+        for k, v in pairs(o) do
+          if not (type(k) == "string" and k:sub(1, 1) == "_") then copy[k] = v end
+        end
+        outputs[j] = copy
+      end
+    end
+    local ec = c.execution_count
+    cells[i] = {
+      id = c.id,
+      cell_type = c.cell_type,
+      source = src,
+      execution_count = ec ~= vim.NIL and ec or nil,
+      outputs = outputs,
+      metadata = c.metadata or vim.empty_dict(),
+      extra = c.extra,
+      file_index = c.file_index,
+    }
+  end
+  local model = {
+    path = self.path,
+    nbformat = self.nbformat,
+    nbformat_minor = self.nbformat_minor,
+    metadata = self.metadata or vim.empty_dict(),
+    cells = cells,
+  }
+  -- The widget models the editor holds go in as the file's widget state, in
+  -- the shape the backend reads from a file (notebook/widgets.lua export), so a
+  -- restored session saves what an opened one would. The notebook's own
+  -- metadata is never changed: the model carries a shallow copy of it, and of
+  -- its `widgets` entry, with the state block set.
+  local list = Widgets.export(self.session_id)
+  if #list > 0 then
+    local state = {}
+    for _, m in ipairs(list) do
+      state[m.model_id] = {
+        model_name = m.model_name,
+        model_module = m.model_module,
+        model_module_version = m.model_module_version,
+        state = m.state,
+        buffers = (#m.buffers > 0) and m.buffers or nil,
+      }
+    end
+    local md = {}
+    for k, v in pairs(self.metadata or {}) do md[k] = v end
+    local w = {}
+    for k, v in pairs(md.widgets or {}) do w[k] = v end
+    w["application/vnd.jupyter.widget-state+json"] = { version_major = 2, version_minor = 0, state = state }
+    md.widgets = w
+    model.metadata = md
+  end
+  return model
+end
+
+-- The end stamp the backend wrote on a cell (shell.execute_reply, once the
+-- start is there and the end is not), with the same string it sent.
+local function stamp_end(cell, ended)
+  if not ended then return end
+  local ex = type(cell.metadata) == "table" and cell.metadata.execution
+  if type(ex) == "table" and ex["iopub.execute_input"] ~= nil and ex["shell.execute_reply"] == nil then
+    ex["shell.execute_reply"] = ended
+  end
+end
+
 -- Execution states follow JupyterLab's cell model: idle -> queued
 -- (JupyterLab: "scheduled") -> busy (JupyterLab: "running") -> idle. A run
 -- marks its cells queued the moment they are submitted, so the cells still
@@ -1212,6 +1330,12 @@ function Notebook:apply_cell_event(cell_id, ev)
     -- print let the next run fill the buffer with whatever it printed. A
     -- hidden output stays hidden, as JupyterLab keeps it collapsed.
     c._output_expanded = nil
+    -- The backend's start stamp in the cell's execution metadata, with the
+    -- same key and string it wrote (a new run replaces the old stamps).
+    if ev.started then
+      if type(c.metadata) ~= "table" then c.metadata = vim.empty_dict() end
+      c.metadata.execution = { ["iopub.execute_input"] = ev.started }
+    end
     -- start the execution stopwatch (drives the VSCode-style "[1] ✓ 0.1s"
     -- bar; live elapsed while busy, frozen duration once idle)
     if not stale then
@@ -1246,6 +1370,7 @@ function Notebook:apply_cell_event(cell_id, ev)
       st.exec_state = ev.state
     end
     self.cell_state[cell_id] = st
+    stamp_end(c, ev.ended)
   elseif kind == "execute_reply" then
     -- A run whose cell was cleared while it ran ends with its count, as
     -- JupyterLab sets it from the reply (an aborted reply has none). The
@@ -1254,6 +1379,7 @@ function Notebook:apply_cell_event(cell_id, ev)
     if (ec == nil or ec == vim.NIL) and type(ev.execution_count) == "number" and ev.execution_count > 0 then
       c.execution_count = ev.execution_count
     end
+    stamp_end(c, ev.ended)
     -- Nothing else changes. In particular a queued cell is NOT released here:
     -- the reply rides the shell channel and can land after the iopub idle
     -- that already finished the cell, i.e. after the cell was queued again

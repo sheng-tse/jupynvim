@@ -219,7 +219,7 @@ impl Server {
             // From here on only this kernel's events reach a cell: a kernel
             // this one replaces sends none, whatever it still had on its way.
             let kgen = session.retire_kernel();
-            // Drop alone doesn't kill the child process — only Kernel::kill
+            // Drop alone doesn't kill the child process; only Kernel::kill
             // does. Without explicit kill, re-calling start_kernel orphans
             // the previous ipykernel_launcher (process leak).
             if let Some(old) = slot.take() {
@@ -228,6 +228,20 @@ impl Server {
             *slot = Some(kernel);
             kgen
         };
+
+        // close removes the session before it takes the kernel out. A kernel
+        // stored after that close is invisible to it, so the session must be
+        // checked here: a session that is no longer registered keeps no kernel.
+        let registered = self
+            .sessions
+            .get(&sid)
+            .is_some_and(|s| Arc::ptr_eq(s.value(), &session));
+        if !registered {
+            if let Some(k) = session.kernel.write().await.take() {
+                let _ = k.kill().await;
+            }
+            return Err(anyhow!("session {sid} was closed while its kernel was starting"));
+        }
 
         // Every model of the previous kernel is dead from here on, so a widget
         // request in between is refused rather than sent to a kernel that does

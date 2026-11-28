@@ -1617,8 +1617,11 @@ local function first_cell(nb, sess, model_id)
   return nil
 end
 
-local function send_failed(err)
-  vim.notify("jupynvim: widget message failed: " .. tostring(err), vim.log.levels.WARN)
+-- The rule of every failed notebook call: a line of the editor's own is shown
+-- as it is, anything else behind this message's words.
+local function send_failed(nb, cl, err)
+  require("jupynvim")._call_failed(nb.alias, "widget message", err, cl, {
+    line = "jupynvim: widget message failed: " .. tostring(err), level = vim.log.levels.WARN })
 end
 
 -- A frontend change to a model. It is applied at once, as an update event
@@ -1642,7 +1645,8 @@ function W.set(nb, model_id, state, opts)
   bump(entry)
   touch(nb.session_id, sess, { model_id })
   local cell_id = opts.cell_id or first_cell(nb, sess, model_id)
-  require("jupynvim")._nb_client(nb):call("widget_update", {
+  local cl = require("jupynvim")._nb_client(nb)
+  cl:call("widget_update", {
     session_id = nb.session_id,
     model_id = model_id,
     state = next(state) ~= nil and state or vim.empty_dict(),
@@ -1650,7 +1654,7 @@ function W.set(nb, model_id, state, opts)
     buffers = bufs,
     cell_id = cell_id,
   }, function(err)
-    if err then send_failed(err) end
+    if err then send_failed(nb, cl, err) end
   end)
   return true
 end
@@ -1669,14 +1673,15 @@ function W.custom(nb, model_id, content, opts)
     content = vim.empty_dict()
   end
   local cell_id = opts.cell_id or first_cell(nb, sess, model_id)
-  require("jupynvim")._nb_client(nb):call("widget_custom", {
+  local cl = require("jupynvim")._nb_client(nb)
+  cl:call("widget_custom", {
     session_id = nb.session_id,
     model_id = model_id,
     content = content,
     buffers = opts.buffers or {},
     cell_id = cell_id,
   }, function(err)
-    if err then send_failed(err) end
+    if err then send_failed(nb, cl, err) end
   end)
   return true
 end

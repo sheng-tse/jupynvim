@@ -898,11 +898,93 @@ local function utf8_locale()
   end
   return nil
 end
+-- One word as M._sh_quote writes it, read as a POSIX shell reads it: what is
+-- inside single quotes as it is, a backslash outside them takes the next
+-- byte ('\'' is a quote, '\\' a backslash).
+local function unquote(w)
+  local out, i = {}, 1
+  while i <= #w do
+    local c = w:sub(i, i)
+    if c == "'" then
+      local j = w:find("'", i + 1, true) or (#w + 1)
+      out[#out + 1] = w:sub(i + 1, j - 1)
+      i = j + 1
+    elseif c == "\\" then
+      out[#out + 1] = w:sub(i + 1, i + 1)
+      i = i + 2
+    else
+      out[#out + 1] = c
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
 -- The command the spawn would run on the remote for the profile, and its
--- word for core_path (what follows exec).
+-- word for core_path: the command the wrapper's JNV_CMD holds, which its sh
+-- evals (the word that followed exec before the wrapper).
 local function spawn_cmd()
   local cmd = J._build_ssh_cmd(vim.tbl_extend("force", {}, P, { label = "fake" }))
-  return cmd, (cmd[#cmd] or ""):match("^exec (.+)$")
+  local q = (cmd[#cmd] or ""):match("^exec env JNV_CMD=(.-) JNV_REC=")
+  return cmd, q and unquote(q) or nil
+end
+-- The processes the ssh stand-in's command started (the waiting sh and the
+-- backend under it), not the stand-in itself: what a stopped remote is.
+local function session_of(pid)
+  local out, queue = {}, { pid }
+  while #queue > 0 do
+    local p = table.remove(queue)
+    local r = real_system({ "pgrep", "-P", tostring(p) }, { text = true }):wait()
+    for kid in (r.stdout or ""):gmatch("%d+") do
+      out[#out + 1] = tonumber(kid)
+      queue[#queue + 1] = tonumber(kid)
+    end
+  end
+  return out
+end
+-- Signals the remote side of a client (see session_of).
+local function signal_all(pids, sig)
+  for _, p in ipairs(pids) do pcall(uv.kill, p, sig) end
+end
+-- What a backend that never answered says of its exit when no notebook is open on it (recover.lua start_failed_remote
+-- and start_failed_slurm, held like any notice): its forms, widest first. `why` is the reason the exit gives
+-- ("code=3"); a stderr line after it only lengthens the whole line.
+local function not_started_forms(alias, why, slurm)
+  local head = ("jupynvim: the %s backend could not be started"):format(alias)
+  local way = slurm
+      and (". :JupynvimUseJob %s <new jobid> if its job ended, :JupynvimConnect %s if the connection is gone"):format(alias, alias)
+    or (". :JupynvimConnect %s if the connection is gone"):format(alias)
+  local forms = { head .. " (" .. why .. ")" .. way, head .. way }
+  if slurm then
+    forms[#forms + 1] = ("%s; :JupynvimUseJob %s <new jobid> or :JupynvimConnect %s"):format(head, alias, alias)
+    forms[#forms + 1] = ("%s; :JupynvimUseJob %s <new jobid>"):format(head, alias)
+    forms[#forms + 1] = ("jupynvim: %s did not start; :JupynvimUseJob %s <new jobid>"):format(alias, alias)
+  else
+    forms[#forms + 1] = ("%s; :JupynvimConnect %s"):format(head, alias)
+    forms[#forms + 1] = ("jupynvim: %s did not start; :JupynvimConnect %s"):format(alias, alias)
+  end
+  return forms
+end
+-- The first of those forms that fits `room` cells, else the last cut to them.
+local function not_started_at(alias, why, slurm, room)
+  local forms = not_started_forms(alias, why, slurm)
+  for _, f in ipairs(forms) do
+    if vim.fn.strdisplaywidth(f) <= room then return f end
+  end
+  local lastf = forms[#forms]
+  local n = vim.fn.strchars(lastf, 1)
+  while n > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(lastf, 0, n, 1)) > room do n = n - 1 end
+  return (vim.fn.strcharpart(lastf, 0, n, 1):gsub("%s+$", ""))
+end
+-- Whether `msg` is that line for an exit with code `code`: where the message line is wide, the stderr of the exit
+-- may be in its reason (cut to fit), so its start and its way back are compared; where it is narrow, the
+-- line is one of the forms that name no reason, and the whole line is.
+local function is_not_started(msg, alias, code, slurm, room)
+  msg = msg or ""
+  if room < 100 then return msg == not_started_at(alias, "code=" .. tostring(code), slurm, room) end
+  local forms = not_started_forms(alias, "code=" .. tostring(code), slurm)
+  local head = forms[1]:match("^(.-%(code=%d+)")
+  local tail = forms[2]:sub(#forms[2] - #(forms[2]:match("%. :.*$") or "") + 1)
+  return msg:sub(1, #head) == head and msg:sub(-#tail) == tail
 end
 -- Whether a spawn word is the inline form: the remote's sh resolves
 -- core_path itself, then runs it.
@@ -1005,6 +1087,43 @@ case("D15 core_path with a space, a variable and a quote", function()
         show(spawn_resolves(), (select(2, spawn_cmd()))))
     local r2 = deploy()
     chk("D15 $WORK: the record holds for the next connect", #r2.runs == 0, runs_of(r2))
+
+    -- The wrapped spawn itself, under each login shell: the whole last word of
+    -- the command (the waiting sh, with the backend's command in JNV_CMD), its
+    -- inline form's exec "$c" replaced, in the quoted form it has there, by a
+    -- printf of the path. With no probe for the core_path the remote's sh
+    -- resolves it, and the file it prints is the one the deploy writes.
+    do
+      local wrapped = {
+        { "$HOME", "$HOME/bin/jupynvim-core", function(hh) return remote_bin(hh, "bin/jupynvim-core") end },
+        { "${HOME}", "${HOME}/bin/jupynvim-core", function(hh) return remote_bin(hh, "bin/jupynvim-core") end },
+        { "$WORK", "$WORK/bin/jupynvim-core", function(_, wk) return wk .. "/bin/jupynvim-core" end },
+      }
+      for _, w in ipairs(wrapped) do
+        for _, shell in ipairs(SHELLS) do
+          if vim.fn.executable(shell) == 1 then
+            local hh = base_case("d15-wrapped")
+            local wk = hh .. "/the-work-dir"
+            vim.env.JNV_FAKE_WORK, vim.env.JNV_FAKE_SHELL = wk, shell
+            P.core_path = w[2]
+            local resolved0 = J._core_resolved.fake
+            J._core_resolved.fake = nil
+            local okc, cmd = pcall(spawn_cmd)
+            J._core_resolved.fake = resolved0
+            local okr, rr, n = false, nil, nil
+            if okc and cmd then
+              local run_cmd = vim.deepcopy(cmd)
+              run_cmd[#run_cmd], n = cmd[#cmd]:gsub('exec "%$c"', 'printf "%%s\\n" "$c"')
+              okr, rr = pcall(run, run_cmd)
+            end
+            vim.env.JNV_FAKE_WORK, vim.env.JNV_FAKE_SHELL = nil, nil
+            chk(("D15 the wrapped spawn lands on that file under every login shell: %s, %s"):format(w[1], shell),
+                okr and n == 1 and rr.code == 0 and rr.stdout == w[3](hh, wk) .. "\n",
+                okr and (show(rr.code, rr.stdout, rr.stderr) .. " exec replaced " .. tostring(n)) or tostring(rr))
+          end
+        end
+      end
+    end
 
     -- a non-ASCII directory (accented and CJK), the signed release
     h = base_case("d15-nonascii")
@@ -4628,7 +4747,9 @@ case("D44 a release host that fails, then comes back", function()
       local n0 = #log_lines()
       local r = { ok = false, err = "the call in flight was never failed", runs = {} }
       local fired = false
-      uv.kill(c.pid, "sigstop")
+      -- the backend, not the ssh stand-in: the waiting sh keeps it a process of its own
+      local remote = session_of(c.pid)
+      signal_all(remote, "sigstop")
       c:call("ping", {}, function(cerr)
         r.call_err = cerr
         r.routed, r.dead = J.clients.fake == c, c.dead == true
@@ -4637,6 +4758,7 @@ case("D44 a release host that fails, then comes back", function()
         fired = true
       end)
       uv.kill(c.pid, "sigkill")
+      signal_all(remote, "sigkill")
       vim.wait(10000, function() return fired end, 10)
       flush(); flush()
       local all = log_lines()
@@ -4650,10 +4772,13 @@ case("D44 a release host that fails, then comes back", function()
     end
     -- the notices of such a use: the WARN given, if any, and then the
     -- exit's own line, nothing else
+    -- (the exit is said before the calls it left in flight are failed, as rpc.lua's on_exit decides them first:
+    -- the WARN that such a call's use gives comes after the exit's line, not before it)
+    local EXIT_LINE = "jupynvim-core (fake) exited (SIGKILL)"
     local function exit_after(r, warn)
-      local last = r.notes[#r.notes]
-      return #r.notes == (warn and 2 or 1) and (warn == nil or (r.notes[1].level == WARN and r.notes[1].msg == warn))
-        and last.level == WARN and last.msg:find("^jupynvim%-core %(fake%) exited %(code=%d+%)$") ~= nil
+      local first, last = r.notes[1], r.notes[#r.notes]
+      if not warn then return #r.notes == 1 and last.level == WARN and last.msg == EXIT_LINE end
+      return #r.notes == 2 and first.level == WARN and first.msg == EXIT_LINE and last.level == WARN and last.msg == warn
     end
     local function in_flight(c, r)
       return c ~= nil and c.dead == true and type(r.call_err) == "string"
@@ -4682,7 +4807,7 @@ case("D44 a release host that fails, then comes back", function()
     chk("D44-A (vii) " .. IN_FLIGHT, in_flight(cq, uq),
         tostring(cq and cq.dead) .. " " .. tostring(uq.call_err) .. " routed=" .. tostring(uq.routed))
     chk("D44-A (vii) that use, within 60 s of the failure: no download and no deploy channel (B16), and the one WARN"
-        .. " names :JupynvimConnect, the exit's line after it", uq.ok and #uq.curls == 0 and #uq.runs == 0
+        .. " names :JupynvimConnect, the exit's line before it", uq.ok and #uq.curls == 0 and #uq.runs == 0
         and exit_after(uq, DLFAIL_AGAIN) and same_file(remote_bin(hq), REAL_CORE),
         uq.err .. " " .. runs_of(uq) .. " " .. vim.inspect(uq.curls) .. " " .. said(uq))
     local uq2 = use()
@@ -4813,7 +4938,8 @@ case("D44 a release host that fails, then comes back", function()
       local n0 = #log_lines()
       local r = { ok = false, err = "the call in flight was never failed", runs = {} }
       local fired = false
-      uv.kill(c.pid, "sigstop")
+      local remote = session_of(c.pid)
+      signal_all(remote, "sigstop")
       c:call("ping", {}, function(cerr)
         r.call_err = tostring(cerr)
         r.routed, r.dead, r.stopping = J.clients.fake == c, c.dead == true, c.stopping == true
@@ -4826,6 +4952,7 @@ case("D44 a release host that fails, then comes back", function()
       c:stop()
       r.still_routed = J.clients.fake == c
       uv.kill(c.pid, "sigkill")
+      signal_all(remote, "sigkill")
       vim.wait(10000, function() return fired end, 10)
       flush(); flush()
       local all = log_lines()
@@ -6748,6 +6875,9 @@ case("N3 every connect notice is one line with a redraw on each side", function(
   ---@diagnostic disable-next-line: duplicate-set-field
   RPC.spawn = function(opts)
     local c = real_spawn(opts)
+    -- a backend that answered: the notice of :JupynvimUseJob that the alias runs in the job
+    -- waits for the answer, and a backend that exits after it says so as one that was up
+    c.heard = true
     exits[#exits + 1] = { client = c, on_exit = opts.on_exit }
     return c
   end
@@ -6794,8 +6924,9 @@ case("N3 every connect notice is one line with a redraw on each side", function(
     chk("N3 Client:stop marks the client as stopped on purpose", c.stopping == true, tostring(c.stopping))
     vim.wait(5000, function() return code ~= nil end, 10)
     chk("N3 and its exit still arrives", code ~= nil)
-    -- on_gone runs inside the exit callback: before the calls in flight
-    -- are failed, and before on_exit
+    -- on_gone runs when the client lets go of its job, first of all: before
+    -- on_exit, which decides what becomes of the calls in flight, and so before
+    -- they are failed
     local seq, in_gone = {}, nil
     local g
     g = orig_spawn({ cmd = { "/bin/sh", "-c", "cat > /dev/null" },
@@ -6806,9 +6937,9 @@ case("N3 every connect notice is one line with a redraw on each side", function(
       on_exit = function() seq[#seq + 1] = "exit" end })
     g:call("x", {}, function() seq[#seq + 1] = "call" end)
     uv.kill(g.pid, "sigkill")
-    vim.wait(5000, function() return seq[#seq] == "exit" end, 10)
-    chk("N3 on_gone runs the moment the exit is known: before the calls in flight are failed, and before on_exit",
-        table.concat(seq, " ") == "gone call exit", table.concat(seq, " "))
+    vim.wait(5000, function() return #seq >= 3 end, 10)
+    chk("N3 on_gone runs the moment the exit is known: before on_exit, which decides the calls in flight, and before"
+        .. " they are failed", table.concat(seq, " ") == "gone exit call", table.concat(seq, " "))
     chk("N3 and inside on_gone the client is dead and has no job", in_gone ~= nil and in_gone.dead == true
         and in_gone.job == nil, vim.inspect(in_gone))
     -- an on_gone that raises an error does not stop the exit
@@ -6961,11 +7092,15 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
   ---@diagnostic disable-next-line: duplicate-set-field
   RPC.spawn = function(opts)
     local inner = opts.on_exit
-    opts.on_exit = function(code)
-      inner(code)
+    -- what rpc.lua passes on_exit and takes back from it (what becomes of each call in flight)
+    opts.on_exit = function(code, signal, pending)
+      local disposition = inner(code, signal, pending)
       exited = code
+      return disposition
     end
-    spawn_word0 = type(opts.cmd) == "table" and tostring(opts.cmd[#opts.cmd] or ""):match("^exec (.+)$") or nil
+    -- the command the wrapper's sh evals: its JNV_CMD word, read as a shell reads it
+    local word = type(opts.cmd) == "table" and tostring(opts.cmd[#opts.cmd] or ""):match("^exec env JNV_CMD=(.-) JNV_REC=")
+    spawn_word0 = word and unquote(word) or nil
     return orig_spawn(opts)
   end
   -- one connect of `fake` to a release REL, the remote's backend SEED
@@ -7095,18 +7230,19 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
     end
     vim.o.columns = 200
     chk("O2 (i) at 50 columns no notice says the backend exited", not said(r):find("exited (code=", 1, true), said(r))
-    -- a csh or tcsh login shell: exec of a missing file exits 1 there
     r = attempt("o2-exit1", TAMPERED, "#!/bin/sh\nexit 1\n")
     chk("O2 (i) a backend that exits 1 before it answers: the refusal, saying no backend started",
         r.code == 1 and last(r).level == ERROR and last(r).msg == REFUSED .. STARTED
           and not said(r):find("exited (code=", 1, true), said(r))
     chk("O2 (i) the log has the exit of 1", r.logged:find("jupynvim-core exited (code=1) before it answered", 1, true) ~= nil,
         r.logged:sub(-400))
+    -- a csh or tcsh login shell: it only starts the waiting /bin/sh, which runs the command, so the code for a
+    -- missing file is the remote sh's (it was 1, csh's own, when csh ran the command)
     for _, sh in ipairs({ "/bin/csh", "/bin/tcsh" }) do
       if vim.fn.executable(sh) == 1 then
         r = attempt("o2-csh", TAMPERED, nil, sh)
         chk(("O2 (i) under %s, nothing at core_path: the refusal, saying no backend started"):format(sh),
-            r.code == 1 and last(r).level == ERROR and last(r).msg == REFUSED .. STARTED
+            missing(r.code, r.inline) and last(r).level == ERROR and last(r).msg == REFUSED .. STARTED
               and not said(r):find("exited (code=", 1, true), tostring(r.code) .. ": " .. said(r))
       end
     end
@@ -7129,23 +7265,23 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
         missing(r.code) and tostring(r.heard):find("backend exited (code=", 1, true) ~= nil, tostring(r.heard))
     -- (ii) a refused release and a backend that exits 3: the exit's notice
     r = attempt("o2-exit3-inflight", TAMPERED, "#!/bin/sh\nexit 3\n", nil, nil, true)
-    chk("O2 (ii) a call in flight as it exits 3 hears the exit",
-        r.code == 3 and tostring(r.heard):find("backend exited (code=3)", 1, true) ~= nil, tostring(r.heard))
+    chk("O2 (ii) a call in flight as it exits 3 hears the start failure, whole",
+        r.code == 3 and r.heard == not_started_forms("fake", "code=3", false)[1], tostring(r.heard))
     r = attempt("o2-exit3", TAMPERED, "#!/bin/sh\nexit 3\n")
     chk("O2 (ii) a backend that exits 3: the refusal, then the exit's notice last",
         r.code == 3 and note(r, ERROR, REFUSED) ~= nil and last(r).level == WARN
-          and last(r).msg == "jupynvim-core (fake) exited (code=3)", said(r))
+          and last(r).msg == not_started_at("fake", "code=3", false, vim.v.echospace), said(r))
     -- a good deploy (INFO only) of a file that cannot run: the exit's notice
     r = attempt("o2-good", GOOD, "OLD")
     chk(("O2 a good deploy, then a backend that dies (%s): the update, then the exit's notice last"):format(tostring(r.code)),
         r.code ~= nil and r.code ~= 0
           and note(r, INFO, ("jupynvim: backend v%s updated on fake (signature checked)"):format(VERSION)) ~= nil
-          and last(r).level == WARN and last(r).msg == ("jupynvim-core (fake) exited (code=%s)"):format(tostring(r.code)),
+          and last(r).level == WARN and is_not_started(last(r).msg, "fake", r.code, false, vim.v.echospace),
         said(r))
     -- (iii) a refused release, no backend, and a setup_cmd whose command
     -- the remote lacks: setup_cmd is what exits 127, so the exit is said
-    local function exit_last(rr, code)
-      return last(rr).level == WARN and last(rr).msg == ("jupynvim-core (fake) exited (code=%s)"):format(tostring(code))
+    local function exit_last(rr, code, slurm)
+      return last(rr).level == WARN and is_not_started(last(rr).msg, "fake", code, slurm, vim.v.echospace)
     end
     P.setup_cmd = "jnv_no_such_setup_cmd"
     local oks, rs = pcall(attempt, "o2-setup", TAMPERED, nil, DASH)
@@ -7158,8 +7294,9 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
     oks, rs = pcall(attempt, "o2-setup-inflight", TAMPERED, nil, DASH, nil, true)
     P.setup_cmd = nil
     assert(oks, rs)
-    chk("O2 (iii) and a call in flight hears the exit, which is the setup_cmd's",
-        rs.code == 127 and tostring(rs.heard):find("backend exited (code=127)", 1, true) ~= nil, tostring(rs.heard))
+    chk("O2 (iii) and a call in flight hears the start failure, with the exit, which is the setup_cmd's",
+        rs.code == 127 and tostring(rs.heard):find("jupynvim: the fake backend could not be started (code=127: ", 1, true) == 1
+        and tostring(rs.heard):find("jnv_no_such_setup_cmd", 1, true) ~= nil, tostring(rs.heard))
     -- (iv) the same with a slurm wrapper the remote lacks
     P.slurm = "jnv_no_such_srun --overlap"
     local okw, rw = pcall(attempt, "o2-slurm", TAMPERED, nil, DASH)
@@ -7167,7 +7304,7 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
     assert(okw, rw)
     chk(("O2 (iv) a slurm wrapper the remote lacks: it exited with 126 or 127 (%s)"):format(tostring(rw.code)),
         rw.code == 126 or rw.code == 127)
-    chk("O2 (iv) the refusal, then the exit's notice last", note(rw, ERROR, REFUSED) ~= nil and exit_last(rw, rw.code),
+    chk("O2 (iv) the refusal, then the exit's notice last", note(rw, ERROR, REFUSED) ~= nil and exit_last(rw, rw.code, true),
         said(rw))
     -- (v) what :JupynvimUseJob leaves: the deploy of earlier in the session
     -- (here a WARN that its download failed) is not run again, and the
@@ -7192,7 +7329,7 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
     local rj = { notes = notes, code = exited }
     chk(("O2 (v) after :JupynvimUseJob, srun is not there: it exited with 126 or 127 (%s)"):format(tostring(exited)),
         exited == 126 or exited == 127)
-    chk("O2 (v) the exit's notice, not the earlier deploy's WARN", exit_last(rj, exited)
+    chk("O2 (v) the exit's notice, not the earlier deploy's WARN", exit_last(rj, exited, true)
         and not said(rj):find(DLFAIL, 1, true), said(rj))
     -- (vi) no curl here and no backend there: the curl WARN stays last
     local NOCURL = link_dir("o2-no-curl", { "sh", "ssh-keygen", "shasum", "sha256sum", "perl", "cp", "mkdir", "chmod" })
@@ -7341,7 +7478,8 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
     P.setup_cmd = nil
     assert(ok3, r3)
     chk("D42 a setup_cmd and a backend that exits 3: the exit's notice alone, nothing of auto_install",
-        r3.code == 3 and #r3.notes == 1 and last(r3).msg == "jupynvim-core (fake) exited (code=3)", said(r3))
+        r3.code == 3 and #r3.notes == 1 and last(r3).msg == not_started_at("fake", "code=3", false, vim.v.echospace),
+        said(r3))
     -- what :JupynvimUseJob leaves after such a deploy (O2 (v)): the deploy
     -- is not run again, and the backend starts through srun, which the
     -- remote lacks: the exit, with the reason
@@ -7431,12 +7569,12 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
     chk(("D42 a backend answered and is still running, stopped, when :JupynvimUseJob's srun exits 1 for a job that has"
         .. " ended (%s): the exit's own notice alone, nothing of auto_install"):format(tostring(re.code)),
         re.running and re.code == 1 and #re.notes == 1 and re.notes[1].level == WARN
-        and re.notes[1].msg == "jupynvim-core (fake) exited (code=1)", said(re))
+        and re.notes[1].msg == not_started_at("fake", "code=1", true, vim.v.echospace), said(re))
     local rn = use_job("jnv_no_such_srun --jobid=4242 --overlap")
     chk(("D42 a backend answered, then srun is not there (%s), after a deploy again: the exit's own notice alone,"
         .. " nothing of auto_install"):format(tostring(rn.code)), (rn.code == 126 or rn.code == 127)
         and #rn.notes == 1 and rn.notes[1].level == WARN
-        and rn.notes[1].msg == ("jupynvim-core (fake) exited (code=%s)"):format(tostring(rn.code))
+        and rn.notes[1].msg == not_started_at("fake", "code=" .. tostring(rn.code), true, vim.v.echospace)
         and rn.logged:find(DEPLOY_LOGGED, 1, true) ~= nil, said(rn) .. " " .. rn.logged:sub(-300))
     vim.env.JNV_FAKE_SHELL = nil
     J._slurm_cache = {}
@@ -7515,9 +7653,11 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
         or "jupynvim-core exited; auto_install off"
       chk(("D42-R4 :JupynvimUseJob for a job that has ended, nothing at core_path, at %d columns: srun exits 1 (%s), and"
           .. " the one WARN is the exit's, naming auto_install, which fits: %s; the one other notice is the command's"
-          .. " INFO"):format(cols, tostring(exited), want4), exited == 1 and #w4 == 1 and w4[1].msg == want4
+          .. " INFO, the start in the job (the backend never answers, so not the line that it runs there)"):format(cols,
+          tostring(exited), want4), exited == 1 and #w4 == 1 and w4[1].msg == want4
           and vim.fn.strdisplaywidth(want4) <= vim.v.echospace and #notes == 2
-          and note({ notes = notes }, INFO, "jupynvim: fake -> job 4242") ~= nil, said({ notes = notes }))
+          and note({ notes = notes }, INFO, cols == 80 and "jupynvim: starting the fake backend in job 4242"
+            or "jupynvim: starting in job 4242") ~= nil, said({ notes = notes }))
     end
     vim.o.columns = 80
     -- D42-R5b: a backend placed by hand answered; then it is removed and
@@ -7589,7 +7729,8 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
       chk(("D42-R9 the ssh master died with that backend running; with no reconnect the next open's ssh cannot log in"
           .. " (%s): exactly one notice, the exit's, the deploy record kept, nothing downloaded"):format(tostring(exited)),
           exited == 255 and #notes == 1 and notes[1].level == WARN
-          and notes[1].msg == "jupynvim-core (fake) exited (code=255)" and rec9 ~= nil and rec9b ~= nil
+          and notes[1].msg == not_started_at("fake", "connection failed", false, vim.v.echospace)
+          and rec9 ~= nil and rec9b ~= nil
           and rec9b.sha == rec9.sha and #curls == 0, said({ notes = notes }) .. " " .. vim.inspect(rec9b))
       J.clients.fake, J._binary_verified = nil, {}
     end
@@ -7616,7 +7757,7 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
           .. " exit alone; no deploy ran (one ssh run, the start's), nothing was downloaded and nothing is kept"):format(
           auto and "on" or "= false", tostring(r9c.code)), r9c.inline and missing(r9c.code, true) and #r9c.notes == 1
           and r9c.notes[1].level == WARN
-          and r9c.notes[1].msg == ("jupynvim-core (fake) exited (code=%s)"):format(tostring(r9c.code))
+          and r9c.notes[1].msg == not_started_at("fake", "code=" .. tostring(r9c.code), false, vim.v.echospace)
           and #curls == 0 and runs9c == 1 and J._deploy_said.fake == nil,
           said(r9c) .. " runs=" .. runs9c .. " curls=" .. #curls .. " kept=" .. vim.inspect(J._deploy_said.fake))
     end
@@ -7641,8 +7782,7 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
         local arch_said = #r12.notes == 2 and first.level == WARN and first.msg == ARCH_WANT
           and vim.fn.strdisplaywidth(ARCH_WANT) <= room
         if front then
-          local line = ("jupynvim-core (fake) exited (code=%s)"):format(tostring(r12.code))
-          local want = #line <= room and line or ("jupynvim-core exited (code=%s)"):format(tostring(r12.code))
+          local want = not_started_at("fake", "code=" .. tostring(r12.code), false, room)
           chk(("D42-R12 an arch with no release, nothing at core_path, a setup_cmd in front, at %d columns: it exited"
               .. " with 126 or 127 (%s); the arch WARN (%s), then the exit's notice last: %s"):format(cols,
               tostring(r12.code), ARCH_WANT, want), (r12.code == 126 or r12.code == 127) and arch_said
@@ -7673,7 +7813,8 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
       local w14 = warns_of(r14.notes)
       chk(("D42-R14 dev_core with no cross build, nothing at core_path, a %s in front: it exited with 126 or 127 (%s);"
           .. " two WARNs, the one for dev_core and then the exit's notice last"):format(w[1], tostring(r14.code)),
-          (r14.code == 126 or r14.code == 127) and #w14 == 2 and w14[1].msg == DEV_WARN and exit_last(r14, r14.code)
+          (r14.code == 126 or r14.code == 127) and #w14 == 2 and w14[1].msg == DEV_WARN
+          and exit_last(r14, r14.code, w[1] == "slurm")
           and #r14.notes <= 3 and not said(r14):find("no backend started", 1, true), said(r14))
     end
     -- D42-R15: local_core names no file, nothing at core_path. With nothing
@@ -7690,7 +7831,7 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
       if front then
         chk(("D42-R15 local_core at no file, nothing at core_path, a setup_cmd in front: it exited with 126 or 127 (%s);"
             .. " the WARN, then the exit's notice last"):format(tostring(r15.code)),
-            (r15.code == 126 or r15.code == 127) and warned and exit_last(r15, r15.code)
+            (r15.code == 126 or r15.code == 127) and warned and exit_last(r15, r15.code, false)
             and not said(r15):find("no backend started", 1, true), said(r15))
       else
         chk("D42-R15 local_core at no file, nothing at core_path, nothing in front, at 80 columns: the WARN, then the line"
@@ -7919,8 +8060,11 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
           J._slurm_cache, J.clients[A] = {}, nil
           pcall(J._set_active_alias, nil)
           assert(oke, eerr)
-          exact("(e) :JupynvimUseJob 34567890, the job it now uses", of_level({ notes = notes }, INFO)[1], INFO,
-            cols == 50 and "jupynvim: now on job 34567890" or ("jupynvim: %s -> job 34567890"):format(A))
+          -- the backend never answers here (its srun exits), so the line that says the alias runs in the job
+          -- is not said: the start is, with the job id whole at both widths
+          exact("(e) :JupynvimUseJob 34567890, the start in the job", of_level({ notes = notes }, INFO)[1], INFO,
+            cols == 50 and "jupynvim: starting in job 34567890"
+              or ("jupynvim: starting the %s backend in job 34567890"):format(A))
           all_fit("(e)", { notes = notes })
         end
         vim.o.columns = 50
@@ -8211,10 +8355,11 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
       vim.o.columns = 200
       assert(okd, derr)
     end)
-    -- (x) a call to a backend that cannot start, after a refused deploy: what
-    -- the caller says of it goes to the log, whether the call was in flight
-    -- as the backend died or found it gone, and the refusal stays last. The
-    -- deploy's word stands, so each call spawns a backend that exits again.
+    -- (x) a call to a backend that cannot start, after a refused deploy: the
+    -- caller says nothing of it (M._call_failed: the start said it, and the log
+    -- has that it is not said again), whether the call was in flight as the
+    -- backend died or found it gone, and the refusal stays last. The deploy's
+    -- word stands, so each call spawns a backend that exits again.
     attempt("o2-calls", TAMPERED, nil, DASH)
     local Pick, Term = require("jupynvim.remote.pick"), require("jupynvim.remote.term")
     local function call(what, logged, fn)
@@ -8231,14 +8376,15 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
       chk(("O2 (x) %s: the refusal is the last notice, saying no backend started"):format(what),
           okf and missing(rc2.code) and last(rc2).level == ERROR and last(rc2).msg == REFUSED .. STARTED,
           tostring(ferr) .. " " .. said(rc2))
-      chk(("O2 (x) %s: no notice says the call failed or that the shell is missing, and the log has it"):format(what),
+      chk(("O2 (x) %s: no notice says the call failed or that the shell is missing, and the log has that the start said it"):format(what),
           not said(rc2):find(" failed: ", 1, true) and not said(rc2):find("unavailable", 1, true)
           and rc2.logged:find(logged, 1, true) ~= nil, said(rc2) .. " " .. rc2.logged:sub(-300))
     end
-    call("an open", "jupynvim open failed: ", function() J.open("nb.ipynb", { alias = "fake" }) end)
-    call("the file picker", "jupynvim: find_files failed: ", function() Pick.files("fake", "~") end)
-    call("a grep", "jupynvim: search failed: ", function() Pick.grep("fake", "~", "needle") end)
-    call("a terminal", "jupynvim: proc_spawn failed: ", function() Term.open("fake") end)
+    local SAID = "not said again, the start of the fake backend said it: "
+    call("an open", SAID, function() J.open("nb.ipynb", { alias = "fake" }) end)
+    call("the file picker", SAID, function() Pick.files("fake", "~") end)
+    call("a grep", SAID, function() Pick.grep("fake", "~", "needle") end)
+    call("a terminal", SAID, function() Term.open("fake") end)
     pcall(vim.cmd, "silent! only!")
     -- a shell of the profile's own: its retry with bash is for a remote that
     -- lacks it, not for a backend that is gone
@@ -8246,7 +8392,7 @@ case("O2 a refused deploy is the last notice when the backend cannot start", fun
       if vim.api.nvim_buf_get_name(b):find("term://fake/", 1, true) then pcall(vim.api.nvim_buf_delete, b, { force = true }) end
     end
     P.shell = "zsh"
-    local okz, zerr = pcall(call, "a terminal with a shell of its own", "jupynvim: proc_spawn failed: ",
+    local okz, zerr = pcall(call, "a terminal with a shell of its own", SAID,
       function() Term.open("fake") end)
     P.shell = nil
     pcall(vim.cmd, "silent! only!")

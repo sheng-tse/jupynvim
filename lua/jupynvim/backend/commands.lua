@@ -442,7 +442,9 @@ function Commands.install(M, Image)
       vim.notify("usage: :JupynvimUseJob <alias> [<jobid>]", vim.log.levels.WARN)
       return
     end
-    M.use_job(parts[1], parts[2] or "")
+    -- every word after the alias is the job id: a third word, or a hint typed
+    -- as written (`<new jobid>`), is a usage error in M.use_job
+    M.use_job(parts[1], table.concat(parts, " ", 2))
   end, {
     nargs = "+",
     complete = function(_, line)
@@ -595,6 +597,9 @@ function Commands.install(M, Image)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      -- First: nothing is recovered from here on, the backend is stopped on
+      -- purpose (the exits that follow are not crashes).
+      M._leaving = true
       for b, nb in pairs(Notebook.all()) do
         pcall(M._persist_cursor_positions, nb, b)
       end
@@ -610,9 +615,25 @@ function Commands.install(M, Image)
   vim.api.nvim_create_user_command("JupynvimClearOutputs", function() M.clear_outputs(0) end, {})
   vim.api.nvim_create_user_command("JupynvimClearCellOutput", function() M.clear_cell_output(0) end, {})
 
+  -- Starts the backend again for notebooks that lost it and restores them from
+  -- the editor's copy (unsaved edits and outputs stay). :JupynvimReset reloads
+  -- from disk instead.
+  vim.api.nvim_create_user_command("JupynvimRecover", function() M.recover() end, {
+    desc = "jupynvim: restart the backend for notebooks that lost it and reattach them",
+  })
+
   -- Nuclear reset: close all sessions, wipe all notebook buffers, reload from
   -- disk. Each notebook is closed on, and reopened from, its own backend.
   vim.api.nvim_create_user_command("JupynvimReset", function()
+    -- The reopen below must meet a backend that starts, not the stub of a guard
+    -- trip: forget the crash history and every stub first.
+    M._crash_log = {}
+    M._blocked = {}
+    M._lifted_stubs = {}
+    for alias, cl in pairs(M.clients or {}) do
+      if cl.blocked then M.clients[alias] = nil end
+    end
+    if M.client and M.client.blocked then M.client = nil end
     for buf, nb in pairs(Notebook.all()) do
       -- reopened by the path its backend opened: the buffer name is resolved
       -- against this machine (through symlinks), which can name nothing on a
@@ -623,14 +644,57 @@ function Commands.install(M, Image)
       Notebook.remove(buf)
       pcall(Image.clear_all)
       if vim.api.nvim_buf_is_valid(buf) then
+        -- a notebook closed with :bdelete stays closed; one that 'nohidden'
+        -- unloaded is still on the buffer list and comes back
+        local closed = not vim.api.nvim_buf_is_loaded(buf) and vim.fn.buflisted(buf) == 0
         vim.api.nvim_buf_delete(buf, { force = true })
-        if path:match("%.ipynb$") then
+        if not closed and path:match("%.ipynb$") then
           vim.defer_fn(function() M.open(path, { force = true, alias = alias }) end, 100)
         end
       end
     end
     vim.notify("jupynvim: reset complete", vim.log.levels.INFO)
   end, {})
+
+  -- What a failed write needs to stop the rest of a typed line (M._bufwrite
+  -- in init.lua): the line that is running, and, for a write-all, the buffer
+  -- it stops at. Both end when the next line is typed and when the loop is
+  -- idle. The write after the last buffer of a write-all is a plain file's
+  -- or one that a BufWriteCmd takes; a plain file's BufWritePost stops it.
+  -- Whether a key was read since the loop was last idle tells a write that a
+  -- typed line or key drives from one a vim.defer_fn callback makes
+  -- (M._unattended_write); the listener sets a flag, and after a failed write
+  -- in Insert, Replace or Command-line mode (M._drop_rest) it drops the keys
+  -- no one typed, the rest of the mapping, up to the key the write put after
+  -- them (M._DROP_END), a typed key or the loop being idle.
+  local chain = vim.api.nvim_create_augroup("jupynvim_write_chain", { clear = true })
+  vim.api.nvim_create_autocmd("CmdlineLeave", {
+    group = chain,
+    callback = function()
+      M._chain_clear()
+      local ev = vim.v.event
+      if ev.cmdtype == ":" and not ev.abort then M._cmdline_now = vim.fn.getcmdline() end
+    end,
+  })
+  vim.api.nvim_create_autocmd("SafeState", { group = chain, callback = function() M._chain_idle() end })
+  vim.on_key(function(key, typed)
+    M._key_seen = true
+    if M._drop_rest then
+      -- the end of the keys the failed write found (M._DROP_END), a typed key,
+      -- or no key left behind this one (the <Esc> :normal makes when its
+      -- keys run out, if the end was flushed): the drop is over
+      if key == M._DROP_END or typed ~= "" or vim.fn.state("m") == "" then
+        M._drop_rest = nil
+        if key == M._DROP_END then return "" end
+        return
+      end
+      return ""
+    end
+  end, vim.api.nvim_create_namespace("jupynvim_write_chain"))
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = chain,
+    command = "if get(g:, 'jupynvim_interrupt_at', 0) == expand('<abuf>') + 0 | let g:jupynvim_interrupt_at = 0 | call interrupt() | endif",
+  })
 
   -- Diagnostic: print the current state of the notebook buffer.
   vim.api.nvim_create_user_command("JupynvimDebug", function()

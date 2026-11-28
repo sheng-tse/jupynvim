@@ -42,7 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Filesystem
 dirs = "5"
 
-# Unix calls: effective uid, host id and hostname for the private runtime dir
+# Unix calls: effective uid, host id and hostname for the private runtime dir; O_NONBLOCK to open a notebook file without waiting on a pipe or a device (fileform.rs)
 libc = "0.2"
 
 # Misc

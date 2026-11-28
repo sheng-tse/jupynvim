@@ -559,7 +559,16 @@ assert(nb2.cell_state["e1"].exec_state == "queued")
 local walks, refreshed = 0, {}
 Notebook.all = function() walks = walks + 1; return real_all() end
 Render.refresh = function(n, ...) refreshed[n] = (refreshed[n] or 0) + 1; return real_refresh(n, ...) end
-be1.opts.on_exit(137)
+-- Each pairs() over the open notebooks is a walk, however many times the table
+-- was asked for: one table handed from one loop to the next is still two walks.
+local real_pairs, open_table, iterated = pairs, real_all(), 0
+_G.pairs = function(t)
+  if t == open_table then iterated = iterated + 1 end
+  return real_pairs(t)
+end
+local exited_ok, exited_err = pcall(be1.opts.on_exit, 137)
+_G.pairs = real_pairs
+assert(exited_ok, exited_err)
 Notebook.all, Render.refresh = real_all, real_refresh
 local st2 = nb.cell_state["c2"]
 assert(st2.exec_state == "idle" and st2.failed, "the running cell finishes as failed when its backend exits")
@@ -570,7 +579,7 @@ assert(st2.duration_ns == stopped, "the stopped time does not move on")
 assert(nb.cell_state["c3"].exec_state == "idle", "the cell waiting behind it is released")
 assert(not nb.cell_state["c3"].failed, "a released waiting cell keeps its old badge, it is not marked failed")
 assert(nb2.cell_state["e1"].exec_state == "queued", "a notebook that ran through another backend is untouched")
-assert(walks == 1, "B48-2: a backend exit walks the open notebooks once, walked " .. walks)
+assert(walks == 1 and iterated == 1, ("B48-2: a backend exit walks the open notebooks once: asked for them %d times, walked them %d times"):format(walks, iterated))
 assert(refreshed[nb] == 1 and refreshed[nb2] == nil and next(refreshed, next(refreshed)) == nil,
   "B48-2: only the notebook whose cells changed is refreshed: " .. vim.inspect(refreshed))
 assert(not nb.exec_clients[be1], "the exited backend is forgotten")

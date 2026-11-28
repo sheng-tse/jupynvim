@@ -491,13 +491,19 @@ what exits, the backend's exit is said with the reason while no backend
 has answered from that `core_path` since Neovim started or the last
 `:JupynvimDisconnect`:
 `jupynvim-core (<alias>) exited (code=N); auto_install is off`. Once one
-has, such an exit (a job that has ended, a login node with no `srun`) is
-said alone, as `jupynvim-core (<alias>) exited (code=N)`. `dev_core` and
+has, such an exit of a backend that was running (a job that has ended) is
+said alone, as `jupynvim-core (<alias>) exited (code=N)`, and a start that
+exits before it answers (a login node with no `srun`) is said alone as a
+backend that did not start,
+`jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is gone`,
+or `jupynvim: <alias> did not start; :JupynvimConnect <alias>` where that does
+not fit the message line. `dev_core` and
 `local_core` are a build you asked for, so they still go up.
 With no ssh master (a key login before any `:JupynvimConnect <alias>`, or
 after the master has gone) no deploy runs: a remote with no backend says
-only `jupynvim-core (<alias>) exited (code=N)`, with `auto_install` on or
-off, and nothing is downloaded, uploaded or tried again until
+only that its backend could not be started
+(`jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is gone`),
+with `auto_install` on or off, and nothing is downloaded, uploaded or tried again until
 `:JupynvimConnect <alias>`.
 
 When the release cannot go up, the remote keeps what it had and the connect
@@ -647,7 +653,29 @@ Once connected:
 - **Search.** `:JupynvimGrep <alias> <pattern> [<path>]` runs ripgrep on the
   remote and fills the quickfix list.
 - **Slurm.** `:JupynvimUseJob <alias> [<jobid>]` routes the kernel through an
-  `srun` overlay so it lands on an allocated compute node.
+  `srun` overlay so it lands on an allocated compute node. The job id is what
+  Slurm takes: digits, with an array task (`4096_7`) or a component (`4096+1`)
+  after them. Anything else, such as the `<new jobid>` of a hint typed as
+  written, is refused with a usage line and changes nothing.
+- **Exits that say why.** When a remote backend ends, the message names what
+  ended it. A signal is named (`SIGKILL`, `SIGTERM`, `SIGHUP`). When the whole
+  ssh session is taken down at once (the host's out-of-memory killer, a kill
+  of the session's process group, a dropped connection) ssh itself reports
+  status 255, which says nothing about the cause, so the message first reads
+  `session or connection lost` (`connection failed` when the backend never
+  answered). The wrapper that starts the remote backend keeps a small record
+  of its session in `~/.local/state/jupynvim/exits/` (under `$XDG_STATE_HOME`
+  when that is set on the remote), which it removes when the session ends by
+  itself. A record older than 7 days is swept when another session starts,
+  unless its session still runs on that host. The next backend reads a record
+  that is left over, and the message then names the signal (`SIGKILL`, or
+  `out of memory (SIGKILL)` when the host's memory limit ended it). On a Slurm
+  alias a step that ran out of memory (`srun` exits 253) is named
+  `out of memory (SIGKILL)`. Any other exit status shows as `code=N`; a
+  backend that did not start adds the last line it wrote to stderr, and every
+  line a backend writes to stderr is in the Lua log. A `:w` of a remote file
+  that fails because its backend ended or could not start says why as an
+  error, which a `:silent w` mapping shows too, and the buffer stays modified.
 - **Multiple remotes.** Local and several remotes coexist. Every notebook
   talks to its own backend: a local notebook always runs, saves and completes
   on the local one, even while a remote session is active, and a remote
@@ -686,6 +714,41 @@ this machine for every local notebook, and one on each connected remote for
 that remote's notebooks. Kernel events flow back as msgpack-RPC
 notifications which the Lua side maps to cells.
 
+If the backend process exits unexpectedly, jupynvim starts a new one at once
+and reattaches every open notebook from the editor's copy. Unsaved edits and
+outputs stay, the kernel restarts (its variables are gone), and a line at the
+top of the window says so, in the `JupynvimRestartNotice` highlight group,
+which links to the palette's warn color (`WarningMsg` without the library or
+with `termguicolors` off). `:w` always saves, even while the backend is down or
+a local one stops answering. With a remote notebook's backend down and its host
+answering, `:w` writes the file on the remote itself over ssh (one channel,
+never a password prompt, through the login host even when a Slurm job is set),
+keeping the file's own form, its mode and its links. When the host does not
+answer, it makes a local recovery copy, whose path the message names, and the
+buffer stays modified. A write that failed stops the rest of the command line
+or mapping that asked for it, as any failed write does, so `:w | q!` keeps the
+notebook and its edits; a write-all (`:wa`) still writes the other buffers
+first, an autosave or a timer that writes it is not stopped by it, and a save
+mapping pressed in Insert mode leaves you in Insert mode; asked from Insert,
+Replace, Visual or Select mode, its line waits for a key under Neovim's
+prompt, as a failed write of a plain file does. A
+kernel you stop while the backend restarts stays stopped, and a kernel you
+start or pick then is the one that runs; a cell you run after that stop or
+start runs on that kernel, or says no kernel is started. An interrupt made
+while the kernel restarts cancels the runs still waiting for it (the cells go
+idle at once and nothing is said); a cell you run after it runs, and a plain
+start made then leaves the restarted kernel alone. When the backend gives no
+answer to the kernel's start for 330 seconds, the line at the top of the window
+says so and `:JupynvimRecover` restarts the backend.
+An `:e!` that cannot read the notebook again leaves it as it was. When it is the
+file that cannot be read (a bad merge, say), `:w` leaves that file alone and
+`:w!` writes over it.
+After three crashes within a minute, or when the backend cannot start,
+jupynvim stops restarting it, and `:JupynvimRecover` tries again. When the
+connection to a remote machine is gone, run `:JupynvimConnect <alias>` first.
+When the Slurm job a backend ran in has ended, run
+`:JupynvimUseJob <alias> <jobid>` with a new job first.
+
 When you open a notebook, jupynvim reads the file via the backend
 (round-tripping unknown nbformat fields), creates a buffer with
 `buftype=acwrite` so `:w` routes through our `BufWriteCmd`, auto-starts the
@@ -711,6 +774,7 @@ actually run.
 | `:JupynvimDeleteImage` | Delete an embedded image from a markdown cell. |
 | `:JupynvimImageMode {placeholder\|kitty\|chafa}` | Switch image renderer at runtime. |
 | `:JupynvimPauseAnimations` | Pause every GIF animation, or resume them when paused. |
+| `:JupynvimRecover` | Restart the backend for the notebooks that lost it (after repeated crashes or a failed start) and reattach them from the editor's copy, keeping unsaved edits and outputs. |
 | `:JupynvimRenderStats` | Show the image write counters since the last call, then reset them. |
 | `:JupynvimReset` | Close every session and reopen every notebook on its own backend. |
 | `:JupynvimDebug` | Print buffer/cell/notebook state. |
@@ -1140,7 +1204,8 @@ for verbose output. The Lua frontend logs to
 `vim.fn.stdpath("cache") .. "/jupynvim/lua.log"`, and that is the log a notice
 ending in `see the log` means: it has the whole reason, and the whole story
 around it, which `:messages` (where a shortened notice's whole line is)
-does not.
+does not. When the backend exits unexpectedly, the exit line in `lua.log`
+names the signal that ended it, and a panic is written to `core.log`.
 
 Both logs are capped at 5 MiB. When a write would take a log past the cap,
 its newest lines (up to 5 MiB) move to `core.log.1` or `lua.log.1` and the
@@ -1271,7 +1336,19 @@ in order with the screen and does not have this problem.
 
 One local backend serves every local notebook, and each remote has one
 backend for its notebooks. `:JupynvimReset` reopens every notebook on its own
-backend, which restarts its kernel.
+backend, which restarts its kernel. When a backend is lost, jupynvim restarts it
+at once and reattaches its notebooks with their unsaved edits and outputs (their
+kernels restart). `:JupynvimRecover` does the same once the automatic restarts
+have stopped, and does nothing for a backend that is running. The lines
+recovery shows (a restart that failed, a restore the backend refused, a backend
+that did not start, the copy saved for a remote notebook) shorten to fit the
+message line and each window's top row and keep the command that brings the
+backend back; the whole line is in `lua.log` while `log_level` is `info` (the
+default) or `warn`. A write of several notebooks (`:wa`) that leaves more than
+one of these lines shows one line for all of them: the copies it saved are
+counted, with the backends that are down, and any other mix shows its first
+line and how many more are in `lua.log`. A notification plugin that replaces
+`vim.notify` gets each whole line.
 
 Widgets draw as text until the pixel renderer is in. A slider, a progress bar
 or a button shows its state as text, and an Image widget shows its format and

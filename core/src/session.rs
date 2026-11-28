@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock as AsyncRwLock;
@@ -22,21 +22,19 @@ use crate::widgets::{
 /// Only stamps when the start (`iopub.execute_input`) is already present and the
 /// end isn't yet, so it is idempotent: the iopub status:idle path and the shell
 /// execute_reply path can both call it and whichever runs first wins. Requiring
-/// the start to exist is what makes this race-proof — status:idle is always
+/// the start to exist is what makes this race-proof: status:idle is always
 /// applied after execute_input on the shared iopub stream.
-fn stamp_end(cell: &mut Cell) {
-    if let Some(exec) = cell
-        .metadata
-        .get_mut("execution")
-        .and_then(|v| v.as_object_mut())
-    {
-        if exec.contains_key("iopub.execute_input") && !exec.contains_key("shell.execute_reply") {
-            exec.insert(
-                "shell.execute_reply".into(),
-                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-            );
-        }
+/// Returns the stamp it wrote, or None when it wrote nothing. The event that
+/// carries the stamp puts that same string in its payload, so the editor
+/// records exactly what the backend recorded.
+fn stamp_end(cell: &mut Cell) -> Option<String> {
+    let exec = cell.metadata.get_mut("execution")?.as_object_mut()?;
+    if exec.contains_key("iopub.execute_input") && !exec.contains_key("shell.execute_reply") {
+        let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        exec.insert("shell.execute_reply".into(), json!(&stamp));
+        return Some(stamp);
     }
+    None
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +45,10 @@ pub struct CellSnapshot {
     pub execution_count: Option<u64>,
     pub outputs: Vec<Value>,
     pub metadata: Value,
+    /// Fields the editor did not name (nbformat's attachments and the rest).
+    /// Left out of the snapshot when there are none.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
 }
 
 impl From<&Cell> for CellSnapshot {
@@ -58,6 +60,7 @@ impl From<&Cell> for CellSnapshot {
             execution_count: c.execution_count,
             outputs: c.outputs.clone(),
             metadata: c.metadata.clone(),
+            extra: c.extra.clone(),
         }
     }
 }
@@ -83,6 +86,48 @@ pub struct Session {
     /// moved it on (and answered or told the frontend), no event of the old
     /// kernel follows.
     pub kernel_gen: parking_lot::Mutex<u64>,
+    /// The line of the calls that change or save the document: update_cell_source,
+    /// set_cell_type, insert_cell, delete_cell, move_cell, replace_cells,
+    /// clear_outputs, clear_cell_output, save and save_as. Each is done in its
+    /// reply and waits for nothing but the call ahead of it, so a save never
+    /// waits behind a run. See `Server::turn_of`.
+    pub doc_line: Line,
+    /// The line of the calls that run code: execute and execute_silent. Each
+    /// is done when its message is handed to the shell channel and the reply
+    /// is queued; it may wait on `kernel` while a kernel is replaced (up to
+    /// 5 s in Kernel::kill), which is why runs are a line apart from the
+    /// document's. Order across the two lines needs nothing: a run sends its
+    /// execute from the reply of its update_cell_source.
+    pub run_line: Line,
+}
+
+/// A line of calls of one session. Taking a place never waits, so the reader
+/// takes them in arrival order.
+#[derive(Default)]
+pub struct Line(parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+/// A place in a Line. Dropped, however the call ended, it lets the next one go.
+pub struct Turn {
+    ahead: Option<tokio::sync::oneshot::Receiver<()>>,
+    _done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Line {
+    /// The next place in the line: it comes after every place taken before it.
+    pub fn take(&self) -> Turn {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let ahead = self.0.lock().replace(next);
+        Turn { ahead, _done: done }
+    }
+}
+
+impl Turn {
+    /// Waits until the call ahead in the line is done (its Turn dropped).
+    pub async fn arrive(&mut self) {
+        if let Some(ahead) = self.ahead.take() {
+            let _ = ahead.await;
+        }
+    }
 }
 
 /// What the event pump does with a kernel event before the cell path: the
@@ -93,17 +138,15 @@ pub struct WidgetPre {
 }
 
 impl Session {
-    pub fn open(id: String, path: PathBuf) -> Result<Arc<Self>> {
-        let mut nb = if path.exists() {
-            Notebook::read(&path)?
-        } else {
-            Notebook::empty()
-        };
-        // The saved widget state becomes the store's (dead) models; the store
-        // is the only copy from here on, and save writes what the views reach.
+    /// Every session, opened from disk or restored from the editor's copy, is
+    /// made here. The saved widget state becomes the store's (dead) models; the
+    /// store is the only copy from here on, and save writes what the views
+    /// reach, so a restored session loads the state the editor sends exactly as
+    /// an open loads the file's.
+    fn build(id: String, path: PathBuf, mut nb: Notebook) -> Arc<Self> {
         let widgets = Widgets::default();
         take_saved_widgets(&mut nb, &mut widgets.store.lock());
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             id,
             path,
             notebook: RwLock::new(nb),
@@ -112,7 +155,24 @@ impl Session {
             clear_pending: DashMap::new(),
             widgets,
             kernel_gen: parking_lot::Mutex::new(0),
-        }))
+            doc_line: Line::default(),
+            run_line: Line::default(),
+        })
+    }
+
+    pub fn open(id: String, path: PathBuf) -> Result<Arc<Self>> {
+        let nb = if path.exists() {
+            Notebook::read(&path)?
+        } else {
+            Notebook::empty()
+        };
+        Ok(Self::build(id, path, nb))
+    }
+
+    /// A session whose notebook is the editor's copy (restore_session). Nothing
+    /// is read from `path`, and the file is written only by a later save.
+    pub fn restore(id: String, path: PathBuf, nb: Notebook) -> Arc<Self> {
+        Self::build(id, path, nb)
     }
 
     /// Moves the kernel generation on (see `kernel_gen`) and returns the new
@@ -177,6 +237,8 @@ impl Session {
             cells: nb.cells.iter().map(CellSnapshot::from).collect(),
             kernel_name: nb.kernel_name(),
             metadata: nb.metadata.clone(),
+            nbformat: nb.nbformat,
+            nbformat_minor: nb.nbformat_minor,
             widgets,
         }
     }
@@ -523,7 +585,12 @@ impl Session {
                     "metadata": metadata,
                 });
                 cell.outputs.push(out.clone());
-                json!({ "kind": "execute_result", "execution_count": execution_count, "data": data })
+                // The metadata goes to the editor too (an Image's width, a
+                // JSON's expanded flag, a retina figure), so its copy of the
+                // output equals the stored one and a save from that copy
+                // loses nothing. Same as display_data above.
+                json!({ "kind": "execute_result", "execution_count": execution_count,
+                        "data": data, "metadata": metadata })
             }
             KernelEvent::Error {
                 ename,
@@ -550,11 +617,11 @@ impl Session {
                 if !cell.metadata.is_object() {
                     cell.metadata = json!({});
                 }
-                cell.metadata["execution"] = json!({
-                    "iopub.execute_input":
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                });
-                json!({ "kind": "execute_input", "execution_count": execution_count })
+                // The start stamp goes to the editor in the payload too, so
+                // its metadata mirrors the file exactly.
+                let started = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                cell.metadata["execution"] = json!({ "iopub.execute_input": &started });
+                json!({ "kind": "execute_input", "execution_count": execution_count, "started": started })
             }
             KernelEvent::Status { execution_state, .. } => {
                 // Stamp the end-of-execution time here, on the iopub
@@ -562,7 +629,7 @@ impl Session {
                 // execute_reply. execute_input (iopub) and execute_reply
                 // (shell) arrive on two sockets drained by two tasks into one
                 // channel, so execute_reply can be applied BEFORE the
-                // execute_input that creates metadata.execution — and the end
+                // execute_input that creates metadata.execution, and the end
                 // stamp is then dropped, so the duration vanishes after
                 // save+reopen. status:idle rides the same iopub stream as
                 // execute_input, so it is always applied after it. We write
@@ -570,23 +637,29 @@ impl Session {
                 // round-trips for those tools too. stamp_end is idempotent, so
                 // this and the execute_reply arm below cooperate: whichever
                 // runs first records the end and the other is a no-op.
-                if execution_state == "idle" {
-                    stamp_end(cell);
+                let ended = if execution_state == "idle" { stamp_end(cell) } else { None };
+                let mut p = json!({ "kind": "status", "state": execution_state });
+                if let Some(e) = ended {
+                    p["ended"] = json!(e);
                 }
-                json!({ "kind": "status", "state": execution_state })
+                p
             }
             KernelEvent::ExecuteReply {
                 status,
                 execution_count,
                 ..
             } => {
-                stamp_end(cell); // fallback; status:idle above is the primary path
+                let ended = stamp_end(cell); // fallback; status:idle above is the primary path
                 // A run whose cell was cleared while it ran ends with its count,
                 // as JupyterLab sets it from the reply (an aborted reply has none).
                 if cell.execution_count.is_none() && *execution_count > 0 {
                     cell.execution_count = Some(*execution_count);
                 }
-                json!({ "kind": "execute_reply", "status": status, "execution_count": execution_count })
+                let mut p = json!({ "kind": "execute_reply", "status": status, "execution_count": execution_count });
+                if let Some(e) = ended {
+                    p["ended"] = json!(e);
+                }
+                p
             }
             KernelEvent::ClearOutput { wait, .. } => {
                 if *wait {
@@ -715,6 +788,8 @@ pub struct SessionSnapshot {
     pub cells: Vec<CellSnapshot>,
     pub kernel_name: Option<String>,
     pub metadata: Value,
+    pub nbformat: i64,
+    pub nbformat_minor: i64,
     /// The widget models of the store, in the saved-state shape (see
     /// widgets.rs models_json), buffers base64, `live` set for the current kernel.
     pub widgets: Vec<Value>,
@@ -739,6 +814,8 @@ mod tests {
             clear_pending: DashMap::new(),
             widgets: Default::default(),
             kernel_gen: parking_lot::Mutex::new(0),
+            doc_line: Line::default(),
+            run_line: Line::default(),
         };
         s.msg_to_cell.insert("msg1".into(), cell_id.clone());
         (s, cell_id)
@@ -917,6 +994,38 @@ mod tests {
     }
 
     #[test]
+    fn execute_result_event_carries_metadata() {
+        // What the event tells the editor is what the backend stores in the
+        // output, so the editor's copy of an execute_result (a retina figure's
+        // image/png entry, an Image(width=...), a JSON's expanded flag) equals
+        // the backend's and a recovery or a save from that copy drops nothing.
+        let (s, cell_id) = session_with_one_code_cell();
+        s.apply_event(&KernelEvent::ExecuteInput {
+            parent_msg_id: Some("msg1".into()),
+            execution_count: 1,
+            code: "Image(...)".into(),
+        });
+        let meta = json!({ "image/png": { "width": 7 } });
+        let (_, payload) = s
+            .apply_event(&KernelEvent::ExecuteResult {
+                msg_id: "r".into(),
+                parent_msg_id: Some("msg1".into()),
+                execution_count: 1,
+                data: json!({ "image/png": "AAAA", "text/plain": "<IPython.core.display.Image object>" }),
+                metadata: meta.clone(),
+            })
+            .unwrap();
+        assert_eq!(payload["kind"], json!("execute_result"));
+        assert_eq!(payload["metadata"], meta, "the event dropped the output's metadata");
+        let outs = outputs(&s, &cell_id);
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["metadata"], meta);
+        assert_eq!(payload["metadata"], outs[0]["metadata"], "the event and the stored output differ");
+        assert_eq!(payload["data"], outs[0]["data"]);
+        assert_eq!(payload["execution_count"], outs[0]["execution_count"]);
+    }
+
+    #[test]
     fn status_idle_without_execution_is_noop() {
         // A bare status:idle (e.g. from kernel startup, no execute_input) must
         // not invent an execution object.
@@ -926,6 +1035,155 @@ mod tests {
             execution_state: "idle".into(),
         });
         assert!(execution(&s, &cell_id).is_null(), "idle fabricated execution metadata");
+    }
+
+    #[test]
+    fn snapshot_carries_nbformat_and_extra() {
+        let nb = Notebook::from_json(
+            r#"{"cells":[{"cell_type":"markdown","id":"m","metadata":{},"source":"hi","attachments":{"a.png":{"image/png":"AAAA"}}},{"cell_type":"code","id":"c","metadata":{},"source":"x","execution_count":null,"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":4}"#,
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "jupynvim-snapshot-test-{}-{}.ipynb",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = Session::restore("s1".into(), path, nb);
+        let snap = s.snapshot();
+        assert_eq!(snap.nbformat, 4);
+        assert_eq!(snap.nbformat_minor, 4);
+        assert_eq!(snap.cells[0].extra["attachments"]["a.png"]["image/png"], json!("AAAA"));
+        assert!(snap.cells[1].extra.is_empty());
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["nbformat"], json!(4));
+        assert_eq!(v["nbformat_minor"], json!(4));
+        assert_eq!(v["cells"][0]["extra"]["attachments"]["a.png"]["image/png"], json!("AAAA"));
+        assert!(v["cells"][1].get("extra").is_none(), "an empty extra must not be serialized");
+    }
+
+    #[test]
+    fn execute_input_payload_carries_the_start_stamp() {
+        let (s, cell_id) = session_with_one_code_cell();
+        let (_, payload) = s
+            .apply_event(&KernelEvent::ExecuteInput {
+                parent_msg_id: Some("msg1".into()),
+                execution_count: 1,
+                code: "x = 1".into(),
+            })
+            .unwrap();
+        let started = payload["started"].as_str().expect("execute_input carries no start stamp").to_string();
+        assert_eq!(execution(&s, &cell_id)["iopub.execute_input"], json!(started));
+    }
+
+    #[test]
+    fn end_stamp_rides_on_the_event_that_wrote_it() {
+        // Idle first: the status event carries the end stamp, a later idle and
+        // the execute_reply after it carry none.
+        let (s, cell_id) = session_with_one_code_cell();
+        s.apply_event(&KernelEvent::ExecuteInput {
+            parent_msg_id: Some("msg1".into()),
+            execution_count: 1,
+            code: "x = 1".into(),
+        });
+        let (_, idle1) = s
+            .apply_event(&KernelEvent::Status {
+                parent_msg_id: Some("msg1".into()),
+                execution_state: "idle".into(),
+            })
+            .unwrap();
+        let ended = idle1["ended"].as_str().expect("the idle that wrote the end carries no stamp").to_string();
+        assert_eq!(execution(&s, &cell_id)["shell.execute_reply"], json!(ended));
+        let (_, idle2) = s
+            .apply_event(&KernelEvent::Status {
+                parent_msg_id: Some("msg1".into()),
+                execution_state: "idle".into(),
+            })
+            .unwrap();
+        assert!(idle2.get("ended").is_none(), "a second idle re-stamped the end");
+        let (_, reply) = s
+            .apply_event(&KernelEvent::ExecuteReply {
+                parent_msg_id: Some("msg1".into()),
+                status: "ok".into(),
+                execution_count: 1,
+            })
+            .unwrap();
+        assert!(reply.get("ended").is_none(), "execute_reply after idle re-stamped the end");
+        assert_eq!(execution(&s, &cell_id)["shell.execute_reply"], json!(ended));
+
+        // Reply first (the race the iopub path guards against): the reply
+        // event carries the end stamp, the idle that follows carries none.
+        let (s2, cell2) = session_with_one_code_cell();
+        s2.apply_event(&KernelEvent::ExecuteInput {
+            parent_msg_id: Some("msg1".into()),
+            execution_count: 2,
+            code: "x = 2".into(),
+        });
+        let (_, reply2) = s2
+            .apply_event(&KernelEvent::ExecuteReply {
+                parent_msg_id: Some("msg1".into()),
+                status: "ok".into(),
+                execution_count: 2,
+            })
+            .unwrap();
+        let ended2 = reply2["ended"].as_str().expect("the reply that wrote the end carries no stamp").to_string();
+        assert_eq!(execution(&s2, &cell2)["shell.execute_reply"], json!(ended2));
+        let (_, idle3) = s2
+            .apply_event(&KernelEvent::Status {
+                parent_msg_id: Some("msg1".into()),
+                execution_state: "idle".into(),
+            })
+            .unwrap();
+        assert!(idle3.get("ended").is_none(), "idle after the reply re-stamped the end");
+    }
+
+    #[test]
+    fn restore_over_an_existing_file_keeps_the_editors_copy() {
+        // The editor's copy wins over a file at the same path: restore reads
+        // nothing from it, and a save writes the editor's bytes.
+        let path = std::env::temp_dir().join(format!(
+            "jupynvim-restore-over-{}-{}.ipynb",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let on_disk = r#"{"cells":[{"cell_type":"code","id":"disk","metadata":{},"source":"from the disk","execution_count":null,"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+        std::fs::write(&path, on_disk).unwrap();
+        let model = Notebook::from_json(
+            r#"{"cells":[{"cell_type":"code","id":"editor","metadata":{},"source":"from the editor","execution_count":null,"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+        )
+        .unwrap();
+        let want = model.to_json_pretty().unwrap();
+        let s = Session::restore("s3".into(), path.clone(), model);
+        let snap = s.snapshot();
+        assert_eq!(snap.cells.len(), 1);
+        assert_eq!(snap.cells[0].id, "editor");
+        assert_eq!(snap.cells[0].source, "from the editor");
+        let after_restore = std::fs::read_to_string(&path).unwrap();
+        s.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(after_restore, on_disk, "restore changed the file");
+        assert_eq!(saved, want, "save did not write the editor's copy");
+    }
+
+    #[test]
+    fn restore_reads_nothing_from_disk() {
+        let path = std::env::temp_dir().join(format!(
+            "jupynvim-restore-test-{}-{}.ipynb",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        assert!(!path.exists(), "setup: the test path exists");
+        let nb = Notebook::from_json(
+            r#"{"cells":[{"cell_type":"code","id":"only","metadata":{},"source":"z = 9","execution_count":null,"outputs":[]}],"metadata":{"kernelspec":{"name":"python3"}},"nbformat":4,"nbformat_minor":5}"#,
+        )
+        .unwrap();
+        let s = Session::restore("s2".into(), path.clone(), nb);
+        let snap = s.snapshot();
+        assert_eq!(snap.cells.len(), 1);
+        assert_eq!(snap.cells[0].id, "only");
+        assert_eq!(snap.cells[0].source, "z = 9");
+        assert_eq!(snap.metadata, json!({"kernelspec":{"name":"python3"}}));
+        assert!(!path.exists(), "restore wrote or created the file");
     }
 
     #[test]

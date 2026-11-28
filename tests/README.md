@@ -43,7 +43,7 @@ bash -c 'source tests/lib/suite/test_env.sh; nvim --headless -u NONE -c "luafile
 
 | folder | holds |
 |---|---|
-| `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
+| `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `module_names_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
 | `spec/<area>/` | headless specs: `*_spec.lua` in headless Neovim, `*_spec.py`, `*_spec.sh` without tmux, and suite runners that `run_all.sh` runs as sections, such as `web_engines.sh` |
 | `screen/<area>/` | real-screen tests through a private tmux server: `*_screen.sh`, `frame_layout.sh` |
 | `e2e/` | end-to-end drivers of the real backend and kernel: `*_e2e.lua`, `backend_integration.py`, `widget_protocol.py`, `stream_batches.py`, `kernel_stall.py`, `connfiles_spec.py`, `isolation_spec.py` |
@@ -131,7 +131,13 @@ Never put a test, a `section` line or a loop of tests above the `case "${1:-}" i
 
 Either way, say what the test covers in the header comment of `run_all.sh`.
 
-A test under `container/` needs a Linux container, so rule R7 does not ask `run_all.sh` to run it, and rule R4 does not ask it to source the per-run env.
+A restart spec (`spec/restart/`, one that starts real backends and kernels) joins the restart loop of `run_all.sh` (`jnv_restart_run`) instead of the loop of specs, and builds its `case` with `H.part()` of `lib/restart/restart_helpers.lua`, so every case and the run say their time and the load. A spec that needs an editor that has entered (a write during startup interrupts nothing, so `spec/restart/write_chain_spec.lua` cannot show a chain stopping from `-c luafile`) runs itself again under `nvim -l` and passes the output and the verdict on, so the runner and `restart_parts_spec.sh` start it like the others.
+
+A restart spec that runs long gets boundary words in `jnv_restart_bounds` of `lib/restart/restart_parts.sh` (the first word of the case a new part starts at): each part is a section of its own with the whole hang guard, and one more section checks that the parts ran every case the spec lists. A case too long for a part becomes one case per round; no case moves to another file for its time.
+
+`spec/restart/restart_parts_spec.sh` checks the words and the wiring: the parts of each spec take every case once, in order, a word no case has fails its part, every restart spec says each case's time and its part line, a case of `restart_spec` that raises fails and the next one starts clean (I3's one-round cases too), `run_all.sh` runs every restart spec through `jnv_restart_run`, and the runner gives each part its words and its section.
+
+A test under `container/` needs a Linux container, so rule R7 does not ask `run_all.sh` to run it, and rule R4 does not ask it to source the per-run env. Such a test is a release check, run by hand: `bash tests/container/remote/remote_container.sh` drives the remote save and the exit names of a remote backend against a real sshd in a container (it says `REMOTE CONTAINER: ALL OK`, or what failed, and needs docker and a backend cross-built for the container's architecture). Its headless spec, `spec/remote/remote_container_spec.lua`, cannot run without the container, so `run_all.sh` only checks that the script and the spec parse.
 
 Every shell test in those folders runs in the per-run env (rule R4). It sources one of these, which pull in the ones above them:
 
@@ -171,3 +177,11 @@ python3 -I tests/audit/layout_audit.py
 The allowlist is `ALLOW` at the top of that file, one entry per path with the reason it cannot move: an entry point, a file a tool reads at a fixed path, a module root. `--list` prints it. Before you add an entry, look for the folder the file belongs in; an entry needs a reason as good as the ones already there. A new entry also adds a file it matches to `SELF_TEST_TREE` in the same file, the made-up tree the self-test checks every entry against.
 
 The audit first runs its rules on made-up trees, so it cannot pass by going blind. `--self-test` stops there.
+
+## The module names audit
+
+`tests/audit/module_names_audit.py` runs as the suite's `module names audit` section, right after the layout audit. `lua/jupynvim/init.lua` builds the module table and hands it to the modules it installs (`require("jupynvim.backend.connect").install(M)` and the like), which write their functions onto it; two files that define the same name do not clash anywhere a file is read, and whichever installs last silently replaces the other. The audit reads init.lua's `install(M)` lines, so a module added later is checked without a change to it, and fails naming every name that two of those files define (`function M.n(`, `M.n = function`, `M.n = <a function of the file>`, or `M.n = ...` at the start of a line), with each file and line. It is static and takes a few milliseconds, and it first runs its rules on made-up trees; `--self-test` stops there.
+
+```bash
+python3 -I tests/audit/module_names_audit.py
+```

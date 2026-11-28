@@ -170,6 +170,17 @@ package.loaded["jupynvim"] = {
   end,
 }
 
+-- What the connect's rule for a call that failed reads of the editor's own lines (init.lua, recover.lua), on a
+-- stand-in: a line of the editor's own starts with "jupynvim:", none is said during a write, and a line is
+-- said through vim.notify.
+local function with_editor_lines(t)
+  t._own_line = function(err) return tostring(err):sub(1, 9) == "jupynvim:" end
+  t._start_failure_said, t._write_depth = {}, 0
+  t._say_own = function(msg, level) vim.notify(msg, level) end
+  t._notify_write = function(msg, level) vim.notify(msg, level) end
+  return t
+end
+
 -- The connect's own rule for a call that failed, on this stand-in: it reads
 -- the notices kept above and speaks through the _notice above.
 do
@@ -177,6 +188,7 @@ do
   local real = {}
   require("jupynvim.backend.connect").install(real)
   real._deploy_said, real._notice = J._deploy_said, J._notice
+  with_editor_lines(real)
   J._call_failed = real._call_failed
 end
 
@@ -792,7 +804,9 @@ case("P3 the picker explorer after a client_for that raises", function()
   chk("P3 the open does not raise", okc, tostring(e))
   chk("P3 setup: a picker of its own", #pickers == n0 + 1, #pickers)
   local p = pickers[#pickers]
-  chk("P3 it says why", warned("fs_list failed") and warned("spawn failed: ENOENT"), inspect1(notes))
+  -- the error is a line of the editor's own: it says why, as it is, at WARN (M._call_failed), not behind what failed
+  chk("P3 it says why", warned("spawn failed: ENOENT") and not warned("fs_list failed") and #notes == 1
+      and notes[1].level == vim.log.levels.WARN, inspect1(notes))
   r.mode = "answer"
   reconnect("pkr")
   local finds = p.finds
@@ -807,7 +821,8 @@ case("P3 the picker explorer after a client_for that raises", function()
   p.pattern = "b"
   local okf, ef = pcall(p.find, p)
   chk("P3 a filter's list: the find does not raise", okf, tostring(ef))
-  chk("P3 a filter's list: it says why", warned("find_files failed") and warned("spawn failed: ENOENT"), inspect1(notes))
+  chk("P3 a filter's list: it says why", warned("spawn failed: ENOENT") and not warned("find_files failed") and #notes == 1
+      and notes[1].level == vim.log.levels.WARN, inspect1(notes))
   r.mode = "answer"
   reconnect("pkr")
   finds = p.finds
@@ -882,16 +897,18 @@ case("P4 the picker explorer says a listing failed in one line", function()
     local rr = new_remote("pk4r", "raise", 0)
     J._deploy_said.pk4r = { level = vim.log.levels.WARN, line = "jupynvim: pk4r: no signed backend" }
     Explorer.open("pk4r")
-    chk("P4 a client_for that raises is said, whatever the deploy said", #notices == 1
-        and notices[1].line == "jupynvim: fs_list failed: jupynvim: spawn failed: ENOENT" and rr.client_for >= 1,
-        inspect1(notices))
+    chk("P4 a client_for that raises is said, whatever the deploy said", #notices == 0 and #notes == 1
+        and notes[1].msg == "jupynvim: spawn failed: ENOENT" and notes[1].level == vim.log.levels.WARN
+        and rr.client_for >= 1, inspect1(notices) .. " " .. inspect1(notes))
     local pr = pickers[#pickers]
+    -- a line of the editor's own is said once in a turn of the loop (M._call_failed): the find is a turn later
+    vim.wait(100, function() return false end, 10)
     notes, notices = {}, {}
     pr.pattern = "b"
     pr:find()
-    chk("P4 a client_for that raises under a filter is said", #notices == 1
-        and notices[1].line == "jupynvim: find_files failed: jupynvim: spawn failed: ENOENT"
-        and notices[1].short == "jupynvim: listing failed; see the log", inspect1(notices))
+    chk("P4 a client_for that raises under a filter is said", #notices == 0 and #notes == 1
+        and notes[1].msg == "jupynvim: spawn failed: ENOENT" and notes[1].level == vim.log.levels.WARN,
+        inspect1(notices) .. " " .. inspect1(notes))
     pr.pattern = ""
   end)
   Log.warn = real_warn
@@ -980,6 +997,7 @@ case("P6 a notice", function()
   -- it holds is the H case's; these are the rows every level shares.
   local J = {}
   require("jupynvim.backend.connect").install(J)
+  with_editor_lines(J)
   J._notice_grace_ms = 0    -- a key typed ends a held line at once here
   local ERROR, WARN, INFO = vim.log.levels.ERROR, vim.log.levels.WARN, vim.log.levels.INFO
   local real_echo, spec_notify, real_cmd = vim.api.nvim_echo, vim.notify, vim.cmd
@@ -1127,6 +1145,7 @@ case("H a held notice", function()
   -- it is held, so no later line takes it and it takes none.
   local J = {}
   require("jupynvim.backend.connect").install(J)
+  with_editor_lines(J)
   local grace0 = J._notice_grace_ms
   J._notice_grace_ms = 0    -- a key typed ends a held line at once, but in the grace rows
   local ERROR, WARN, INFO = vim.log.levels.ERROR, vim.log.levels.WARN, vim.log.levels.INFO
