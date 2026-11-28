@@ -68,6 +68,7 @@
 pub mod doc;
 pub mod scan;
 pub mod sgr;
+pub mod store;
 pub mod window;
 
 use doc::DocWriter;
@@ -99,45 +100,99 @@ pub fn build(input: &[u8]) -> Result<Vec<u8>, String> {
     w.finish()
 }
 
+/// Where `build_pieces` and `scan_pieces` write rows: the doc writer, which
+/// keeps them, and the store's index tracker, which only keeps what a later
+/// build needs of them. One row rule drives both, so the index and the
+/// builder never disagree about a row.
+pub(crate) trait RowSink {
+    /// A row starts at input offset `at`, with `style` in force there.
+    fn begin_row(&mut self, at: usize, style: Style);
+    /// Visible bytes written in `style` to the open row.
+    fn push(&mut self, bytes: &[u8], style: Style) -> Result<(), String>;
+    /// The open row starts over (a carriage return came before the bytes
+    /// that follow, or an erase took the row): everything written to it so
+    /// far is dropped. `resume` is what a later build needs to continue the
+    /// row from here.
+    fn restart_row(&mut self, resume: Resume);
+    /// The last character of the open row is taken off (a backspace).
+    fn pop_char(&mut self);
+    /// The open row ends at input offset `at`: at a line feed (`lf`) or at
+    /// the end of the input.
+    fn end_row(&mut self, at: usize, lf: bool) -> Result<(), String>;
+}
+
+/// Where the row rule stands right after a restart of the open row: the
+/// input offset it goes on from, the style in force and the row marks. A
+/// row built from here is the row built from its start, because everything
+/// before the restart was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Resume {
+    pub(crate) off: usize,
+    pub(crate) style: Style,
+    pub(crate) marks: RowMarks,
+}
+
 /// The row rule over `input[start..end]`, which holds whole pieces: `start`
 /// is 0 or just after a line feed, `end` is the length of `input` or the
 /// index of a line feed. One row per piece goes to `w`; `style` is the
 /// style in force at `start` and the one at `end` on return. Every search
 /// stops at `end`.
-pub(crate) fn build_pieces(
-    w: &mut DocWriter,
+pub(crate) fn build_pieces<S: RowSink>(
+    w: &mut S,
     input: &[u8],
     start: usize,
     end: usize,
     style: &mut Style,
 ) -> Result<(), String> {
     let mut marks = RowMarks::default();
+    w.begin_row(start, *style);
+    scan_pieces(w, input, start, end, style, &mut marks, false).map(|_| ())
+}
+
+/// The row rule from the middle of a row: `input[start..end]` goes on from a
+/// row that is open in `w` (the caller began it), where `style` and `marks`
+/// are what the rule holds at `start`. Returns the offset it stopped at:
+/// `end`, or, when `stop_unstable` and the input ends inside an escape
+/// sequence that more bytes could change the reading of, the offset of that
+/// sequence's ESC: nothing from it on has been read, and `style`, `marks`
+/// and `w` are as they were there. An escape sequence the input ends inside
+/// is one that `esc_at` ends at the last byte, not as a color or an erase,
+/// which a final byte makes: a CSI cut short, a string with no terminator
+/// yet, an ESC alone.
+pub(crate) fn scan_pieces<S: RowSink>(
+    w: &mut S,
+    input: &[u8],
+    start: usize,
+    end: usize,
+    style: &mut Style,
+    marks: &mut RowMarks,
+    stop_unstable: bool,
+) -> Result<usize, String> {
     // Where the open piece ends (its line feed, or `end`), found when the
     // first escape of the piece needs it.
     let mut piece_end = usize::MAX;
     let mut i = start;
     let next: fn(&[u8]) -> Option<usize> =
         if has_other_control(&input[start..end]) { next_control } else { |hay| memchr::memchr3(b'\n', 0x1b, b'\r', hay) };
-    w.begin_row();
     loop {
         let Some(off) = next(&input[i..end]) else {
-            visible(w, &mut marks, &input[i..end], *style)?;
-            w.end_row()?;
-            return Ok(());
+            visible(w, marks, &input[i..end], *style, i)?;
+            w.end_row(end, end < input.len())?;
+            return Ok(end);
         };
         let at = i + off;
-        visible(w, &mut marks, &input[i..at], *style)?;
+        visible(w, marks, &input[i..at], *style, i)?;
         match input[at] {
             b'\n' => {
-                w.end_row()?;
-                w.begin_row();
-                marks = RowMarks::default();
+                w.end_row(at, true)?;
+                w.begin_row(at + 1, *style);
+                *marks = RowMarks::default();
                 piece_end = usize::MAX;
                 i = at + 1;
             }
             b'\r' => {
                 if marks.carriage_return() {
-                    w.restart_row();
+                    w.restart_row(Resume { off: at + 1, style: *style, marks: *marks });
                 }
                 i = at + 1;
             }
@@ -156,10 +211,19 @@ pub(crate) fn build_pieces(
                     Esc::Sgr(params) => sgr::apply(style, params),
                     Esc::Erase(kind) => {
                         if marks.erase(kind) {
-                            w.restart_row();
+                            w.restart_row(Resume { off: e, style: *style, marks: *marks });
                         }
                     }
-                    Esc::Other => {}
+                    Esc::Other => {
+                        // The sequence runs to the end of the input: the
+                        // bytes that come next may end it differently. (One
+                        // that stops a byte short of the end, a string cut
+                        // by an ESC, is read the same either way: that ESC
+                        // is read next, alone or as the ST it starts.)
+                        if stop_unstable && piece_end == end && e >= end {
+                            return Ok(at);
+                        }
+                    }
                 }
                 i = e;
             }
@@ -168,14 +232,14 @@ pub(crate) fn build_pieces(
     }
 }
 
-/// Append a run of visible bytes; the first one after a carriage return
-/// starts the row over.
-fn visible(w: &mut DocWriter, marks: &mut RowMarks, run: &[u8], style: Style) -> Result<(), String> {
+/// Append a run of visible bytes starting at input offset `at`; the first
+/// one after a carriage return starts the row over.
+fn visible<S: RowSink>(w: &mut S, marks: &mut RowMarks, run: &[u8], style: Style, at: usize) -> Result<(), String> {
     if run.is_empty() {
         return Ok(());
     }
     if marks.run() {
-        w.restart_row();
+        w.restart_row(Resume { off: at, style, marks: *marks });
     }
     w.push(run, style)
 }
@@ -186,7 +250,7 @@ fn visible(w: &mut DocWriter, marks: &mut RowMarks, run: &[u8], style: Style) ->
 /// method but `backspace` returns true when the row is empty from that byte
 /// on. Sequences that move the cursor are not followed: an erase after one
 /// reads as if it had not moved.
-#[derive(Default)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowMarks {
     /// A carriage return and no visible byte since: the cursor is at the row
     /// start, and the first visible byte starts the row over.
@@ -912,6 +976,18 @@ mod tests {
         }
     }
 
+    /// `visible` of the reference below, written for the doc writer alone (the
+    /// reference keeps nothing of the row sink the real loop is generic over).
+    fn visible_ref(w: &mut DocWriter, marks: &mut RowMarks, run: &[u8], style: Style) -> Result<(), String> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        if marks.run() {
+            w.restart_row();
+        }
+        w.push(run, style)
+    }
+
     /// T1's `build`, as it was before `build_pieces` took its loop, with the
     /// row rule's erases, backspaces and removed controls added: the full build
     /// must stay byte-identical to it.
@@ -931,12 +1007,12 @@ mod tests {
         w.begin_row();
         loop {
             let Some(off) = input[i..].iter().position(|&b| scan::is_control(b)) else {
-                visible(&mut w, &mut marks, &input[i..], style)?;
+                visible_ref(&mut w, &mut marks, &input[i..], style)?;
                 w.end_row()?;
                 break;
             };
             let at = i + off;
-            visible(&mut w, &mut marks, &input[i..at], style)?;
+            visible_ref(&mut w, &mut marks, &input[i..at], style)?;
             match input[at] {
                 b'\n' => {
                     w.end_row()?;

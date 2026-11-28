@@ -30,7 +30,8 @@
 --    buffers back to baseline, a doc's accessors holding its buffer), E2 a
 --    doc that breaks an invariant
 -- F  failures: a job the library refuses, the forced Lua builder
--- G  budgets B2, B2b, B2d's T2 part and B2e
+-- G  budgets B2, B2b, B2d's T2 part and B2e (also on a store: the 52 MB log as a stream
+--    output that grows, every build after the first at most a tenth of the full build)
 -- H  50 records at once, on_doc once per tick and never for a failure, the
 --    wait for a large text (from OT.AWAIT_MIN bytes on), spans never waiting,
 --    call counters
@@ -1796,6 +1797,56 @@ do
   OT.await(20000)
   chk("B2e: at most 512 window entries, and the last row has the color the hidden rows leave", rec.doc and rec.doc.entries <= 512 and rec:row(N) == "row 2000000 text"
       and style_ok(rec:spans(N)[1][3], nil, { fg = IDX + (N % 8) }), rec.doc and rec.doc.entries)
+  -- B2e on a store (G1-148, G1-153): the same log as a stream output that grows. The carry of
+  -- the hidden rows is read once; every build after that, with the same cap, with another cap
+  -- or after one more row, reads the rows added and the rows shown, so it takes at most a tenth
+  -- of the full build as a bound by the shown lines (AN-07), as B2d's window does on a log that
+  -- resets its colors.
+  if type(OT.get_stream) == "function" and OT.native_ready() then
+    local ncpu = vim.uv.available_parallelism()
+    local o = { output_type = "stream", name = "stdout", text = TEXT }
+    local first = OT.get_stream(o, 507, 5)
+    OT.await(20000)
+    chk("B2e store: the first window record of the loaded log arrives and has the last row", first.doc ~= nil and first.doc ~= false
+        and first:row(N) == "row 2000000 text" and OT._store_of(o) ~= nil)
+    local full = full_ms or 1
+    local worst, same_cap, other_cap
+    for try = 1, 3 do
+      local l0 = (vim.uv.loadavg())
+      local t0 = hrtime()
+      local again = OT.get_stream(o, 507, 5)
+      OT.await(20000)
+      same_cap = (hrtime() - t0) / 1e6
+      t0 = hrtime()
+      local r2 = OT.get_stream(o, 100, 5)
+      OT.await(20000)
+      other_cap = (hrtime() - t0) / 1e6
+      worst = 0
+      for k = 1, 20 do
+        OT.append(o, "\n\27[3" .. (k % 8) .. "mrow " .. (N + k) .. " text\27[39m")
+        t0 = hrtime()
+        local r = OT.get_stream(o, 507, 5)
+        OT.await(20000)
+        worst = math.max(worst, (hrtime() - t0) / 1e6)
+      end
+      local l1 = (vim.uv.loadavg())
+      if worst <= full / 10 and same_cap <= full / 10 and other_cap <= full / 10 then break end
+      if l0 > ncpu or l1 > ncpu then
+        io.write(("  B2e store: try %d over its limit at a load above the CPU count (%.1f, %.1f on %d CPUs)\n"):format(try, l0, l1, ncpu))
+      else
+        break
+      end
+    end
+    io.write(("  B2e store: same cap %.3f ms, another cap %.3f ms, worst of 20 builds after an appended row %.3f ms, a tenth of the full build %.2f ms\n")
+      :format(same_cap, other_cap, worst, full / 10))
+    chk(("B2e store: every later build takes at most a tenth of the full build (%.3f, %.3f and %.3f ms against %.2f ms)")
+      :format(same_cap, other_cap, worst, full / 10), worst <= full / 10 and same_cap <= full / 10 and other_cap <= full / 10)
+    local last = OT.get_stream(o, 507, 5)
+    OT.await(20000)
+    local sp = last:spans(last:n())
+    chk("B2e store: the last row appended is there with its color", last:n() == N + 20 and last:row(last:n()) == ("row %d text"):format(N + 20)
+        and sp ~= nil and style_ok(sp[1][3], nil, { fg = IDX + ((N + 20) % 8) }), tostring(last:row(last:n())))
+  end
   TEXT, rec = nil, nil
   collectgarbage()
   collectgarbage()

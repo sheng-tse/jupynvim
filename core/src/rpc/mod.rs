@@ -64,6 +64,66 @@ struct ProcessEntry {
     child: parking_lot::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>,
 }
 
+/// Reassembles the `<u32 BE length><payload>` frames of the stdin pipe from
+/// reads of any size: `push` takes a read, `next` gives the next whole frame's
+/// payload, or None until more bytes have been pushed.
+///
+/// Consumed bytes stay in `buf` until they are more than half of it, then one
+/// `copy_within` drops them all. What that moves is less than what was consumed
+/// since the last drop, so a byte is moved at most once however the reads are
+/// cut (draining after each frame moved the rest of the read once per frame).
+pub(crate) struct FrameReader {
+    buf: Vec<u8>,
+    /// Where the next frame's header starts in `buf`.
+    start: usize,
+    /// Bytes moved inside `buf` to drop what was consumed.
+    moved: usize,
+}
+
+impl FrameReader {
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::with_capacity(64 * 1024), start: 0, moved: 0 }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub(crate) fn next(&mut self) -> Option<Vec<u8>> {
+        let rest = &self.buf[self.start..];
+        if rest.len() < 4 {
+            return None;
+        }
+        let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let end = 4usize.checked_add(len)?;
+        if rest.len() < end {
+            return None;
+        }
+        let payload = rest[4..end].to_vec();
+        self.start += end;
+        if self.start > self.buf.len() / 2 {
+            let kept = self.buf.len() - self.start;
+            self.buf.copy_within(self.start.., 0);
+            self.buf.truncate(kept);
+            self.start = 0;
+            self.moved += kept;
+        }
+        Some(payload)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moved(&self) -> usize {
+        self.moved
+    }
+
+    /// Bytes held, consumed ones included.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.buf.len()
+    }
+}
+
 mod exec;
 mod fs;
 mod graphics;
@@ -132,7 +192,7 @@ impl Server {
         let reader = tokio::spawn(async move {
             let mut stdin = tokio::io::stdin();
             let mut buf = vec![0u8; 64 * 1024];
-            let mut acc: Vec<u8> = Vec::with_capacity(64 * 1024);
+            let mut frames = FrameReader::new();
             loop {
                 let n = match stdin.read(&mut buf).await {
                     Ok(0) => {
@@ -145,17 +205,8 @@ impl Server {
                         break;
                     }
                 };
-                acc.extend_from_slice(&buf[..n]);
-                loop {
-                    if acc.len() < 4 {
-                        break;
-                    }
-                    let len = u32::from_be_bytes([acc[0], acc[1], acc[2], acc[3]]) as usize;
-                    if acc.len() < 4 + len {
-                        break;
-                    }
-                    let payload = acc[4..4 + len].to_vec();
-                    acc.drain(..4 + len);
+                frames.push(&buf[..n]);
+                while let Some(payload) = frames.next() {
                     let mut cursor = std::io::Cursor::new(&payload[..]);
                     match rmpv::decode::read_value(&mut cursor) {
                         Ok(val) => {
@@ -589,5 +640,171 @@ pub fn json_to_mp(v: &Json) -> Mp {
         Json::String(s) => Mp::String(s.clone().into()),
         Json::Array(a) => Mp::Array(a.iter().map(json_to_mp).collect()),
         Json::Object(o) => Mp::Map(o.iter().map(|(k, v)| (Mp::String(k.clone().into()), json_to_mp(v))).collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameReader;
+
+    /// Deterministic bytes from a small generator, so a frame cut or shifted
+    /// anywhere reads wrong.
+    fn bytes(seed: u32, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn framed(payloads: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in payloads {
+            out.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    /// The payloads a new reader gives when `stream` is pushed in pieces cut at
+    /// `cuts` (ascending offsets), draining after every piece as the stdin
+    /// loop does. Panics when bytes are left over.
+    fn read_cut(stream: &[u8], cuts: &[usize]) -> Vec<Vec<u8>> {
+        let mut r = FrameReader::new();
+        let mut got = Vec::new();
+        let mut at = 0;
+        for &cut in cuts.iter().chain(std::iter::once(&stream.len())) {
+            r.push(&stream[at..cut]);
+            at = cut;
+            while let Some(p) = r.next() {
+                got.push(p);
+            }
+        }
+        assert!(r.next().is_none(), "a frame out of nothing");
+        got
+    }
+
+    fn read_chunks(stream: &[u8], chunk: usize) -> Vec<Vec<u8>> {
+        let mut r = FrameReader::new();
+        let mut got = Vec::new();
+        for piece in stream.chunks(chunk) {
+            r.push(piece);
+            while let Some(p) = r.next() {
+                got.push(p);
+            }
+        }
+        assert!(r.next().is_none(), "a frame out of nothing");
+        got
+    }
+
+    fn payloads() -> Vec<Vec<u8>> {
+        // empty, one byte, a typical message, a big output, a notebook-sized frame
+        [0usize, 1, 120, 70 * 1024, 3 << 20]
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| bytes(i as u32, n))
+            .collect()
+    }
+
+    #[test]
+    fn frame_reader_reads_any_chunking() {
+        let want = payloads();
+        let stream = framed(&want);
+        for chunk in [1usize, 4096, 64 * 1024, 1 << 20] {
+            assert_eq!(read_chunks(&stream, chunk), want, "chunk of {chunk} B");
+        }
+        // The big frame first, then the small ones: the buffer it grew is
+        // reused for frames that are a few bytes.
+        let mut big_first = want.clone();
+        big_first.reverse();
+        let reversed = framed(&big_first);
+        for chunk in [1usize, 4096, 64 * 1024, 1 << 20] {
+            assert_eq!(read_chunks(&reversed, chunk), big_first, "reversed, chunk of {chunk} B");
+        }
+        // Every cut at and around each frame's header (before it, inside its
+        // four bytes, just after it), so a header split across two reads is
+        // met with frames already consumed in the same buffer.
+        let mut boundary = 0;
+        let mut starts = vec![0usize];
+        for p in &want {
+            boundary += 4 + p.len();
+            starts.push(boundary);
+        }
+        for &b in &starts {
+            for cut in b.saturating_sub(1)..=b + 5 {
+                if cut == 0 || cut >= stream.len() {
+                    continue;
+                }
+                assert_eq!(read_cut(&stream, &[cut]), want, "one cut at {cut} (header at {b})");
+            }
+        }
+        // Frames of one message pushed whole, back to back, and a frame whose
+        // header arrives with the tail of the one before.
+        let small: Vec<Vec<u8>> = (0..50u32).map(|i| bytes(100 + i, (i % 7) as usize * 40)).collect();
+        let s = framed(&small);
+        assert_eq!(read_cut(&s, &[]), small);
+        let cuts: Vec<usize> = (1..s.len()).step_by(13).collect();
+        assert_eq!(read_cut(&s, &cuts), small);
+    }
+
+    /// The payload of frame `i` of `len` bytes: its index, then a fill.
+    fn numbered(i: usize, len: usize) -> Vec<u8> {
+        let mut p = vec![(i % 251) as u8; len];
+        let head = len.min(4);
+        p[..head].copy_from_slice(&(i as u32).to_le_bytes()[..head]);
+        p
+    }
+
+    /// Pushes `count` frames of `len` bytes in reads of `chunk` bytes and
+    /// checks every payload, that no more than twice the bytes read were moved
+    /// inside the reader and that what was consumed does not pile up.
+    fn check_moved(len: usize, count: usize, chunk: usize) {
+        let mut stream = Vec::with_capacity(count * (len + 4));
+        for i in 0..count {
+            stream.extend_from_slice(&(len as u32).to_be_bytes());
+            stream.extend_from_slice(&numbered(i, len));
+        }
+        let mut r = FrameReader::new();
+        let mut frames = 0usize;
+        let mut fed = 0usize;
+        for piece in stream.chunks(chunk) {
+            r.push(piece);
+            fed += piece.len();
+            while let Some(p) = r.next() {
+                assert!(p == numbered(frames, len), "frame {frames} of {len} B differs");
+                frames += 1;
+            }
+            // what was consumed is dropped once it passes half of what is held
+            let waiting = fed - frames * (len + 4);
+            assert!(
+                r.held() <= 2 * waiting,
+                "{count} frames of {len} B in reads of {chunk} B: {} B held for {waiting} B waiting",
+                r.held()
+            );
+            assert!(
+                r.moved() <= 2 * fed,
+                "{count} frames of {len} B in reads of {chunk} B: {} B moved for {fed} B read",
+                r.moved()
+            );
+        }
+        assert_eq!(frames, count, "{count} frames of {len} B in reads of {chunk} B");
+        assert!(r.next().is_none());
+    }
+
+    #[test]
+    fn frame_reader_moves_each_byte_at_most_twice() {
+        // The plan's case: a long run of small frames, as a burst of widget
+        // updates or cell sources is, in reads of 64 KiB and 1 MiB.
+        for chunk in [64 * 1024, 1 << 20] {
+            check_moved(120, 100_000, chunk);
+        }
+        // Frames of every other size in reads smaller, equal and larger.
+        for (len, count) in [(1usize, 50_000usize), (120, 100_000), (70 * 1024, 200), (3 << 20, 4)] {
+            for chunk in [4096, 64 * 1024, 1 << 20] {
+                check_moved(len, count, chunk);
+            }
+        }
     }
 }

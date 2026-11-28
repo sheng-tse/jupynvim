@@ -30,7 +30,7 @@ bash -c 'source tests/lib/suite/test_env.sh; nvim --headless -u NONE -c "luafile
 | `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
 | `spec/<area>/` | headless specs: `*_spec.lua` in headless Neovim, `*_spec.py`, `*_spec.sh` without tmux, and suite runners that `run_all.sh` runs as sections, such as `web_engines.sh` |
 | `screen/<area>/` | real-screen tests through a private tmux server: `*_screen.sh`, `frame_layout.sh` |
-| `e2e/` | end-to-end drivers of the real backend and kernel: `*_e2e.lua`, `backend_integration.py`, `widget_protocol.py`, `connfiles_spec.py`, `isolation_spec.py` |
+| `e2e/` | end-to-end drivers of the real backend and kernel: `*_e2e.lua`, `backend_integration.py`, `widget_protocol.py`, `stream_batches.py`, `kernel_stall.py`, `connfiles_spec.py`, `isolation_spec.py` |
 | `lib/<area>/` | helpers tests source, import or run, and the packages `lib/vkitty/` and `lib/mathgrammar/` |
 | `fixtures/<topic>/` | data |
 | `ci/` | the CI's own scripts |

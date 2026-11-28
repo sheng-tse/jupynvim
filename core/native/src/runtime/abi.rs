@@ -1,15 +1,17 @@
 //! The C ABI types and constants of `include/jupynvim.h`, and the result
 //! buffers handed to the caller.
 //!
-//! Every value here mirrors the header. Adding a constant bumps
-//! [`ABI_MINOR`]; changing or removing one bumps [`ABI_MAJOR`].
+//! Every value here mirrors the header. Adding a constant or a function bumps
+//! [`ABI_MINOR`] (1.3 added the frame reader, `jnv_frames_*`, and the text
+//! store, `jnv_text_*`, with job kind 1538); changing or removing one bumps
+//! [`ABI_MAJOR`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// ABI major version: a loader requires an equal major.
 pub const ABI_MAJOR: u32 = 1;
 /// ABI minor version: a loader requires at least the minor it was built for.
-pub const ABI_MINOR: u32 = 2;
+pub const ABI_MINOR: u32 = 3;
 
 // Status codes (`int32_t`), returned by functions and in `jnv_done.status`.
 /// Success.
@@ -41,9 +43,9 @@ pub const FLAG_COPY: u32 = 256;
 /// The bits of the flags that hold the priority (not part of the header).
 pub const PRIO_MASK: u32 = 3;
 
-// Job kinds. 0x0001 to 0x00ff are the diagnostics in `jobs`, 0x0600 and
-// 0x0601 the output text builder's (ABI 1.2), 0x0800 to 0x08ff the
-// palette's (ABI 1.1).
+// Job kinds. 0x0001 to 0x00ff are the diagnostics in `jobs`, 0x0600 to
+// 0x0602 the output text builder's (ABI 1.2, and 0x0602 in 1.3), 0x0800 to
+// 0x08ff the palette's (ABI 1.1).
 /// No work, no result.
 pub const KIND_NOP: u32 = 1;
 /// A copy of the input.
@@ -67,6 +69,12 @@ pub const KIND_OUTTEXT: u32 = 1536;
 /// returns; a submit, with or without `JNV_FLAG_COPY`, which copies the
 /// request only: until the completion is polled).
 pub const KIND_OUTTEXT_WINDOW: u32 = 1537;
+/// Output text over a growing store: a request that points at a `jnv_text`
+/// (a store the caller appends to) and a length in, the window doc of
+/// `outtext::store` out, the doc kind 1537 gives over the store's first
+/// `len` bytes. The store stays with the caller until the job's completion
+/// is polled; appends while the job runs are allowed.
+pub const KIND_OUTTEXT_STORE_WINDOW: u32 = 1538;
 /// Derive the palette's color tokens from a colorscheme's highlight groups
 /// (text in, text out; see `palette::wire`).
 pub const KIND_PALETTE: u32 = 2048;
@@ -105,6 +113,7 @@ pub const C_CONSTANTS: &[(&str, i64)] = &[
     ("JNV_KIND_FILL", KIND_FILL as i64),
     ("JNV_KIND_OUTTEXT", KIND_OUTTEXT as i64),
     ("JNV_KIND_OUTTEXT_WINDOW", KIND_OUTTEXT_WINDOW as i64),
+    ("JNV_KIND_OUTTEXT_STORE_WINDOW", KIND_OUTTEXT_STORE_WINDOW as i64),
     ("JNV_KIND_PALETTE", KIND_PALETTE as i64),
     ("JNV_KIND_PALETTE_SCHEMA", KIND_PALETTE_SCHEMA as i64),
     ("JNV_KIND_PALETTE_READABLE", KIND_PALETTE_READABLE as i64),
@@ -205,9 +214,9 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_one_two() {
+    fn abi_version_is_one_three() {
         assert_eq!(ABI_MAJOR, 1);
-        assert_eq!(ABI_MINOR, 2);
+        assert_eq!(ABI_MINOR, 3);
     }
 
     #[test]
@@ -234,6 +243,7 @@ mod tests {
             ("JNV_KIND_FILL", KIND_FILL as i64),
             ("JNV_KIND_OUTTEXT", KIND_OUTTEXT as i64),
             ("JNV_KIND_OUTTEXT_WINDOW", KIND_OUTTEXT_WINDOW as i64),
+            ("JNV_KIND_OUTTEXT_STORE_WINDOW", KIND_OUTTEXT_STORE_WINDOW as i64),
             ("JNV_KIND_PALETTE", KIND_PALETTE as i64),
             ("JNV_KIND_PALETTE_SCHEMA", KIND_PALETTE_SCHEMA as i64),
             ("JNV_KIND_PALETTE_READABLE", KIND_PALETTE_READABLE as i64),
@@ -245,7 +255,7 @@ mod tests {
         let values: Vec<i64> = C_CONSTANTS.iter().map(|c| c.1).collect();
         assert_eq!(
             values,
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 256, 1, 2, 3, 4, 5, 6, 7, 1536, 1537, 2048, 2049, 2050, 1, 2]
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 256, 1, 2, 3, 4, 5, 6, 7, 1536, 1537, 1538, 2048, 2049, 2050, 1, 2]
         );
         let mut names: Vec<&str> = C_CONSTANTS.iter().map(|c| c.0).collect();
         names.sort_unstable();

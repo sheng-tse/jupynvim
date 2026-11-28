@@ -122,7 +122,7 @@ pub fn region(n: u32, k: u32, head: u32, tail: u32) -> (u32, u32) {
 /// How many characters `run` adds to a row that holds `chars`: `pop_char` takes
 /// one at a time, and one starts at a byte that is no UTF-8 continuation byte or
 /// at the row start.
-fn chars_in(run: &[u8], chars: usize) -> usize {
+pub(crate) fn chars_in(run: &[u8], chars: usize) -> usize {
     let starts = run.iter().filter(|&&b| b & 0xc0 != 0x80).count();
     starts + usize::from(chars == 0 && run[0] & 0xc0 == 0x80)
 }
@@ -132,7 +132,7 @@ fn chars_in(run: &[u8], chars: usize) -> usize {
 /// `build_pieces` with no row written, since a program can clear what it wrote
 /// (`RowMarks`) or take it back with backspaces, so the last bytes of the piece
 /// decide. The row is only counted, in characters.
-fn has_visible(input: &[u8], s: usize, e: usize) -> bool {
+pub(crate) fn has_visible(input: &[u8], s: usize, e: usize) -> bool {
     let piece = &input[..e];
     let mut marks = RowMarks::default();
     let mut chars = 0usize;
@@ -178,7 +178,7 @@ fn has_visible(input: &[u8], s: usize, e: usize) -> bool {
 
 /// The last piece with a visible byte: its 1-based index (0 for none) and
 /// byte range.
-fn last_visible_piece(input: &[u8], n: u32) -> (u32, usize, usize) {
+pub(crate) fn last_visible_piece(input: &[u8], n: u32) -> (u32, usize, usize) {
     let mut e = input.len();
     let mut p = n;
     loop {
@@ -284,12 +284,12 @@ fn block_effect(input: &[u8], s: usize, e: usize) -> Effect {
 /// What the hidden bytes `input[lo..hi]` (whole pieces) do to the style:
 /// read backward in blocks, each forward, until every field is set.
 fn carry(input: &[u8], lo: usize, hi: usize) -> Effect {
-    carry_blocks(input, lo, hi, FIRST_BLOCK, MAX_BLOCK)
+    carry_blocks(input, lo, hi, FIRST_BLOCK, MAX_BLOCK).0
 }
 
 /// [`carry`] with the block sizes given (the tests use small ones to join
-/// many blocks).
-fn carry_blocks(input: &[u8], lo: usize, hi: usize, first: usize, max: usize) -> Effect {
+/// many blocks), and the bytes read.
+fn carry_blocks(input: &[u8], lo: usize, hi: usize, first: usize, max: usize) -> (Effect, usize) {
     let mut acc = Effect::default();
     let mut end = hi;
     let mut size = first.max(1);
@@ -303,7 +303,44 @@ fn carry_blocks(input: &[u8], lo: usize, hi: usize, first: usize, max: usize) ->
         end = start;
         size = size.saturating_mul(2).min(max.max(1));
     }
-    acc
+    (acc, hi - end)
+}
+
+/// The style at `hi` from the style `base` at `lo` (whole pieces between), the
+/// bytes read, and, when the read had to go all the way back to `lo` (no
+/// full reset on the way, so every block was read), the exact style at the
+/// start of each block it read: composed forward from the blocks' effects,
+/// which cost nothing more. The store keeps those, so the next carry that
+/// ends anywhere between `lo` and `hi` reads one block at most.
+pub(crate) fn carry_marks(input: &[u8], lo: usize, hi: usize, base: Style) -> (Style, usize, Vec<(usize, Style)>) {
+    let mut acc = Effect::default();
+    let mut blocks: Vec<(usize, Effect)> = Vec::new();
+    let mut end = hi;
+    let mut size = FIRST_BLOCK.max(1);
+    while end > lo && !acc.full() {
+        let mut start = end.saturating_sub(size).max(lo);
+        if start > lo {
+            start = memchr::memrchr(b'\n', &input[lo..start]).map_or(lo, |o| lo + o + 1);
+        }
+        let e = block_effect(input, start, end);
+        blocks.push((start, e));
+        acc = e.then(acc);
+        end = start;
+        size = size.saturating_mul(2).min(MAX_BLOCK.max(1));
+    }
+    let read = hi - end;
+    if end != lo {
+        return (acc.apply_to(base), read, Vec::new());
+    }
+    let mut marks = Vec::with_capacity(blocks.len());
+    let mut style = base;
+    for &(start, e) in blocks.iter().rev() {
+        if start != lo {
+            marks.push((start, style));
+        }
+        style = e.apply_to(style);
+    }
+    (style, read, marks)
 }
 
 /// The window doc of `input` for a head cap and a tail cap: the kind 1537
@@ -700,7 +737,7 @@ mod tests {
         for input in &texts {
             let whole = block_effect(input, 0, input.len());
             for size in [1usize, 16, 100, 1000, 4096] {
-                assert_eq!(carry_blocks(input, 0, input.len(), size, size * 4), whole, "block size {size}");
+                assert_eq!(carry_blocks(input, 0, input.len(), size, size * 4).0, whole, "block size {size}");
             }
         }
     }
@@ -785,7 +822,7 @@ mod tests {
             }
             let want = carry(&input, lo, hi);
             for (first, max) in [(1usize, 1usize), (3, 3), (8, 64), (1, 1 << 20), (4096, 1 << 20)] {
-                assert_eq!(carry_blocks(&input, lo, hi, first, max), want, "input {n} blocks {first}..{max}: {:?}", String::from_utf8_lossy(&input));
+                assert_eq!(carry_blocks(&input, lo, hi, first, max).0, want, "input {n} blocks {first}..{max}: {:?}", String::from_utf8_lossy(&input));
             }
             // And equal to the style at the start of the last piece in the full build.
             let f = reference_start_style(&input, pieces - 1);
@@ -915,7 +952,7 @@ mod tests {
                 let want = carry(&input, 0, hi);
                 assert_eq!(want, reference_effect(&input[..hi]), "input {n}: {:?}", String::from_utf8_lossy(&input));
                 for (first, max) in [(1usize, 1usize), (5, 5), (8, 64)] {
-                    assert_eq!(carry_blocks(&input, 0, hi, first, max), want, "input {n} blocks {first}..{max}");
+                    assert_eq!(carry_blocks(&input, 0, hi, first, max).0, want, "input {n} blocks {first}..{max}");
                 }
             }
             if n % 4 == 0 {

@@ -13,14 +13,17 @@
 //!   process that maps a library page whose code signature fails;
 //! - `hang`: `jnv_abi_version` never returns (it sleeps), as a library
 //!   whose load deadlocks would;
-//! - anything else (`ok`): the correct answers, ABI 1.2, the package
+//! - anything else (`ok`): the correct answers, ABI 1.3, the package
 //!   version, 16 and 24.
 //!
 //! `jnv_open` always fails with "fake library: no worker pool" (a buffer of
 //! this library's own, freed by its `jnv_buf_free`). Everything else is
 //! inert: no kind is supported, no buffer is live, there is no wake fd and
 //! no worker, close does nothing, call and submit answer `JNV_EINVAL` (4),
-//! cancel `JNV_ENOJOB` (7), poll 0.
+//! cancel `JNV_ENOJOB` (7), poll 0, no frame reader (`jnv_frames_new` NULL,
+//! `jnv_frames_push` and `jnv_frames_next` -1, `jnv_frames_free` nothing),
+//! no text store (`jnv_text_new` NULL, `jnv_text_append` -1, `jnv_text_len` 0,
+//! `jnv_text_free` nothing).
 
 use std::ffi::c_char;
 use std::ptr::null_mut;
@@ -44,6 +47,18 @@ pub struct FakeDone {
 /// `jnv_ctx`: never made, only named.
 #[repr(C)]
 pub struct FakeCtx {
+    _opaque: [u8; 0],
+}
+
+/// `jnv_frames`: never made, only named.
+#[repr(C)]
+pub struct FakeFrames {
+    _opaque: [u8; 0],
+}
+
+/// `jnv_text`: never made, only named.
+#[repr(C)]
+pub struct FakeText {
     _opaque: [u8; 0],
 }
 
@@ -89,7 +104,7 @@ pub extern "C" fn jnv_abi_version() -> u32 {
     if mode_is("abi_major") {
         2 << 16
     } else {
-        (1 << 16) | 2
+        (1 << 16) | 3
     }
 }
 
@@ -210,4 +225,58 @@ pub unsafe extern "C" fn jnv_cancel(_ctx: *mut FakeCtx, _job: u64) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn jnv_poll(_ctx: *mut FakeCtx, _out: *mut FakeDone, _cap: usize) -> usize {
     0
+}
+
+#[no_mangle]
+pub extern "C" fn jnv_frames_new() -> *mut FakeFrames {
+    null_mut()
+}
+
+/// # Safety
+/// Never reads its pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_frames_push(_f: *mut FakeFrames, _data: *const c_char, _len: usize) -> i32 {
+    -1
+}
+
+/// # Safety
+/// Never reads its pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_frames_next(_f: *mut FakeFrames, _ptr: *mut *const u8, _len: *mut usize) -> i32 {
+    -1
+}
+
+/// # Safety
+/// Never reads `f`.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_frames_free(_f: *mut FakeFrames) {
+    // there is never a reader to free
+}
+
+/// # Safety
+/// Never reads its pointer.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_text_new(_borrowed: *const c_char, _len: usize) -> *mut FakeText {
+    null_mut()
+}
+
+/// # Safety
+/// Never reads its pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_text_append(_t: *mut FakeText, _data: *const c_char, _len: usize) -> i32 {
+    -1
+}
+
+/// # Safety
+/// Never reads `t`.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_text_len(_t: *const FakeText) -> u64 {
+    0
+}
+
+/// # Safety
+/// Never reads `t`.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_text_free(_t: *mut FakeText) {
+    // there is never a store to free
 }

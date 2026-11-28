@@ -119,9 +119,9 @@ fn poll_n(ctx: *mut JnvCtx, n: usize) -> Vec<JnvDone> {
 }
 
 #[test]
-fn abi_version_is_one_two() {
+fn abi_version_is_one_three() {
     let _l = start();
-    assert_eq!(jnv_abi_version(), 0x0001_0002);
+    assert_eq!(jnv_abi_version(), 0x0001_0003);
     assert_eq!(jnv_abi_version() >> 16, ABI_MAJOR);
     assert_eq!(jnv_abi_version() & 0xffff, ABI_MINOR);
 }
@@ -777,4 +777,136 @@ fn a_palette_derived_with_set_becomes_the_one_readable_uses() {
     let (_, out) = call(ctx, KIND_PALETTE_READABLE, b"#808080 #ffffff 3.0");
     assert_eq!(unsafe { take_text(out) }, "#808080\n");
     unsafe { jnv_close(ctx) };
+}
+
+/// `jnv_frames_next` as a C caller reads it: the status and the payload's
+/// bytes copied out (None for status 0 or less), with *ptr and *len checked
+/// against the status first.
+unsafe fn next_frame(f: *mut jupynvim::rpc::Frames) -> (i32, Option<Vec<u8>>) {
+    let mut p: *const u8 = std::ptr::NonNull::dangling().as_ptr();
+    let mut n: usize = 99;
+    let st = jnv_frames_next(f, &mut p, &mut n);
+    match st {
+        1 => {
+            assert!(!p.is_null(), "a payload's pointer is never NULL, a frame of 0 bytes included");
+            (st, Some(std::slice::from_raw_parts(p, n).to_vec()))
+        }
+        0 => {
+            assert!(p.is_null() && n == 0, "no frame: *ptr NULL and *len 0, got {p:?} and {n}");
+            (st, None)
+        }
+        _ => (st, None),
+    }
+}
+
+fn push_frames(f: *mut jupynvim::rpc::Frames, data: &[u8]) -> i32 {
+    unsafe { jnv_frames_push(f, data.as_ptr() as *const c_char, data.len()) }
+}
+
+fn framed(payloads: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in payloads {
+        out.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+#[test]
+fn the_frame_reader_exports_read_frames_across_pushes() {
+    let _l = start();
+    let f = jnv_frames_new();
+    assert!(!f.is_null());
+    unsafe {
+        assert_eq!(next_frame(f), (0, None), "nothing pushed");
+        let stream = framed(&[b"hello", b"", b"world!!"]);
+        // a push cut inside the first header, inside a payload and at a frame's end
+        let (a, rest) = stream.split_at(2);
+        assert_eq!(push_frames(f, a), 0);
+        assert_eq!(next_frame(f), (0, None));
+        let (b, rest) = rest.split_at(5);
+        assert_eq!(push_frames(f, b), 0);
+        assert_eq!(next_frame(f), (0, None), "the payload is not all here");
+        let (c, d) = rest.split_at(2 + 2);
+        assert_eq!(push_frames(f, c), 0);
+        assert_eq!(next_frame(f), (1, Some(b"hello".to_vec())));
+        assert_eq!(next_frame(f), (0, None), "the second header is not all here");
+        assert_eq!(push_frames(f, d), 0);
+        assert_eq!(next_frame(f), (1, Some(Vec::new())), "a frame of 0 bytes is a frame");
+        assert_eq!(next_frame(f), (1, Some(b"world!!".to_vec())));
+        assert_eq!(next_frame(f), (0, None));
+        // an empty push and a NULL push of length 0 add nothing and are not errors
+        assert_eq!(push_frames(f, b""), 0);
+        assert_eq!(jnv_frames_push(f, null(), 0), 0);
+        assert_eq!(next_frame(f), (0, None));
+        jnv_frames_free(f);
+    }
+}
+
+#[test]
+fn a_frame_payload_stays_valid_until_the_next_push_or_next() {
+    let _l = start();
+    let f = jnv_frames_new();
+    unsafe {
+        assert_eq!(push_frames(f, &framed(&[b"first payload", b"second"])), 0);
+        let mut p: *const u8 = null();
+        let mut n = 0usize;
+        assert_eq!(jnv_frames_next(f, &mut p, &mut n), 1);
+        // the bytes are there as often as they are read before the next call
+        for _ in 0..3 {
+            assert_eq!(std::slice::from_raw_parts(p, n), b"first payload");
+        }
+        assert_eq!(jnv_frames_next(f, &mut p, &mut n), 1);
+        assert_eq!(std::slice::from_raw_parts(p, n), b"second");
+        jnv_frames_free(f);
+    }
+}
+
+#[test]
+fn the_frame_reader_exports_answer_for_null() {
+    let _l = start();
+    unsafe {
+        let nf: *mut jupynvim::rpc::Frames = null_mut();
+        let mut p: *const u8 = std::ptr::NonNull::dangling().as_ptr();
+        let mut n = 7usize;
+        assert_eq!(jnv_frames_push(nf, b"abcd".as_ptr() as *const c_char, 4), -1, "a NULL reader");
+        assert_eq!(jnv_frames_push(nf, null(), 0), -1, "a NULL reader and no bytes");
+        assert_eq!(jnv_frames_next(nf, &mut p, &mut n), -1, "a NULL reader");
+        jnv_frames_free(nf);
+        let f = jnv_frames_new();
+        assert!(!f.is_null());
+        assert_eq!(jnv_frames_push(f, null(), 4), -1, "NULL data with a length");
+        assert_eq!(push_frames(f, &framed(&[b"x"])), 0);
+        assert_eq!(jnv_frames_next(f, null_mut(), &mut n), -1, "a NULL ptr");
+        assert_eq!(jnv_frames_next(f, &mut p, null_mut()), -1, "a NULL len");
+        assert_eq!(jnv_frames_next(f, null_mut(), null_mut()), -1, "both NULL");
+        assert_eq!(next_frame(f), (1, Some(b"x".to_vec())), "the refusals took nothing from the reader");
+        jnv_frames_free(f);
+    }
+}
+
+#[test]
+fn a_frame_of_eight_megabytes_in_reads_of_every_size_through_the_exports() {
+    let _l = start();
+    let payload: Vec<u8> = (0..(8usize << 20)).map(|i| (i * 31 % 251) as u8).collect();
+    let stream = framed(&[&payload, b"after"]);
+    for chunk in [1usize << 20, 64 * 1024, 4096] {
+        let f = jnv_frames_new();
+        let mut got = Vec::new();
+        unsafe {
+            for piece in stream.chunks(chunk) {
+                assert_eq!(push_frames(f, piece), 0);
+                loop {
+                    match next_frame(f) {
+                        (1, Some(p)) => got.push(p),
+                        (0, None) => break,
+                        other => panic!("status {:?}", other.0),
+                    }
+                }
+            }
+            jnv_frames_free(f);
+        }
+        assert_eq!(got.len(), 2, "chunk of {chunk} B");
+        assert!(got[0] == payload && got[1] == b"after", "chunk of {chunk} B");
+    }
 }

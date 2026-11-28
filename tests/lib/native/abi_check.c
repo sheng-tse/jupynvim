@@ -10,6 +10,9 @@
  * time it checks the ABI major, the version (when given), the struct sizes,
  * a call on the calling thread, the output text kinds' docs (the full one and
  * the window of a request that points at the text), a caught panic,
+ * the frame reader (frames cut inside a header and a payload, NULL answers),
+ * the text store and the window kind over it (appends, a borrowed text, a
+ * length below the store's, NULL answers),
  * a worker round trip through the wake fd, that jnv_close ends the wake fd
  * and frees the descriptors a context holds, every NULL-handle answer, that
  * no buffer is left, and that the library stays mapped after dlclose (it
@@ -27,6 +30,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -47,6 +51,14 @@ static int32_t (*p_submit)(jnv_ctx *ctx, uint32_t kind, uint32_t flags, const ch
                            uint64_t *job);
 static int32_t (*p_cancel)(jnv_ctx *ctx, uint64_t job);
 static size_t (*p_poll)(jnv_ctx *ctx, jnv_done *out, size_t cap);
+static jnv_frames *(*p_frames_new)(void);
+static int32_t (*p_frames_push)(jnv_frames *f, const char *data, size_t len);
+static int32_t (*p_frames_next)(jnv_frames *f, const uint8_t **ptr, size_t *len);
+static void (*p_frames_free)(jnv_frames *f);
+static jnv_text *(*p_text_new)(const char *borrowed, size_t len);
+static int32_t (*p_text_append)(jnv_text *t, const char *data, size_t len);
+static uint64_t (*p_text_len)(const jnv_text *t);
+static void (*p_text_free)(jnv_text *t);
 
 /* Each pointer above has exactly the type of the header's prototype: the
  * assignments only type-check (sizeof never evaluates its operand, so no
@@ -72,6 +84,14 @@ static void typecheck(void) {
     (void)sizeof(p_submit = jnv_submit);
     (void)sizeof(p_cancel = jnv_cancel);
     (void)sizeof(p_poll = jnv_poll);
+    (void)sizeof(p_frames_new = jnv_frames_new);
+    (void)sizeof(p_frames_push = jnv_frames_push);
+    (void)sizeof(p_frames_next = jnv_frames_next);
+    (void)sizeof(p_frames_free = jnv_frames_free);
+    (void)sizeof(p_text_new = jnv_text_new);
+    (void)sizeof(p_text_append = jnv_text_append);
+    (void)sizeof(p_text_len = jnv_text_len);
+    (void)sizeof(p_text_free = jnv_text_free);
 }
 #ifdef __clang__
 #pragma clang diagnostic pop
@@ -181,6 +201,14 @@ int main(int argc, char **argv) {
     LOAD(p_submit, "jnv_submit");
     LOAD(p_cancel, "jnv_cancel");
     LOAD(p_poll, "jnv_poll");
+    LOAD(p_frames_new, "jnv_frames_new");
+    LOAD(p_frames_push, "jnv_frames_push");
+    LOAD(p_frames_next, "jnv_frames_next");
+    LOAD(p_frames_free, "jnv_frames_free");
+    LOAD(p_text_new, "jnv_text_new");
+    LOAD(p_text_append, "jnv_text_append");
+    LOAD(p_text_len, "jnv_text_len");
+    LOAD(p_text_free, "jnv_text_free");
     if (missing > 0) return finish();
 
     uint32_t abi = p_abi_version();
@@ -364,6 +392,133 @@ int main(int argc, char **argv) {
     }
     snprintf(what, sizeof what, "jnv_live_buffers() == 0 (library %llu)", (unsigned long long)p_live_buffers());
     check(p_live_buffers() == 0, what);
+
+    /* The text store (ABI 1.3) and kind 1538: a store that starts empty and
+     * grows, one over borrowed bytes, a length below the store's, and the
+     * NULL answers. The window over a store is the doc kind 1537 gives over
+     * the same bytes. */
+    {
+        static const char text[] = "a\nb\nc";
+        jnv_text *store = p_text_new(NULL, 0);
+        check(store != NULL && p_text_len(store) == 0, "jnv_text_new(NULL, 0) is an empty store");
+        check(p_text_append(store, text, 3) == 0 && p_text_len(store) == 3, "jnv_text_append adds 3 bytes");
+        check(p_text_append(store, text + 3, sizeof text - 1 - 3) == 0 && p_text_len(store) == sizeof text - 1,
+              "and the rest");
+        jnv_outtext_store_req sreq;
+        memset(&sreq, 0, sizeof sreq);
+        sreq.text = (uint64_t)(uintptr_t)store;
+        sreq.len = sizeof text - 1;
+        sreq.head = 1;
+        sreq.tail = 1;
+        jnv_buf *sout = NULL;
+        int32_t sst = p_call(ctx, JNV_KIND_OUTTEXT_STORE_WINDOW, (const char *)&sreq, sizeof sreq, &sout);
+        snprintf(what, sizeof what, "jnv_call OUTTEXT_STORE_WINDOW over a store of \"a\\nb\\nc\" gives a JNOW doc of 74 bytes (status %d)", (int)sst);
+        check(sst == JNV_OK && sout != NULL && sout->len == 74 && memcmp(sout->ptr, "JNOW", 4) == 0 &&
+                  ((uintptr_t)sout->ptr % 4) == 0 && memcmp((const char *)sout->ptr + 72, "ac", 2) == 0,
+              what);
+        p_buf_free(sout);
+        /* The same over the first 3 bytes ("a\nb"): two pieces, both shown. */
+        sreq.len = 3;
+        sout = NULL;
+        sst = p_call(ctx, JNV_KIND_OUTTEXT_STORE_WINDOW, (const char *)&sreq, sizeof sreq, &sout);
+        {
+            jnv_outtext_req wreq;
+            memset(&wreq, 0, sizeof wreq);
+            wreq.text = (uint64_t)(uintptr_t)text;
+            wreq.len = 3;
+            wreq.head = 1;
+            wreq.tail = 1;
+            jnv_buf *wout = NULL;
+            int32_t wst = p_call(ctx, JNV_KIND_OUTTEXT_WINDOW, (const char *)&wreq, sizeof wreq, &wout);
+            check(sst == JNV_OK && wst == JNV_OK && sout != NULL && wout != NULL && sout->len == wout->len &&
+                      memcmp(sout->ptr, wout->ptr, sout->len) == 0,
+                  "a store window of a length below the store's equals kind 1537's doc over those bytes");
+            p_buf_free(wout);
+        }
+        p_buf_free(sout);
+        /* A length past the store's, a NULL store and a request of the wrong size are errors. */
+        sreq.len = sizeof text;
+        sout = NULL;
+        sst = p_call(ctx, JNV_KIND_OUTTEXT_STORE_WINDOW, (const char *)&sreq, sizeof sreq, &sout);
+        check(sst == JNV_ERR && sout != NULL && buf_contains(sout, "past"), "a length past the store's is JNV_ERR with a message");
+        p_buf_free(sout);
+        sreq.len = 3;
+        sout = NULL;
+        sst = p_call(ctx, JNV_KIND_OUTTEXT_STORE_WINDOW, (const char *)&sreq, sizeof sreq - 1, &sout);
+        check(sst == JNV_ERR && sout != NULL && buf_contains(sout, "outtext"), "a request of 23 bytes is JNV_ERR");
+        p_buf_free(sout);
+        sreq.text = 0;
+        sout = NULL;
+        sst = p_call(ctx, JNV_KIND_OUTTEXT_STORE_WINDOW, (const char *)&sreq, sizeof sreq, &sout);
+        check(sst == JNV_ERR && sout != NULL && buf_contains(sout, "outtext"), "a NULL store is JNV_ERR");
+        p_buf_free(sout);
+        p_text_free(store);
+        check(1, "jnv_text_free returns");
+
+        /* Borrowed bytes: read in place, copied by the first append. */
+        char *lent = strdup("line one\nline two\n");
+        jnv_text *b = p_text_new(lent, strlen(lent));
+        check(b != NULL && p_text_len(b) == strlen(lent), "jnv_text_new(bytes, len) holds len bytes");
+        check(p_text_append(b, "line three", 10) == 0 && p_text_len(b) == strlen(lent) + 10, "appending to a borrowed text works");
+        memset(lent, 'X', strlen(lent));
+        free(lent);
+        {
+            jnv_outtext_store_req breq;
+            memset(&breq, 0, sizeof breq);
+            breq.text = (uint64_t)(uintptr_t)b;
+            breq.len = 28;
+            breq.head = 0;
+            breq.tail = 3;
+            jnv_buf *bout = NULL;
+            int32_t bst = p_call(ctx, JNV_KIND_OUTTEXT_STORE_WINDOW, (const char *)&breq, sizeof breq, &bout);
+            check(bst == JNV_OK && bout != NULL && buf_contains(bout, "line one") && buf_contains(bout, "line three"),
+                  "the window over a borrowed text that was appended to, after the lent bytes were freed, has its rows");
+            p_buf_free(bout);
+        }
+        p_text_free(b);
+        check(p_text_append(NULL, "a", 1) == -1, "jnv_text_append(NULL store) == -1");
+        check(p_text_append(NULL, NULL, 0) == -1, "jnv_text_append(NULL store, NULL, 0) == -1");
+        jnv_text *t2 = p_text_new(NULL, 0);
+        check(p_text_append(t2, NULL, 1) == -1 && p_text_append(t2, NULL, 0) == 0, "jnv_text_append(NULL data): -1 with a length, 0 without");
+        p_text_free(t2);
+        check(p_text_len(NULL) == 0, "jnv_text_len(NULL) == 0");
+        check(p_text_new(NULL, 5) == NULL, "jnv_text_new(NULL, 5) is NULL");
+        p_text_free(NULL);
+        check(1, "jnv_text_free(NULL) returns");
+    }
+
+    /* The frame reader (ABI 1.3): frames cut inside a header and inside a
+     * payload, a frame of 0 bytes, and every NULL answer. */
+    jnv_frames *fr = p_frames_new();
+    check(fr != NULL, "jnv_frames_new returns a reader");
+    if (fr != NULL) {
+        static const char stream[] = "\0\0\0\5hello\0\0\0\0\0\0\0\3abc";
+        const size_t stream_len = sizeof stream - 1;
+        const uint8_t *fp = (const uint8_t *)1;
+        size_t fn = 99;
+        check(p_frames_next(fr, &fp, &fn) == 0 && fp == NULL && fn == 0, "jnv_frames_next with nothing pushed is 0, NULL, 0");
+        check(p_frames_push(fr, stream, 2) == 0 && p_frames_next(fr, &fp, &fn) == 0, "a push cut inside a header gives no frame");
+        check(p_frames_push(fr, stream + 2, 5) == 0 && p_frames_next(fr, &fp, &fn) == 0, "nor one cut inside a payload");
+        check(p_frames_push(fr, stream + 7, 4) == 0, "the rest of the first frame and a header's start are pushed");
+        check(p_frames_next(fr, &fp, &fn) == 1 && fn == 5 && memcmp(fp, "hello", 5) == 0, "jnv_frames_next gives \"hello\"");
+        check(p_frames_next(fr, &fp, &fn) == 0, "the second header is not all here");
+        check(p_frames_push(fr, stream + 11, stream_len - 11) == 0, "the rest is pushed");
+        check(p_frames_next(fr, &fp, &fn) == 1 && fn == 0 && fp != NULL, "a frame of 0 bytes is a frame, with a pointer");
+        check(p_frames_next(fr, &fp, &fn) == 1 && fn == 3 && memcmp(fp, "abc", 3) == 0, "jnv_frames_next gives \"abc\"");
+        check(p_frames_next(fr, &fp, &fn) == 0 && fp == NULL && fn == 0, "and then nothing");
+        check(p_frames_push(fr, NULL, 0) == 0 && p_frames_push(fr, NULL, 4) == -1, "jnv_frames_push(NULL data): 0 with no length, -1 with one");
+        check(p_frames_next(fr, NULL, &fn) == -1 && p_frames_next(fr, &fp, NULL) == -1, "jnv_frames_next(NULL ptr or len) == -1");
+        p_frames_free(fr);
+        check(1, "jnv_frames_free returns");
+    }
+    check(p_frames_push(NULL, "a", 1) == -1, "jnv_frames_push(NULL reader) == -1");
+    {
+        const uint8_t *np = NULL;
+        size_t nn = 0;
+        check(p_frames_next(NULL, &np, &nn) == -1, "jnv_frames_next(NULL reader) == -1");
+    }
+    p_frames_free(NULL);
+    check(1, "jnv_frames_free(NULL) returns");
 
     /* Every export that takes a context, given NULL. */
     check(p_wake_fd(NULL) == -1, "jnv_wake_fd(NULL) == -1");

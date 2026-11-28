@@ -57,6 +57,14 @@ local function open(outputs)
   local buf = J.open(p)
   vim.wait(3000, function() return NB.get(buf) ~= nil end, 20)
   vim.api.nvim_set_current_buf(buf)
+  -- The notebook is at rest before a case starts: its kernel has started (that reply asks
+  -- for a render) and the frame clock has no frame pending (one per 33 ms). A render that
+  -- lands in the middle of a case frees the image keys the case registered for outputs
+  -- the notebook does not hold.
+  vim.wait(20000, function() local n = NB.get(buf); return n and (n.kernel_started or n.kernel_error) end, 20)
+  local Frame = require("jupynvim.notebook.frame")
+  vim.wait(3000, function() return not Frame.pending(buf) end, 5)
+  vim.wait(80)
   return buf, p
 end
 

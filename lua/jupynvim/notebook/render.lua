@@ -3544,20 +3544,18 @@ local function do_render(nb, win, opts)
   end
 end
 
--- Debounced/serialized refresh: coalesces bursts and runs on vim.schedule
--- (after the current change settles, before the next redraw). Use for
--- content changes (output, edits, selection) where a tick of latency is
--- fine.
-local _refresh_pending = {}  -- buf -> true
+-- Asks for a render. It goes through the buffer's frame clock (notebook/frame.lua):
+-- at most one frame per 33 ms, the first after a quiet spell on the next main loop
+-- tick, and every request of the wait is served by the one frame that ends it. Use
+-- for content changes (output, edits, selection) where a tick of latency is fine.
 function M.refresh(nb, win, opts)
-  local buf = nb.buf
-  if not vim.api.nvim_buf_is_valid(buf) then return end
-  if _refresh_pending[buf] then return end
-  _refresh_pending[buf] = true
-  vim.schedule(function()
-    _refresh_pending[buf] = nil
-    do_render(nb, win, opts)
-  end)
+  if not vim.api.nvim_buf_is_valid(nb.buf) then return end
+  require("jupynvim.notebook.frame").request(nb, { render = true, win = win, opts = opts })
+end
+
+-- The render a frame makes (notebook/frame.lua): do_render, with its errors raised.
+function M.frame_render(nb, win, opts)
+  do_render(nb, win, opts)
 end
 
 -- SYNCHRONOUS refresh: rebuilds frames right now. Use when the layout has

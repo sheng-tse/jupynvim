@@ -21,7 +21,7 @@
 -- The rows are byte for byte the same either way: a buffer holds output rows
 -- as real lines, and Neovim refuses an undo file whose text hash differs, so
 -- the text an output shows must never depend on whether the library is
--- loaded or a job has finished. tests/outtext_spec.lua holds the two equal on
+-- loaded or a job has finished. tests/spec/outputs/outtext_spec.lua holds the two equal on
 -- a corpus of real and hand written outputs and on random input.
 --
 -- The row rule. The text splits at every "\n" into pieces, one row each (n
@@ -74,6 +74,40 @@
 -- waits up to OT.AWAIT_LARGE_MS for it before it is read (the Lua builder's
 -- walk of a text that long costs more than the job); smaller texts never wait.
 --
+-- Stream outputs and stores. A stream output grows by appends, and a frame that
+-- shows it must not read its whole text: libjupynvim (ABI 1.3) keeps the text of
+-- a stream in a growing store (jnv_text, kind 1538) that a job reads in place,
+-- extending what it learned from the bytes it read before (the carry of the
+-- colors, the line count), so a window over a 50 MB stream after an append costs
+-- the append, the rows that show and a bounded part of the rest.
+--
+--   OT.append(o, chunk)           the stream output o grows by chunk: its text and, when
+--                                 it has one, its store (a text with no store stays a
+--                                 string and grows by concatenation as before)
+--   OT.get_stream(o, head, tail)  the record of the stream output o, with the API of
+--                                 OT.get (n, last, has, row, spans), from kind 1538. The
+--                                 store is made at the first request: borrowed from a
+--                                 string text (nothing is copied), or, for a list of
+--                                 chunks, the chunks joined once into one string that
+--                                 o.text = { s } keeps. It is freed by the collector and
+--                                 anchored by every job submitted over it. A record is
+--                                 keyed by the store, the length and the window: an
+--                                 append makes a new record, the old one still holds its
+--                                 length. Without the library (or without kind 1538) it is
+--                                 OT.get(o, "s", the joined text, head, tail).
+--   OT.last_byte(o)               the last byte of the text, nil for none
+--   OT.stream_shows_text(o)       does a row of the text hold more than spaces and tabs
+--                                 (not is_blank of the text), from the arrived record's
+--                                 last row when it can say, else from a scan
+--   OT.text_key(o)                a value that changes with the text, in constant time
+--   OT.text_of(o)                 the joined text (reads all of it: copy, yank, a text
+--                                 with no library)
+--
+-- A store holds exactly what o.text holds. Each change of o.text goes through OT.append;
+-- a text replaced from outside (another string, a list that grew) is noticed by the
+-- check every request makes (the text's identity and, for a list, its length) and the
+-- store is made again from the new text.
+--
 -- groups is what lua/jupynvim/notebook/ansi.lua makes of a style (a list of
 -- highlight group names). One groups value is shared by all spans of one style
 -- in a doc: do not change it.
@@ -107,10 +141,12 @@ local M = {}
 
 M.KIND = 1536
 M.KIND_WINDOW = 1537
+M.KIND_STORE = 1538
 -- Tests: the kind numbers the library is asked for (anything it does not
 -- know makes the job fail, which must fall back).
 M._kind = 1536
 M._kind_window = 1537
+M._kind_store = 1538
 -- A text this long (bytes) with its job pending waits for the doc, for at
 -- most AWAIT_LARGE_MS, before it is read.
 M.AWAIT_MIN = 65536
@@ -119,7 +155,7 @@ M.AWAIT_LARGE_MS = 100
 -- Tests and the health check read these. styles: how many styles were turned
 -- into groups (a doc does it once per style that a span uses, never for a
 -- style only an overwritten run used).
-M._stats = { submits = 0, arrivals = 0, failures = 0, broken = 0, fallback_docs = 0, hidden_reads = 0, styles = 0 }
+M._stats = { submits = 0, arrivals = 0, failures = 0, broken = 0, fallback_docs = 0, hidden_reads = 0, styles = 0, stores = 0 }
 local stats = M._stats
 
 -- ── state ────────────────────────────────────────────────────────────────
@@ -129,12 +165,13 @@ local S = {
   settled = false,  -- the last wait ended (ready or not)
   ready = false,    -- the library can build outputs
   window = false,   -- and the window kind (1537) with its 24-byte request
+  store = false,    -- and the store kind (1538, ABI 1.3) with its 24-byte request and jnv_text_*
   gen = 0,          -- goes up each time the library builder becomes usable
   on_ready = {},
   on_doc = {},
   doc_scheduled = false,
 }
-local forced = nil -- nil, "fallback" (no library) or "nowindow" (full docs only)
+local forced = nil -- nil, "fallback" (no library), "nowindow" (full docs only) or "nostore" (no stores)
 
 local function dbg(msg)
   pcall(function() require("jupynvim.log").debug("outtext: " .. msg) end)
@@ -152,19 +189,30 @@ function M._req_size()
   return ffi.sizeof("jnv_outtext_req")
 end
 
+--- The size of the store window request (kind 1538), also 24 bytes. (Tests replace it.)
+function M._store_req_size()
+  return ffi.sizeof("jnv_outtext_store_req")
+end
+
 -- The library has loaded (ok) or not. It builds outputs with kind 1536, and
 -- window records use kind 1537 only when that kind is built and the request
 -- is the 24 bytes the library reads; otherwise they ask for full docs.
 local function on_loaded(ok)
   if ok then
-    local okc, full, window = pcall(function()
+    local okc, full, window, store = pcall(function()
       local f = native.has_abi(2) and M._kind_supported(M.KIND)
       local w = f and M._kind_supported(M.KIND_WINDOW) and M._req_size() == 24
-      return f, w
+      local s = w and native.has_abi(3) and M._kind_supported(M.KIND_STORE) and M._store_req_size() == 24
+      if s then
+        local lib = native.lib()
+        local _ = lib.jnv_text_new, lib.jnv_text_append, lib.jnv_text_len, lib.jnv_text_free -- a missing symbol raises
+      end
+      return f, w, s
     end)
     if okc and full then
       S.ready = true
       S.window = window == true
+      S.store = store == true
       S.gen = S.gen + 1
       local n = #S.on_ready
       for i = 1, n do
@@ -235,10 +283,11 @@ function M.on_doc(fn)
 end
 
 --- Tests: "fallback" makes the Lua builder the only one (a get submits
---- nothing), "nowindow" makes window records ask for full docs, nil undoes it.
+--- nothing), "nowindow" makes window records ask for full docs, "nostore" makes a
+--- stream's record a window over its joined text as before the stores, nil undoes it.
 function M._force(mode)
-  if mode ~= nil and mode ~= "fallback" and mode ~= "nowindow" then
-    error("outtext._force: the mode is \"fallback\", \"nowindow\" or nil", 2)
+  if mode ~= nil and mode ~= "fallback" and mode ~= "nowindow" and mode ~= "nostore" then
+    error("outtext._force: the mode is \"fallback\", \"nowindow\", \"nostore\" or nil", 2)
   end
   forced = mode
 end
@@ -790,6 +839,15 @@ end
 -- call returns the record holds it (rec._req), since the pointer the call
 -- takes does not keep its memory alive and a collection on the way (a debug
 -- hook, any allocation) would free it while it is still to be read.
+local function store_req(st, len, head, tail)
+  local req = ffi.new("jnv_outtext_store_req[1]")
+  req[0].text = ffi.cast("uintptr_t", st.ptr)
+  req[0].len = len
+  req[0].head = head
+  req[0].tail = tail
+  return req
+end
+
 local function submit(rec)
   local text = rec.text
   stats.submits = stats.submits + 1
@@ -807,10 +865,21 @@ local function submit(rec)
       dbg("arrival failed: " .. tostring(err))
     end
   end
-  local window = window_job(rec)
+  local window = rec.store ~= nil or window_job(rec)
   rec.sent_window = window
   local okc, id, why
-  if window then
+  if rec.store then
+    -- the store is the anchor: it stays alive until the completion is dispatched, which is
+    -- the memory rule of jnv_text (a store lives until its jobs are polled done)
+    local okr, req = pcall(store_req, rec.store, rec.len, rec.head, rec.tail)
+    if okr then
+      rec._req = req
+      okc, id, why = pcall(native.submit_ptr, M._kind_store, ffi.cast("const char *", req), 24, rec.store, JOB_OPTS, cb)
+      rec._req = nil
+    else
+      okc, id = false, req
+    end
+  elseif window then
     local okr, req = pcall(window_req, text, rec.head, rec.tail)
     if okr then
       rec._req = req
@@ -874,6 +943,324 @@ function M.prefetch(o, slot, text, head, tail)
   return M.get(o, slot, text, head, tail)
 end
 
+-- ── stream outputs on stores ─────────────────────────────────────────────
+
+local STORES = setmetatable({}, { __mode = "k" }) -- output -> the state of its text (see make_state)
+-- output -> the list its text is when this file made that list or added to it: a text joined
+-- for its store (make_native) or grown by M.append. The list form is then this file's and no
+-- file's or backend's (see M.model_text).
+local OWNED = setmetatable({}, { __mode = "k" })
+-- output -> the form of the list a store joined (make_native), while the text is still that
+-- one string: { list = the one-string list, lines = true } when the list was the text cut after
+-- each line feed (nbformat's form), else { list = ..., orig = the list itself }. M.append drops
+-- it: a text that grew is one string in the backend.
+local FORMS = setmetatable({}, { __mode = "k" })
+
+-- Is the list t the text cut after each line feed: no empty piece, every piece but the last
+-- ends with the only line feed it holds, and the last holds none but at its end?
+local function cut_at_lines(t)
+  local n = #t
+  for i = 1, n do
+    local c = t[i]
+    if type(c) ~= "string" or c == "" then return false end
+    local e = find(c, "\n", 1, true)
+    if i < n then
+      if e ~= #c then return false end
+    elseif e ~= nil and e ~= #c then
+      return false
+    end
+  end
+  return true
+end
+
+-- The pieces of s cut after each line feed (each keeps its line feed).
+local function keep_lines(s)
+  local out, n, pos, len = {}, 0, 1, #s
+  while pos <= len do
+    local e = find(s, "\n", pos, true) or len
+    n = n + 1
+    out[n] = sub(s, pos, e)
+    pos = e + 1
+  end
+  return out
+end
+
+--- The joined text of a stream output (all of it: for the readers that need it all).
+function M.text_of(o)
+  local t = o.text
+  if type(t) == "string" then return t end
+  if type(t) == "table" then
+    if #t == 1 and type(t[1]) == "string" then return t[1] end
+    return concat(t)
+  end
+  return ""
+end
+local text_of = M.text_of
+
+-- The state of a stream output's text: o.text is the string or the list of chunks it was
+-- made over (with as many chunks as it had) and len is its size in bytes, kept in step by
+-- M.append. It makes the key of the text (M.text_key) constant time, and a native store
+-- (ptr) may hang on it. nil when the text is no longer what the state was made over: it is
+-- dropped, and made again from the text as it is.
+local function live_state(o)
+  local st = STORES[o]
+  if st == nil then return nil end
+  local t = o.text
+  if st.str ~= nil then
+    if t == st.str then return st end
+  elseif t == st.list and #t == st.nch then
+    return st
+  end
+  STORES[o] = nil
+  return nil
+end
+
+--- Tests: the native store of an output, nil when it has none (or not a live one).
+function M._store_of(o)
+  if type(o) ~= "table" then return nil end
+  local st = live_state(o)
+  return st and st.ptr and st or nil
+end
+
+-- The state of the text as it is: its size is read once (the sum over a list of chunks).
+-- nil when the text is no text (nothing, JSON null) or a chunk is not one.
+local function make_state(o)
+  local t = o.text
+  local st
+  if type(t) == "string" then
+    st = { str = t, len = #t }
+  elseif type(t) == "table" then
+    local n = 0
+    for i = 1, #t do
+      local c = t[i]
+      if type(c) == "string" then
+        n = n + #c
+      elseif type(c) == "number" then
+        n = n + #tostring(c)
+      else
+        return nil
+      end
+    end
+    st = { list = t, nch = #t, len = n }
+  else
+    return nil
+  end
+  STORES[o] = st
+  return st
+end
+
+-- Makes the native store of the state: a string text is borrowed as it is; a list is joined
+-- once into one string that o.text = { s } keeps. ptr is the jnv_text, freed by the
+-- collector; borrowed is the string it reads until its first append, kept alive for as long
+-- as the state is. nil when there is no library.
+local function make_native(o, st)
+  if st.ptr then return st end
+  local lib = native.lib()
+  if not lib then return nil end
+  local s
+  if st.str ~= nil then
+    s = st.str
+  else
+    local t = st.list
+    if #t == 1 and type(t[1]) == "string" then
+      s = t[1]
+    else
+      s = concat(t)
+      -- the file's list (not one this file grew) is given back as it was (M.model_text)
+      local form = nil
+      if not rawequal(OWNED[o], t) then
+        form = cut_at_lines(t) and { lines = true } or { orig = t }
+      end
+      t = { s }
+      o.text = t
+      OWNED[o] = t
+      if form then
+        form.list = t
+        FORMS[o] = form
+      end
+      st.list, st.nch = t, 1
+    end
+  end
+  local p = lib.jnv_text_new(s, #s)
+  if p == nil then return nil end
+  st.ptr = ffi.gc(p, lib.jnv_text_free)
+  st.lib = lib
+  st.len = #s
+  st.borrowed = s
+  stats.stores = stats.stores + 1
+  return st
+end
+
+--- The stream output o grows by chunk. Its text grows (a string by concatenation while it
+--- has no store, a list of chunks once it has one) and so does its store. Everything that
+--- changes a stream's text goes through here.
+function M.append(o, chunk)
+  if type(chunk) ~= "string" then chunk = chunk ~= nil and tostring(chunk) or "" end
+  if chunk == "" then return end
+  FORMS[o] = nil
+  local st = live_state(o)
+  local t = o.text
+  if st == nil then
+    if type(t) == "string" then
+      o.text = t .. chunk
+    elseif type(t) == "table" then
+      t[#t + 1] = chunk
+      OWNED[o] = t
+    else
+      o.text = chunk
+    end
+    return
+  end
+  if st.str ~= nil then
+    if not st.ptr then
+      t = t .. chunk
+      o.text, st.str = t, t
+      st.len = st.len + #chunk
+      return
+    end
+    t = { t }
+    o.text = t
+    st.str, st.list = nil, t
+  end
+  t[#t + 1] = chunk
+  OWNED[o] = t
+  st.nch = #t
+  st.len = st.len + #chunk
+  if st.ptr then
+    local rc = st.lib.jnv_text_append(st.ptr, chunk, #chunk)
+    if rc ~= 0 then
+      -- the library took nothing (memory, or the text outgrew its 32-bit offsets): no store
+      -- for this text any more, the builders read the joined text
+      STORES[o] = nil
+      dbg("a store append failed (" .. tostring(rc) .. ")")
+    end
+  end
+end
+
+--- The text of a stream output in the form the notebook holds it, for a model that leaves the
+--- editor (Notebook:to_model): the file's list when a store joined it and it did not grow
+--- since, one string when its list is otherwise this file's (pieces M.append added: the
+--- backend holds a text that grew in its session as one string), else the text as it is (a
+--- string, or a list as the file had it).
+function M.model_text(o)
+  local t = o.text
+  if type(t) ~= "table" or not rawequal(OWNED[o], t) then return t end
+  local form = FORMS[o]
+  if form and rawequal(form.list, t) and #t == 1 then
+    if form.orig then return form.orig end
+    return keep_lines(t[1])
+  end
+  return text_of(o)
+end
+
+--- A value that changes with every change of the text of a stream output, in constant time
+--- (the text's size in bytes, which a store's joining of the chunks does not move).
+function M.text_key(o)
+  local st = live_state(o) or make_state(o)
+  if st then return "b" .. st.len end
+  return 0
+end
+
+--- The last byte of the text, nil for none.
+function M.last_byte(o)
+  local t = o.text
+  if type(t) == "string" then return byte(t, -1) end
+  if type(t) ~= "table" then return nil end
+  for i = #t, 1, -1 do
+    local c = t[i]
+    if type(c) == "string" and #c > 0 then return byte(c, -1) end
+  end
+  return nil
+end
+
+-- Does the text of the output hold only blanks? Read from the front: the rows before the
+-- last line feed of a prefix are final whatever follows it, so the first prefix (of 1, 2, 4,
+-- ... chunks) whose complete rows show settles it; a text that shows nothing there is read
+-- whole.
+local function text_blank(o)
+  local t = o.text
+  if type(t) ~= "table" or #t < 2 then return M.is_blank(text_of(o)) end
+  local n, k = #t, 1
+  while k < n do
+    local pre = concat(t, "", 1, k)
+    local cut = find(pre, "\n[^\n]*$")
+    if cut and not M.is_blank(sub(pre, 1, cut - 1)) then return false end
+    k = k * 2
+  end
+  return M.is_blank(text_of(o))
+end
+
+--- Does the text of a stream output show more than blank lines (not is_blank of its
+--- text)? From the last row of the arrived record of the text as it is now when that row
+--- shows something, or when the record says no row holds anything; else from a scan.
+function M.stream_shows_text(o)
+  local per = CACHE[o]
+  local ent = per and per.s
+  if ent then
+    local st = live_state(o)
+    local t = o.text
+    for which = 1, 2 do
+      local rec = ent[which]
+      local d = rec and rec.doc
+      if type(d) == "table" then
+        local current
+        if rec.store ~= nil then
+          current = st ~= nil and rec.store == st and rec.len == st.len
+        else
+          current = type(t) == "string" and rec.text == t
+        end
+        if current then
+          local k = d.last()
+          if k == 0 then return false end
+          local row = d.row(k)
+          if row and find(row, "[^ \t]") then return true end
+          break
+        end
+      end
+    end
+  end
+  return not text_blank(o)
+end
+
+--- The record of a stream output's text (see the top of this file), a window over its
+--- store when the library builds kind 1538, else OT.get over the joined text. head nil asks
+--- for every row.
+function M.get_stream(o, head, tail)
+  if type(o) ~= "table" then return M.get(o, "s", "", head, tail) end
+  start()
+  if not (S.ready and S.store and forced == nil) then
+    return M.get(o, "s", text_of(o), head, tail)
+  end
+  local st = live_state(o) or make_state(o)
+  st = st and make_native(o, st)
+  if not st then return M.get(o, "s", text_of(o), head, tail) end
+  if head ~= nil then
+    head = clampu(head)
+    tail = clampu(tail)
+  else
+    head, tail = 4294967295, 0
+  end
+  local per = CACHE[o]
+  if not per then
+    per = {}
+    CACHE[o] = per
+  end
+  local ent = per.s
+  if not ent then
+    ent = {}
+    per.s = ent
+  end
+  local which = head == 4294967295 and tail == 0 and 1 or 2
+  local rec = ent[which]
+  local len = st.len
+  if not (rec and rec.store == st and rec.len == len and rec.head == head and rec.tail == tail) then
+    rec = setmetatable({ store = st, len = len, src = st.str or st.list, head = head, tail = tail }, Rec)
+    ent[which] = rec
+  end
+  if rec.doc == nil and rec.job == nil then submit(rec) end
+  return rec
+end
+
 --- Tests: the cached full and window records of an output and slot.
 function M._cached(o, slot)
   local per = type(o) == "table" and CACHE[o]
@@ -898,7 +1285,7 @@ end
 function Rec:_doc()
   local d = self.doc
   if d then return d end
-  if d == nil and self.job and not self.waited and #self.text >= M.AWAIT_MIN then
+  if d == nil and self.job and not self.waited and (self.len or #self.text) >= M.AWAIT_MIN then
     self.waited = true
     native.await({ [self.job] = true }, M.AWAIT_LARGE_MS)
     return self.doc or nil
@@ -906,11 +1293,23 @@ function Rec:_doc()
   return nil
 end
 
+-- The text the record is of. A store record has the length of its store at the time, and
+-- the source it was made over (a string, or the list of chunks, which only grows): the text
+-- is the first len bytes of it, joined when the Lua builder needs it.
+function Rec:_text()
+  local t = self.text
+  if t ~= nil then return t end
+  local src = self.src
+  t = type(src) == "string" and src or concat(src)
+  if #t > self.len then t = sub(t, 1, self.len) end
+  return t
+end
+
 -- The Lua builder's doc of the text, made once.
 function Rec:_lua()
   local l = self.lua
   if not l then
-    l = lua_doc(self.text, self.head, self.tail)
+    l = lua_doc(self:_text(), self.head, self.tail)
     self.lua = l
     stats.fallback_docs = stats.fallback_docs + 1
   end

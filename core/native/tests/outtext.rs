@@ -102,7 +102,7 @@ fn kind_1536_is_supported_and_its_neighbors_are_not() {
     let _l = start();
     assert_eq!(KIND_OUTTEXT, 0x0600);
     assert_eq!(jnv_kind_supported(1536), 1);
-    for k in [0x05ff, 0x0602, 0x0700, 0x0100, 0x0600 + 0x10000] {
+    for k in [0x05ff, 0x0603, 0x0700, 0x0100, 0x0600 + 0x10000] {
         assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
     }
 }
@@ -440,12 +440,14 @@ fn call_window(ctx: *mut JnvCtx, text: &[u8], head: u32, tail: u32) -> (i32, Vec
 }
 
 #[test]
-fn kind_1537_is_supported_and_1538_is_not() {
+fn kinds_1537_and_1538_are_supported_and_1539_is_not() {
     let _l = start();
     assert_eq!(KIND_OUTTEXT_WINDOW, 0x0601);
+    assert_eq!(KIND_OUTTEXT_STORE_WINDOW, 0x0602);
     assert_eq!(jnv_kind_supported(1537), 1);
+    assert_eq!(jnv_kind_supported(1538), 1);
     assert_eq!(jnv_kind_supported(1536), 1);
-    for k in [1538u32, 0x0602 + 0x10000, 1535] {
+    for k in [1539u32, 0x0603 + 0x10000, 1535] {
         assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
     }
 }

@@ -68,6 +68,8 @@ regex = "1"
 notify = "6"
 
 [dev-dependencies]
+# A paused clock for the event pump's timing tests
+tokio = { version = "1.40", features = ["test-util"] }
 # Raw sockets without SO_REUSEADDR, to check the ports held for a kernel
 socket2 = "0.6"
 

@@ -1525,8 +1525,15 @@ do
     local s0 = OT._stats.submits
     local nb, buf, sid = mk_nb({ dcell("p1", {}) })
     local cell = nb.cells[1]
+    -- The output event's frame (notebook/frame.lua) prefetches the cell, then writes its rows:
+    -- the build must be a pool job submitted before the rows are read, not one made while
+    -- they are read. The sync is watched for what had been submitted when it began.
+    local real_apply, at_sync = J._apply_output_sync, nil
+    J._apply_output_sync = function(...) at_sync = at_sync or OT._stats.submits; return real_apply(...) end
     J._handle_cell_event({ session_id = sid, cell_id = "p1", event = { kind = "stream", name = "stdout", text = E .. "[31mred" .. E .. "[0m\n" } })
-    chk("B12 the output event submitted the build at once (prefetch)", OT._stats.submits > s0, OT._stats.submits - s0)
+    wait(3000, function() return at_sync ~= nil and not J._output_sync_pending(buf) end)
+    J._apply_output_sync = real_apply
+    chk("B12 the output event's frame submitted the build (prefetch) before its sync read the rows", at_sync ~= nil and at_sync > s0, tostring(at_sync and at_sync - s0))
     local s1 = OT._stats.submits
     chk("B12 the event's record arrives", settle() == true)
     local fb0 = OT._stats.fallback_docs

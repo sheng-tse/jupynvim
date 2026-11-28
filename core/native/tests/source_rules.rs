@@ -120,7 +120,7 @@ fn nothing_in_the_library_prints() {
 fn every_export_runs_inside_the_guard() {
     let src = read("src/lib.rs");
     let ex = exports(&src);
-    assert_eq!(ex.len(), 14, "exports: {:?}", ex.iter().map(|e| &e.name).collect::<Vec<_>>());
+    assert_eq!(ex.len(), 22, "exports: {:?}", ex.iter().map(|e| &e.name).collect::<Vec<_>>());
     for e in &ex {
         assert!(e.no_mangle, "{} is not #[no_mangle]", e.name);
         assert!(e.body.contains("guard("), "{} does not run inside guard(", e.name);
@@ -137,7 +137,7 @@ fn the_exports_are_the_header_functions() {
     header.sort();
     let mut lib: Vec<String> = exports(&read("src/lib.rs")).into_iter().map(|e| e.name).collect();
     lib.sort();
-    assert_eq!(header.len(), 14, "{header:?}");
+    assert_eq!(header.len(), 22, "{header:?}");
     assert_eq!(lib, header);
 }
 

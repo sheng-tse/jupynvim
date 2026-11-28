@@ -264,6 +264,31 @@ test_pcall("run_cell on c1 captures stdout in cell.outputs", function()
   os.remove(p)
 end)
 
+-- T5b: the backend's stream is cut into frames by the library once it is loaded
+-- (lua/jupynvim/rpc.lua: the Lua reader reads until something else loads the
+-- library, then the library's takes over, with the bytes pending pushed first)
+test_pcall("the backend's stream is read by the library's reader once it is loaded", function()
+  local N = require("jupynvim.native")
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local buf = J.open(p)
+  wait_kernel(buf)
+  local loaded = wait_until(function() return N.ready() end, 10000) or N.available()
+  vim.api.nvim_set_current_buf(buf)
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  J.run_cell(buf, { advance = false })
+  wait_until(function()
+    local nb = NB.get(buf)
+    local c = nb and nb:get_cell("c1")
+    return c ~= nil and #c.outputs > 0
+  end, 10000)
+  local c = J.client
+  report("the backend's stream is read by the library's reader once it is loaded",
+    loaded and c ~= nil and c.frames ~= nil and c.avail == 0,
+    ("loaded %s, frames %s, avail %s"):format(tostring(loaded), tostring(c and c.frames), tostring(c and c.avail)))
+  os.remove(p)
+end)
+
 -- T6: Save persists outputs and reopen restores them
 test_pcall("save+reopen preserves outputs", function()
   local p = vim.fn.tempname() .. ".ipynb"

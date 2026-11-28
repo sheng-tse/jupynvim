@@ -1242,27 +1242,23 @@ function M.attach(buf, api)
   -- may swallow it inside its own terminal, bypassing our dispatcher). So:
   -- re-render (fixes width) AND force a redraw (flushes the stale screen).
   -- The redraw is what actually repairs the "broken after C-/" case.
-  local resize_pending = false
   local function resize_refresh()
     if not vim.api.nvim_buf_is_valid(buf) then return end
-    if vim.fn.bufwinid(buf) == -1 then return end
+    local win = vim.fn.bufwinid(buf)
+    if win == -1 then return end
     -- Skip while the cmdline is open. Typing ":" pops a completion float, which
     -- fires WinNew/WinClosed; re-rendering the frames then (with the cmdline
     -- popup as the active window) drew them off-shape until Esc.
     if vim.fn.getcmdtype() ~= "" then return end
-    if resize_pending then return end  -- coalesce bursts into one redraw
-    resize_pending = true
-    refresh_render(buf)
-    vim.schedule(function()
-      resize_pending = false
-      local win = vim.fn.bufwinid(buf)
-      if vim.api.nvim_buf_is_valid(buf) and win ~= -1 then
-        pcall(vim.cmd, "redraw")
-        -- the left frame is the statuscolumn, which a plain redraw leaves stale
-        -- on undirtied source lines; force it to re-evaluate too
-        pcall(vim.api.nvim__redraw, { win = win, statuscolumn = true, valid = false })
-      end
-    end)
+    local nb = Notebook.get(buf)
+    if not nb then return end
+    -- One request: the buffer's frame clock coalesces a burst of these events into
+    -- one render, then the redraw that follows it. The left frame is the
+    -- statuscolumn, which a plain redraw leaves stale on undirtied source lines;
+    -- force it to re-evaluate too, after the render and not before it.
+    require("jupynvim.notebook.frame").request(nb, {
+      render = true, win = win, repaint = { redraw = true, statuscolumn = true },
+    })
   end
   local resize_group = vim.api.nvim_create_augroup("jupynvim_resize_" .. buf, { clear = true })
   -- The mouse wheel scrolls the window under it, even when another window has

@@ -98,6 +98,8 @@ chk("A1 the require loads nothing (state unloaded)", N.status().state == "unload
 local okw, rw = pcall(function() return N.await({ [1] = true }, 5) end)
 chk("A1 await with no library is true and loads nothing",
     okw and rw == true and N.status().state == "unloaded", tostring(rw) .. " " .. N.status().state)
+chk("A1 ready() is false and frames() is nil with no library, and neither loads it",
+    N.ready() == false and N.frames() == nil and N.status().state == "unloaded", N.status().state)
 
 -- A load happens once per process, so a value over budget is measured again
 -- in up to two fresh processes; the first one under budget passes.
@@ -129,7 +131,7 @@ io.write(("  status: state=%s version=%s abi=%s path=%s workers=%s load_ms=%.3f 
   tonumber(st.load_ms) or -1, tostring(st.reason), tostring(st.fix)))
 chk("A3 state is ok", st.state == "ok", st.state)
 chk("A3 version equals core/Cargo.toml (v" .. tostring(VERSION) .. ")", st.version == VERSION, st.version)
-chk("A3 ABI is 1.2", st.abi == "1.2", st.abi)
+chk("A3 ABI is 1.3", st.abi == "1.3", st.abi)
 chk("A3 path is the build next to jupynvim-core", st.path == LIB, st.path)
 chk("A3 and it came from the plugin's own place (source plugin)", st.source == "plugin", tostring(st.source))
 chk("A3 1 to 4 worker threads", type(st.workers) == "number" and st.workers >= 1 and st.workers <= 4,
@@ -167,10 +169,10 @@ for name, val in (block or ""):gmatch("JNV_([%w_]+)%s*=%s*(%d+)") do
   chk(("A5 JNV_%s = %d in ffi.C and in native.lua"):format(name, val),
       okc and cval == val and lua == val, ("ffi %s, lua %s"):format(tostring(cval), tostring(lua)))
 end
-chk("A5 the header declares all 26 constants", consts == 26, consts)
+chk("A5 the header declares all 27 constants", consts == 27, consts)
 local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
 chk("A5 native.lua has no constant the header lacks",
-    count(N.KIND) == 12 and count(N.STATUS) == 8 and count(N.PRIO) == 3)
+    count(N.KIND) == 13 and count(N.STATUS) == 8 and count(N.PRIO) == 3)
 local lib = N.lib()
 chk("A6 lib() gives the loaded library", lib ~= nil and lib == S.lib)
 local kinds_ok = true
@@ -183,21 +185,55 @@ chk("A6 jnv_kind_supported is 1 for the palette kinds 2048 to 2050",
     and N.KIND.PALETTE == 2048 and N.KIND.PALETTE_SCHEMA == 2049 and N.KIND.PALETTE_READABLE == 2050)
 chk("A6 and 0 for 2047 and 2051",
     lib.jnv_kind_supported(2047) == 0 and lib.jnv_kind_supported(2051) == 0)
-chk("A6 jnv_kind_supported is 1 for the output text kind 1536 and 0 for 1535 and 1538",
-    lib.jnv_kind_supported(1536) == 1 and lib.jnv_kind_supported(1535) == 0 and lib.jnv_kind_supported(1538) == 0
+chk("A6 jnv_kind_supported is 1 for the output text kind 1536 and 0 for 1535 and 1539",
+    lib.jnv_kind_supported(1536) == 1 and lib.jnv_kind_supported(1535) == 0 and lib.jnv_kind_supported(1539) == 0
     and N.KIND.OUTTEXT == 1536)
+chk("A6 jnv_kind_supported is 1 for the output text store window kind 1538",
+    lib.jnv_kind_supported(1538) == 1 and N.KIND.OUTTEXT_STORE_WINDOW == 1538)
 chk("A6 jnv_kind_supported is 1 for the output text window kind 1537",
     lib.jnv_kind_supported(1537) == 1 and N.KIND.OUTTEXT_WINDOW == 1537)
-chk("A6 has_abi(0), has_abi(1) and has_abi(2) are true, has_abi(3) is false",
-    N.has_abi(0) == true and N.has_abi(1) == true and N.has_abi(2) == true and N.has_abi(3) == false)
+chk("A6 has_abi(0) to has_abi(3) are true, has_abi(4) is false",
+    N.has_abi(0) == true and N.has_abi(1) == true and N.has_abi(2) == true and N.has_abi(3) == true
+    and N.has_abi(4) == false)
+-- A6c. The frame reader (ABI 1.3, jnv_frames_*) through native.lua: ready()
+-- reads the state, frames() makes a reader that never loads the library.
+do
+  chk("A6c ready() is true once the library is loaded", N.ready() == true)
+  local f = N.frames()
+  chk("A6c frames() gives a reader with push, next and free",
+      f ~= nil and type(f.push) == "function" and type(f.next) == "function" and type(f.free) == "function")
+  local function hdr(n) return string.char(0, 0, math.floor(n / 256), n % 256) end
+  local payload = ("x"):rep(300)
+  local stream = hdr(5) .. "hello" .. hdr(0) .. hdr(300) .. payload
+  chk("A6c push takes bytes cut inside a header and returns 0",
+      f.push(stream:sub(1, 2)) == 0 and f.next() == nil and f.push(stream:sub(3, 30)) == 0)
+  chk("A6c next gives the frames in order, a frame of 0 B included, then nil",
+      f.next() == "hello" and f.next() == "" and f.next() == nil)
+  chk("A6c the rest of a frame arrives later", f.push(stream:sub(31)) == 0 and f.next() == payload and f.next() == nil)
+  f.free()
+  chk("A6c after free() push gives -1 and next nil, and free() again does nothing",
+      f.push("x") == -1 and f.next() == nil and pcall(f.free))
+  local live = tonumber(lib.jnv_live_buffers())
+  local g = N.frames()
+  g.push(hdr(1) .. "a")
+  chk("A6c a reader that is dropped is freed by the collector (no error), buffers unchanged",
+      g.next() == "a" and tonumber(lib.jnv_live_buffers()) == live)
+  g = nil
+  collectgarbage()
+  collectgarbage()
+  chk("A6c the NULL-handle answers are the library's: push -1, next -1, free nothing",
+      lib.jnv_frames_push(nil, "abcd", 4) == -1 and lib.jnv_frames_next(nil, ffi.new("const uint8_t *[1]"), ffi.new("size_t[1]")) == -1
+      and pcall(lib.jnv_frames_free, nil))
+end
 -- A6b. Kind 1537 takes a request that holds the address of the caller's
 -- text. Only call_raw_ptr and submit_ptr send one; every entry that takes a
 -- Lua string refuses it without calling the library, so text from a kernel
 -- is never read as a request, and the refusal names the entry to use.
 do
   chk("A6b sizeof(jnv_outtext_req) is 24", ffi.sizeof("jnv_outtext_req") == 24, ffi.sizeof("jnv_outtext_req"))
-  chk("A6b PTR_KINDS names exactly kind 1537",
-      N.PTR_KINDS[1537] == true and count(N.PTR_KINDS) == 1 and not N.PTR_KINDS[1536])
+  chk("A6b sizeof(jnv_outtext_store_req) is 24", ffi.sizeof("jnv_outtext_store_req") == 24, ffi.sizeof("jnv_outtext_store_req"))
+  chk("A6b PTR_KINDS names exactly the kinds 1537 and 1538",
+      N.PTR_KINDS[1537] == true and N.PTR_KINDS[1538] == true and count(N.PTR_KINDS) == 2 and not N.PTR_KINDS[1536])
   -- a request string with text 0 and len 1: the library would answer it with
   -- an error (status 1) without reading any address, so a missing refusal
   -- fails this check cleanly instead of crashing
@@ -309,6 +345,73 @@ do
     chk("A6b and it completes with JNV_OK and a JNOW doc of 74 bytes", false, "no completion")
   end
   lib2.jnv_close(ctx2)
+end
+-- A6j. Kind 1538 (the window over a growing text store, jnv_text_*): the
+-- request points at a jnv_text, a Lua string is never read as one, and the
+-- doc over a store equals the doc of kind 1537 over the same bytes.
+do
+  local R = ffi.string(ffi.new("uint64_t[2]", 0, 1), 16) .. ffi.string(ffi.new("uint32_t[2]", 0, 0), 8)
+  local want = "libjupynvim: kind 1538 takes a request pointer (call_raw_ptr)"
+  local want_submit = "libjupynvim: kind 1538 takes a request pointer (submit_ptr)"
+  local pend0 = S.ctx:pending_count()
+  local ok1, msg1, st1 = N.call(1538, "x")
+  chk("A6j call(1538, string) is refused: false, the message, status 4", ok1 == false and msg1 == want and st1 == 4,
+      ("%s %s %s"):format(tostring(ok1), tostring(msg1), tostring(st1)))
+  local sraw, braw = N.call_raw(1538, R)
+  chk("A6j call_raw(1538, string) gives status 4 and no buffer", sraw == 4 and braw == nil)
+  local jid, jmsg, jst = N.submit(1538, R, nil, function() end)
+  chk("A6j submit(1538, string) is refused naming submit_ptr", jid == nil and jmsg == want_submit and jst == 4,
+      ("%s %s %s"):format(tostring(jid), tostring(jmsg), tostring(jst)))
+  chk("A6j nothing was queued by the refused submit", S.ctx:pending_count() == pend0)
+  local lib = N.lib()
+  local live0 = tonumber(lib.jnv_live_buffers())
+  -- a store that starts empty, grows by appends, and is read at each length
+  local text = "first\n\27[31mred\rover\27[K\nthird \27[3"
+  local t = lib.jnv_text_new(nil, 0)
+  chk("A6j jnv_text_new(nil, 0) gives a store of length 0", t ~= nil and tonumber(lib.jnv_text_len(t)) == 0)
+  local function doc_of(kind, ptr, len, head, tail)
+    local req = ffi.new(kind == 1538 and "jnv_outtext_store_req[1]" or "jnv_outtext_req[1]")
+    req[0].text = ffi.cast("uintptr_t", ptr)
+    req[0].len = len
+    req[0].head = head
+    req[0].tail = tail
+    local st, buf = N.call_raw_ptr(kind, ffi.cast("const char *", req), 24)
+    if buf == nil then return st, nil end
+    local bytes = ffi.string(buf.ptr, tonumber(buf.len))
+    N.free(buf)
+    return st, bytes
+  end
+  local all_equal, why = true, nil
+  for _, cut in ipairs({ 3, 8, 14, 20, 25, #text }) do
+    local from = tonumber(lib.jnv_text_len(t))
+    if lib.jnv_text_append(t, text:sub(from + 1, cut), cut - from) ~= 0 then all_equal, why = false, "append " .. cut end
+    local prefix = text:sub(1, cut)
+    for _, caps in ipairs({ { 1, 1 }, { 0, 2 }, { 3, 0 } }) do
+      local s1, d1 = doc_of(1538, t, cut, caps[1], caps[2])
+      local s2, d2 = doc_of(1537, ffi.cast("const char *", prefix), cut, caps[1], caps[2])
+      if s1 ~= 0 or s2 ~= 0 or d1 ~= d2 then all_equal, why = false, ("cut %d caps %d,%d: %s %s"):format(cut, caps[1], caps[2], tostring(s1), tostring(s2)) end
+    end
+  end
+  chk("A6j the store's window equals kind 1537's doc over the same bytes at every length", all_equal, why)
+  chk("A6j the length is the bytes appended", tonumber(lib.jnv_text_len(t)) == #text)
+  local s3, d3 = doc_of(1538, t, #text + 1, 1, 1)
+  chk("A6j a length past the store's is an ERR", s3 == 1 and d3 ~= nil and d3:find("past", 1, true) ~= nil, ("%s %s"):format(tostring(s3), tostring(d3)))
+  local s4, d4 = doc_of(1538, nil, 0, 1, 1)
+  chk("A6j a NULL store is an ERR", s4 == 1 and d4 ~= nil, ("%s %s"):format(tostring(s4), tostring(d4)))
+  chk("A6j the NULL answers: append -1, len 0, free nothing",
+      lib.jnv_text_append(nil, "x", 1) == -1 and lib.jnv_text_append(t, nil, 1) == -1 and tonumber(lib.jnv_text_len(nil)) == 0
+      and pcall(lib.jnv_text_free, nil))
+  lib.jnv_text_free(t)
+  -- a store over borrowed bytes, then appended; the borrowed string is dropped after the append
+  local borrowed = ("line\n"):rep(50)
+  local b = lib.jnv_text_new(ffi.cast("const char *", borrowed), #borrowed)
+  chk("A6j a borrowed store has the length of the bytes", b ~= nil and tonumber(lib.jnv_text_len(b)) == #borrowed)
+  local s5, d5 = doc_of(1538, b, #borrowed, 2, 2)
+  local s6, d6 = doc_of(1537, ffi.cast("const char *", borrowed), #borrowed, 2, 2)
+  chk("A6j a borrowed store gives kind 1537's doc", s5 == 0 and s6 == 0 and d5 == d6)
+  chk("A6j appending to a borrowed store works", lib.jnv_text_append(b, "tail", 4) == 0 and tonumber(lib.jnv_text_len(b)) == #borrowed + 4)
+  lib.jnv_text_free(b)
+  chk("A6j no buffer was left", tonumber(lib.jnv_live_buffers()) == live0, tonumber(lib.jnv_live_buffers()))
 end
 -- A6c to A6h. A kind 1537 request points at the caller's text, so a job of
 -- it is submitted with submit_ptr, which keeps the text (the anchor) until
@@ -1976,19 +2079,19 @@ section("F. the checks on the fake libraries (in this process)")
 vim.env.JNV_FAKE = "ok"
 local pr = N._probe(FAKE)
 chk("F8 control: the fake in ok mode passes _probe with the plugin version", pr.ok == true
-    and pr.version == VERSION and pr.abi == "1.2", vim.inspect(pr))
+    and pr.version == VERSION and pr.abi == "1.3", vim.inspect(pr))
 local flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
 chk("F8 control: and _open_lib with the version check", flib ~= nil and fstate == "ok", vim.inspect({ fstate, freason }))
 local preal = N._probe(LIB)
-chk("F8 _probe of the real library", preal.ok == true and preal.version == VERSION and preal.abi == "1.2", vim.inspect(preal))
+chk("F8 _probe of the real library", preal.ok == true and preal.version == VERSION and preal.abi == "1.3", vim.inspect(preal))
 vim.env.JNV_FAKE = "abi_major"
 flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
-chk("F9 ABI major 2: mismatch, ABI 2.0", flib == nil and fstate == "mismatch" and has(freason, "has ABI 2.0, this plugin needs 1.2 or a later 1.x"),
+chk("F9 ABI major 2: mismatch, ABI 2.0", flib == nil and fstate == "mismatch" and has(freason, "has ABI 2.0, this plugin needs 1.3 or a later 1.x"),
     vim.inspect({ fstate, freason }))
 vim.env.JNV_FAKE = "ok"
-flib, fstate, freason = N._open_lib(FAKE, { want = VERSION, need_minor = 3 })
-chk("F10 a plugin that needs ABI 1.3: mismatch naming 1.2 and 1.3", flib == nil and fstate == "mismatch"
-    and has(freason, "ABI 1.2") and has(freason, "needs 1.3"), vim.inspect({ fstate, freason }))
+flib, fstate, freason = N._open_lib(FAKE, { want = VERSION, need_minor = 4 })
+chk("F10 a plugin that needs ABI 1.4: mismatch naming 1.3 and 1.4", flib == nil and fstate == "mismatch"
+    and has(freason, "ABI 1.3") and has(freason, "needs 1.4"), vim.inspect({ fstate, freason }))
 vim.env.JNV_FAKE = "version"
 flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
 chk("F11 another version: mismatch naming both", flib == nil and fstate == "mismatch"
@@ -2059,14 +2162,14 @@ local function clean(part) return not has(part, "WARNING") and not has(part, "ER
 
 -- H1 the library loads: an OK line with its version, ABI, path and workers
 local hj, htext, hlib, hinst = health({})
-local hl = hj and line_with(hlib, "libjupynvim v" .. VERSION .. " (ABI 1.2)")
+local hl = hj and line_with(hlib, "libjupynvim v" .. VERSION .. " (ABI 1.3)")
 local nw = hj and tonumber(hj.status.workers)
 chk("H1 the report has the library's section, after the backend's and before the installer's", hj ~= nil
     and (htext:find(BACKEND_HEAD, 1, true) or math.huge) < (htext:find(LIB_HEAD, 1, true) or -1)
     and htext:find(LIB_HEAD, 1, true) < (htext:find(INSTALL_HEAD, 1, true) or -1), htext)
-chk("H1 with the library: OK libjupynvim v" .. VERSION .. " (ABI 1.2) at the library, its worker threads",
+chk("H1 with the library: OK libjupynvim v" .. VERSION .. " (ABI 1.3) at the library, its worker threads",
     level(hl) == "ok" and nw ~= nil and nw >= 1 and nw <= 4
-    and has(hl, ("libjupynvim v%s (ABI 1.2) at %s, %d worker thread%s"):format(VERSION, LIB, nw or -1, nw == 1 and "" or "s")),
+    and has(hl, ("libjupynvim v%s (ABI 1.3) at %s, %d worker thread%s"):format(VERSION, LIB, nw or -1, nw == 1 and "" or "s")),
     hl or hlib)
 chk("H1 nothing in the library's section warns", hj ~= nil and clean(hlib), hlib)
 chk("H1 setup({}) loads nothing; the default native config is enabled with workers = 0", hj ~= nil

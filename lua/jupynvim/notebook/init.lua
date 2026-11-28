@@ -101,7 +101,13 @@ local function _out_key(cell)
   for _, o in ipairs(cell.outputs or {}) do
     local t, d = o.text, o.data
     p[#p + 1] = (o.output_type or "?") .. (o._rev or "")
-    p[#p + 1] = (type(t) == "string" and #t) or (type(t) == "table" and #t) or 0
+    -- a stream's key is the length of its store when it has one (OT.text_key): the count of
+    -- chunks of a list does not move when the store joins them
+    if o.output_type == "stream" then
+      p[#p + 1] = OT.text_key(o)
+    else
+      p[#p + 1] = (type(t) == "string" and #t) or (type(t) == "table" and #t) or 0
+    end
     if d then
       local tp, th = d["text/plain"], d["text/html"]
       p[#p + 1] = (type(tp) == "string" and #tp) or (type(tp) == "table" and #tp) or 0
@@ -185,7 +191,10 @@ function M._more_after(outputs, i)
     if type(o) ~= "table" then
       t = ""
     elseif o.output_type == "stream" then
-      t = _as_str(o.text)
+      -- from the record of its text when that says (OT.stream_shows_text): its whole text is
+      -- never joined for it
+      if OT.stream_shows_text(o) then return true end
+      t = ""
     elseif o.output_type == "execute_result" or o.output_type == "display_data" then
       t = result_text(o)
     elseif o.output_type == "error" then
@@ -240,15 +249,26 @@ local PLACE = "\0"
 -- rows come from the record of the text (outtext.lua): the cap decides which rows the
 -- record builds, so a text of millions of rows costs the rows that show. o is the
 -- output table the record is kept with (nil: a record nobody keeps). A cell's stream and
--- an Output widget's text both take this cut.
+-- an Output widget's text both take this cut. When o is a stream output its text is the
+-- output's own (text may be nil): the record is a window over its store and no part of the
+-- text is joined or read but the rows that show (OT.get_stream); for any other o the text
+-- is the argument.
 function M._stream_rows(text, cap, more, o)
   local head, tail = M._text_params(cap, false)
-  local rec = OT.get(o, "s", text, head, tail)
+  local own = type(o) == "table" and o.output_type == "stream"
+  local rec, last_byte
+  if own then
+    rec = OT.get_stream(o, head, tail)
+    last_byte = OT.last_byte(o)
+  else
+    rec = OT.get(o, "s", text, head, tail)
+    last_byte = text:byte(-1)
+  end
   -- The newline that ends the last line starts no line of its own. Counted as one, a
   -- 1000-line print read "1001 total", took a row of the tail and hid one line more
   -- than it said.
   local n0 = rec:n()
-  if n0 > 1 and text:byte(-1) == 10 then n0 = n0 - 1 end
+  if n0 > 1 and last_byte == 10 then n0 = n0 - 1 end
   local function all()
     local rows, refs = {}, {}
     for i = 1, n0 do
@@ -326,7 +346,7 @@ local function build(cell, expanded, full)
   -- A stream is cut to the rows the cap shows (_stream_rows): the same cut an Output
   -- widget's text gets (widgets.lua output_block).
   local function add_stream(o, at)
-    local rows, mark, hidden, refs = M._stream_rows(_as_str(o.text), cap_rows, function() return more_after(at) end, o)
+    local rows, mark, hidden, refs = M._stream_rows(nil, cap_rows, function() return more_after(at) end, o)
     for k, row in ipairs(rows) do
       if k == mark then
         table.insert(lines, "  " .. row)
@@ -606,7 +626,7 @@ function M.prefetch(cell)
     if type(o) == "table" then
       local kind = o.output_type
       if kind == "stream" then
-        OT.prefetch(o, "s", _as_str(o.text), sh, st)
+        OT.get_stream(o, sh, st)
       elseif kind == "execute_result" or kind == "display_data" then
         -- a widget view shows its block, not the text
         if not (type(o.data) == "table" and o.data[Widgets.VIEW_MIME]) then
@@ -814,7 +834,7 @@ function M.apply_output_event(outputs, ev)
   if kind == "stream" then
     local last = outputs[#outputs]
     if last and last.output_type == "stream" and last.name == ev.name then
-      last.text = (last.text or "") .. ev.text
+      OT.append(last, ev.text)
     else
       table.insert(outputs, { output_type = "stream", name = ev.name, text = ev.text })
     end
@@ -921,6 +941,8 @@ function M.remove(buf)
   -- the widget models go with the session (the backend closes it too)
   if nb then Widgets.drop(nb.session_id) end
   notebooks[buf] = nil
+  -- its frame clock goes with it
+  require("jupynvim.notebook.frame").forget(buf)
 end
 
 function M.all() return notebooks end

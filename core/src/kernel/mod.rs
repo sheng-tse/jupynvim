@@ -17,6 +17,7 @@ pub(crate) mod connfile;
 pub(crate) mod guard;
 pub(crate) mod kernelspec;
 pub(crate) mod protocol;
+mod stall;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -27,7 +28,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
@@ -39,6 +40,7 @@ use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage
 use crate::kernel::connfile::{KernelDir, Runtime};
 use crate::kernel::kernelspec::KernelSpec;
 use crate::kernel::protocol::Message;
+use crate::kernel::stall::ShellWatch;
 
 /// How long a start may take while the kernel's process runs (a first-run
 /// Julia precompile takes minutes); a process that exits ends it at once.
@@ -260,10 +262,16 @@ struct KernelProc {
     dir: Arc<KernelDir>,
     /// set once the group was sent SIGKILL (shared with that task)
     killed: Arc<AtomicBool>,
+    /// turns true when we stop the kernel ourselves (a stop, a restart, the
+    /// kernel dropped), which `killed` cannot say: the task that owns the
+    /// process sets that one for a kernel that exited by itself too
+    stopped: watch::Sender<bool>,
 }
 
 impl KernelProc {
+    /// Our own kill: the kernel's group is stopped, and `stopped` says so.
     fn kill_group(&self) {
+        self.stopped.send_replace(true);
         kill_group_once(self.pgid, &self.killed)
     }
 }
@@ -548,6 +556,11 @@ pub enum KernelEvent {
         comm_id: String,
         data: Value,
     },
+    /// Internal, never sent to a cell or to Lua: the kernel's process has
+    /// exited and everything it wrote before has been put on the channel
+    /// ahead of this marker (see `sequence_exit`). The event pump flushes
+    /// what it holds, reports the exit and ends.
+    Exited,
 }
 
 impl KernelEvent {
@@ -584,6 +597,9 @@ pub struct Kernel {
     /// socket owner can deliver the matching reply directly. execute_request
     /// uses iopub events for streaming output and doesn't wait on this map.
     pending: Arc<DashMap<String, oneshot::Sender<Value>>>,
+    /// What was sent on the shell channel and what the kernel showed of life,
+    /// so a kernel that stops reading its shell socket is nudged (stall.rs).
+    watch: Arc<ShellWatch>,
 }
 
 impl Kernel {
@@ -715,9 +731,9 @@ impl Kernel {
         // IPython's `!cmd` shell magic writes to the kernel's fd 1 directly
         // (a subprocess inherits it), not through sys.stdout's iopub
         // redirection, so the pipes are forwarded as Stream events.
-        if let Some(s) = child.child.stdout.take() {
-            tokio::spawn(drain_pipe(s, "stdout".to_string(), active_msg_id.clone(), tx.clone(), None));
-        }
+        let stdout_task = child.child.stdout.take().map(|s| {
+            tokio::spawn(drain_pipe(s, "stdout".to_string(), active_msg_id.clone(), tx.clone(), None))
+        });
         let stderr_task = child.child.stderr.take().map(|s| {
             tokio::spawn(drain_pipe(s, "stderr".to_string(), active_msg_id.clone(), tx.clone(), Some(tail.clone())))
         });
@@ -735,41 +751,80 @@ impl Kernel {
         // 10. Running.
         tracing::info!("kernel sockets connected {} ms after spawn", t_spawn.elapsed().as_millis());
         let key = conn.key.as_bytes().to_vec();
-        let iopub_handle = tokio::spawn(iopub_loop(iopub, key.clone(), tx.clone()));
+        let key_for_nudges = key.clone();
+        let flow = Arc::new(IopubFlow::new());
+        let sw = Arc::new(ShellWatch::new());
+        let iopub_handle = tokio::spawn(iopub_loop(iopub, key.clone(), tx.clone(), flow.clone(), sw.clone()));
         // One owner per shell and control socket: a select on its outgoing
         // channel and the socket's recv.
         let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let (control_tx, control_rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let pending: Arc<DashMap<String, oneshot::Sender<Value>>> = Arc::new(DashMap::new());
         tokio::spawn(socket_owner(shell, shell_rx, key.clone(), tx.clone(), "shell", Some(pending.clone())));
+        let tx_exit_marker = tx.clone();
         tokio::spawn(socket_owner(control, control_rx, key, tx, "control", None));
 
-        // 11. A task owns the kernel's process from now on.
+        // 11. A task owns the kernel's process from now on, and another puts
+        // the exit marker on the event channel once all that the kernel wrote
+        // before it exited is there.
         let (tx_exit, exited) = watch::channel(false);
         let killed = Arc::new(AtomicBool::new(false));
+        let (stopped, stopped_rx) = watch::channel(false);
         tokio::spawn(watch_exit(child, pgid, kdir.clone(), killed.clone(), tx_exit));
+        tokio::spawn(stall::watchdog(sw.clone(), conn.endpoint(conn.shell_port), key_for_nudges, session.clone(), exited.clone()));
+        let drains: Vec<JoinHandle<()>> = stdout_task.into_iter().chain(stderr_task).collect();
+        tokio::spawn(sequence_exit(exited.clone(), stopped_rx, drains, flow, tx_exit_marker));
 
         // 12.
         Ok(Self {
             spec: spec.clone(),
             conn,
             session,
-            process: KernelProc { pgid, exited, dir: kdir, killed },
+            process: KernelProc { pgid, exited, dir: kdir, killed, stopped },
             shell_tx,
             control_tx,
             iopub_handle,
             events: Mutex::new(Some(rx)),
             pending,
             active_msg_id,
+            watch: sw,
         })
     }
 
     pub fn spec(&self) -> &KernelSpec { &self.spec }
     pub fn session(&self) -> &str { &self.session }
 
-    /// Turns true once the kernel's process has exited, for any reason (a
-    /// kill of ours included), and its dir is removed.
-    pub fn exit_watch(&self) -> watch::Receiver<bool> { self.process.exited.clone() }
+    /// A kernel with no process and no sockets, only an identity (its
+    /// `session`) and the dir `dir`, for tests of what holds one in a slot.
+    #[cfg(test)]
+    pub(crate) fn stub(session: &str, dir: Arc<KernelDir>) -> Kernel {
+        let (shell_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
+        let (control_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
+        let (_, exited) = watch::channel(false);
+        Kernel {
+            spec: KernelSpec {
+                name: "stub".into(),
+                path: PathBuf::new(),
+                argv: Vec::new(),
+                display_name: "Stub".into(),
+                language: "python".into(),
+                interrupt_mode: None,
+                env: Default::default(),
+                metadata: Value::Null,
+            },
+            conn: ConnectionInfo::new("stub", [0; 5]),
+            session: session.to_string(),
+            // no group (pgid 0 is never signalled) and nothing to wait for
+            process: KernelProc { pgid: 0, exited, dir, killed: Arc::new(AtomicBool::new(true)), stopped: watch::channel(false).0 },
+            shell_tx,
+            control_tx,
+            iopub_handle: tokio::spawn(async {}),
+            events: Mutex::new(None),
+            active_msg_id: Arc::new(parking_lot::Mutex::new(None)),
+            pending: Arc::new(DashMap::new()),
+            watch: Arc::new(ShellWatch::new()),
+        }
+    }
 
     /// Move the events receiver out. Returns None if already taken.
     pub async fn take_events(&self) -> Option<mpsc::UnboundedReceiver<KernelEvent>> {
@@ -815,6 +870,7 @@ impl Kernel {
         let key = self.conn.key.as_bytes();
         let frames = msg.to_frames(key)?;
         let zmsg = frames_to_zmq(frames);
+        self.watch.sent(&msg_id);
         self.shell_tx.send(zmsg).map_err(|_| anyhow!("shell channel closed"))?;
         Ok(msg_id)
     }
@@ -853,6 +909,7 @@ impl Kernel {
         let key = self.conn.key.as_bytes();
         let frames = msg.to_frames(key)?;
         let zmsg = frames_to_zmq(frames);
+        self.watch.sent(&msg_id);
         if self.shell_tx.send(zmsg).is_err() {
             self.pending.remove(&msg_id);
             return Err(anyhow!("shell channel closed"));
@@ -880,6 +937,7 @@ impl Kernel {
             self.conn.key.as_bytes().to_vec(),
             self.session.clone(),
         )
+        .watched(self.watch.clone())
     }
 
     pub async fn kernel_info(&self) -> Result<()> {
@@ -890,6 +948,7 @@ impl Kernel {
         );
         let key = self.conn.key.as_bytes();
         let frames = msg.to_frames(key)?;
+        self.watch.sent(&msg.header.msg_id);
         self.shell_tx.send(frames_to_zmq(frames)).map_err(|_| anyhow!("shell closed"))?;
         Ok(())
     }
@@ -1320,6 +1379,100 @@ async fn socket_owner(
     }
 }
 
+/// How long the exit marker waits for the kernel's stdout and stderr to end,
+/// and then for its iopub messages to have been forwarded.
+const EXIT_PIPES_CAP: Duration = Duration::from_secs(2);
+const EXIT_IOPUB_CAP: Duration = Duration::from_secs(2);
+/// No iopub message for this long after the pipes ended: nothing more is on
+/// its way from the transport.
+const EXIT_IOPUB_QUIET: Duration = Duration::from_millis(100);
+
+/// What the iopub loop has taken in and what it has put on the event
+/// channel, and when it last took one in, so `sequence_exit` can tell when
+/// everything a kernel published before it died has been forwarded.
+struct IopubFlow {
+    base: tokio::time::Instant,
+    received: AtomicU64,
+    forwarded: AtomicU64,
+    /// nanoseconds after `base` of the latest receive
+    last_recv: AtomicU64,
+}
+
+impl IopubFlow {
+    fn new() -> Self {
+        IopubFlow { base: tokio::time::Instant::now(), received: AtomicU64::new(0), forwarded: AtomicU64::new(0), last_recv: AtomicU64::new(0) }
+    }
+
+    /// A message came off the socket (called before it is handled).
+    fn note_received(&self) {
+        self.last_recv.store(self.base.elapsed().as_nanos() as u64, Ordering::Release);
+        self.received.fetch_add(1, Ordering::Release);
+    }
+
+    /// A message taken in was handled: forwarded, or dropped for what it is.
+    fn note_forwarded(&self) {
+        self.forwarded.fetch_add(1, Ordering::Release);
+    }
+
+    /// Resolves once every message taken in has been handled and none was
+    /// taken in for `quiet` (counted from now at the earliest).
+    async fn settled(&self, quiet: Duration) {
+        let from = self.base.elapsed();
+        loop {
+            let forwarded = self.forwarded.load(Ordering::Acquire);
+            let received = self.received.load(Ordering::Acquire);
+            let last = Duration::from_nanos(self.last_recv.load(Ordering::Acquire)).max(from);
+            let idle = self.base.elapsed().saturating_sub(last);
+            if received == forwarded && idle >= quiet {
+                return;
+            }
+            let wait = if received == forwarded { quiet - idle } else { Duration::from_millis(5) };
+            tokio::time::sleep(wait.max(Duration::from_millis(1))).await;
+        }
+    }
+}
+
+/// Puts `KernelEvent::Exited` on the event channel after the kernel's
+/// process has exited and everything it wrote before is on the channel: both
+/// its pipes read to their end (`drains`, at most EXIT_PIPES_CAP) and its
+/// iopub messages all forwarded with none taken in for EXIT_IOPUB_QUIET (at
+/// most EXIT_IOPUB_CAP). The channel is in order, so whoever reads the
+/// marker has seen all of it. Our own kill (`stopped`) ends the waits at
+/// once: nothing of a kernel we stopped is wanted.
+async fn sequence_exit(
+    mut exited: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<bool>,
+    drains: Vec<JoinHandle<()>>,
+    flow: Arc<IopubFlow>,
+    tx: mpsc::UnboundedSender<KernelEvent>,
+) {
+    let dead = tokio::select! {
+        r = exited.wait_for(|e| *e) => r.is_ok(),
+        _ = stopped.wait_for(|s| *s) => true,
+    };
+    if !dead {
+        return;
+    }
+    let settle = async {
+        let ended = async {
+            for d in drains {
+                let _ = d.await;
+            }
+        };
+        if tokio::time::timeout(EXIT_PIPES_CAP, ended).await.is_err() {
+            tracing::warn!("kernel exit: its stdout or stderr did not end within {EXIT_PIPES_CAP:?}");
+        }
+        if tokio::time::timeout(EXIT_IOPUB_CAP, flow.settled(EXIT_IOPUB_QUIET)).await.is_err() {
+            tracing::warn!("kernel exit: its iopub messages did not settle within {EXIT_IOPUB_CAP:?}");
+        }
+    };
+    tokio::select! {
+        () = settle => {}
+        _ = stopped.wait_for(|s| *s) => {}
+    }
+    let _ = tx.send(KernelEvent::Exited);
+}
+
 /// Read lines from a kernel-process pipe (stdout or stderr) and emit each as
 /// a synthetic Stream event attributed to the most recent execute_request.
 /// Necessary because IPython's `!cmd` shell magic writes to the kernel's
@@ -1361,7 +1514,7 @@ where
                     tail = None;
                 }
                 let parent = active.lock().clone();
-                tracing::info!("drain_pipe({}) got {} bytes, parent={:?}", stream_name, buf.len(), parent);
+                tracing::debug!("drain_pipe({}) got {} bytes, parent={:?}", stream_name, buf.len(), parent);
                 if tx.send(KernelEvent::Stream {
                     msg_id: Uuid::new_v4().to_string(),
                     parent_msg_id: parent,
@@ -1379,34 +1532,46 @@ where
     }
 }
 
-async fn iopub_loop(mut sock: SubSocket, key: Vec<u8>, tx: mpsc::UnboundedSender<KernelEvent>) {
+async fn iopub_loop(
+    mut sock: SubSocket,
+    key: Vec<u8>,
+    tx: mpsc::UnboundedSender<KernelEvent>,
+    flow: Arc<IopubFlow>,
+    watch: Arc<ShellWatch>,
+) {
     loop {
         match sock.recv().await {
             Ok(zmsg) => {
-                let frames = zmq_to_frames(zmsg);
-                match Message::from_frames(frames, &key) {
+                flow.note_received();
+                let sent = match Message::from_frames(zmq_to_frames(zmsg), &key) {
                     Ok(msg) => {
-                        let parent = msg
-                            .parent_header
-                            .get("msg_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        tracing::info!(
-                            "iopub recv type={} parent={}",
-                            msg.header.msg_type,
-                            parent
-                        );
-                        if let Some(ev) = iopub_to_event(&msg) {
-                            if tx.send(ev).is_err() {
-                                tracing::info!("iopub event channel closed; iopub loop exit");
-                                return;
-                            }
+                        let parent = msg.parent_header.get("msg_id").and_then(|v| v.as_str());
+                        tracing::debug!("iopub recv type={} parent={}", msg.header.msg_type, parent.unwrap_or(""));
+                        // a sign of life of the kernel; what it says about our own nudge goes no further
+                        let state = (msg.header.msg_type == "status")
+                            .then(|| msg.content.get("execution_state").and_then(|v| v.as_str()))
+                            .flatten();
+                        if watch.alive(parent, state) {
+                            true
                         } else {
-                            tracing::info!("iopub: no event mapping for type {}", msg.header.msg_type);
+                            match iopub_to_event(&msg) {
+                                Some(ev) => tx.send(ev).is_ok(),
+                                None => {
+                                    tracing::debug!("iopub: no event mapping for type {}", msg.header.msg_type);
+                                    true
+                                }
+                            }
                         }
                     }
-                    Err(e) => tracing::warn!("iopub parse: {e}"),
+                    Err(e) => {
+                        tracing::warn!("iopub parse: {e}");
+                        true
+                    }
+                };
+                flow.note_forwarded();
+                if !sent {
+                    tracing::info!("iopub event channel closed; iopub loop exit");
+                    return;
                 }
             }
             Err(e) => {
@@ -1535,6 +1700,8 @@ pub struct CommSender {
     shell_tx: mpsc::UnboundedSender<ZmqMessage>,
     key: Vec<u8>,
     session: String,
+    /// the kernel's shell watch: what this sends is a request it watches
+    watch: Option<Arc<ShellWatch>>,
 }
 
 impl CommSender {
@@ -1543,7 +1710,13 @@ impl CommSender {
         key: Vec<u8>,
         session: String,
     ) -> Self {
-        Self { shell_tx, key, session }
+        Self { shell_tx, key, session, watch: None }
+    }
+
+    /// The same sender, its messages watched by the kernel's shell watch.
+    fn watched(mut self, watch: Arc<ShellWatch>) -> Self {
+        self.watch = Some(watch);
+        self
     }
 
     /// Build, sign and push one comm message under `msg_id`. Binary buffers
@@ -1558,6 +1731,9 @@ impl CommSender {
     ) -> Result<()> {
         let msg = comm_message(&self.session, msg_type, content, metadata, buffers, msg_id);
         let frames = msg.to_frames(&self.key)?;
+        if let Some(w) = &self.watch {
+            w.sent(&msg.header.msg_id);
+        }
         self.shell_tx
             .send(frames_to_zmq(frames))
             .map_err(|_| anyhow!("shell channel closed"))
@@ -1801,6 +1977,21 @@ mod tests {
 
         // The signature covers the header, parent, metadata and content.
         assert!(Message::from_frames(wire, b"another-key-0000").is_err());
+    }
+
+    #[test]
+    fn a_watched_comm_sender_notes_what_it_sends_and_a_plain_one_does_not() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        let w = Arc::new(ShellWatch::with_after(Duration::from_millis(1)));
+        let plain = CommSender::new(tx.clone(), KEY.to_vec(), "s".to_string());
+        plain.send("comm_msg", json!({"comm_id": "c"}), json!({}), vec![], "m0".to_string()).unwrap();
+        assert_eq!(w.poll(), stall::Step::Nothing, "a sender with no watch notes nothing");
+        let watched = CommSender::new(tx, KEY.to_vec(), "s".to_string()).watched(w.clone());
+        watched.send("comm_msg", json!({"comm_id": "c"}), json!({}), vec![], "m1".to_string()).unwrap();
+        assert_ne!(w.poll(), stall::Step::Nothing, "the request sent is watched");
+        assert!(!w.alive(Some("m1"), Some("busy")), "its busy is the kernel's, not a nudge's");
+        assert_eq!(w.poll(), stall::Step::Nothing, "read: nothing waits any more");
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok(), "both went out");
     }
 
     #[test]
@@ -2458,5 +2649,162 @@ mod tests {
         assert_eq!(Arc::strong_count(&tail), 1, "the reader still holds the tail after the start");
         drop(w);
         let _ = reader.await;
+    }
+
+    // ---- the exit marker (v0.5.0 w2-coalesce) -----------------------------
+    //
+    // `sequence_exit` puts KernelEvent::Exited on the event channel once the
+    // kernel's process has exited and all it wrote before is on the channel.
+    // These tests run it on a paused clock with stand-ins for what it waits
+    // for.
+
+    use tokio::time::sleep;
+
+    struct Seq {
+        exited: watch::Sender<bool>,
+        stopped: watch::Sender<bool>,
+        flow: Arc<IopubFlow>,
+        rx: mpsc::UnboundedReceiver<KernelEvent>,
+        task: JoinHandle<()>,
+    }
+
+    fn sequencer(drains: Vec<JoinHandle<()>>) -> Seq {
+        let (exited, exited_rx) = watch::channel(false);
+        let (stopped, stopped_rx) = watch::channel(false);
+        let flow = Arc::new(IopubFlow::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(sequence_exit(exited_rx, stopped_rx, drains, flow.clone(), tx));
+        Seq { exited, stopped, flow, rx, task }
+    }
+
+    fn marker(rx: &mut mpsc::UnboundedReceiver<KernelEvent>) -> bool {
+        matches!(rx.try_recv(), Ok(KernelEvent::Exited))
+    }
+
+    // K17: the marker comes after the process exited, its pipes ended and its
+    // iopub messages were all forwarded with none taken in for 100 ms, and
+    // not before: the last of them arrives at 350 ms, so the marker comes at
+    // 450 ms
+    #[tokio::test(start_paused = true)]
+    async fn k17_the_exit_marker_waits_for_the_pipes_and_the_iopub_to_settle() {
+        let drain = tokio::spawn(async { sleep(Duration::from_millis(300)).await });
+        let mut seq = sequencer(vec![drain]);
+        sleep(Duration::from_millis(50)).await;
+        assert!(!marker(&mut seq.rx), "the marker came before the process exited");
+        seq.exited.send_replace(true);
+        sleep(Duration::from_millis(250)).await; // 300 ms: the pipe has ended
+        let flow = seq.flow.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await; // 350 ms
+            flow.note_received();
+            sleep(Duration::from_millis(10)).await;
+            flow.note_forwarded();
+        });
+        sleep(Duration::from_millis(100)).await; // 400 ms
+        assert!(!marker(&mut seq.rx), "the marker came while a message was taken in at 350 ms and not forwarded");
+        sleep(Duration::from_millis(40)).await; // 440 ms: 80 ms after the last message was taken in
+        assert!(!marker(&mut seq.rx), "the marker came before 100 ms had passed with no message");
+        sleep(Duration::from_millis(20)).await; // 460 ms
+        assert!(marker(&mut seq.rx), "the marker did not come once everything had settled");
+        assert!(seq.task.is_finished());
+    }
+
+    // K18: a pipe that never ends (a process that left its group still holds
+    // it) is waited for 2 s, then the iopub's 100 ms
+    #[tokio::test(start_paused = true)]
+    async fn k18_a_pipe_that_never_ends_is_waited_for_2_s() {
+        let drain = tokio::spawn(std::future::pending::<()>());
+        let mut seq = sequencer(vec![drain]);
+        seq.exited.send_replace(true);
+        sleep(Duration::from_millis(1990)).await;
+        assert!(!marker(&mut seq.rx), "the marker came before the 2 s cap on the pipes");
+        sleep(Duration::from_millis(200)).await;
+        assert!(marker(&mut seq.rx), "the marker did not come after the cap and the quiet of the iopub");
+    }
+
+    // K19: an iopub message taken in and never forwarded is waited for 2 s
+    #[tokio::test(start_paused = true)]
+    async fn k19_an_iopub_message_that_is_never_forwarded_is_waited_for_2_s() {
+        let mut seq = sequencer(vec![]);
+        seq.flow.note_received();
+        seq.exited.send_replace(true);
+        sleep(Duration::from_millis(1990)).await;
+        assert!(!marker(&mut seq.rx), "the marker came while a message was held");
+        sleep(Duration::from_millis(30)).await;
+        assert!(marker(&mut seq.rx), "the marker did not come after the 2 s cap on the iopub");
+    }
+
+    // K20: our own kill ends the waits at once, whatever they wait for, and
+    // also before the process has exited
+    #[tokio::test(start_paused = true)]
+    async fn k20_our_own_kill_ends_the_waits_at_once() {
+        let drain = tokio::spawn(std::future::pending::<()>());
+        let mut seq = sequencer(vec![drain]);
+        seq.exited.send_replace(true);
+        sleep(Duration::from_millis(10)).await;
+        assert!(!marker(&mut seq.rx));
+        seq.stopped.send_replace(true);
+        sleep(Duration::from_millis(1)).await;
+        assert!(marker(&mut seq.rx), "a stopped kernel's marker waited");
+        // stopped while the process has not exited yet
+        let mut seq = sequencer(vec![]);
+        sleep(Duration::from_millis(10)).await;
+        seq.stopped.send_replace(true);
+        sleep(Duration::from_millis(1)).await;
+        assert!(marker(&mut seq.rx), "a kernel stopped before its exit has no marker");
+    }
+
+    // K21: a kernel that never exits and is not stopped sends no marker, and
+    // the sequencer ends quietly when the task that owns the process is gone
+    #[tokio::test(start_paused = true)]
+    async fn k21_no_exit_no_marker() {
+        let mut seq = sequencer(vec![]);
+        sleep(Duration::from_secs(30)).await;
+        assert!(!marker(&mut seq.rx));
+        let Seq { exited, stopped, task, mut rx, .. } = seq;
+        // the owner of the process goes away (the runtime shuts down) while the kernel is not stopped
+        let _keep = stopped;
+        drop(exited);
+        sleep(Duration::from_millis(1)).await;
+        assert!(task.is_finished(), "the sequencer outlived the task it waits for");
+        assert!(!marker(&mut rx), "an exit nobody saw was reported");
+    }
+
+    // K22: our own kill, and a kernel dropped, say so on `stopped`; a kernel
+    // that exits by itself does not (its `killed` flag is set either way)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn k22_only_our_own_kill_sets_stopped() {
+        let (root, backend, kdir) = kernel_dir("k22");
+        let k = Kernel::stub("k22-a", kdir.clone());
+        let stopped = k.process.stopped.subscribe();
+        assert!(!*stopped.borrow());
+        k.kill().await.unwrap();
+        assert!(*stopped.borrow(), "kill() did not say the kernel was stopped");
+        let k = Kernel::stub("k22-b", kdir.clone());
+        let stopped = k.process.stopped.subscribe();
+        drop(k);
+        assert!(*stopped.borrow(), "dropping a kernel did not say it was stopped");
+        // a process that exits by itself: its owner task sets `killed`, never `stopped`
+        let argv: Vec<String> = ["/bin/sh", "-c", "exit 0"].map(String::from).to_vec();
+        let child = kernel_command(&test_spec(&[], Value::Null), &argv, None).spawn().unwrap();
+        let pgid = child.id().unwrap() as i32;
+        let (tx_exit, exited) = watch::channel(false);
+        let killed = Arc::new(AtomicBool::new(false));
+        let (stopped_tx, stopped_rx) = watch::channel(false);
+        let watcher = tokio::spawn(watch_exit(Leader::new(child), pgid, kdir.clone(), killed.clone(), tx_exit));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let flow = Arc::new(IopubFlow::new());
+        let t0 = tokio::time::Instant::now();
+        let seq = tokio::spawn(sequence_exit(exited.clone(), stopped_rx, vec![], flow, tx));
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        let after = t0.elapsed();
+        let _ = watcher.await;
+        let _ = seq.await;
+        backend.remove();
+        crate::kernel::connfile::remove_tree(&root);
+        assert!(matches!(got, Ok(Some(KernelEvent::Exited))), "no marker for a kernel that exited by itself");
+        assert!(killed.load(Ordering::Acquire), "the group was not marked as stopped");
+        assert!(!*stopped_tx.borrow(), "a kernel that exited by itself was taken for one we stopped");
+        assert!(after >= EXIT_IOPUB_QUIET, "the marker came {after:?} after the exit, before the iopub had been quiet for {EXIT_IOPUB_QUIET:?}");
     }
 }

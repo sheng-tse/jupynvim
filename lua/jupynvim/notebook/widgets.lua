@@ -1242,7 +1242,7 @@ local function output_block(ctx, id, e, depth)
       if kind == "stream" and not ctx.images_only then
         -- cut the way a cell's stream is cut, before the text passes (init.lua
         -- _stream_rows): the marker row carries its hidden count to the cell's count
-        local rows, mark, hidden, refs = nbm._stream_rows(as_str(o.text), ctx.cap,
+        local rows, mark, hidden, refs = nbm._stream_rows(nil, ctx.cap,
           function() return nbm._more_after(outs, j) end, o)
         if not (#rows == 1 and rows[1] == "" and not mark) then
           local part = lines_block(rows, refs)

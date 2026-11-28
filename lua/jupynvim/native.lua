@@ -51,23 +51,24 @@ local S = REG.jupynvim_native
 local has_ffi, ffi = pcall(require, "ffi")
 if not has_ffi then ffi = nil end
 
-M.ABI_MAJOR, M.ABI_MINOR = 1, 2
+M.ABI_MAJOR, M.ABI_MINOR = 1, 3
 M.KIND = {
   NOP = 1, ECHO = 2, BYTESUM = 3, PTR = 4, SLEEP = 5, PANIC = 6, FILL = 7,
-  OUTTEXT = 1536, OUTTEXT_WINDOW = 1537,
+  OUTTEXT = 1536, OUTTEXT_WINDOW = 1537, OUTTEXT_STORE_WINDOW = 1538,
   PALETTE = 2048, PALETTE_SCHEMA = 2049, PALETTE_READABLE = 2050,
 }
 M.STATUS = { OK = 0, ERR = 1, PANIC = 2, CANCELLED = 3, EINVAL = 4, EKIND = 5, ESHUTDOWN = 6, ENOJOB = 7 }
 M.PRIO = { visible = 0, normal = 1, background = 2 }
 M.FLAG_COPY = 256
 -- Kinds whose input is a request holding the address of the caller's memory
--- (kind 1537, a jnv_outtext_req): the library reads that memory. Only
+-- (kind 1537, a jnv_outtext_req, and kind 1538, a jnv_outtext_store_req whose
+-- text is a jnv_text store): the library reads that memory. Only
 -- call_raw_ptr and submit_ptr send one, from a cdata request; call,
 -- call_raw and submit refuse them without calling the library, so text that
 -- came from a kernel (a Lua string) can never be read as a request. A
 -- submitted one is read by a worker, so submit_ptr keeps the text the
 -- request points at (its anchor) until the completion is dispatched.
-M.PTR_KINDS = { [1537] = true }
+M.PTR_KINDS = { [1537] = true, [1538] = true }
 -- The most worker threads the library takes (MAX_WORKERS in pool.rs).
 M.MAX_WORKERS = 64
 
@@ -75,6 +76,8 @@ M.MAX_WORKERS = 64
 -- verbatim (tests/spec/native/native_spec.lua compares them).
 M._CDEF = [[
 typedef struct jnv_ctx jnv_ctx;
+typedef struct jnv_frames jnv_frames;
+typedef struct jnv_text jnv_text;
 typedef struct jnv_buf { const uint8_t *ptr; size_t len; } jnv_buf;
 typedef struct jnv_done { uint64_t job; uint32_t kind; int32_t status; jnv_buf *result; } jnv_done;
 enum {
@@ -86,8 +89,9 @@ enum {
   JNV_KIND_NOP = 1, JNV_KIND_ECHO = 2, JNV_KIND_BYTESUM = 3, JNV_KIND_PTR = 4,
   JNV_KIND_SLEEP = 5, JNV_KIND_PANIC = 6, JNV_KIND_FILL = 7
 };
-enum { JNV_KIND_OUTTEXT = 1536, JNV_KIND_OUTTEXT_WINDOW = 1537 };
+enum { JNV_KIND_OUTTEXT = 1536, JNV_KIND_OUTTEXT_WINDOW = 1537, JNV_KIND_OUTTEXT_STORE_WINDOW = 1538 };
 typedef struct jnv_outtext_req { uint64_t text; uint64_t len; uint32_t head; uint32_t tail; } jnv_outtext_req;
+typedef struct jnv_outtext_store_req { uint64_t text; uint64_t len; uint32_t head; uint32_t tail; } jnv_outtext_store_req;
 enum { JNV_KIND_PALETTE = 2048, JNV_KIND_PALETTE_SCHEMA = 2049, JNV_KIND_PALETTE_READABLE = 2050 };
 enum { JNV_SIZEOF_BUF = 1, JNV_SIZEOF_DONE = 2 };
 uint32_t jnv_abi_version(void);
@@ -104,6 +108,14 @@ int32_t jnv_call(jnv_ctx *ctx, uint32_t kind, const char *data, size_t len, jnv_
 int32_t jnv_submit(jnv_ctx *ctx, uint32_t kind, uint32_t flags, const char *data, size_t len, uint64_t *job);
 int32_t jnv_cancel(jnv_ctx *ctx, uint64_t job);
 size_t jnv_poll(jnv_ctx *ctx, jnv_done *out, size_t cap);
+jnv_frames *jnv_frames_new(void);
+int32_t jnv_frames_push(jnv_frames *f, const char *data, size_t len);
+int32_t jnv_frames_next(jnv_frames *f, const uint8_t **ptr, size_t *len);
+void jnv_frames_free(jnv_frames *f);
+jnv_text *jnv_text_new(const char *borrowed, size_t len);
+int32_t jnv_text_append(jnv_text *t, const char *data, size_t len);
+uint64_t jnv_text_len(const jnv_text *t);
+void jnv_text_free(jnv_text *t);
 ]]
 
 -- Every export, in the order a stale or foreign build is checked for them.
@@ -111,6 +123,8 @@ local SYMBOLS = {
   "jnv_abi_version", "jnv_version", "jnv_sizeof", "jnv_kind_supported", "jnv_live_buffers",
   "jnv_buf_free", "jnv_open", "jnv_wake_fd", "jnv_workers", "jnv_close", "jnv_call",
   "jnv_submit", "jnv_cancel", "jnv_poll",
+  "jnv_frames_new", "jnv_frames_push", "jnv_frames_next", "jnv_frames_free",
+  "jnv_text_new", "jnv_text_append", "jnv_text_len", "jnv_text_free",
 }
 
 local STATUS_NAME = {}
@@ -978,7 +992,7 @@ function Ctx:submit(kind, data, opts, cb)
 end
 
 -- Queue a job whose input is a request in memory the caller owns (kind 1537,
--- a jnv_outtext_req): req is a cdata pointer (anything else raises) to len
+-- a jnv_outtext_req, or kind 1538, a jnv_outtext_store_req): req is a cdata pointer (anything else raises) to len
 -- bytes, anchor is whatever the request points at (the Lua string that holds
 -- the text). A worker reads the text in place, so the entry keeps the
 -- request and the anchor until the completion is dispatched (and, after
@@ -1058,8 +1072,8 @@ end
 -- As call_raw for a request that lives in memory the caller owns: ptr is a
 -- cdata pointer (anything else raises) to len bytes, which stay alive and
 -- unchanged until this returns. With submit_ptr, the only way to send a
--- kind of PTR_KINDS (1537): the library reads the memory the request points
--- at.
+-- kind of PTR_KINDS (1537, 1538): the library reads the memory the request
+-- points at.
 function Ctx:call_raw_ptr(kind, ptr, len)
   ptr_input(ptr, len)
   if self.closed then return nil, "closed" end
@@ -1333,6 +1347,48 @@ function M.u64(n) return ffi.string(ffi.new("uint64_t[1]", n), 8) end
 function M.lib()
   if M.load() then return S.lib end
   return nil
+end
+
+-- Is the library loaded and running? Reads the state and nothing else: it
+-- never loads, never opens a file, never touches vim.api, so a read
+-- callback may ask on every read (rpc.lua does, until it moves the framing
+-- of the backend's stream from its Lua reader to the library's).
+function M.ready()
+  return S.state == "ok"
+end
+
+-- A frame reader of the library (ABI 1.3, jnv_frames_*): bytes pushed in
+-- reads of any size, whole payloads out in order, in time proportional to
+-- the bytes. nil when the library is not loaded (it never loads one) or
+-- could not make a reader. fr.push(s) copies the string and returns 0;
+-- fr.next() returns the next whole frame's payload as a string, or nil
+-- until more is pushed; fr.free() frees the reader (the collector does
+-- when the table goes), after which push gives -1 and next nil. One
+-- thread, as every call into the library.
+function M.frames()
+  if S.state ~= "ok" or not ffi or not S.lib then return nil end
+  local lib = S.lib
+  local f = lib.jnv_frames_new()
+  if f == nil then return nil end
+  f = ffi.gc(f, lib.jnv_frames_free)
+  local push_c, next_c, to_string = lib.jnv_frames_push, lib.jnv_frames_next, ffi.string
+  local pp = ffi.new("const uint8_t *[1]")
+  local lp = ffi.new("size_t[1]")
+  local fr = {}
+  function fr.push(s) return tonumber(push_c(f, s, #s)) end
+  function fr.next()
+    if next_c(f, pp, lp) ~= 1 then return nil end
+    return to_string(pp[0], tonumber(lp[0]))
+  end
+  function fr.free()
+    if f ~= nil then
+      local h = f
+      f = nil
+      ffi.gc(h, nil)
+      lib.jnv_frames_free(h)
+    end
+  end
+  return fr
 end
 
 -- Does the loaded library offer ABI minor `minor` (of this major)?

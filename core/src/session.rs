@@ -390,6 +390,8 @@ impl Session {
             KernelEvent::CommOpen { .. } | KernelEvent::CommMsg { .. } | KernelEvent::CommClose { .. } => {
                 return None
             }
+            // The kernel's exit is the pump's business, never a cell's.
+            KernelEvent::Exited => return None,
             KernelEvent::Stream { parent_msg_id, .. } => parent_msg_id.clone(),
             KernelEvent::DisplayData { parent_msg_id, .. } => parent_msg_id.clone(),
             KernelEvent::ExecuteResult { parent_msg_id, .. } => parent_msg_id.clone(),
@@ -466,31 +468,28 @@ impl Session {
         let mut payload = match ev {
             // Unreachable here (the parent match returns first); kept so the
             // match stays exhaustive without a panic path in the event pump.
-            KernelEvent::CommOpen { .. } | KernelEvent::CommMsg { .. } | KernelEvent::CommClose { .. } => {
+            KernelEvent::CommOpen { .. } | KernelEvent::CommMsg { .. } | KernelEvent::CommClose { .. } | KernelEvent::Exited => {
                 return None
             }
             KernelEvent::Stream { name, text, .. } => {
-                let out = json!({
-                    "output_type": "stream",
-                    "name": name,
-                    "text": text,
-                });
-                // Coalesce consecutive streams of same name
-                if let Some(last) = cell.outputs.last_mut() {
-                    if last.get("output_type").and_then(|v| v.as_str()) == Some("stream")
-                        && last.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                // Coalesce consecutive streams of same name, appending in
+                // place: the text of a long run is never copied per event.
+                let coalesced = match cell.outputs.last_mut() {
+                    Some(last)
+                        if last.get("output_type").and_then(|v| v.as_str()) == Some("stream")
+                            && last.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) =>
                     {
-                        let prev = last
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        last["text"] = Value::String(prev + text);
-                    } else {
-                        cell.outputs.push(out.clone());
+                        append_stream_text(last, text);
+                        true
                     }
-                } else {
-                    cell.outputs.push(out.clone());
+                    _ => false,
+                };
+                if !coalesced {
+                    cell.outputs.push(json!({
+                        "output_type": "stream",
+                        "name": name,
+                        "text": text,
+                    }));
                 }
                 json!({ "kind": "stream", "name": name, "text": text })
             }
@@ -662,6 +661,24 @@ fn widget_pre_locked(store: &mut Store, ev: &KernelEvent, gen: u64) -> (WidgetPr
             }
         }
         _ => none(Vec::new(), false),
+    }
+}
+
+/// Appends `text` to the `text` of a stream output, in place. A saved output
+/// keeps its text as a list of lines (nbformat): it is joined once and from
+/// then on is a string, so the lines are kept and a long run stays linear.
+fn append_stream_text(out: &mut Value, text: &str) {
+    match out.get_mut("text") {
+        Some(Value::String(s)) => s.push_str(text),
+        Some(slot) => {
+            let mut joined = match slot {
+                Value::Array(lines) => lines.iter().filter_map(Value::as_str).collect::<String>(),
+                _ => String::new(),
+            };
+            joined.push_str(text);
+            *slot = Value::String(joined);
+        }
+        None => out["text"] = Value::String(text.to_string()),
     }
 }
 
@@ -1498,5 +1515,139 @@ mod tests {
             json!({"sibling": {"x": 1}}),
             "the state entry outlived its views, or the sibling went with it"
         );
+    }
+
+    /// The 1-minute load average, or None where the platform has none.
+    fn load_one() -> Option<f64> {
+        let mut avg = [0f64; 3];
+        // SAFETY: getloadavg fills at most three doubles of a buffer of three.
+        (unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) } >= 1).then_some(avg[0])
+    }
+
+    /// Time of `n` stream events of 50 B into one cell; the cell's text is checked
+    /// against the joined chunks.
+    fn time_stream_events(n: usize) -> std::time::Duration {
+        let (s, cid) = session_with_one_code_cell();
+        let chunks: Vec<String> = (0..n).map(|i| format!("{:049}\n", i)).collect();
+        let events: Vec<KernelEvent> = chunks.iter().map(|c| stream_event("msg1", c)).collect();
+        let t = std::time::Instant::now();
+        for ev in &events {
+            assert!(s.apply_event(ev).is_some());
+        }
+        let took = t.elapsed();
+        let outs = outputs(&s, &cid);
+        assert_eq!(outs.len(), 1, "one stream output: {}", outs.len());
+        assert_eq!(outs[0]["text"], json!(chunks.concat()), "the model text is the joined text");
+        took
+    }
+
+    #[test]
+    fn stream_append_is_linear() {
+        // B7: 40,000 stream events of 50 B into one cell take at most 2.5 times
+        // as long as 20,000. Appending as `old + new` copied the whole text per
+        // event, so doubling the events took four times as long. The timing is
+        // decided by the load rule: a miss counts only when the 1-minute load
+        // average, before and after, was at most the CPU count; otherwise the
+        // check retries (3 tries) and then passes as UNDECIDED, unless
+        // JNV_COALESCE_DECIDE=1 makes that a failure.
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+        let decide = std::env::var("JNV_COALESCE_DECIDE").is_ok_and(|v| v == "1");
+        let mut last = String::new();
+        for _ in 0..3 {
+            let before = load_one();
+            // best of up to 3 of each size; a run far over the linear cost
+            // (a quarter second for 20,000 events) ends the repeats
+            let best = |n: usize| {
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..3 {
+                    let took = time_stream_events(n);
+                    best = best.min(took);
+                    if took > std::time::Duration::from_millis(250) {
+                        break;
+                    }
+                }
+                best
+            };
+            let t20 = best(20_000);
+            let t40 = best(40_000);
+            let after = load_one();
+            let ratio = t40.as_secs_f64() / t20.as_secs_f64().max(1e-9);
+            last = format!("{t40:?} for 40,000 events, {t20:?} for 20,000: {ratio:.2}x (load {before:?} then {after:?} on {cpus} CPUs)");
+            eprintln!("B7 stream append: {last}");
+            if ratio <= 2.5 {
+                return;
+            }
+            if matches!((before, after), (Some(b), Some(a)) if b <= cpus && a <= cpus) {
+                panic!("stream append is not linear: {last}");
+            }
+        }
+        assert!(!decide, "UNDECIDED, and JNV_COALESCE_DECIDE=1: {last}");
+        eprintln!("UNDECIDED (load too high to decide): {last}");
+    }
+
+    fn stream_named(name: &str, text: &str) -> KernelEvent {
+        KernelEvent::Stream {
+            msg_id: "o".into(),
+            parent_msg_id: Some("msg1".into()),
+            name: name.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn stream_text_joins_a_saved_list_of_lines() {
+        // A saved notebook keeps a stream's text as a list of lines. A widget
+        // callback that prints into such a cell appends to that output: the
+        // lines stay, joined once, and the text is a string from then on.
+        let (s, cid) = session_with_one_code_cell();
+        s.notebook.write().cells[0].outputs = vec![json!({
+            "output_type": "stream", "name": "stdout", "text": ["a\n", "b\n"],
+        })];
+        let (_, payload) = s.apply_event(&stream_named("stdout", "c\n")).unwrap();
+        assert_eq!(payload["text"], json!("c\n"), "the payload carries the chunk only");
+        s.apply_event(&stream_named("stdout", "d\n"));
+        let outs = outputs(&s, &cid);
+        assert_eq!(outs.len(), 1, "{outs:?}");
+        assert_eq!(outs[0]["text"], json!("a\nb\nc\nd\n"));
+        // an output with no text at all takes the chunk
+        s.notebook.write().cells[0].outputs = vec![json!({ "output_type": "stream", "name": "stdout" })];
+        s.apply_event(&stream_named("stdout", "x"));
+        assert_eq!(outputs(&s, &cid)[0]["text"], json!("x"));
+    }
+
+    #[test]
+    fn stream_text_coalesces_only_the_same_name_after_a_stream() {
+        let (s, cid) = session_with_one_code_cell();
+        for (name, text) in [
+            ("stdout", "a"), ("stdout", "b"), ("stderr", "E1"), ("stderr", "E2"), ("stdout", "c"),
+        ] {
+            s.apply_event(&stream_named(name, text));
+        }
+        s.apply_event(&display("IMG", None));
+        s.apply_event(&stream_named("stdout", "d"));
+        s.apply_event(&stream_named("stdout", "e"));
+        let outs = outputs(&s, &cid);
+        let kinds: Vec<(String, String)> = outs
+            .iter()
+            .map(|o| {
+                let name = o.get("name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let text = o.get("text").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                (name, text)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [("stdout", "ab"), ("stderr", "E1E2"), ("stdout", "c"), ("-", "-"), ("stdout", "de")]
+                .map(|(a, b)| (a.to_string(), b.to_string())),
+            "{outs:?}"
+        );
+        // after clear_output(wait=True) the next stream starts the output
+        // afresh, even though the last output is a stdout stream
+        s.apply_event(&KernelEvent::ClearOutput { parent_msg_id: Some("msg1".into()), wait: true });
+        let (_, payload) = s.apply_event(&stream_named("stdout", "z")).unwrap();
+        assert_eq!(payload["clear_first"], json!(true));
+        let outs = outputs(&s, &cid);
+        assert_eq!(outs.len(), 1, "{outs:?}");
+        assert_eq!(outs[0]["text"], json!("z"));
     }
 }

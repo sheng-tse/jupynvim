@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use super::sgr::Style;
-use super::{FLAG_BLANK, HEADER_LEN, MAGIC, ROW_LEN, SPAN_LEN, STYLE_LEN};
+use super::{Resume, RowSink, FLAG_BLANK, HEADER_LEN, MAGIC, ROW_LEN, SPAN_LEN, STYLE_LEN};
 
 /// The most bytes a doc, or the input of one, may have.
 pub(crate) const MAX_LEN: u64 = u32::MAX as u64;
@@ -185,6 +185,20 @@ impl DocWriter {
         Ok(())
     }
 
+    /// Put `styles` in the style table, as the pushes of text written in
+    /// them would have: a row that starts from a restart (the store's
+    /// builder) has the styles of what the restart took back put in first,
+    /// in the order they first appeared, so the table is the table of the
+    /// row built from its start.
+    pub(crate) fn note_styles(&mut self, styles: &[Style]) -> Result<(), String> {
+        for &s in styles {
+            if !s.is_default() {
+                self.style_id(s)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Start the open row over (a carriage return came before the bytes
     /// that follow): its text and spans are dropped.
     pub(crate) fn restart_row(&mut self) {
@@ -285,6 +299,33 @@ impl DocWriter {
         out.extend_from_slice(&self.text);
         debug_assert_eq!(out.len(), total);
         Ok(out)
+    }
+}
+
+impl RowSink for DocWriter {
+    #[inline]
+    fn begin_row(&mut self, _at: usize, _style: Style) {
+        DocWriter::begin_row(self);
+    }
+
+    #[inline]
+    fn push(&mut self, bytes: &[u8], style: Style) -> Result<(), String> {
+        DocWriter::push(self, bytes, style)
+    }
+
+    #[inline]
+    fn restart_row(&mut self, _resume: Resume) {
+        DocWriter::restart_row(self);
+    }
+
+    #[inline]
+    fn pop_char(&mut self) {
+        DocWriter::pop_char(self);
+    }
+
+    #[inline]
+    fn end_row(&mut self, _at: usize, _lf: bool) -> Result<(), String> {
+        DocWriter::end_row(self)
     }
 }
 
