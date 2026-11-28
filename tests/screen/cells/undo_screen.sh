@@ -372,5 +372,162 @@ case_22() {
   check "and :w keeps both" "cells['c3'] == ('a3 = 3  # mine\nb3 = 3', 0) and cells['c4'][1] >= 1"
 }
 
+# ── cell undo and redo in command mode (#49) ──────────────────────────────
+# u takes back the last cell added, pasted, deleted or moved and <C-r> redoes
+# it. A cell that comes back has a new id, so these read the sources :w wrote,
+# in order.
+SRCS='[cells[i][0] for i in order]'
+A1='a1 = 1\nb1 = 1'; A2='a2 = 2\nb2 = 2'; A3='a3 = 3\nb3 = 3'; A4="print('hi4')"
+# op KEYS...: the keys of one cell operation in command mode, then a barrier.
+# Cell mode waits for the backend inside the key, so once nvim has taken the
+# barrier's command the operation has landed; the pause is for the redraw.
+op() { k "$@"; nv_sync; sleep 0.3; }
+
+# dd, u, <C-r>: the cell is deleted again, and u brings it back
+case_23() {
+  start plain
+  k j; op d d; op u
+  local back; back=$(screen | grep -c "a2 = 2")
+  op C-r
+  local gone; gone=$(screen | grep -c "a2 = 2")
+  save
+  holds "u after dd shows the cell again" "[ $back -ge 1 ]"
+  holds "<C-r> after dd, u takes the cell off the screen" "[ $gone -eq 0 ]"
+  check "<C-r> after dd, u deletes the cell again" "$SRCS == ['$A1', '$A3', \"$A4\"]"
+  op u
+  save
+  check "and u brings it back once more" "$SRCS == ['$A1', '$A2', '$A3', \"$A4\"]"
+}
+
+# b, text typed into the new cell, u, <C-r>: the cell is back with its text
+case_24() {
+  start plain
+  op b; k Enter; k i; type_text "added = 1"; k Escape; k Escape
+  op u
+  local gone; gone=$(screen | grep -c "added = 1")
+  op C-r
+  local back; back=$(screen | grep -c "added = 1")
+  save
+  holds "u takes the added cell off the screen" "[ $gone -eq 0 ]"
+  holds "<C-r> shows the added cell again with its text" "[ $back -ge 1 ]"
+  check "<C-r> after b, u brings the cell back with what was typed" "$SRCS == ['$A1', 'added = 1', '$A2', '$A3', \"$A4\"]"
+}
+
+# yy, p, u, <C-r>
+case_25() {
+  start plain
+  k j; k y y; op p; op u; op C-r
+  save
+  check "<C-r> after p, u pastes the cell again" "$SRCS == ['$A1', '$A2', '$A2', '$A3', \"$A4\"]"
+}
+
+# <leader>nj, u, <C-r>
+case_26() {
+  start plain
+  k j; op '\' n j; op u
+  save
+  check "u after a move moves the cell back" "$PLAIN"
+  op C-r
+  save
+  check "<C-r> after a move, u moves the cell again" "order == ['c1','c3','c2','c4'] and all(cells[i] == base[i] for i in ['c1','c2','c3','c4'])"
+}
+
+# a new cell operation after an undo clears redo
+case_27() {
+  start plain
+  k j; op d d; op u; op b; op C-r
+  holds "<C-r> after a new cell operation says nothing to redo" 'warned_about "nothing to redo"'
+  save
+  check "and leaves the cells" "$SRCS == ['$A1', '$A2', '', '$A3', \"$A4\"]"
+}
+
+# several undos, as many redos, the same cell list, and :w writes it
+case_28() {
+  start plain
+  op b                                # c1 new c2 c3 c4
+  k j; op d d                         # c1 new c3 c4
+  k g g; k j; k j                     # the third cell, c3
+  op '\' n j                          # c1 new c4 c3
+  k y y; op p                         # c1 new c4 c3 c3
+  save
+  check "the four operations" "$SRCS == ['$A1', '', \"$A4\", '$A3', '$A3']"
+  op u; op u; op u; op u
+  save
+  check "four u give the first cell list" "$SRCS == ['$A1', '$A2', '$A3', \"$A4\"]"
+  op C-r; op C-r; op C-r; op C-r
+  save
+  check "four <C-r> give the last cell list, and :w writes it" "$SRCS == ['$A1', '', \"$A4\", '$A3', '$A3']"
+}
+
+# <C-r> while editing is vim's redo of text, with a cell redo waiting
+case_29() {
+  start plain
+  k j; op d d; op u
+  k j; k Enter; k A; type_text "  # typed"; k Escape
+  k u; nv_sync; sleep 0.4
+  local gone; gone=$(screen | grep -c "# typed")
+  k C-r; nv_sync; sleep 0.6
+  local back; back=$(screen | grep -c "# typed")
+  save
+  holds "u while editing takes the text away" "[ $gone -eq 0 ]"
+  holds "<C-r> while editing brings the text back" "[ $back -ge 1 ]"
+  check "and deletes no cell" "$SRCS == ['$A1', '$A2', 'a3 = 3  # typed\nb3 = 3', \"$A4\"]"
+}
+
+# A text redo cut off by an output waits for <C-r> while editing. <C-r> in
+# command mode, with no cell operation to redo, leaves it and the text alone.
+case_30() {
+  start
+  k j; k j; k Enter; k A; type_text "  # mine"; k Escape; k Escape
+  k j; run_wait
+  k k; k Enter; k u; sleep 0.5
+  k Escape
+  op C-r; sleep 0.5
+  local early; early=$(screen | grep -c "# mine")
+  holds "<C-r> in command mode with no cell operation says nothing to redo" 'warned_about "nothing to redo"'
+  holds "and leaves the text as it is" "[ $early -eq 0 ]"
+  k Enter; k C-r; nv_sync; sleep 0.8
+  local back; back=$(screen | grep -c "# mine")
+  save
+  holds "<C-r> while editing then brings the edit back" "[ $back -ge 1 ]"
+  check "and :w keeps it" "cells['c3'] == ('a3 = 3  # mine\nb3 = 3', 0) and cells['c4'][1] >= 1"
+}
+
+# and a <C-r> that redoes a cell operation redoes only that
+case_31() {
+  start
+  k G; op d d; op u
+  k g g; k j; k j; k Enter; k A; type_text "  # mine"; k Escape; k Escape
+  k j; run_wait
+  k k; k Enter; k u; sleep 0.5
+  k Escape
+  op C-r; sleep 0.5
+  local back; back=$(screen | grep -c "# mine")
+  save
+  holds "<C-r> in command mode does not bring the text edit back" "[ $back -eq 0 ]"
+  check "it redoes the cell delete and nothing else" "order == ['c1','c2','c3','c4'] and cells['c3'] == base['c3'] and cells['c4'][1] >= 1"
+}
+
+# A config's own map of <C-r> (a redo that highlights, a plugin loaded late)
+# runs on <C-r> typed while editing, as in any other buffer; in command mode
+# <C-r> still redoes the cell operation
+case_32() {
+  start plain
+  k ":lua vim.keymap.set('n', '<C-r>', function() __rec('user-redo-map-ran') end)" Enter
+  k j; op d d; op u
+  k j; k Enter; k A; type_text "  # typed"; k Escape
+  k u; nv_sync; sleep 0.4
+  k C-r; nv_sync; sleep 0.4
+  local back; back=$(screen | grep -c "# typed")
+  local mine; mine=$(grep -c user-redo-map-ran "$WORK/rec" 2>/dev/null)
+  holds "<C-r> while editing runs the config's map of it" "[ ${mine:-0} -eq 1 ]"
+  holds "and not vim's redo" "[ $back -eq 0 ]"
+  k Escape; op C-r
+  save
+  holds "<C-r> in command mode does not run it" "[ \$(grep -c user-redo-map-ran '$WORK/rec') -eq 1 ]"
+  check "and redoes the cell delete" "$SRCS == ['$A1', '$A3', \"$A4\"]"
+}
+
+
 run_cases "$@"
 finish "UNDO SCREEN"

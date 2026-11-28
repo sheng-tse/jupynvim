@@ -353,9 +353,9 @@ function M.yank_cell(buf, opts)
   end
 end
 
--- Cell-level undo stack. Vim's own undo cannot put a deleted cell back: the
--- delete also mutates nb.cells and tells the backend, and command mode makes
--- the buffer nomodifiable, so `u` did nothing at all.
+-- Cell-level undo and redo stacks. Vim's own undo cannot put a deleted cell
+-- back: the delete also mutates nb.cells and tells the backend, and command
+-- mode makes the buffer nomodifiable, so `u` did nothing at all.
 --
 -- Every cell-level mutation is recorded IN ORDER, not just deletes. Recording
 -- deletes alone made `u` mean "re-insert the last deleted cell", so dd then p
@@ -363,7 +363,12 @@ end
 --   { op = "delete", id, index, lines, cell_type } -> undo re-inserts it
 --   { op = "insert", id }                       -> undo removes that cell
 --   { op = "move", id, delta }                  -> undo moves it back
-
+-- The redo stack holds what <C-r> does again:
+--   { op = "insert", id, index, lines, cell_type } -> redo re-inserts it
+--   { op = "delete", id }                       -> redo removes that cell
+--   { op = "move", id, delta }                  -> redo moves it by delta
+-- Both live as long as the opened notebook: attach starts them empty and a
+-- wipe drops them.
 local _undo = {}
 local _redo = {}
 
@@ -374,15 +379,12 @@ local function find_cell(buf, id)
   end
 end
 
-local function snapshot(buf, idx)
+-- Whether the cell at index `at` has anywhere to go by `delta`. A move that
+-- stays in place never lands, so its entry would never leave its stack.
+local function can_move(buf, at, delta)
   local nb = Notebook.get(buf)
-  local r = M.ranges(buf)[idx]
-  local cell = nb and nb.cells[idx]
-  if not (r and cell) then return { lines = {}, cell_type = "code" } end
-  return {
-    lines = vim.api.nvim_buf_get_lines(buf, r.start, r.stop, false),
-    cell_type = cell.cell_type or "code",
-  }
+  local n = nb and #nb.cells or 0
+  return math.max(1, math.min(n, at + delta)) ~= at
 end
 
 -- A re-inserted cell gets a new id; older entries on BOTH stacks follow it.
@@ -406,34 +408,56 @@ local function push_redo(buf, entry)
   table.insert(_redo[buf], entry)
 end
 
+-- An entry leaves its stack when the operation that replays it has landed,
+-- and the matching entry goes onto the other stack then. A backend that
+-- refuses the operation changes neither stack, so the same key tries again.
+local function take(stack, e)
+  for i = #stack, 1, -1 do
+    if stack[i] == e then table.remove(stack, i); return end
+  end
+end
+
 -- Called for every fresh cell mutation: a new action invalidates redo history.
 function M.push_undo(buf, entry)
   _redo[buf] = nil
   raw_push(buf, entry)
 end
 
+-- the undo and the redo stack of a buffer, nil once dropped
+function M._history_for_test(buf) return _undo[buf], _redo[buf] end
+
 function M.undo_cell(buf, api)
+  -- the operation before this one has landed, and its entry with it
+  if api._settle then api._settle(buf) end
   local stack = _undo[buf]
-  if not (stack and #stack > 0) then
+  local e = stack and stack[#stack]
+  if not e then
     vim.notify("jupynvim: nothing to undo", vim.log.levels.INFO)
     return
   end
-  local e = table.remove(stack)
   if e.op == "insert" or e.op == "move" then
     -- Find the cell by id. An insert used to be remembered by its index, so
     -- moving the new cell and pressing u deleted whichever cell had taken
     -- that index, unrecorded, so a second u could not bring it back.
     local at = find_cell(buf, e.id)
-    if not at then return M.undo_cell(buf, api) end  -- already gone: undo the one before
+    if not at or (e.op == "move" and not can_move(buf, at, -e.delta)) then
+      table.remove(stack)  -- already gone, or already back: undo the one before
+      return M.undo_cell(buf, api)
+    end
     select_cell(buf, at)
     if e.op == "insert" then
-      local snap = snapshot(buf, at)  -- must happen before the cell is gone
-      with_modifiable(buf, function() api.delete_cell(buf, true) end)
-      push_redo(buf, { op = "insert", id = e.id, index = at,
-                       lines = snap.lines, cell_type = snap.cell_type })
+      -- `done` is the delete as it landed: the cell's index, lines and type
+      with_modifiable(buf, function()
+        api.delete_cell(buf, function(done)
+          take(stack, e)
+          push_redo(buf, vim.tbl_extend("force", done, { op = "insert" }))
+        end)
+      end)
     else
-      api.move_cell(buf, -e.delta, true)
-      push_redo(buf, { op = "move", id = e.id, delta = e.delta })
+      api.move_cell(buf, -e.delta, function(done)
+        take(stack, e)
+        push_redo(buf, { op = "move", id = done.id, delta = -done.delta })
+      end)
     end
   else
     -- record = false: replaying must not push its own inverse back on. The
@@ -441,6 +465,7 @@ function M.undo_cell(buf, api)
     M.insert_cell_with(buf, api, e.index, e.lines, e.cell_type, {
       record = false,
       on_cell = function(new_id)
+        take(stack, e)
         remap_id(buf, e.id, new_id)
         push_redo(buf, { op = "delete", id = new_id })
       end,
@@ -449,16 +474,18 @@ function M.undo_cell(buf, api)
 end
 
 function M.redo_cell(buf, api)
+  if api._settle then api._settle(buf) end
   local stack = _redo[buf]
-  if not (stack and #stack > 0) then
+  local e = stack and stack[#stack]
+  if not e then
     vim.notify("jupynvim: nothing to redo", vim.log.levels.INFO)
     return
   end
-  local e = table.remove(stack)
   if e.op == "insert" then
     M.insert_cell_with(buf, api, e.index, e.lines, e.cell_type, {
       record = false,
       on_cell = function(new_id)
+        take(stack, e)
         remap_id(buf, e.id, new_id)
         raw_push(buf, { op = "insert", id = new_id })
       end,
@@ -466,16 +493,23 @@ function M.redo_cell(buf, api)
     return
   end
   local at = find_cell(buf, e.id)
-  if not at then return M.redo_cell(buf, api) end
+  if not at or (e.op == "move" and not can_move(buf, at, e.delta)) then
+    table.remove(stack)
+    return M.redo_cell(buf, api)
+  end
   select_cell(buf, at)
   if e.op == "move" then
-    api.move_cell(buf, e.delta, true)
-    raw_push(buf, { op = "move", id = e.id, delta = e.delta })
+    api.move_cell(buf, e.delta, function(done)
+      take(stack, e)
+      raw_push(buf, done)
+    end)
   else -- "delete"
-    local snap = snapshot(buf, at)
-    with_modifiable(buf, function() api.delete_cell(buf, true) end)
-    raw_push(buf, { op = "delete", id = e.id, index = at,
-                    lines = snap.lines, cell_type = snap.cell_type })
+    with_modifiable(buf, function()
+      api.delete_cell(buf, function(done)
+        take(stack, e)
+        raw_push(buf, done)
+      end)
+    end)
   end
 end
 
@@ -576,7 +610,9 @@ vim.on_key(function(key, typed)
     if (key == "\18" or typed == "\18") and vim.api.nvim_get_mode().mode == "n" then
       local buf = vim.api.nvim_get_current_buf()
       local nb = Notebook.get(buf)
-      if nb and nb._redo_to and #nb._redo_to > 0 then
+      -- Command mode: <C-r> redoes a cell operation and the text is locked.
+      -- The target of a text redo stays for the next <C-r> while editing.
+      if nb and not M.is_command(buf) and nb._redo_to and #nb._redo_to > 0 then
         local before = vim.fn.changenr()
         vim.schedule(function()
           if vim.api.nvim_buf_is_valid(buf) then require("jupynvim")._redo_after_branch(buf, before) end
@@ -731,9 +767,89 @@ function M.focus_source(buf)
   pcall(vim.api.nvim_win_set_cursor, win, { math.max(r.stop, r.start + 1), 0 })
 end
 
+-- ── keys passed on while editing ───────────────────────────────────────────
+-- u, <C-r>, dd, p, i, <CR> and the other keys cell mode takes are maps of the
+-- notebook buffer, so while editing they hid the user's own global map of the
+-- same key: <C-r> ran plain redo where the user had mapped it to a redo that
+-- highlights the change. Passed on, a key does what it does in any other
+-- buffer: the user's global map when there is one, else vim's own command.
+-- The maps return keys (expr), so vim itself keeps the count and register
+-- typed before them, runs them in order with the rest of a macro, and stops
+-- a loop of maps with E223 as it does anywhere.
+local PASS_ON, PASS_KEY = "<Plug>(jupynvim-pass-on)", "<Plug>(jupynvim-pass-key)"
+local PASS_ON_RAW, PASS_KEY_RAW = vim.keycode(PASS_ON), vim.keycode(PASS_KEY)
+local pass_lhs -- the keys of the map being passed on, for M._pass_skip
+
+-- The user's global normal mode map the keys `raw` start with, the longest
+-- (dd finds a map of d when there is none of dd), and the keys it matched.
+-- lhsrawalt is the form a typed <C-r> has; lhsraw keeps the modifier.
+local function global_map(raw)
+  local best, keys
+  for _, m in ipairs(vim.api.nvim_get_keymap("n")) do
+    for _, l in ipairs({ m.lhsraw, m.lhsrawalt }) do
+      if l ~= "" and #l <= #raw and raw:sub(1, #l) == l and #l > #(keys or "") then
+        best, keys = m, l
+      end
+    end
+  end
+  return best, keys
+end
+
+-- Vim maps the keys of a recursive map again, but not the first one when
+-- they start with the map's own keys: nmap <C-r> <C-r>zz redoes, then zz.
+-- Run under PASS_ON, the map's keys are not its own any more, so this does
+-- it: the first key goes through PASS_KEY, which is not mapped again. Every
+-- key cell mode passes on starts with a one-byte key.
+function M._pass_skip(keys)
+  keys = keys == nil and "" or tostring(keys)
+  if pass_lhs and keys:sub(1, #pass_lhs) == pass_lhs then
+    return PASS_KEY_RAW .. keys:sub(2)
+  end
+  return keys
+end
+
+-- The keys `lhs` stands for with cell mode's map out of the way. The user's
+-- map is copied to PASS_ON in this buffer, with its flags and script, and
+-- PASS_ON is returned with the keys typed after the part it matched.
+local function pass_on(lhs)
+  local raw = vim.keycode(lhs)
+  local m, keys = global_map(raw)
+  -- vim's own command: a map's keys that start with its own are not mapped again
+  if not m then return raw end
+  local recursive = m.noremap ~= 1
+  pass_lhs = keys
+  if recursive then
+    vim.api.nvim_buf_set_keymap(0, "n", PASS_KEY, vim.fn.keytrans(keys:sub(1, 1)),
+      { noremap = true, nowait = true })
+  end
+  if m.callback and m.expr == 1 then
+    -- an expr map in Lua: its keys come back here, for <> notation and the rule above
+    vim.api.nvim_buf_set_keymap(0, "n", PASS_ON, "", { expr = true, noremap = not recursive,
+      silent = m.silent == 1, nowait = true, replace_keycodes = false, callback = function()
+        local out = m.callback()
+        if m.replace_keycodes == 1 and type(out) == "string" then out = vim.keycode(out) end
+        if recursive then return M._pass_skip(out) end
+        return out == nil and "" or out
+      end })
+  else
+    local d = vim.deepcopy(m)
+    d.lhs, d.lhsraw, d.lhsrawalt, d.buffer, d.nowait = PASS_ON, PASS_ON_RAW, nil, 1, 1
+    if recursive and m.expr == 1 then
+      d.rhs = "v:lua.require'jupynvim.notebook.cellmode'._pass_skip(" .. m.rhs .. ")"
+    elseif recursive and m.rhs then -- a Lua function map has no keys to look at
+      local r = vim.keycode(m.rhs)
+      if r:sub(1, #keys) == keys then d.rhs = PASS_KEY .. vim.fn.keytrans(r:sub(2)) end
+    end
+    vim.fn.mapset("n", false, d)
+  end
+  return PASS_ON_RAW .. raw:sub(#keys + 1)
+end
+
 -- ── attach ─────────────────────────────────────────────────────────────────
 function M.attach(buf, api)
   state[buf] = { mode = "edit", pos = {}, region = "src" }
+  -- a notebook read again (:e!) is another cell list: its history starts over
+  _undo[buf], _redo[buf] = nil, nil
 
   -- Notebook navigation should be instant (one-shot cell-to-cell), not the
   -- smooth-scroll "dragging" animation. snacks.scroll (a LazyVim default) runs
@@ -749,26 +865,36 @@ function M.attach(buf, api)
     vim.keymap.set(mode, lhs, fn, { buffer = buf, silent = true, nowait = true, desc = desc })
   end
 
-  -- command-mode key, falling through to a custom edit-mode behavior
+  -- What a key below does, as a map of its own that the key's map returns.
+  -- Returned keys run in place, with the count and register typed before
+  -- the key, so a macro or fast typing runs them in order.
+  local n_actions = 0
+  local function action(fn)
+    n_actions = n_actions + 1
+    local plug = "<Plug>(jupynvim-cell-" .. n_actions .. ")"
+    vim.keymap.set("n", plug, fn, { buffer = buf })
+    return vim.keycode(plug)
+  end
+  -- a key whose map returns the keys route() gives (see pass_on)
+  local function keymap(lhs, route, desc)
+    vim.keymap.set("n", lhs, route, { buffer = buf, nowait = true, expr = true, remap = true,
+      replace_keycodes = false, desc = desc })
+  end
+
+  -- command-mode key, falling through to a custom edit-mode behavior, or
+  -- passed on while editing
   local function cmdmap(lhs, fn, desc, edit_fn)
-    map("n", lhs, function()
-      if M.is_command(buf) then
-        fn()
-        -- a cell add, delete or move lands when the backend answers: the
-        -- keys typed after it wait for that, or b then dd deleted the cell
-        -- b was adding to
-        if api and api._settle then api._settle(buf) end
-      elseif edit_fn then
-        edit_fn()
-      else
-        -- The key goes to the FRONT of typeahead, with its count and
-        -- register, so a macro or fast typing runs it in order. Appended, it
-        -- ran after whatever keys were already queued.
-        local pre = (vim.v.register ~= '"' and ('"' .. vim.v.register) or "")
-          .. (vim.v.count > 0 and tostring(vim.v.count) or "")
-        vim.api.nvim_feedkeys(
-          pre .. vim.api.nvim_replace_termcodes(lhs, true, false, true), "ni", false)
-      end
+    local cmd = action(function()
+      fn()
+      -- a cell add, delete or move lands when the backend answers: the
+      -- keys typed after it wait for that, or b then dd deleted the cell
+      -- b was adding to
+      if api and api._settle then api._settle(buf) end
+    end)
+    local edit = edit_fn and action(edit_fn)
+    keymap(lhs, function()
+      if M.is_command(buf) then return cmd end
+      return edit or pass_on(lhs)
     end, desc)
   end
 
@@ -871,15 +997,15 @@ function M.attach(buf, api)
   -- U takes back the changes on the line changed last, which vim knows by
   -- number only. An output written since, above that line, shifted the
   -- lines, and U rewrote whatever line took the number, in another cell.
-  map("n", "U", function()
+  local shifted_U = action(function()
+    vim.notify("jupynvim: an output moved the lines since that change, so U could hit another line. Use u.",
+      vim.log.levels.WARN)
+  end)
+  keymap("U", function()
+    if M.is_command(buf) then return "" end
     local nb = Notebook.get(buf)
-    if M.is_command(buf) then return end
-    if nb and nb._shifted then
-      vim.notify("jupynvim: an output moved the lines since that change, so U could hit another line. Use u.",
-        vim.log.levels.WARN)
-      return
-    end
-    vim.api.nvim_feedkeys("U", "ni", false)
+    if nb and nb._shifted then return shifted_U end
+    return pass_on("U")
   end, "jupynvim: U, unless an output moved the lines")
   cmdmap("yy", function() M.yank_cell(buf) end, "jupynvim: yank cell")
   cmdmap("p", function() M.paste_cell(buf, api) end, "jupynvim: paste cell below")
@@ -893,14 +1019,10 @@ function M.attach(buf, api)
   end, "jupynvim: add cell below")
 
   -- Enter edit mode. Enter = plain focus; i/o/O carry their editing intent.
-  map("n", "<CR>", function()
-    if M.is_command(buf) then
-      M.enter_edit(buf)
-    else
-      -- at the front of typeahead with its count, like cmdmap's keys
-      vim.api.nvim_feedkeys((vim.v.count > 0 and tostring(vim.v.count) or "")
-        .. vim.api.nvim_replace_termcodes("<CR>", true, false, true), "ni", false)
-    end
+  local enter = action(function() M.enter_edit(buf) end)
+  keymap("<CR>", function()
+    if M.is_command(buf) then return enter end
+    return pass_on("<CR>")
   end, "jupynvim: edit cell")
   cmdmap("i", function() M.enter_edit(buf) end, "jupynvim: edit cell")
   cmdmap("I", function() M.enter_edit(buf, "I") end, "jupynvim: edit cell")
@@ -958,6 +1080,7 @@ function M.attach(buf, api)
       show_cursor()
       state[buf] = nil
       _range_cache[buf] = nil
+      _undo[buf], _redo[buf] = nil, nil
     end,
   })
   -- Any layout change (opening/closing the explorer or a terminal, a manual

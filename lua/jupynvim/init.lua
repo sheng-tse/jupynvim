@@ -2460,6 +2460,14 @@ end
 -- add/delete have several entry points (cell-mode keys, <leader>na/nb/nd, the
 -- :Jupynvim* commands) and recording per keymap covered only one of them.
 local function record_undo(buf, entry, no_record)
+  if type(no_record) == "function" then
+    -- a cell undo or redo replays the operation: its function takes the
+    -- entry now that the operation has landed. An error in it must not stop
+    -- the redraw that follows. A function is a true no_record too, so the
+    -- line below keeps the entry off the stacks.
+    local ok, err = pcall(no_record, entry)
+    if not ok then vim.notify("jupynvim: cell history: " .. tostring(err), vim.log.levels.ERROR) end
+  end
   if no_record then return end
   pcall(function() require("jupynvim.notebook.cellmode").push_undo(buf, entry) end)
 end
