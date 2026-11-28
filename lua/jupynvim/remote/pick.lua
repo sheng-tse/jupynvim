@@ -270,10 +270,11 @@ function M.files(alias, root, opts)
     vim.notify("jupynvim: " .. tostring(client), vim.log.levels.ERROR)
     return
   end
-  vim.notify("jupynvim: scanning " .. alias .. ":" .. root .. " ...", vim.log.levels.INFO)
+  -- a backend already gone has said why, and that stays the last line
+  if not client.dead then vim.notify("jupynvim: scanning " .. alias .. ":" .. root .. " ...", vim.log.levels.INFO) end
   client:call("find_files", { path = root, max = 20000, excludes = excludes_for(alias) }, function(err, res)
     if err or not res then
-      vim.notify("jupynvim: find_files failed: " .. tostring(err), vim.log.levels.ERROR)
+      require("jupynvim")._call_failed(alias, "find_files", err, client)
       return
     end
     local base = res.root or root
@@ -392,7 +393,7 @@ function M.grep(alias, root, pattern, opts)
         }, function(err)
           if err then
             done = true
-            vim.notify("jupynvim: search failed: " .. tostring(err), vim.log.levels.ERROR)
+            require("jupynvim")._call_failed(alias, "search", err, client)
             if task then pcall(function() task:resume() end) end
           end
         end)
@@ -428,7 +429,7 @@ function M.grep(alias, root, pattern, opts)
     client:call("search", { path = root, pattern = pat, max = 2000, excludes = excludes_for(alias) },
       function(err, res)
         if err or not res then
-          vim.notify("jupynvim: search failed: " .. tostring(err), vim.log.levels.ERROR)
+          require("jupynvim")._call_failed(alias, "search", err, client)
           return
         end
         local matches = res.matches or {}

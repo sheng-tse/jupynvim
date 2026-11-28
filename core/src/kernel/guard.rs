@@ -21,9 +21,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
-use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -147,9 +145,8 @@ fn append_log(s: &Summary, dir: &Path) {
         "{ts}  INFO jupynvim_core::kernel::guard: backend gone; stopped {} kernel group(s), {what}\n",
         s.killed
     );
-    if let Ok(mut f) = OpenOptions::new().append(true).create(true).mode(0o600).open(path) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    // Under core.log's cap, like the backend's own lines.
+    crate::logfile::append_line(&path, &line);
 }
 
 // ── the backend side ────────────────────────────────────

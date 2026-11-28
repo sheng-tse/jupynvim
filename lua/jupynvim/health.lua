@@ -202,16 +202,111 @@ function M.check()
     end
   end
   if vim.fn.executable("curl") == 1 then h.ok("curl found") else h.error("curl not found") end
-  if vim.fn.executable("shasum") == 1 or vim.fn.executable("sha256sum") == 1 then
-    h.ok("shasum found, downloads are SHA256-checked")
+  -- every prebuilt is used only once its signature verifies here; when it
+  -- cannot be, the verdict comes first and the reason after it, so a
+  -- reason that ends in another tool's words reads as such
+  local ready, why, kind = Install.sig_ready(root)
+  -- a check that could not run (the temp dir, no answer in time, no
+  -- process) says nothing lasting: the next one asks again
+  local passing = false
+  if ready then
+    local n = #ready.lines
+    h.ok(("release downloads are checked with ssh-keygen against keys/allowed_signers (%d key%s)"):format(
+      n, n == 1 and "" or "s"))
   else
-    h.warn("neither shasum nor sha256sum found: jupynvim-core downloads cannot be SHA256-checked, "
-      .. "and the library prebuilt is refused")
+    why = tostring(why)
+    local advice
+    if kind == "local" then
+      passing = true
+      advice = "This machine's temp dir cannot be written: free space there, or set TMPDIR to a writable dir"
+    elseif why:find("^ssh%-keygen gave no answer within") then
+      -- no answer in time, or no process at all, says nothing about the
+      -- OpenSSH version, and the next check asks again
+      passing = true
+      advice = "This machine was too busy or its disk too slow for the check: run :checkhealth again"
+    elseif why == "ssh-keygen was interrupted" then
+      -- a Ctrl-C during the check: nothing about ssh-keygen
+      passing = true
+      advice = "The check was interrupted: run :checkhealth again"
+    elseif why:find("^the signature self%-test could not run") then
+      passing = true
+      advice = "This machine could not start a process for the check: run :checkhealth again once it can"
+    elseif why:find("^keys/allowed_signers lists no release key") or why:find("^the plugin has no keys/allowed_signers") then
+      advice = "This copy of the plugin ships no release key; build with cargo"
+    elseif why:find("^keys/allowed_signers") then
+      advice = "keys/allowed_signers is not as the plugin ships it: reinstall the plugin, or build with cargo"
+    else
+      advice = "Install OpenSSH 8.1 or newer, or build with cargo: cargo build --release in core/"
+    end
+    h.error("prebuilt downloads are refused: " .. why, { advice })
+  end
+  if vim.fn.executable("shasum") == 1 or vim.fn.executable("sha256sum") == 1 then
+    h.info("shasum found, used to compare the backend on remotes")
+  else
+    h.warn("neither shasum nor sha256sum found: the remote deploy cannot compare or upload the backend")
   end
   if vim.fn.executable("cargo") == 1 then
     h.ok("cargo found, a source build is possible")
   else
     h.info("cargo not found, only needed where no prebuilt runs")
+  end
+
+  -- What a connect uploads to each remote: the signed release (checked
+  -- here with the ssh-keygen above, and again on the remote), or a build of
+  -- your own by the profile's opt-in. The release goes up only from a
+  -- machine that can check its signature, and download it unless it is
+  -- cached here already, and never with auto_install off, when no release
+  -- check matters. A check above that could not run holds only for now: its
+  -- advice is above, and the next connect checks again.
+  local auto_off = J.config and J.config.auto_install == false
+  local nocurl = ready and Install._curl_missing()
+  local function mine(lead, alias)
+    return ("%s dev_core = true or local_core = <path> in remote.%s to upload a build of your own"):format(lead, alias)
+  end
+  h.start("jupynvim: remote deploy")
+  local remotes = type(J.config and J.config.remote) == "table" and J.config.remote or {}
+  local profiles = {}
+  for alias, p in pairs(remotes) do
+    if type(p) == "table" then profiles[#profiles + 1] = { alias = tostring(alias), p = p } end
+  end
+  table.sort(profiles, function(a, b) return a.alias < b.alias end)
+  if #profiles == 0 then h.info("no remote profiles") end
+  local linux_builds = false
+  for _, e in ipairs(profiles) do
+    local alias, p = e.alias, e.p
+    local no_release = auto_off and p.dev_core ~= true
+    linux_builds = linux_builds or not (p.transport_cmd or p.local_core or no_release)
+    if p.transport_cmd then
+      h.info(alias .. ": its transport_cmd starts the backend; nothing is uploaded")
+    elseif p.local_core then
+      h.info(("%s: uploads your own build (local_core %s)"):format(alias, vim.fn.expand(tostring(p.local_core))))
+    elseif p.dev_core == true then
+      h.info(alias .. ": uploads your own build (dev_core)")
+    elseif no_release then
+      h.info(alias .. ": uploads nothing: auto_install is off; dev_core or local_core uploads your own build")
+    elseif not ready and passing then
+      h.warn(("%s: uploads the signed release, which cannot go up right now (%s)"):format(alias, why),
+        { "Do what the release check above advises; the next connect checks again" })
+    elseif not ready then
+      h.warn(("%s: uploads the signed release, which cannot go up from here (%s)"):format(alias, why),
+        { mine("Set", alias) })
+    elseif nocurl then
+      -- a release cached here goes up with no download
+      local cached = J._release_cached_for(alias, p)
+      if cached then
+        h.info(alias .. ": uploads the signed release, cached here")
+      else
+        h.warn(("%s: uploads the signed release, which %s (%s)"):format(alias,
+          cached == false and "cannot go up from here" or "cannot be downloaded here", nocurl),
+          { mine("Install curl, or set", alias) })
+      end
+    else
+      h.info(alias .. ": uploads the signed release")
+    end
+  end
+  if linux_builds then
+    h.info("The signed release and dev_core are Linux builds: a remote other than Linux gets nothing uploaded "
+      .. "unless its profile sets local_core")
   end
 end
 

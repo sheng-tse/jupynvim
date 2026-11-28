@@ -4,14 +4,15 @@
 -- Why this is worth a test: on a loaded cluster login node one ssh channel is
 -- not cheap. Measured against PSC bridges2 on 2026-08-28, `hostname` over an
 -- already-authenticated ControlMaster took 21.4s, 44.7s and 47.4s back to
--- back. ensure_remote_binary used to spend TWO of those (a `uname -m` probe,
+-- back. ensure_remote_binary used to spend TWO of those (a `uname` probe,
 -- then a separate `cat <marker>`) before the backend was even spawned, every
 -- single connect, on the UI thread. That is where "takes forever to load"
 -- came from, so the round-trip count is the thing to pin down.
 --
 -- Asserted here:
 --   1. a cold verify costs exactly ONE ssh round trip (arch + marker folded
---      into one channel), not two;
+--      into one channel), not two, and a cold deploy TWO in all (the probe,
+--      then the upload, which writes the marker in the same channel);
 --   2. a second verify with an unchanged local binary costs ZERO, because the
 --      confirmed sha is remembered across sessions;
 --   3. that memory is dropped when a spawn reports 127 (binary gone), so we
@@ -65,24 +66,43 @@ local uploaded = 0
 vim.system = function(cmd, opts, on_exit)
   local joined = table.concat(cmd, " ")
   local out = ""
+  -- The local hash (install.lua sha256_of), told apart by argv's first word:
+  -- the upload's remote script names shasum too.
+  if cmd[1] == "shasum" then
+    _G.__shasums = (_G.__shasums or 0) + 1
+    -- stand-in hash: the file's own bytes, so "v1" and "v2" differ
+    local f = io.open(fake_bin, "r")
+    local body = f and f:read("*a") or ""
+    if f then f:close() end
+    -- must be HEX: the production code parses it with match("^(%x+)")
+    _G.__local_sha = (body:gsub(".", function(c) return ("%02x"):format(c:byte()) end))
+    local res = { stdout = _G.__local_sha .. "  " .. fake_bin .. "\n", code = 0, stderr = "" }
+    if on_exit then on_exit(res) end
+    return { wait = function() return res end }
+  end
   if joined:match("ssh") and not joined:match("%-O check") then
     table.insert(ssh_cmds, joined)
     -- A staleness probe is any read of the arch or the marker. The combined
-    -- form matches on "uname -m" and counts once; the pre-fix code issued two
+    -- form matches on "uname -sm" and counts once; the pre-fix code issued two
     -- separate ones (uname, then `cat <marker>`) and counts twice. Writing the
     -- marker back after an upload is a write, not a probe.
-    if joined:match("uname %-m")
+    if joined:match("uname %-sm")
        or (joined:match("sha256") and not joined:match("printf")) then
       table.insert(probe_cmds, joined)
     end
-    if joined:match("uname %-m") then
-      -- one channel answering BOTH probes: arch line, then the sha marker
-      out = "x86_64\n" .. (_G.__remote_sha or "") .. "\n"
-    elseif opts and opts.stdin then
+    if joined:match("uname %-sm") then
+      -- one channel answering BOTH probes: OS and arch, then the path the
+      -- remote's sh resolved core_path to (its home is /home/u) and the
+      -- marker beside it, as the probe prints them
+      local arg = joined:match("jnv%-probe '([^']*)'$") or "~/missing"
+      out = "Linux x86_64\njnv-path " .. (arg:gsub("^~/", "/home/u/")) .. "\n"
+        .. (_G.__remote_sha and ("jnv-sha " .. _G.__remote_sha .. "\n") or "")
+    elseif joined:match("jnv%-deploy") then
+      -- the upload: the bytes stream in from the file, and the remote
+      -- script writes the marker and answers in the same channel
       uploaded = uploaded + 1
       _G.__remote_sha = _G.__local_sha       -- upload lands
-    elseif joined:match("printf") then
-      out = ""
+      out = "jnv-deploy ok unsigned\n"
     end
   end
   local res = { stdout = out, code = 0, stderr = "" }
@@ -97,16 +117,6 @@ vim.fn.system = function(cmd)
   -- real trivial command through the original to make it 0, which is what
   -- master_alive actually checks.
   orig_fn_system({ "true" })
-  if joined:match("shasum") then
-    _G.__shasums = (_G.__shasums or 0) + 1
-    -- stand-in hash: the file's own bytes, so "v1" and "v2" differ
-    local f = io.open(fake_bin, "r")
-    local body = f and f:read("*a") or ""
-    if f then f:close() end
-    -- must be HEX: the production code parses it with match("^(%x+)")
-    _G.__local_sha = (body:gsub(".", function(c) return ("%02x"):format(c:byte()) end))
-    return _G.__local_sha .. "  " .. fake_bin .. "\n"
-  end
   if joined:match("%-O check") then return "Master running" end
   return ""
 end
@@ -135,7 +145,8 @@ end
 
 -- Returns (probe round trips, total round trips). Only the probes are what
 -- this fix is about: an upload that genuinely has to happen costs its own
--- channels (stream the bytes, then write the marker) and always will.
+-- channel (the bytes stream in and the marker is written there) and always
+-- will.
 local function verify(label)
   ssh_cmds = {}
   probe_cmds = {}
@@ -156,16 +167,16 @@ if n1 ~= 1 then
 else
   ok("cold verify: 1 probe round trip (was 2 before the fix)")
 end
--- documents the rest of a first deploy: stream the bytes, then the marker
-if t1 ~= 3 then
-  fail(("cold verify total round trips = %d, expected 3 (probe + upload + marker)"):format(t1))
+-- documents the rest of a first deploy: one upload, which writes the marker too
+if t1 ~= 2 then
+  fail(("cold verify total round trips = %d, expected 2 (probe + upload, the marker written by the upload)"):format(t1))
 else
-  ok("cold verify total: 3 (probe + upload + marker)")
+  ok("cold verify total: 2 (probe + upload, the marker written by the upload)")
 end
 -- and it really did carry both probes
 local combined = false
 for _, c in ipairs(ssh_cmds) do
-  if c:match("uname %-m") and c:match("sha256") then combined = true end
+  if c:match("uname %-sm") and c:match("sha256") then combined = true end
 end
 if not combined and n1 == 1 then
   fail("the single round trip did not carry both the arch probe and the marker read")

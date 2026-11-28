@@ -830,8 +830,10 @@ def w12():
         err, _ = nb.cl.call("widget_custom", {"session_id": nb.sid, "model_id": mid,
                                               "content": {"event": "click"}, "cell_id": "btn"})
         report("W12 the click is sent", err is None, f"error {err}")
-        find(nb.cl, lambda e: is_note(e, "cell_event") and note(e)["cell_id"] == "btn"
-             and note(e)["event"].get("kind") == "stream", since, timeout=10)
+        # The callback prints first and updates after, so wait for the update itself.
+        find(nb.cl, lambda e: is_note(e, "cell_event")
+             and note(e)["event"].get("kind") == "update_display_data"
+             and "dh" in note(e)["event"].get("cells", []), since, timeout=10)
         updates = [note(e)["event"] for e in nb.cl.events[since:]
                    if is_note(e, "cell_event")
                    and note(e)["event"].get("kind") == "update_display_data"]

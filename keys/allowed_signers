@@ -1,0 +1,9 @@
+# Release signing keys for jupynvim. The installer and the remote deploy
+# use a release asset only when its signature (<asset>.sig, made with
+# ssh-keygen -Y sign -n jupynvim-release-<tag>) verifies against a key here.
+#
+# One key per line, in ssh-keygen's allowed signers format:
+#   jupynvim-release ssh-ed25519 <base64 key> [comment]
+# The key that signs releases goes on a line with no option: some
+# ssh-keygen versions (OpenSSH 8.4, for one) skip a line that has one.
+# A retired key may stay, with a valid-before="YYYYMMDD" option.

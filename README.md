@@ -69,8 +69,9 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
 - Remote over SSH. Connect to a machine or HPC cluster and edit notebooks
   whose files and kernels live there, with a remote file browser, PTY
   terminals, and ripgrep search, all over one `ssh` connection. Works even
-  where SFTP and inbound ports are blocked (tested on PSC Bridges-2). The
-  Linux backend is cross-built and uploaded on connect.
+  where SFTP and inbound ports are blocked (tested on PSC Bridges-2). On
+  connect, the remote gets the signed Linux backend of the plugin's release,
+  checked on both ends.
 - Per-cell execution timing. Each run shows an elapsed-time badge in the
   cell's footer border, persisted in the notebook so it survives save and
   reopen. Clearing the output clears it. Run all, run above and run below
@@ -82,6 +83,9 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   the prints and displays made inside it, plots included. The widget state is
   saved in the notebook, so a saved notebook shows its widgets without a kernel.
   Widgets draw as text for now.
+- Signed releases: every prebuilt binary is signed, and the installer and
+  the remote deploy check each signature with `ssh-keygen` before the binary
+  is used.
 - One Rust binary, one Lua plugin. No `pynvim`, no `jupyter_client`, no
   `image.nvim`, no Node-based notebook server.
 
@@ -94,18 +98,30 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   images (its Kitty-graphics support lacks the Unicode placeholders jupynvim
   uses), so plots and gifs won't render there; the rest of the editor works,
   and `image_renderer = "chafa"` gives a static ASCII fallback.
-- Rust toolchain (`cargo`) only where no prebuilt binary runs. Mac arm64
-  and Linux x86_64 download a prebuilt, from the install hook or the first
-  time you open a notebook, and it is checked to run before it is used.
-  Other platforms fall back to building locally.
+- Rust toolchain (`cargo`) only where no prebuilt binary runs. Prebuilt
+  `jupynvim-core` binaries are made for macOS arm64, Linux x86_64 and Linux
+  arm64; the install hook, or the first notebook you open, downloads the one
+  for your machine, checks its signature, and checks that it runs before it
+  is used. Other platforms fall back to building locally.
+- OpenSSH 8.1 or newer, for `ssh-keygen`, which checks the signature of every
+  prebuilt binary (see [Security of the prebuilt
+  binary](#security-of-the-prebuilt-binary)). macOS and current Linux
+  distributions have it. Where `ssh-keygen` is missing or older (RHEL 8 and
+  its rebuilds, Amazon Linux 2), no prebuilt is used and cargo builds the
+  backend instead, from the build hook or `:JupynvimInstall`; a remote then
+  gets a backend only from a build of your own (`dev_core` or `local_core`,
+  see [Remote workspace](#remote-workspace-ssh)).
+- `curl`, which downloads the prebuilt binaries and the release a remote
+  gets. macOS and most Linux distributions have it; without it the same
+  holds as without `ssh-keygen`.
 - The in-process library `libjupynvim` comes with the same install. A
   prebuilt is made for macOS arm64 and x86_64 and for Linux x86_64 and arm64,
-  and the installer fetches it on all four, also on macOS x86_64 and Linux
-  arm64, where `jupynvim-core` itself has no prebuilt and is built with
-  cargo. `cargo build --release` in `core/` builds it next to
-  `jupynvim-core`. Neovim loads it through LuaJIT's FFI and runs heavy work
-  on its worker threads, never on the UI thread. Without it, or on a Neovim
-  built without LuaJIT, everything works as before.
+  and the installer fetches it on all four, also on macOS x86_64, where
+  `jupynvim-core` itself has no prebuilt and is built with cargo. Its
+  signature is checked the same way. `cargo build --release` in `core/`
+  builds it next to `jupynvim-core`. Neovim loads it through LuaJIT's FFI and
+  runs heavy work on its worker threads, never on the UI thread. Without it,
+  or on a Neovim built without LuaJIT, everything works as before.
 - A Jupyter kernel installed for the language you intend to use. See below.
 - ImageMagick 7 (`magick`) is required for animated GIF playback. Static
   images work without it.
@@ -227,13 +243,22 @@ MiniDeps.add({ source = "sheng-tse/jupynvim", checkout = "v0.4.6",
 
 Any other way works too, a manual clone included. Run `:JupynvimInstall`
 once, or just open a notebook. `:checkhealth jupynvim` shows what is
-installed and what is missing. Set `auto_install = false` if you would
-rather nothing is downloaded without you asking.
+installed and what is missing. What that first open says of the backend
+(that it fetches the release, that the install failed, that an old one
+runs), and each note of the install it runs (the download, the verified
+signature, the installed binary, a refused download), is one line that fits
+the message line, for example `jupynvim: fetching jupynvim-core v<version> ...`
+or `jupynvim: jupynvim-core download refused: bad signature`; the whole line,
+with the path it looked at or what the signature check said, is in
+`:messages` and the log, and a first open never stops at a hit-enter prompt.
+`:JupynvimInstall` and the install hooks say each note as it is. Set
+`auto_install = false` if you would rather nothing is downloaded without you
+asking; a connect to a remote then downloads and uploads no prebuilt either.
 
 The installer fetches the in-process library `libjupynvim` together with
-`jupynvim-core` on all four platforms, also on macOS x86_64 and Linux arm64,
-where `jupynvim-core` itself is built with cargo (a cargo build makes the
-library too, and then nothing is downloaded over it). If the library is
+`jupynvim-core` on all four platforms, also on macOS x86_64, where
+`jupynvim-core` itself is built with cargo (a cargo build makes the library
+too, and then nothing is downloaded over it). If the library is
 missing or out of date when you open a notebook, whichever `jupynvim-core`
 you use (the plugin's own, `core_path` or one on `PATH`), or when a feature
 first needs it, it is fetched in the background while you keep working,
@@ -241,25 +266,95 @@ unless `auto_install` is off, the library is turned off, `native.path` or
 `JUPYNVIM_NATIVE` names a library of your own, or the plugin's directory is
 not writable. `:checkhealth jupynvim` shows whether it loaded and from where.
 
-`JUPYNVIM_RELEASE_BASE` points every download at a mirror laid out like the
-GitHub release downloads (`<base>/<tag>/<asset>`, an `https://` mirror or a
-`file://` directory), for machines that cannot reach GitHub; the
-`SHA256SUMS` check applies the same way. Any other scheme is refused and
-nothing is downloaded: over plain `http://` the binary and its `SHA256SUMS`
-could both be replaced on the way.
+`JUPYNVIM_RELEASE_BASE` points every download, the installer's and the
+remote deploy's, at a mirror laid out like the GitHub release downloads
+(`<base>/<tag>/<asset>`, an `https://` mirror or a `file://` directory), for
+machines that cannot reach GitHub. The mirror must carry each asset's
+signature beside it, as `<asset>.sig`: downloads from a mirror are checked
+the same way, and an asset without its signature is refused. Any other
+scheme, plain `http://` included, is refused and nothing is downloaded.
 
 ## Security of the prebuilt binary
 
 The installer, whether it runs from a build hook, `:JupynvimInstall` or the
-first time a notebook opens, downloads `jupynvim-core` from the GitHub release
-over HTTPS and runs it. HTTPS protects the download in transit; on top of that
-the installer checks the binary against the release's published `SHA256SUMS`
-and refuses it if the hash does not match or the binary is not listed, which
-catches a corrupted, swapped, or unlisted binary. Releases
-older than this check publish no `SHA256SUMS`, and the installer warns and
-proceeds for those. It does not yet catch a release where both the binary and
-`SHA256SUMS` were replaced; signature verification for that is on the roadmap.
-If you would rather not trust the prebuilt `jupynvim-core`, point `core_path`
+first time a notebook opens, downloads `jupynvim-core` and the library
+`libjupynvim` from the GitHub release over HTTPS, then runs or loads them.
+Every asset of a release is signed in the release workflow with an Ed25519
+key kept in a protected GitHub environment, and its signature is published
+beside it as `<asset>.sig`. Before an asset is run or loaded, the installer
+checks its signature with `ssh-keygen -Y verify` against the keys in
+`keys/allowed_signers`, which comes with the plugin. A signature covers the
+asset's exact bytes and the release tag, so a file that was changed, a file
+from another release and a file another key signed all fail the check. A
+good install shows `jupynvim: signature verified`.
+
+A missing or bad signature is refused, and so is every download on a machine
+that cannot check one: one with no `ssh-keygen`, or one older than OpenSSH
+8.1. A refused `jupynvim-core` is then built from source with cargo by the
+build hook or `:JupynvimInstall`; otherwise you get a message that names the
+release and what failed. A refused library is not installed, and jupynvim
+runs without it. What the messages say:
+
+- `jupynvim: release downloads cannot be checked here (<why>). Refusing <asset> from <tag>.`,
+  once per `:JupynvimInstall`, where `<why>` is, for example,
+  `ssh-keygen not found; it comes with OpenSSH 8.1 or newer`,
+  `this ssh-keygen cannot check signatures; OpenSSH 8.1 or newer is needed, and it said: <its first line>`,
+  `ssh-keygen gave no answer within <N> ms` (a machine too busy to answer in
+  time; the next run asks again),
+  `the signature self-test could not write its files in <dir>` (a temp
+  directory that is full or not writable, a full tmpfs `/tmp` included: free
+  space there, or set `TMPDIR` to a writable directory), or a reason about
+  the plugin's `keys/allowed_signers`: it lists no release key, it is not
+  there or cannot be read, or one of its lines is not a key line it can use
+  (a hand-edited file). `:checkhealth jupynvim` gives the same reason with
+  what to do.
+- `jupynvim: <tag> publishes no signature for <asset>. Refusing it.`,
+  `jupynvim: <asset> from <tag> failed its signature check (<why>). Refusing it.`
+  and
+  `jupynvim: the signature of <asset> from <tag> could not be downloaded (<why>). Refusing it.`
+- A download this machine cannot store (a full disk, an exceeded quota, a
+  read-only plugin directory or cache) gives curl's own line:
+  `could not store <asset> in <dir>: <curl's line>`, and for a signature
+  `jupynvim: could not store <asset>.sig from <tag> in <dir>: <curl's line>. Refusing <asset>.`
+- For `jupynvim-core`, opening a notebook then says
+  `jupynvim: could not install the prebuilt jupynvim-core of <tag> (<why>). Run :JupynvimInstall to build it with cargo, or set core_path.`,
+  and the build hook or `:JupynvimInstall` builds it with cargo or, when
+  cargo is not installed, says
+  `jupynvim: no prebuilt jupynvim-core of <tag> could be installed (<why>) and cargo is not on PATH. Install a Rust toolchain and run :JupynvimInstall, or set core_path.`
+- `:checkhealth jupynvim` puts the verdict first,
+  `prebuilt downloads are refused: <why>`, and one line of advice for that
+  reason.
+
+Each release also publishes `SHA256SUMS`, the SHA-256 of every asset, and
+its signature, `SHA256SUMS.sig`, for people who compare checksums by hand.
+The installer does not use them: each asset's own signature already covers
+its bytes. A release also carries a GitHub build provenance attestation, so
+the GitHub CLI can confirm that a file was built by this repository's
+release workflow:
+
+```sh
+gh attestation verify <file> --repo sheng-tse/jupynvim
+```
+
+To check a downloaded asset yourself, put its `.sig` beside it and run this
+in the plugin's directory, with `<version>` the release's version without
+the `v` (`0.5.0` for `v0.5.0`) and `<asset>` the downloaded file:
+
+```sh
+ssh-keygen -Y verify -f keys/allowed_signers -I jupynvim-release -n jupynvim-release-v<version> -s <asset>.sig < <asset>
+```
+
+A good signature prints
+`Good "jupynvim-release-v<version>" signature for jupynvim-release with ED25519 key SHA256:...`
+and exits 0; any other answer means the file is not the one the release
+signed.
+
+The release key is rotated in `keys/allowed_signers`: the key that signs new
+releases goes on a plain line with no option (OpenSSH 8.1 to 8.6 skip a line
+that has one), and a retired key keeps its line with a `valid-before` date,
+after which nothing it signed verifies.
+
+If you would rather not run the prebuilt `jupynvim-core`, point `core_path`
 at a binary you built yourself, or build from source (the installer falls
 back to `cargo build` on unsupported platforms). `core_path` covers only
 `jupynvim-core`: the library prebuilt still comes with every core, from build
@@ -267,17 +362,27 @@ hooks, `:JupynvimInstall`, the first notebook open and a feature's first use.
 To run no prebuilt code at all, set `auto_install = false` and either build
 both with `cargo build --release` in `core/` (and skip the build hook and
 `:JupynvimInstall`, which fetch the prebuilts), or point `core_path` at your
-own build and turn the library off with `native = false`.
+own build and turn the library off with `native = false`. A remote then runs
+only what you put there, or what `dev_core` or `local_core` uploads.
 
-The library prebuilt, `libjupynvim`, goes through the same check, but
-strictly: it must be listed in `SHA256SUMS` with a matching hash, and one
-that cannot be checked (no `SHA256SUMS` to fetch, or no `shasum` or
-`sha256sum` on the machine) is refused instead of installed with a warning.
-It loads into Neovim's own process, so before it is moved into place it must
-also load in a separate Neovim and report the plugin's version and a
-compatible interface. A library that fails any of these checks is never
-installed, jupynvim runs without it, and a refusal by the background install
-is shown in a one-line notice.
+The library prebuilt, `libjupynvim`, loads into Neovim's own process, so
+once its signature verifies it must also load in a separate Neovim and
+report the plugin's version and a compatible interface before it is moved
+into place. A library that fails any of these checks is never installed,
+jupynvim runs without it, and a refusal by the background install is shown
+in a one-line notice.
+
+On a machine that cannot check signatures at all (an `ssh-keygen` older than
+OpenSSH 8.1, or none), the library is not downloaded, and the first notebook
+says so once:
+`jupynvim: libjupynvim not checked here; build it, or native = false`.
+There are two ways on: build the library yourself with
+`cargo build --release` in `core/`, or turn it off with `native = false` in
+`setup()`; everything works without it. The verdict is kept with the
+`ssh-keygen` and the `keys/allowed_signers` it was found with, so later
+sessions say nothing, and the first notebook after either of them changes
+(an OpenSSH upgrade, for example) checks again. `:JupynvimInstall` asks
+again whatever is kept.
 
 ## Quick start
 
@@ -312,6 +417,8 @@ require("jupynvim").setup({
       host = "user@cluster.example.edu",   -- or an ~/.ssh/config Host alias
       core_path = "~/.local/bin/jupynvim-core",
       -- ssh_args = { "-J", "jumpbox" },    -- optional ProxyJump etc.
+      -- dev_core = true,  -- upload your own build, not the signed release
+      -- local_core = "~/builds/jupynvim-core",  -- or upload the binary at this path
     },
   },
 })
@@ -328,8 +435,197 @@ Then connect and open a notebook:
 (password, 2FA) and sets up a ControlMaster socket, so it survives `nvim`
 restarts and later opens reuse it without re-authenticating. With no argument
 it shows a picker; a bare `user@host` (or any `~/.ssh/config` Host) connects
-ad hoc. The Linux backend binary is cross-built (`:JupynvimCrossBuild`) and
-uploaded to `core_path` automatically when it is missing or out of date.
+ad hoc. While the split is in terminal mode the message line shows
+`-- TERMINAL --` (with 'showmode', Neovim's default), so the split says what
+to do on its own top line,
+`jupynvim: authenticate <alias> here; press i if you clicked away` (on a
+narrow window `authenticate <alias> here; press i to type`), and the
+explorer, the backend update and their notices come once you have logged
+in. A failed login turns that line into
+`jupynvim: <alias> connect failed (code=N); :q closes this split`.
+
+On connect, a Linux remote gets the backend that matches the plugin, uploaded
+to `core_path` when it is missing there or differs. By default that is the
+signed Linux release binary of the plugin's version for the remote's CPU
+(x86_64 or arm64). A remote other than Linux gets nothing uploaded:
+`jupynvim: <alias>: <os>: nothing uploaded; local_core uploads yours`. A
+backend you put at `core_path` there goes on running; with none there, the
+line then says
+`jupynvim: <alias>: <os>: no backend started; local_core uploads yours`.
+The release is downloaded on this machine once per release, into
+`stdpath("cache")/jupynvim/release/<tag>/`, and its signature is checked here
+the way the installer checks one, when it is downloaded and again right
+before each upload. While that download runs (about 5 MB), the message line
+says
+`jupynvim: downloading the signed v<version> backend for <alias> ...`.
+It goes up over the connection that is already open, and the remote checks
+it once more before it replaces `core_path`: its SHA-256 must be the one
+checked here, and where the remote's own `ssh-keygen` can check signatures
+(OpenSSH 8.1 or newer) the signature is verified there too. The notice says
+which,
+`jupynvim: backend v<version> updated on <alias> (signature checked)` or
+`jupynvim: backend v<version> updated on <alias> (checksum checked there)`.
+A remote that already has it gets nothing. Another release's folder in the
+cache is removed once it has gone unused for a day, so Neovims of different
+plugin versions that share the cache keep theirs.
+
+Your own build goes up only when the profile asks for it: `dev_core = true`
+uploads the cross build of this checkout (`:JupynvimCrossBuild`, redone on
+connect when the sources are newer; it needs zig and cargo-zigbuild 0.23 or
+newer), and `local_core = "<path>"` uploads the binary at that path, which
+must be one the remote can run; on a remote other than Linux, or a CPU with
+no release, it is the only way to have a backend uploaded. A
+plugin version with no release yet, such as a development checkout, says
+`jupynvim: <alias>: no signed v<version> backend for <arch>; dev_core uploads yours`.
+`:checkhealth jupynvim` lists what each profile uploads.
+
+With `auto_install = false` a connect neither downloads nor uploads the
+release, not even one cached here, and says nothing of it (the log has a
+line). A backend already at `core_path` goes on running; with none there,
+the backend's start says
+`jupynvim: <alias>: auto_install is off; no backend started`, which on a
+narrow message line keeps the reason first, for example
+`jupynvim: <alias>: auto_install is off` or, narrower still,
+`jupynvim: auto_install off`. With a `setup_cmd` or `slurm`, which can be
+what exits, the backend's exit is said with the reason while no backend
+has answered from that `core_path` since Neovim started or the last
+`:JupynvimDisconnect`:
+`jupynvim-core (<alias>) exited (code=N); auto_install is off`. Once one
+has, such an exit (a job that has ended, a login node with no `srun`) is
+said alone, as `jupynvim-core (<alias>) exited (code=N)`. `dev_core` and
+`local_core` are a build you asked for, so they still go up.
+With no ssh master (a key login before any `:JupynvimConnect <alias>`, or
+after the master has gone) no deploy runs: a remote with no backend says
+only `jupynvim-core (<alias>) exited (code=N)`, with `auto_install` on or
+off, and nothing is downloaded, uploaded or tried again until
+`:JupynvimConnect <alias>`.
+
+When the release cannot go up, the remote keeps what it had and the connect
+goes on with that. A remote with no backend yet then has none to start,
+until the release can go up or the profile sets `dev_core` or `local_core`.
+For a profile with no `setup_cmd` or `slurm`, the notice takes the place
+of the backend's exit and adds `no backend started`, its cause first: where
+that does not fit the message line, the notice alone shows there (at 80
+columns `jupynvim: <alias>: v<version> backend refused: bad signature`, at
+50 `jupynvim: <alias>: backend refused`) and `:messages` has the whole line;
+with one, the exit is said and `:messages` keeps the notice; `auto_install = false` says no
+notice before it, so there the exit's line names it.
+A command that needed that backend, an open or a search, leaves the notice
+there and puts its own failure in the log.
+From a machine that cannot
+check signatures (no `ssh-keygen` of OpenSSH 8.1 or newer), or that has no
+`curl` while the release is not cached here yet, a remote gets a backend
+only from `dev_core` or `local_core`. The notice says why, for example
+`jupynvim: <alias>: v<version> backend refused: bad signature`,
+`jupynvim: <alias> refused the backend: <why>` when the remote's own check
+refuses it,
+`jupynvim: <alias>: backend not checked: ssh-keygen too old` when this
+machine cannot check signatures,
+`jupynvim: <alias>: curl not found; install it or set dev_core` when it has
+no `curl`,
+`jupynvim: <alias>: backend not checked: could not write temp files` when
+this machine's temp directory is full or not writable (a full tmpfs `/tmp`
+included), or
+`jupynvim: <alias>: could not store the backend download; see the log` when
+its disk is full. These last two are not remembered: the next connect after
+space is freed tries again. A release download that fails,
+`jupynvim: <alias>: backend download failed; set dev_core or local_core`, is
+not tried again for 60 s by a connect you did not ask for, the one that
+opening a remote file, a search or the explorer's first use makes while no
+backend is running for the alias, since a host that drops packets would
+hold the editor for about 46 s each time: such a connect says
+`jupynvim: <alias>: backend download failed; :JupynvimConnect retries` at
+once. Such a connect 60 s after the failure, over a live ssh master, tries
+the download again. While
+a backend is running for the alias, those actions use it and try nothing.
+`:JupynvimConnect` restarts the backend for the alias and tries the
+download at once, with no restart of Neovim; the kernels that backend runs
+end, also when the command has to log in again while that backend still
+runs on a connection of its own. A Ctrl-C during the
+deploy is not remembered:
+`jupynvim: <alias>: remote check interrupted; the next connect retries`,
+`jupynvim: <alias>: download interrupted; the next connect retries`,
+`jupynvim: <alias>: signature check interrupted; the next connect retries` or
+`jupynvim: <alias>: upload interrupted; the next connect retries`. While a
+failed download is held back for its 60 s, such a line ends
+`; :JupynvimConnect retries` instead: a connect you did not ask for would
+skip the download until then. A remote
+that does not answer the deploy's first question, what it runs on, gets
+nothing and goes on with what it has:
+`jupynvim: <alias>: no OS or arch from the remote; backend not uploaded`. So
+does one where the upload cannot be written beside a backend that can run,
+such as a shared install this user cannot write to:
+`jupynvim: <alias>: could not write to core_path; it keeps its backend`.
+That is said once in a Neovim for each alias, host and `core_path`, and a
+later connect puts the line in the log: for a directory that cannot be
+written it spends only the check, and for one that is full (a home over its
+quota, a full disk) it tries the upload again. Each connect
+looks again: once the directory can be written, the next
+`:JupynvimConnect` tries the upload again at once, with the explorer open
+or not. A deploy that fails in
+a way none of these covers says
+`jupynvim: <alias>: the backend deploy failed; see the log`, and the
+connect goes on.
+
+A warning or an error of a connect or a deploy stays on screen until you
+type a key, as does the line of a library download refused in the
+background (on its signature, or for a bad `JUPYNVIM_RELEASE_BASE`): each
+is held at the right edge of the row just above the message line, at any
+`cmdheight`, up to three of them with the newest at the bottom. A held line
+hides no later line, and none hides it: a command's own message, a mode
+message such as `-- INSERT --` and another plugin's echo keep the message
+line below it.
+A key typed within two seconds of the newest leaves it, so a key already on
+its way does not end it unseen; `:messages` has each once. A notice longer
+than the message line shows a short form there, and its whole line is in
+`:messages`, right before the short one, and in the log; nothing waits for
+Enter.
+At `cmdheight` 0, where the next repaint wipes the message line, a progress
+or success line (`downloading ...`, `backend ... updated`) shows where a held
+line does, below any held ones, until the next notice or a key.
+
+`core_path` is the one remote path of the backend binary, never a command
+line. A bare name is found on the remote's `PATH` when the backend starts,
+so nothing can be uploaded for it:
+`jupynvim: <alias>: core_path is a bare name; backend not uploaded`. The
+deploy's probe hands it to the remote as one single-quoted word, whatever
+the login shell, and the remote's `/bin/sh` expands it once: a leading `~`,
+`~/` or `~user/`, environment variables such as `$HOME`, `$WORK` or
+`${SCRATCH}` (a shell variable set without `export` is empty there), and
+the POSIX parameter forms such as `${SCRATCH:-$HOME}`. A `~` that an
+expansion leaves at the start is expanded as a login shell would:
+`${SCRATCH:-~}/bin` with no `SCRATCH` is `$HOME/bin`, `${SCRATCH:-~/s}` is
+`$HOME/s`, and a `~user` from an expansion is that user's home when the
+remote has such a user; any other is a path that does not resolve
+(below), and nothing of the value runs. The path it finds is
+what the deploy writes and the backend's start runs, so a `slurm` step on a
+compute node with another environment still runs the file the probe found.
+With no probe (`auto_install = false`), the backend's start has the
+remote's `/bin/sh` expand it the same way. An environment or a wrapper
+goes in `setup_cmd` (shell setup run before the backend starts, such as
+`setup_cmd = "module load gcc"`) or `slurm` (a command the backend runs
+under, such as `srun ...`), not in `core_path`. It may hold letters, digits,
+space, non-ASCII letters (accented, CJK) and
+`+ / = @ . _ : , ~ - # % ^ * ? [ ] { }`; a `$` must name a variable:
+`$NAME`, `${NAME}`, `${#NAME}`, or `${NAME:-word}` and the like, with any
+of the operators `:-` `-` `:=` `=` `:?` `?` `:+` `+` `##` `#` `%%` `%` and
+a word of these characters. A quote, backslash, backtick, tab, newline or any of
+`! & ; | < > ( )` is refused by the deploy before it sends anything, with
+`jupynvim: <alias>: core_path has a character the remote shell cannot take`
+(the backend's start still runs it as written), a `~user` with no `/`
+after it (a home directory, not the backend's file) with
+`jupynvim: <alias>: core_path names a home directory, not a file`,
+and any other `$` (`$1`, `$$`, `$_`, `${1}`, a `$` at the end, an unclosed
+`${`) with `jupynvim: <alias>: core_path has a $ that names no variable`.
+A variable's name ends where a name cannot go on, so what follows it is
+plain text (`$WORK[1]`, `$WORK:h`, and `$WORKé` is `${WORK}é`). A
+`core_path` that does not expand there (`${SCRATCH:?}` with no `SCRATCH`)
+gets `jupynvim: <alias>: core_path does not resolve there; backend not uploaded`,
+and one whose expansion has a quote, backslash, `!`, backtick or control
+character, or is empty, gets
+`jupynvim: <alias>: core_path resolves to a path the remote shell cannot take`;
+nothing is uploaded for either. A `core_path` that is a directory on the
+remote is refused there, and nothing is moved into it.
 
 Once connected:
 
@@ -603,6 +899,8 @@ require("jupynvim").setup({
     --   host = "user@cluster.example.edu",  -- or an ~/.ssh/config Host
     --   core_path = "~/.local/bin/jupynvim-core",
     --   -- ssh_args = { "-J", "jumpbox" },
+    --   -- dev_core = true,  -- upload your own build, not the signed release
+    --   -- local_core = "~/builds/jupynvim-core",  -- or upload the binary at this path
     -- },
   },
 
@@ -839,7 +1137,18 @@ Backend logs to `~/Library/Caches/jupynvim/core.log` on macOS and
 `$XDG_CACHE_HOME/jupynvim/core.log` elsewhere. Set `JUPYNVIM_LOG_DIR` to
 write `core.log` to another directory. Set `JUPYNVIM_LOG=debug`
 for verbose output. The Lua frontend logs to
-`vim.fn.stdpath("cache") .. "/jupynvim/lua.log"`.
+`vim.fn.stdpath("cache") .. "/jupynvim/lua.log"`, and that is the log a notice
+ending in `see the log` means: it has the whole reason, and the whole story
+around it, which `:messages` (where a shortened notice's whole line is)
+does not.
+
+Both logs are capped at 5 MiB. When a write would take a log past the cap,
+its newest lines (up to 5 MiB) move to `core.log.1` or `lua.log.1` and the
+log starts over, so a log and its `.1` file take about 10 MiB at most
+together. A single line holds at most 65536 bytes; a longer one is cut and
+ends with `[cut <n> bytes]`. New log files are readable and writable by you
+only (mode 0600). A log path that is not a regular file (a named pipe, a
+directory, a device) is left alone, and nothing is logged there.
 
 ## Runtime files
 

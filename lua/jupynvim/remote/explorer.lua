@@ -55,9 +55,11 @@ local ns = vim.api.nvim_create_namespace("jupynvim.remote.explorer")
 --     expanded = { [dirpath]=true },
 --     kids     = { [dirpath]={ loaded=bool, items={ {path,name,kind}, ... } } },
 --     line_nodes = { [lnum]=node },
---     watchers = { [dirpath]=watcher_id }, _refresh_pending=bool }
+--     watchers = { [dirpath]=watcher_id }, _refresh_pending = { [dirpath]=true },
+--     cl = the client the tree was listed on (nil until the first listing) }
 local states = {}
--- watcher_id (namespaced by alias) -> { state, path }
+-- watcher_id (namespaced by alias) -> { state, path, cl (the client the
+-- watch was made on) }
 local watch_registry = {}
 local hooked_clients = setmetatable({}, { __mode = "k" })
 
@@ -86,8 +88,9 @@ end
 local render     -- fwd decl
 local load_root  -- fwd decl
 
-local function load_dir(state, dir, cb)
-  client(state.alias):call("fs_list", { path = dir }, function(err, res)
+-- CL: the client to list on (the alias's own when not given).
+local function load_dir(state, dir, cb, cl)
+  (cl or client(state.alias)):call("fs_list", { path = dir }, function(err, res)
     if err or not res then
       log.warn("explorer fs_list " .. dir .. ": " .. tostring(err))
       state.kids[dir] = { loaded = true, items = {} }
@@ -99,36 +102,86 @@ local function load_dir(state, dir, cb)
 end
 
 -- ── fs-watch (auto-refresh expanded dirs) ──
-local function hook_fs_event(state)
-  local cl = client(state.alias)
+-- CL: the client whose watches these are (the alias's own when not given).
+-- Each backend numbers its watches from 1, so an event counts only for a
+-- watch made on the client it came from, and the directory is listed again
+-- on that client: one that went in the meantime lists nothing, and no
+-- backend is asked for.
+local function hook_fs_event(state, cl)
+  cl = cl or client(state.alias)
   if hooked_clients[cl] then return end
   hooked_clients[cl] = true
   local alias = state.alias
   cl:on("fs_event", function(args)
     local e = args[1] or args
     local reg = watch_registry[alias .. ":" .. tostring(e.watcher_id)]
-    if not reg then return end
+    if not reg or reg.cl ~= cl then return end
     local st = reg.state
-    if st._refresh_pending then return end
-    st._refresh_pending = true
+    -- One listing per directory for the events of the next 200 ms: a burst
+    -- in one directory is listed once, and an event of another directory
+    -- in that time gets its own (a file made in each at once shows in each).
+    st._refresh_pending = st._refresh_pending or {}
+    if st._refresh_pending[reg.path] then return end
+    st._refresh_pending[reg.path] = true
     vim.defer_fn(function()
-      st._refresh_pending = false
-      if not (st.buf and vim.api.nvim_buf_is_valid(st.buf)) then return end
+      st._refresh_pending[reg.path] = nil
+      if cl.dead or not (st.buf and vim.api.nvim_buf_is_valid(st.buf)) then return end
       if st.kids[reg.path] and st.kids[reg.path].loaded then
-        load_dir(st, reg.path, function() render(st) end)
+        load_dir(st, reg.path, function() render(st) end, cl)
       end
     end, 200)
   end)
 end
 
-local function start_watch(state, dir)
+local function start_watch(state, dir, cl)
   if state.watchers[dir] then return end
-  hook_fs_event(state)
-  client(state.alias):call("fs_watch", { path = dir, recursive = false }, function(err, res)
+  cl = cl or client(state.alias)
+  hook_fs_event(state, cl)
+  cl:call("fs_watch", { path = dir, recursive = false }, function(err, res)
     if err or not res or not res.watcher_id then return end
     state.watchers[dir] = res.watcher_id
-    watch_registry[state.alias .. ":" .. tostring(res.watcher_id)] = { state = state, path = dir }
+    watch_registry[state.alias .. ":" .. tostring(res.watcher_id)] = { state = state, path = dir, cl = cl }
   end)
+end
+
+-- What a state knows of the watches it made, dropped (a re-listing, a
+-- reset): nothing then holds their client.
+local function drop_watches(state)
+  state.watchers = {}
+  for key, reg in pairs(watch_registry) do
+    if reg.state == state then watch_registry[key] = nil end
+  end
+end
+
+-- The tree listed and watched again on CL, a new backend of its alias (see
+-- M.backend_started). The old backend's watches went with it, and the new
+-- one numbers its own from 1 again: what this state knew of them is dropped
+-- first, so an event of the new backend finds only the watches it made.
+-- Every directory listed so far is listed on CL, and watched there once it
+-- answered; one whose listing fails keeps what it showed. One render, after
+-- the last answer.
+local function relist(state, cl)
+  state.cl = cl
+  drop_watches(state)
+  local dirs = {}
+  for p, e in pairs(state.kids) do
+    if e.loaded then dirs[#dirs + 1] = p end
+  end
+  local pending = #dirs
+  for _, p in ipairs(dirs) do
+    cl:call("fs_list", { path = p }, function(err, res)
+      pending = pending - 1
+      -- a state dropped since (a disconnect, :JupynvimUseJob) lists nothing
+      if states[state.alias] ~= state then return end
+      if err or not res then
+        log.warn("explorer fs_list " .. p .. " on the new backend: " .. tostring(err))
+      else
+        state.kids[p] = { loaded = true, items = items_from_entries(res.path or p, res.entries) }
+        start_watch(state, p, cl)
+      end
+      if pending == 0 and state.buf and vim.api.nvim_buf_is_valid(state.buf) then render(state) end
+    end)
+  end
 end
 
 -- ── rendering ──
@@ -366,6 +419,11 @@ local function reload_dir(state, dir)
   end
 end
 
+-- A file action that failed, in the words this explorer has always used.
+local function failed(state, what, err, cl)
+  require("jupynvim")._call_failed(state.alias, what, err, cl, { line = what .. " failed: " .. tostring(err) })
+end
+
 local function act_create(state)
   local dir = dir_context(state)
   vim.ui.input({ prompt = "New (end with / for dir): " }, function(name)
@@ -375,8 +433,9 @@ local function act_create(state)
     local target = join(dir, name)
     local method = is_dir and "fs_mkdir" or "fs_write"
     local args = is_dir and { path = target, parents = true } or { path = target, content_b64 = "" }
-    client(state.alias):call(method, args, function(err)
-      if err then vim.notify("create failed: " .. tostring(err), vim.log.levels.ERROR); return end
+    local cl = client(state.alias)
+    cl:call(method, args, function(err)
+      if err then return failed(state, "create", err, cl) end
       reload_dir(state, dir)
     end)
   end)
@@ -387,8 +446,9 @@ local function act_delete(state)
   if not node then return end
   vim.ui.input({ prompt = ("Delete %s '%s'? [y/N] "):format(node.kind, node.name) }, function(ans)
     if not ans or ans:lower() ~= "y" then return end
-    client(state.alias):call("fs_rm", { path = node.path, recursive = (node.kind == "dir") }, function(err)
-      if err then vim.notify("delete failed: " .. tostring(err), vim.log.levels.ERROR); return end
+    local cl = client(state.alias)
+    cl:call("fs_rm", { path = node.path, recursive = (node.kind == "dir") }, function(err)
+      if err then return failed(state, "delete", err, cl) end
       reload_dir(state, parent_of(node.path) or state.root)
     end)
   end)
@@ -400,8 +460,9 @@ local function act_rename(state)
   vim.ui.input({ prompt = "Rename to: ", default = node.name }, function(newname)
     if not newname or newname == "" or newname == node.name then return end
     local dir = parent_of(node.path) or state.root
-    client(state.alias):call("fs_rename", { src = node.path, dst = join(dir, newname) }, function(err)
-      if err then vim.notify("rename failed: " .. tostring(err), vim.log.levels.ERROR); return end
+    local cl = client(state.alias)
+    cl:call("fs_rename", { src = node.path, dst = join(dir, newname) }, function(err)
+      if err then return failed(state, "rename", err, cl) end
       reload_dir(state, dir)
     end)
   end)
@@ -603,7 +664,10 @@ end
 
 -- Open (or focus) the remote explorer for `alias`, rooted at `root_path`
 -- (defaults to remote $HOME via "~"). Tree/expand state persists across
--- close+reopen.
+-- close+reopen. One whose listing failed (no backend answered: a deploy
+-- that left nothing to run, a dead node) lists again: a reconnect, which
+-- stops the old backend and opens this, then starts and deploys again
+-- rather than only focusing the error.
 function M.open(alias, root_path, opts)
   local pi = picker_impl()
   if pi then return pi.open(alias, root_path, opts) end
@@ -611,7 +675,9 @@ function M.open(alias, root_path, opts)
   local shown = M.visible_win(alias)
   if shown then
     vim.api.nvim_set_current_win(shown)
-    return states[alias].buf, shown
+    local st = states[alias]
+    if st.failed then load_root(st, root_path or st.failed) end
+    return st.buf, shown
   end
 
   -- Not visible: close any stray/other explorer windows so we don't stack.
@@ -621,7 +687,11 @@ function M.open(alias, root_path, opts)
   -- Reuse existing instance + tree state if its buffer is still alive.
   if state and state.buf and vim.api.nvim_buf_is_valid(state.buf) then
     make_sidebar_for(state)
-    render(state)
+    if state.failed then
+      load_root(state, root_path or state.failed)
+    else
+      render(state)
+    end
     return state.buf, state.win
   end
 
@@ -649,45 +719,69 @@ function M.open(alias, root_path, opts)
   return buf, state.win
 end
 
+-- How long the first listing of a root may take once the backend is there
+-- (a field so a test can shorten it).
+M._list_timeout_ms = 35000
+
 -- (Re)list `root_path` as the explorer's new root: clears the tree, fs_lists,
 -- renders, starts a watch. Used on open and on re-rooting (-, ., :JupynvimRemoteCd).
+-- A listing that fails or times out leaves state.failed set to the root it
+-- asked for, so the next open lists it again.
 load_root = function(state, root_path)
   local buf = state.buf
+  state.failed = nil
   state.kids = {}
   state.expanded = {}
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "  loading " .. (root_path or "~") .. " ..." })
   vim.bo[buf].modifiable = false
-  -- Loading-timeout guard: if the backend never answers (dead node / hung
-  -- spawn), don't sit on "loading..." forever — show an escapable error so
-  -- `q` works. `done` is flipped by whichever (callback or timeout) fires first.
+  local function failed(lines)
+    state.failed = root_path or "~"
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+  end
+  local function error_lines(err)
+    return {
+      "  [" .. state.alias .. "] error", "", "  " .. tostring(err),
+      "", "  • backend installed at remote core_path?",
+      "  • :JupynvimUseJob " .. state.alias .. " <jobid> stale?",
+    }
+  end
+  -- The backend first: on the first use after a connect, client_for
+  -- deploys it (the probe, the release download, the upload), which on a
+  -- slow link alone takes longer than the guard below, while the buffer
+  -- says loading and the deploy's own notices say what runs. One that
+  -- cannot be had (a spawn that fails) is said here, at once.
+  local okc, cl = pcall(client, state.alias)
+  if not okc then
+    log.warn("explorer " .. state.alias .. ": no backend: " .. tostring(cl))
+    failed(error_lines(cl))
+    return
+  end
+  -- Loading-timeout guard, armed once the backend is there, so it times
+  -- only its answer: if it never answers (dead node / hung spawn), don't
+  -- sit on "loading..." forever; show an escapable error so `q` works.
+  -- `done` is flipped by whichever (callback or timeout) fires first.
   local done = false
   vim.defer_fn(function()
     if done or not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) then return end
     if not state.root then
       done = true
-      vim.bo[buf].modifiable = true
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+      failed({
         "  [" .. state.alias .. "] timed out", "",
         "  the remote backend did not respond.", "",
         "  • node/job may be down — :JupynvimUseJob " .. state.alias .. " <new jobid>",
         "  • or :JupynvimDisconnect " .. state.alias .. " then reconnect",
         "", "  press q to close",
       })
-      vim.bo[buf].modifiable = false
     end
-  end, 35000)
-  client(state.alias):call("fs_list", { path = root_path or "~" }, function(err, res)
+  end, M._list_timeout_ms)
+  cl:call("fs_list", { path = root_path or "~" }, function(err, res)
     if done or not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) then return end
     done = true
     if err or not res then
-      vim.bo[buf].modifiable = true
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
-        "  [" .. state.alias .. "] error", "", "  " .. tostring(err),
-        "", "  • backend installed at remote core_path?",
-        "  • :JupynvimUseJob " .. state.alias .. " <jobid> stale?",
-      })
-      vim.bo[buf].modifiable = false
+      failed(error_lines(err))
       return
     end
     state.root = res.path or root_path
@@ -697,8 +791,9 @@ load_root = function(state, root_path)
       pcall(function() require("jupynvim")._note_remote_home(state.alias, res.path) end)
     end
     state.kids[state.root] = { loaded = true, items = items_from_entries(state.root, res.entries) }
+    state.cl = cl
     render(state)
-    start_watch(state, state.root)
+    start_watch(state, state.root, cl)
     place_dashboard(state)
   end)
 end
@@ -726,7 +821,27 @@ function M.reset(alias)
   if st and st.buf and vim.api.nvim_buf_is_valid(st.buf) then
     pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
   end
+  if st then drop_watches(st) end
   states[alias] = nil
+end
+
+-- A new backend for `alias` (connect.lua's spawn_client tells of every
+-- remote one, right after it put it in routing: a reconnect, the start
+-- after a login, a respawn by any caller). A tree listed on another backend
+-- has its watches there, gone with it: it is listed and watched again on
+-- this one, on the loop, unless the state was dropped in the meantime
+-- (:JupynvimUseJob resets it right after its spawn) or the new backend
+-- already went. Nothing for an alias with no tree, a tree not yet listed
+-- (its own listing is on the way), the same client, or the snacks picker
+-- explorer, whose tree has no watch.
+function M.backend_started(alias, cl)
+  if picker_impl() then return end
+  local state = states[alias]
+  if not state or state.cl == nil or state.cl == cl then return end
+  vim.schedule(function()
+    if states[alias] ~= state or not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) or cl.dead then return end
+    relist(state, cl)
+  end)
 end
 
 return M

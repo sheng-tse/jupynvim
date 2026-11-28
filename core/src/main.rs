@@ -12,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 
 mod kernel;
 mod kitty;
+mod logfile;
 mod notebook;
 mod rpc;
 mod session;
@@ -82,12 +83,14 @@ fn init_logging() -> Result<()> {
     let log_dir = log_dir(std::env::var_os("JUPYNVIM_LOG_DIR"));
     std::fs::create_dir_all(&log_dir)?;
 
-    let file_appender = tracing_appender::rolling::never(&log_dir, "core.log");
+    // core.log stays within its cap (logfile). A log that cannot be opened
+    // is no reason to stop: the backend then runs without one.
+    let file = logfile::CappedFile::open(&log_dir.join("core.log"), logfile::CORE_LOG_CAP);
     let env = EnvFilter::try_from_env("JUPYNVIM_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
 
     tracing_subscriber::fmt()
         .with_env_filter(env)
-        .with_writer(file_appender)
+        .with_writer(std::sync::Mutex::new(file))
         .with_ansi(false)
         .with_target(true)
         .with_thread_ids(false)

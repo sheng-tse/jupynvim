@@ -39,6 +39,7 @@ function M.spawn(opts)
     handlers = {},
     buf = "",
     on_exit = opts.on_exit,
+    on_gone = opts.on_gone,
     job = nil, -- compat
   }, Client)
 
@@ -62,6 +63,15 @@ function M.spawn(opts)
     log.warn("jupynvim-core exited code=" .. tostring(code) .. " signal=" .. tostring(signal))
     c.dead = true
     c.job = nil
+    -- The owner hears of the exit here, the moment it is known (on_gone),
+    -- so that it can drop what it keeps of this client, its place in
+    -- routing first of all, before anything else runs: the calls in flight
+    -- are failed below in a scheduled function, their callbacks may ask for
+    -- a backend at once, and functions scheduled earlier (an answer's
+    -- callback, an event's handler) run before that one. None of them then
+    -- finds a client that no longer runs where a running one is kept.
+    -- on_gone runs in a libuv callback: plain Lua only, no vim.fn, no API.
+    if c.on_gone then pcall(c.on_gone, code) end
     -- Fail every in-flight call NOW. Without this, a backend that dies on
     -- spawn (e.g. ssh BatchMode refused because no auth master is up yet)
     -- leaves callers hanging until their own timeouts (the explorer waited
@@ -102,7 +112,10 @@ function M.spawn(opts)
   return c
 end
 
+-- Stops the backend on purpose: its exit is then no failure to report,
+-- and on_gone and on_exit can tell it from a death by `stopping`.
 function Client:stop()
+  self.stopping = true
   if self.handle and not self.handle:is_closing() then
     self.handle:kill("sigterm")
   end

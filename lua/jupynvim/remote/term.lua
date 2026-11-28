@@ -557,7 +557,7 @@ function M.open(alias, opts)
     }, 10000)
   end
   local err, res = spawn(shell)
-  if err and shell ~= "bash" then
+  if err and shell ~= "bash" and not client.dead then
     -- configured shell missing on this remote: never lock the user out
     vim.notify("jupynvim: shell '" .. shell .. "' unavailable on " .. alias ..
                " (" .. tostring(err) .. "); using bash.\n" ..
@@ -568,7 +568,7 @@ function M.open(alias, opts)
     err, res = spawn(shell)
   end
   if err then
-    vim.notify("jupynvim: proc_spawn failed: " .. tostring(err), vim.log.levels.ERROR)
+    J._call_failed(alias, "proc_spawn", err, client)
     vim.api.nvim_chan_send(chan, "\r\n[spawn failed: " .. tostring(err) .. "]\r\n")
     return
   end

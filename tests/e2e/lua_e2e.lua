@@ -108,18 +108,34 @@ test_pcall("plugin loads and ipynb autocmd registered", function()
   report("plugin loads and ipynb autocmd registered", #autos >= 1, "got " .. #autos .. " autocmds")
 end)
 
--- T1b: install.lua SHA256SUMS parsing (prebuilt-binary integrity check).
-test_pcall("install: _expected_hash parses SHA256SUMS", function()
+-- T1b: the installer's signature check (install.lua verify_sig), with the
+-- real ssh-keygen and a throwaway release key in a plugin dir of its own.
+test_pcall("install: verify_sig accepts a signed file and refuses a tampered one", function()
   local install = require("jupynvim.backend.install")
-  local sums =
-    "abc123  jupynvim-core-x86_64-unknown-linux-gnu\n" ..
-    "def456 *jupynvim-core-aarch64-apple-darwin\n"
-  local h1 = install._expected_hash(sums, "jupynvim-core-x86_64-unknown-linux-gnu")
-  local h2 = install._expected_hash(sums, "jupynvim-core-aarch64-apple-darwin")
-  local h3 = install._expected_hash(sums, "jupynvim-core-missing")
-  report("install: _expected_hash parses SHA256SUMS",
-         h1 == "abc123" and h2 == "def456" and h3 == nil,
-         ("h1=%s h2=%s h3=%s"):format(tostring(h1), tostring(h2), tostring(h3)))
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir .. "/plug/keys", "p")
+  local keygen = vim.fn.exepath("ssh-keygen")
+  local function run(argv) return vim.system(argv, { text = true }):wait(30000) end
+  -- the key file signs, never an agent
+  local sock = vim.env.SSH_AUTH_SOCK
+  vim.env.SSH_AUTH_SOCK = nil
+  local made = run({ keygen, "-q", "-t", "ed25519", "-N", "", "-C", "jnv-test", "-f", dir .. "/key" })
+  local pub = vim.fn.readfile(dir .. "/key.pub")[1] or ""
+  vim.fn.writefile({ "jupynvim-release " .. pub:match("^(ssh%-ed25519 %S+)") }, dir .. "/plug/keys/allowed_signers")
+  vim.fn.writefile({ "a release asset" }, dir .. "/asset")
+  vim.fn.writefile({ "a release asset", "with a line more" }, dir .. "/tampered")
+  local signed = run({ "/bin/sh", "-c", 'exec "$1" -q -Y sign -f "$2" -n "$3" < "$4" > "$5"', "sh",
+    keygen, dir .. "/key", "jupynvim-release-v9.9.9", dir .. "/asset", dir .. "/asset.sig" })
+  vim.env.SSH_AUTH_SOCK = sock
+  local good = install.verify_sig(dir .. "/asset", dir .. "/asset.sig", "v9.9.9", dir .. "/plug")
+  local ok2, why2, kind2 = install.verify_sig(dir .. "/tampered", dir .. "/asset.sig", "v9.9.9", dir .. "/plug")
+  local ok3, _, kind3 = install.verify_sig(dir .. "/asset", dir .. "/asset.sig", "v0.0.1", dir .. "/plug")
+  vim.fn.delete(dir, "rf")
+  report("install: verify_sig accepts a signed file and refuses a tampered one",
+         made.code == 0 and signed.code == 0 and good == true and ok2 == false and kind2 == "bad"
+         and tostring(why2):find("^bad signature %(") ~= nil and ok3 == false and kind3 == "bad",
+         ("keygen=%s made=%s signed=%s good=%s tampered=%s %s %s other tag=%s %s"):format(keygen, tostring(made.code),
+           tostring(signed.code), tostring(good), tostring(ok2), tostring(kind2), tostring(why2), tostring(ok3), tostring(kind3)))
 end)
 
 -- T2: Open notebook → buffer populated, no duplicates
@@ -136,6 +152,37 @@ test_pcall("open populates buffer with single set of cell sources", function()
   report("open populates buffer with single set of cell sources",
          #lines == 7 and #nb.cells == 3,
          "buf has " .. #lines .. " lines, " .. #nb.cells .. " cells")
+  os.remove(p)
+end)
+
+-- T2a: an open drops the undo history of its own writes, and that is all it
+-- does: `u` right after it has nothing to take back, the buffer is not
+-- modified, it never goes through Insert (leaving Insert clears the message
+-- row, and a notice that came during the open with it), and a mark on the
+-- first line stays where it is.
+test_pcall("an open drops its undo history and nothing else", function()
+  local p = vim.fn.tempname() .. ".ipynb"
+  fresh_nb(p)
+  local ns = vim.api.nvim_create_namespace("jnv-e2e-baseline")
+  local mark
+  local populate = J._populate_buffer
+  J._populate_buffer = function(nb)
+    populate(nb)
+    mark = vim.api.nvim_buf_set_extmark(nb.buf, ns, 0, 3, {})
+  end
+  local inserts = 0
+  local au = vim.api.nvim_create_autocmd({ "InsertEnter", "InsertLeave" },
+    { callback = function() inserts = inserts + 1 end })
+  local okc, buf = pcall(J.open, p)
+  J._populate_buffer = populate
+  vim.api.nvim_del_autocmd(au)
+  assert(okc, buf)
+  local tree = vim.api.nvim_buf_call(buf, vim.fn.undotree)
+  local pos = vim.api.nvim_buf_get_extmark_by_id(buf, ns, mark, {})
+  report("an open drops its undo history and nothing else",
+         #tree.entries == 0 and not vim.bo[buf].modified and inserts == 0 and pos[1] == 0 and pos[2] == 3,
+         ("undo entries %d, modified %s, Insert events %d, mark at %s:%s"):format(#tree.entries,
+           tostring(vim.bo[buf].modified), inserts, tostring(pos[1]), tostring(pos[2])))
   os.remove(p)
 end)
 

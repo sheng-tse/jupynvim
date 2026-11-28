@@ -221,8 +221,8 @@ local function ensure_provisioned(alias, cmd, cb)
       step(cache_key, "probe", "not on PATH (code=" .. tostring(res and res.code) .. ")")
       if after_install then
         step(cache_key, "install", "completed but binary still not found")
-        vim.notify(("jupynvim: '%s' installed but not found on %s PATH"):format(bin, alias),
-          vim.log.levels.ERROR)
+        local line = ("jupynvim: '%s' installed but not found on %s PATH"):format(bin, alias)
+        J._notice(vim.log.levels.ERROR, line, ("jupynvim: %s not found on %s"):format(bin, alias), line)
         provisioned[cache_key] = false
         return cb(nil)
       end
@@ -238,8 +238,8 @@ local function ensure_provisioned(alias, cmd, cb)
       end
       if type(recipe) == "string" then recipe = { "sh", "-lc", recipe } end
       step(cache_key, "install", "running...")
-      vim.notify(("jupynvim: installing LSP '%s' on %s (one-time, in background)..."):format(bin, alias),
-        vim.log.levels.INFO)
+      local installing = ("jupynvim: installing LSP '%s' on %s (one-time, in background)..."):format(bin, alias)
+      J._notice(vim.log.levels.INFO, installing, ("jupynvim: installing LSP on %s ..."):format(alias), installing)
       client:call("run", { argv = recipe }, function(ierr, ires)
         if ierr or not ires or tonumber(ires.code) ~= 0 then
           local why = (ires and ires.stderr) or tostring(ierr)
@@ -257,6 +257,7 @@ local function ensure_provisioned(alias, cmd, cb)
   end
   resolve(false)
 end
+M._ensure_provisioned = ensure_provisioned   -- for the tests
 
 -- ── URI rewriting (jupynvim://<alias>  <->  file://) ───────────────────────
 

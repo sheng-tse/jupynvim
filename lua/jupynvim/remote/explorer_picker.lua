@@ -83,12 +83,30 @@ end
 
 -- ── data fetch ─────────────────────────────────────────────────────────────
 
+-- What the picker says of a listing that failed. It has no row of its own
+-- for that, so the message line does, in one line that never stops at a
+-- hit-enter prompt, whatever the width and whoever failed.
+local LISTING = { level = vim.log.levels.WARN, short = "jupynvim: listing failed; see the log", fit = true }
+local function list_failed(alias, what, err, cl) J()._call_failed(alias, what, err, cl, LISTING) end
+
+-- A listing of the root, or a filter's file list, that failed (no backend
+-- answered: a deploy that left nothing to run, a dead node; or none could
+-- be started, when client_for raises) leaves state.failed set, so the next
+-- open (a reconnect) finds again rather than only focusing the picker.
 local function fetch_dir(state, dir, cb)
-  client(state.alias):call("fs_list", { path = dir }, function(err, res)
+  local okc, cl = pcall(client, state.alias)
+  if not okc then
+    if dir == state.root then state.failed = true end
+    list_failed(state.alias, "fs_list", cl)
+    return cb(false)
+  end
+  cl:call("fs_list", { path = dir }, function(err, res)
     if err or not res then
-      vim.notify("jupynvim: fs_list failed: " .. tostring(err), vim.log.levels.WARN)
+      if dir == state.root then state.failed = true end
+      list_failed(state.alias, "fs_list", err, cl)
       return cb(false)
     end
+    if dir == state.root then state.failed = nil end
     local resolved = res.path or dir
     if dir == state.root then state.root = resolved end  -- "~" -> absolute
     if dir ~= resolved then  -- remember it so the next jump skips the placeholder
@@ -113,14 +131,22 @@ local function fetch_dir(state, dir, cb)
 end
 
 local function fetch_files(state, hidden, cb)
-  client(state.alias):call("find_files", {
+  local okc, cl = pcall(client, state.alias)
+  if not okc then
+    state.failed = true
+    list_failed(state.alias, "find_files", cl)
+    return cb(false)
+  end
+  cl:call("find_files", {
     path = state.root, max = 20000, hidden = hidden and true or false,
     excludes = excludes_for(state.alias),
   }, function(err, res)
     if err or not res then
-      vim.notify("jupynvim: find_files failed: " .. tostring(err), vim.log.levels.WARN)
+      state.failed = true
+      list_failed(state.alias, "find_files", err, cl)
       return cb(false)
     end
+    state.failed = nil
     state.root = res.root or state.root
     state.files_cache = res.files or {}
     -- Pruned dirs (miniconda3, node_modules, ...): not scanned, but shown in
@@ -403,7 +429,7 @@ local ACTIONS = {
       local path = join(base, (name:gsub("/+$", "")))
       local cl = client(state.alias)
       local function done(err)
-        if err then return vim.notify("jupynvim: create failed: " .. tostring(err), vim.log.levels.ERROR) end
+        if err then return J()._call_failed(state.alias, "create", err, cl) end
         if is_dir then state.expanded[path] = nil end
         reload_dir(state, picker, base)
       end
@@ -419,8 +445,9 @@ local ACTIONS = {
     if not (state and item and item.jv_path) or item.jv_path == state.root then return end
     local base = item.jv_path:match("^(.*)/[^/]+$") or state.root
     if vim.fn.confirm("Delete " .. item.jv_path .. "?", "&Yes\n&No", 2) ~= 1 then return end
-    client(state.alias):call("fs_rm", { path = item.jv_path, recursive = true }, function(err)
-      if err then return vim.notify("jupynvim: delete failed: " .. tostring(err), vim.log.levels.ERROR) end
+    local cl = client(state.alias)
+    cl:call("fs_rm", { path = item.jv_path, recursive = true }, function(err)
+      if err then return J()._call_failed(state.alias, "delete", err, cl) end
       state.expanded[item.jv_path] = nil
       reload_dir(state, picker, base)
     end)
@@ -432,8 +459,9 @@ local ACTIONS = {
     local old_name = item.jv_path:match("[^/]+$")
     vim.ui.input({ prompt = "Rename: ", default = old_name }, function(name)
       if not name or name == "" or name == old_name then return end
-      client(state.alias):call("fs_rename", { src = item.jv_path, dst = join(base, name) }, function(err)
-        if err then return vim.notify("jupynvim: rename failed: " .. tostring(err), vim.log.levels.ERROR) end
+      local cl = client(state.alias)
+      cl:call("fs_rename", { src = item.jv_path, dst = join(base, name) }, function(err)
+        if err then return J()._call_failed(state.alias, "rename", err, cl) end
         reload_dir(state, picker, base)
       end)
     end)
@@ -474,6 +502,12 @@ function M.open(alias, root, opts)
 
   if state.picker and not state.picker.closed then
     state.picker:focus()
+    -- One whose listing failed finds again: the reconnect, which stopped
+    -- the old backend, then starts and deploys again.
+    if state.failed then
+      state.failed = nil
+      state.picker:find()
+    end
     return
   end
 

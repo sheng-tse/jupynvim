@@ -23,10 +23,11 @@ function Commands.install(M, Image)
     local pattern = parts[2]
     local path = parts[3] or "~"
     local client = M.client_for(alias)
-    vim.notify("jupynvim: searching " .. alias .. ":" .. path .. " for " .. pattern)
+    -- a backend already gone has said why, and that stays the last line
+    if not client.dead then vim.notify("jupynvim: searching " .. alias .. ":" .. path .. " for " .. pattern) end
     client:call("search", { path = path, pattern = pattern }, function(err, res)
       if err then
-        vim.notify("jupynvim: search failed: " .. tostring(err), vim.log.levels.ERROR)
+        M._call_failed(alias, "search", err, client)
         return
       end
       vim.schedule(function()
@@ -343,14 +344,16 @@ function Commands.install(M, Image)
   })
 
   -- :JupynvimCrossBuild: cross-compile the linux backend binary locally
-  -- (static musl, runs on PSC's old glibc). Output is auto-uploaded to remotes
-  -- on the next connect. One-time setup: brew install zig; cargo install
-  -- cargo-zigbuild; rustup target add x86_64-unknown-linux-musl.
+  -- (static musl, runs on PSC's old glibc). Output is uploaded on the next
+  -- connect of the remotes whose profile sets dev_core = true; every other
+  -- remote gets the signed release of the plugin's version. One-time setup:
+  -- brew install zig; cargo install cargo-zigbuild; rustup target add
+  -- x86_64-unknown-linux-musl.
   -- Builds every installed linux-musl rustup target (x86_64 always once
   -- added; add aarch64-unknown-linux-musl for arm64 remotes like AWS
-  -- Graviton). Auto-upload then picks the right one per remote via uname -m.
+  -- Graviton). The upload then picks the right one per remote via uname -sm.
   -- Install or update the local backend binary: the release prebuilt
-  -- (SHA256-checked), else a cargo build, and the in-process library with
+  -- (signature-checked), else a cargo build, and the in-process library with
   -- it (also when the core could not be installed). For plugin managers
   -- without a build hook, and to repair a stale binary. The download is
   -- renamed into place, so a running backend keeps its old binary until it
@@ -373,7 +376,18 @@ function Commands.install(M, Image)
 
   vim.api.nvim_create_user_command("JupynvimCrossBuild", function()
     local root = M._plugin_root()
-    local installed = vim.fn.systemlist({ "rustup", "target", "list", "--installed" }) or {}
+    -- the deploy's dev_core notice sends a machine with no Rust toolchain
+    -- here: rustup or cargo that cannot start says what to install, never
+    -- an error from inside the command
+    local SETUP = "install Rust (rustup), then brew install zig; cargo install cargo-zigbuild; "
+      .. "rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
+    local listed, installed = pcall(vim.fn.systemlist, { "rustup", "target", "list", "--installed" })
+    if not listed then
+      vim.notify("jupynvim: :JupynvimCrossBuild needs rustup, which is not on PATH; one-time setup: " .. SETUP,
+        vim.log.levels.WARN)
+      return
+    end
+    installed = installed or {}
     local targets = {}
     for _, t in ipairs(installed) do
       if t:match("linux%-musl$") then table.insert(targets, t) end
@@ -389,13 +403,22 @@ function Commands.install(M, Image)
       local triple = targets[i]
       vim.notify("jupynvim: cross-building " .. triple .. " ...", vim.log.levels.INFO)
       -- the backend's package only, as the cross build before an upload does
-      vim.system(M._cross_build_cmd(triple), { text = true }, function(res)
+      local cmd = M._cross_build_cmd(triple)
+      local started, serr = pcall(vim.system, cmd, { text = true }, function(res)
         vim.schedule(function()
           if res.code == 0 then
             M._binary_verified = {}  -- force re-upload check on next connect
-            vim.notify("jupynvim: " .. triple .. " OK -> " ..
-              root .. "/core/target/" .. triple .. "/release/jupynvim-core",
-              vim.log.levels.INFO)
+            -- one line that fits the message line (native.lua _one_line);
+            -- where the build is goes to the log
+            local line = ("jupynvim: %s built; uploaded on the next connect of profiles with dev_core = true")
+              :format(triple)
+            pcall(function()
+              require("jupynvim.log").info(line .. ": " .. root .. "/core/target/" .. triple .. "/release/jupynvim-core")
+            end)
+            local okf, fit = pcall(function()
+              return require("jupynvim.native")._one_line(line, ("jupynvim: %s built, for dev_core = true"):format(triple))
+            end)
+            vim.notify(okf and fit or line, vim.log.levels.INFO)
           else
             vim.notify("jupynvim: " .. triple .. " build failed:\n" ..
               (res.stderr or res.stdout or "?"), vim.log.levels.ERROR)
@@ -403,6 +426,10 @@ function Commands.install(M, Image)
           build(i + 1)
         end)
       end)
+      if not started then
+        vim.notify(("jupynvim: %s build could not start %s (%s); one-time setup: %s"):format(triple,
+          tostring(cmd[1]), vim.trim(tostring(serr)), SETUP), vim.log.levels.ERROR)
+      end
     end
     build(1)
   end, {})
@@ -446,8 +473,9 @@ function Commands.install(M, Image)
        or arg:find("@") or arg:find("%.") then
       return M.connect_adhoc(arg)
     end
-    vim.notify("jupynvim: no profile or ssh-config host '" .. arg ..
-      "'. Use <user@host> for a new connection.", vim.log.levels.WARN)
+    -- one line (connect.lua notice()): a connect never stops at a hit-enter prompt
+    M._notice(vim.log.levels.WARN, "jupynvim: no profile or ssh-config host '" .. arg ..
+      "'; use user@host for a new one", "jupynvim: no profile '" .. arg .. "'")
   end, {
     nargs = "?",
     complete = function()

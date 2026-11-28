@@ -1115,14 +1115,30 @@ end
 -- With Neovim's defaults (showcmd, ruler, laststatus 2, cmdheight 1) the
 -- room is the width less 12 cells, the showcmd column: 68 at 80 columns.
 -- The notices are written to fit 80 columns; a narrower screen gets short
--- instead, cut to the room when even that is too long. Main loop only.
+-- instead, cut to the room when even that is too long. Widths are the cells
+-- a line takes on screen (strdisplaywidth), so an alias or a path in CJK,
+-- emoji or with combining marks counts as it shows, and a cut ends between
+-- characters, never inside one or between a letter and its combining
+-- marks, and not on a blank. A line break would start a second row, so it
+-- is a space here.
+-- Main loop only.
 function M._one_line(msg, short)
   local ok, room = pcall(function() return vim.v.echospace end)
   room = ok and tonumber(room) or nil
-  if not room or room < 1 or #msg <= room then return msg end
-  short = short or msg
-  if #short <= room then return short end
-  return short:sub(1, room)
+  msg = msg:gsub("%s*\n%s*", " ")
+  if not room or room < 1 then return msg end
+  local cells = vim.fn.strdisplaywidth
+  if cells(msg) <= room then return msg end
+  short = short and short:gsub("%s*\n%s*", " ") or msg
+  if cells(short) <= room then return short end
+  -- the most whole characters that fit (skipcc: a letter and its combining
+  -- marks are one)
+  local lo, hi = 0, vim.fn.strchars(short, 1)
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if cells(vim.fn.strcharpart(short, 0, mid, 1)) <= room then lo = mid else hi = mid - 1 end
+  end
+  return (vim.fn.strcharpart(short, 0, lo, 1):gsub("%s+$", ""))
 end
 
 -- The one notice per process for a library that is there but unusable:

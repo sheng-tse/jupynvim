@@ -15,8 +15,16 @@
 #       and nothing on screen or in :messages mentions the library
 #   N7  each one-line notice at 80x24 (the loader's for a file that does
 #       not load and for one of another version, the background install's
-#       refusals at a startup open): no hit-enter prompt, typing goes on
-#       (control: a notice one character over the room does stop there)
+#       refusals at a startup open: no signature, a bad signature, a base
+#       that is not https:// or file://): no hit-enter prompt, typing goes
+#       on (control: a notice one character over the room does stop there).
+#       Each refusal is held on the row above the message line, still there
+#       1 s after the notebook's first drawing, and not repeated on the last
+#       row; each also with its notice landing before the open is done.
+#       "and the last row does not repeat it" reads the screen state at that
+#       capture, where the open's next line has the message row; the clear
+#       echo that keeps a held line off the message row is proven in
+#       tests/screen/signing/signing_screen.sh
 #
 #   bash tests/screen/native/native_screen.sh
 set -u
@@ -374,9 +382,11 @@ loader_notice "a library of another version" "jupynvim: libjupynvim does not mat
 quit_nvim
 # The background install's refusals, met where they come: a notebook opened
 # at startup, in a plugin copy without the library (core_path set, so the
-# install is the library's alone), from a release on disk without
-# SHA256SUMS, and from a release base it must not download from. Nothing is
-# typed until the notice shows; <Space>x is mapped by the init file.
+# install is the library's alone) whose keys/allowed_signers lists a
+# throwaway release key, from a release on disk without the library's
+# signature, from one whose signature is over other bytes, and from a
+# release base it must not download from. Nothing is typed until the
+# notice shows; <Space>x is mapped by the init file.
 case "$(uname -s) $(uname -m)" in
   "Darwin arm64") LT=aarch64-apple-darwin ;; "Darwin x86_64") LT=x86_64-apple-darwin ;;
   "Linux x86_64") LT=x86_64-unknown-linux-gnu ;; "Linux aarch64"|"Linux arm64") LT=aarch64-unknown-linux-gnu ;;
@@ -392,24 +402,75 @@ else
   sed "s|^vim.opt.runtimepath:prepend(\"$ROOT\")|vim.opt.runtimepath:prepend(\"$P\")|" "$WORK/init.lua" > "$WORK/init-plug.lua"
   grep -qF "prepend(\"$P\")" "$WORK/init-plug.lua" || fail_later "N7 the plugin copy's init file does not load the copy"
   printf '%s\n' "vim.keymap.set('n', '<Space>x', function() __native_put('leader', 'ran') end)" >> "$WORK/init-plug.lua"
-  mkdir -p "$WORK/rel-nosums/v$VERSION"
-  cp "$LIB" "$WORK/rel-nosums/v$VERSION/libjupynvim-$LT.$EXT"
+  # With JNV_TEST_NOTICE_FIRST the open holds, once its cells are drawn, until
+  # the background install has answered: the notice lands in the middle of
+  # the open, every time. A refusal with no network wait does that by itself
+  # on a busy machine.
+  cat >> "$WORK/init-plug.lua" <<'LUA'
+if vim.env.JNV_TEST_NOTICE_FIRST == "1" then
+  local J = require("jupynvim")
+  local populate = J._populate_buffer
+  J._populate_buffer = function(...)
+    populate(...)
+    vim.wait(20000, function() return J._lib_bg_state == "failed" end, 5)
+  end
+end
+LUA
+  # the release key: made here, listed in the copy, used only by the key file
+  mkdir -p "$P/keys"
+  env -u SSH_AUTH_SOCK ssh-keygen -q -t ed25519 -N '' -C jnv-test -f "$WORK/relkey" \
+    || fail_later "N7 ssh-keygen could not make the throwaway release key"
+  printf 'jupynvim-release %s\n' "$(cut -d' ' -f1,2 "$WORK/relkey.pub")" > "$P/keys/allowed_signers"
+  mkdir -p "$WORK/rel-nosig/v$VERSION" "$WORK/rel-badsig/v$VERSION"
+  cp "$LIB" "$WORK/rel-nosig/v$VERSION/libjupynvim-$LT.$EXT"
+  cp "$LIB" "$WORK/rel-badsig/v$VERSION/libjupynvim-$LT.$EXT"
+  printf 'other bytes\n' > "$WORK/other-bytes"
+  env -u SSH_AUTH_SOCK ssh-keygen -q -Y sign -f "$WORK/relkey" -n "jupynvim-release-v$VERSION" \
+    < "$WORK/other-bytes" > "$WORK/rel-badsig/v$VERSION/libjupynvim-$LT.$EXT.sig" \
+    || fail_later "N7 ssh-keygen could not sign the other bytes"
+  # a release publishes SHA256SUMS too; the installer goes by the signature
+  # alone, so an asset SHA256SUMS lists is refused all the same
+  (cd "$WORK/rel-badsig/v$VERSION" && shasum -a 256 "libjupynvim-$LT.$EXT" > SHA256SUMS) \
+    || fail_later "N7 could not write the bad-signature release's SHA256SUMS"
   make_nb plain
-  # bg_notice LABEL BASE NOTICE
+  # Log.path(): stdpath("cache") is the cache dir's nvim
+  LUALOG="$XDG_CACHE_HOME/nvim/jupynvim/lua.log"
+  # bg_notice LABEL BASE NOTICE [FIRST]: with FIRST (1), the notice lands in
+  # the middle of the open
   bg_notice() {
-    local label="$1" base="$2" notice="$3" shown=0 screen st
+    local label="$1" base="$2" notice="$3" first="${4:-}" shown=0 drawn=0 screen st held lastrow logsz newlog why
     rm -f "$WORK/leader" "$WORK/rec"
     stop_session
+    # where this case's lines of lua.log start (one log for every case)
+    logsz="$(cat "$LUALOG" 2>/dev/null | wc -c | tr -d ' ')"
     tmux new-session -d -s "$S" -x 80 -y 24
-    send "cd $WORK && JUPYNVIM_RELEASE_BASE=$base XDG_STATE_HOME=$WORK/state-$label nvim -u $WORK/init-plug.lua nb.ipynb 2>$WORK/stderr-$label" Enter
+    send "cd $WORK && JNV_TEST_NOTICE_FIRST=$first JUPYNVIM_RELEASE_BASE=$base XDG_STATE_HOME=$WORK/state-$label nvim -u $WORK/init-plug.lua nb.ipynb 2>$WORK/stderr-$label" Enter
     T0="$(now)"
     poll_screen "$notice" 3000 40 && shown=1
     if [ "$shown" = 1 ]; then echo "   $label: the notice showed $SEEN_AT s after the start"; else echo "   $label: the notice never showed"; fi
-    sleep 0.5
+    # the notebook's first drawing: its first cell's text on screen, then
+    # 1 s more, which a loaded machine may need to finish the open's repaints
+    poll_screen "a1 = 1" 3000 40 && drawn=1
+    if [ "$drawn" = 1 ]; then echo "   $label: the first cell drew $SEEN_AT s after the start"; else echo "   $label: the first cell never drew"; fi
+    sleep 1
     screen="$(cap)"
     printf '%s\n' "$screen" | tail -n 3
     holds "N7 $label at a startup open: the notice shows as one line of ${#notice} characters: $notice" '[ "$shown" = 1 ]'
     holds "N7 $label: and no row has the hit-enter prompt" '! printf "%s\n" "$screen" | grep -qF "Press ENTER"'
+    # held as the connect notices are (connect.lua notice()): on the row right
+    # above the message line, at its right edge, so the held row ends with it;
+    # and said once, so the message line does not show it a second time
+    held="$(printf '%s\n' "$screen" | sed -n 23p | sed 's/ *$//')"
+    lastrow="$(printf '%s\n' "$screen" | sed -n 24p)"
+    holds "N7 $label: 1 s after the notebook's first drawing the held row shows: $notice" \
+      '[ "$drawn" = 1 ] && case "$held" in *"$notice") true ;; *) false ;; esac'
+    holds "N7 $label: and the last row does not repeat it" \
+      '[ "$drawn" = 1 ] && case "$held" in *"$notice") true ;; *) false ;; esac && case "$lastrow" in *"$notice"*) false ;; *) true ;; esac'
+    # the whole reason, the child's own words, goes to the log once
+    case "$notice" in *JUPYNVIM_RELEASE_BASE*) why="jnv-lib fail JUPYNVIM_RELEASE_BASE must start with " ;; *) why="jnv-lib fail signature: " ;; esac
+    newlog="$(tail -c +"$((logsz + 1))" "$LUALOG" 2>/dev/null)"
+    holds "N7 $label: lua.log has the refusal's whole text once ($why...)" \
+      '[ "$(printf "%s\n" "$newlog" | grep -cF "[warn] libjupynvim background install refused the download: ")" = 1 ] && printf "%s\n" "$newlog" | grep -qF -- "$why"'
     tmux send-keys -t "=$S:" -l " x"
     jnv_wait_file_eq "$WORK/leader" ran 5
     holds "N7 $label: <Space>x typed after the notice runs its mapping" '[ "$(cat "$WORK/leader" 2>/dev/null)" = ran ]'
@@ -419,8 +480,12 @@ else
       '[ "$st" = failed ] && [ ! -e "$P/core/target/release/libjupynvim.$EXT" ]'
     quit_nvim
   }
-  bg_notice nosums "file://$WORK/rel-nosums" "jupynvim: libjupynvim download refused: could not be checked"
+  bg_notice nosig "file://$WORK/rel-nosig" "jupynvim: libjupynvim download refused: no signature"
+  bg_notice badsig "file://$WORK/rel-badsig" "jupynvim: libjupynvim download refused: bad signature"
   bg_notice httpbase "http://127.0.0.1:9" "jupynvim: JUPYNVIM_RELEASE_BASE must start with https:// or file://"
+  bg_notice nosig-first "file://$WORK/rel-nosig" "jupynvim: libjupynvim download refused: no signature" 1
+  bg_notice badsig-first "file://$WORK/rel-badsig" "jupynvim: libjupynvim download refused: bad signature" 1
+  bg_notice httpbase-first "http://127.0.0.1:9" "jupynvim: JUPYNVIM_RELEASE_BASE must start with https:// or file://" 1
 fi
 
 finish "native screen"
