@@ -75,8 +75,8 @@ vim.lsp.config("tyfake", { cmd = notebook_server(), filetypes = { "python" } })
 -- that has one gets a root this way; every other dir falls back as before.
 vim.lsp.config("pyright", { cmd = fake_server(), filetypes = { "python" },
                             root_markers = { "pyrightconfig.json" } })
--- julials itself gets its cmd rewritten to Mason's julia-lsp wrapper in _attach_lsp,
--- which is not installed here, so a fake under another name stands in.
+-- a config named julials is given the kernel's project through its cmd (lua/jupynvim/lsp/env.lua)
+-- and needs a Julia, which is not installed here, so a fake under another name stands in.
 vim.lsp.config("juliafake", { cmd = fake_server(), filetypes = { "julia" } })
 vim.lsp.config("bashls", { cmd = fake_server(), filetypes = { "sh" } })
 vim.lsp.enable({ "juliafake", "pyright", "bashls", "tyfake" })
@@ -279,10 +279,12 @@ do
       tostring(plain and plain.config.root_dir))
   local buf = edit(py_nb("after-py", proj))
   local c = pyright_of(buf)
+  -- (the notebook's server is the bridged one, started for it; the .py file's
+  -- is not bridged, so taking it over would have sent the notebook's raw rows)
   chk("a notebook does not take over a .py file's idle pyright",
-      c and plain and c.id ~= plain.id and c.flags.allow_incremental_sync == false,
-      ("notebook %s, .py %s, allow_incremental_sync %s"):format(tostring(c and c.id),
-        tostring(plain and plain.id), tostring(c and c.flags.allow_incremental_sync)))
+      c and plain and c.id ~= plain.id and c._jnv ~= nil and plain._jnv == nil,
+      ("notebook %s, .py %s, bridged: notebook %s, .py %s"):format(tostring(c and c.id),
+        tostring(plain and plain.id), tostring(c and c._jnv ~= nil), tostring(plain and plain._jnv ~= nil)))
   pcall(vim.api.nvim_buf_delete, buf, { force = true })
 
   -- nor one whose interpreter nothing could find: no .venv, no such kernel
@@ -338,7 +340,7 @@ do
   c = pyright_of(buf)
   chk("nor does one with no interpreter found",
       NB.get(buf) and NB.get(buf).kernel_python_path == nil
-      and c and plain and c.id ~= plain.id and c.flags.allow_incremental_sync == false,
+      and c and plain and c.id ~= plain.id and c._jnv ~= nil and plain._jnv == nil,
       ("py_path %s, notebook %s, .py %s"):format(tostring(NB.get(buf) and NB.get(buf).kernel_python_path),
         tostring(c and c.id), tostring(plain and plain.id)))
   pcall(vim.api.nvim_buf_delete, buf, { force = true })

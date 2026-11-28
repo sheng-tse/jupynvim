@@ -1296,6 +1296,24 @@ function Notebook:retired(epoch)
   if self.retiring == epoch then self.retiring = nil end
 end
 
+-- Whether a cell of the notebook runs or waits to run: busy, queued, or a
+-- submission the kernel has not taken yet (`pending`). The kernel reads its
+-- shell socket only between runs, so what it is asked meanwhile waits for the
+-- run: the kernel's hover and completion (lsp/kernel.lua) answer nothing at
+-- once while this is true. A run started some other way (the API's, a
+-- script's) marks no cell; the backend answers those (`if_idle`).
+-- Only the notebook's own cells count: a cell deleted while it ran or waited
+-- keeps its state, which nothing clears any more (its events are dropped,
+-- release_pending walks the cells), and the run it left on the kernel is the
+-- backend's to tell, as the API's is.
+function Notebook:running()
+  for _, c in ipairs(self.cells) do
+    local st = self.cell_state[c.id]
+    if st and (st.exec_state == "busy" or st.exec_state == "queued" or (st.pending or 0) > 0) then return true end
+  end
+  return false
+end
+
 -- The backends this notebook's runs went through: a backend that exits
 -- releases the notebooks it ran. Normally one; two when a run was sent in
 -- the moments between :JupynvimUseJob or a reconnect and the old backend's

@@ -108,6 +108,9 @@ ALLOW = [
      "a Neovim config dir copied whole into a config home: init.lua, lazy-lock.json and lazyvim.json are read at its root"),
     ("tests/lib/mathgrammar/*",
      "its modules load each other by relative URL and its README records their sha256"),
+    ("tests/fixtures/lsp/julia/*/Project.toml", "Julia reads a package's Project.toml at its root, next to src/"),
+    ("tests/fixtures/lsp/r/*/DESCRIPTION", "R reads a package's DESCRIPTION at its root, next to R/ and man/"),
+    ("tests/fixtures/lsp/r/*/NAMESPACE", "R reads a package's NAMESPACE at its root, next to R/ and man/"),
     ("lua/jupynvim/init.lua", 'require("jupynvim")'),
     ("lua/jupynvim/health.lua", ":checkhealth jupynvim"),
     ("lua/jupynvim/install.lua", "build hooks load it by path, the README names it"),
@@ -1063,6 +1066,8 @@ tests/container/web/run.sh
 tests/lib/vkitty/__init__.py tests/lib/vkitty/README.md tests/lib/vkitty/requirements.txt
 tests/lib/vkitty/python.sh tests/lib/vkitty/fonts/a.ttf
 tests/lib/mathgrammar/a.mjs tests/lib/mathgrammar/golden/a.json
+tests/fixtures/lsp/julia/A/Project.toml tests/fixtures/lsp/julia/A/src/A.jl
+tests/fixtures/lsp/r/a/DESCRIPTION tests/fixtures/lsp/r/a/NAMESPACE tests/fixtures/lsp/r/a/R/a.R
 lua/jupynvim/init.lua lua/jupynvim/health.lua lua/jupynvim/install.lua lua/jupynvim/log.lua
 lua/jupynvim/native.lua lua/jupynvim/palette.lua lua/jupynvim/rpc.lua
 lua/jupynvim/notebook/render.lua

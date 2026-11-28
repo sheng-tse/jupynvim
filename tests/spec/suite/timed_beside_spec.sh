@@ -10,9 +10,11 @@
 # (every timed run reads as over its limit) and JNV_SECTION_QUIET set: the
 # run must end 0, print a DEFERRED line, write exactly one line naming the
 # checks to that file, and fail nothing. Kinds: the budget() of the three
-# Lua specs (rpc_reader_spec, rpc_garbage_spec, stream_text_spec), the B6
-# lateness of redraw_rate.py, the S1 bound and the S8 count of
-# stream_batches.py and a case of kernel_stall.py.
+# Lua specs (rpc_reader_spec, rpc_garbage_spec, stream_text_spec), the
+# budgeted() of the five language-server specs that have a budget
+# (bridge_text_spec B1 to B3, B18 to B21 and B23, kernel_wait_spec B22, translate_spec B3, edit_spec B9, B13, B25 and B26, save_spec B14, B15 and B24, save_plugins_spec B16 and B17, answers_spec B10 and B12,
+# env_spec E6, root_spec B8; bridge_notebook_spec has none), the B6 lateness of redraw_rate.py, the S1
+# bound and the S8 count of stream_batches.py and a case of kernel_stall.py.
 #
 #   bash tests/spec/suite/timed_beside_spec.sh
 #
@@ -53,6 +55,15 @@ run stream_text_spec "B4" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/o
 run redraw_rate "R2 B6" python -u tests/e2e/redraw_rate.py
 run stream_batches "S1.*S8" python -u tests/e2e/stream_batches.py s1 s8
 run kernel_stall "k2" python -u tests/e2e/kernel_stall.py k2
+run bridge_text_spec "B1.*B21.*B23" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/bridge_text_spec.lua" -c 'cquit 3'
+run kernel_wait_spec "B22" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/kernel_wait_spec.lua" -c 'cquit 3'
+run translate_spec "B3" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/translate_spec.lua" -c 'cquit 3'
+run edit_spec "B9.*B13.*B25.*B26" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/edit_spec.lua" -c 'cquit 3'
+run save_spec "B14.*B15.*B24" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/save_spec.lua" -c 'cquit 3'
+run save_plugins_spec "B16.*B17" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/save_plugins_spec.lua" -c 'cquit 3'
+run answers_spec "B10.*B12" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/answers_spec.lua" -c 'cquit 3'
+run env_spec "E6 B5" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/env_spec.lua" -c 'cquit 3'
+run root_spec "B8" nvim --headless -u NONE -c "luafile $ROOT/tests/spec/lsp/root_spec.lua" -c 'cquit 3'
 
 if [ "$fails" = 0 ]; then
   echo

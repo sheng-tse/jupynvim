@@ -863,12 +863,20 @@ impl Kernel {
     /// `session`) and the dir `dir`, for tests of what holds one in a slot.
     #[cfg(test)]
     pub(crate) fn stub(session: &str, dir: Arc<KernelDir>) -> Kernel {
-        let (shell_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
+        Self::stub_with_shell(session, dir).0
+    }
+
+    /// `stub`, with the receiving end of its shell channel: what the backend
+    /// writes to the kernel (a run the gate writes, a complete_request)
+    /// arrives on it, so a test reads what would have reached the socket.
+    #[cfg(test)]
+    pub(crate) fn stub_with_shell(session: &str, dir: Arc<KernelDir>) -> (Kernel, mpsc::UnboundedReceiver<ZmqMessage>) {
+        let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let (control_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
         let (_, exited) = watch::channel(false);
         let sw = Arc::new(ShellWatch::new());
         let gate = gate::ShellGate::new(shell_tx.clone(), Arc::new(parking_lot::Mutex::new(None)), sw.clone());
-        Kernel {
+        let kernel = Kernel {
             spec: KernelSpec {
                 name: "stub".into(),
                 path: PathBuf::new(),
@@ -892,7 +900,8 @@ impl Kernel {
             pending: Arc::new(DashMap::new()),
             watch: sw,
             t_spawn: Instant::now(),
-        }
+        };
+        (kernel, shell_rx)
     }
 
     /// A future that resolves when the kernel is idle, with the time since
@@ -960,6 +969,24 @@ impl Kernel {
         // and tells the stall watch it went out.
         self.gate.execute(msg_id.clone(), silent, zmsg)?;
         Ok(msg_id)
+    }
+
+    /// Whether a run is in flight on this kernel: one the gate gave the
+    /// socket (or holds behind the one it gave) whose idle status and reply
+    /// have not both come (gate.rs). ipykernel reads its shell socket only
+    /// between runs, so a `complete_request` or `inspect_request` written now
+    /// waits for the run; a caller that would rather have no answer than a
+    /// late one (a hover or a completion in an editor) asks first.
+    pub fn running(&self) -> bool {
+        self.gate.running()
+    }
+
+    /// Both ends of the answer to run `msg_id` came (a test's way to end a
+    /// run the gate was given).
+    #[cfg(test)]
+    pub(crate) fn end_run(&self, msg_id: &str) {
+        self.gate.on_idle(msg_id);
+        self.gate.on_reply(msg_id);
     }
 
     /// Send `complete_request` and await the kernel's `complete_reply`.

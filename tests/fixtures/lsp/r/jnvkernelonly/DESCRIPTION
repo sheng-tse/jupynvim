@@ -1,0 +1,9 @@
+Package: jnvkernelonly
+Type: Package
+Title: A Package Only the Notebook Kernel's Library Holds
+Version: 0.1.0
+Description: Test fixture for jupynvim. It defines one documented function, so
+    a language server that does not search the kernel's library paths cannot
+    resolve it.
+License: GPL-3
+Encoding: UTF-8

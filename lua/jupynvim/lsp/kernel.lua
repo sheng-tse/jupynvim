@@ -56,6 +56,20 @@ local function code_and_cursor_for(buf, pos, nb)
   return code, cursor_pos
 end
 
+-- Whether a cell of the notebook runs or waits. ipykernel reads its shell
+-- socket only between runs, so a complete_request or inspect_request made
+-- now waits for the run (up to the backend's 2 s timeout) and piles up in the
+-- kernel's queue, and Neovim waits for every client before it shows a hover
+-- or a completion menu: the language server's answer would come with the
+-- kernel's. The answer is nil at once while this is true, without asking the
+-- backend. A run no cell shows (one the API started) is the backend's to
+-- tell: it is asked with `if_idle` and answers {status = "busy"} at once
+-- while its run gate holds a run, which is answered nil like any status but
+-- "ok".
+local function kernel_busy(nb)
+  return nb:running()
+end
+
 -- The plugin's version, the one :checkhealth jupynvim shows, or nil.
 local function plugin_version()
   local ok, v = pcall(function()
@@ -107,7 +121,7 @@ local function make_cmd(buf, nb_getter, rpc_getter)
       if method == "textDocument/completion" then
         local nb = nb_getter()
         local rpc = rpc_getter()
-        if not nb or not rpc then
+        if not nb or not rpc or kernel_busy(nb) then
           callback(nil, nil)
           return id
         end
@@ -120,6 +134,7 @@ local function make_cmd(buf, nb_getter, rpc_getter)
           session_id = nb.session_id,
           code = code,
           cursor_pos = cursor,
+          if_idle = true,
         }, function(err, res)
           if err or not res or res.status ~= "ok" then
             callback(nil, nil)
@@ -151,7 +166,7 @@ local function make_cmd(buf, nb_getter, rpc_getter)
       if method == "textDocument/hover" then
         local nb = nb_getter()
         local rpc = rpc_getter()
-        if not nb or not rpc then
+        if not nb or not rpc or kernel_busy(nb) then
           callback(nil, nil)
           return id
         end
@@ -165,6 +180,7 @@ local function make_cmd(buf, nb_getter, rpc_getter)
           code = code,
           cursor_pos = cursor,
           detail_level = 0,
+          if_idle = true,
         }, function(err, res)
           if err or not res or res.status ~= "ok" or not res.found then
             callback(nil, nil)

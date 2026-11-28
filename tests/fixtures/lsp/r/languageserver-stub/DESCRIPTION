@@ -1,0 +1,10 @@
+Package: languageserver
+Type: Package
+Title: A Stand-in Named Like the Language Server Package
+Version: 0.0.1
+Description: Test fixture for jupynvim. A notebook kernel's library may hold a
+    package of this name (another version of the real one). The language server
+    runs the package its own libraries hold, so this one must never be loaded
+    by it: its run() stops at once.
+License: GPL-3
+Encoding: UTF-8

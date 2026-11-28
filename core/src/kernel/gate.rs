@@ -158,6 +158,13 @@ impl<M> Order<M> {
         }
     }
 
+    /// Whether a run is in flight: from the execute the gate gave the socket
+    /// (and the ones held behind it, each running in its turn) until both ends
+    /// of the last answer came or its timer ended it (`timed_out`).
+    pub(crate) fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// How many requests are held.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
@@ -201,6 +208,11 @@ impl ShellGate {
             Some(request) => self.write(request),
             None => Ok(()),
         }
+    }
+
+    /// Whether a run is in flight on the kernel (see `Order::running`).
+    pub(crate) fn running(&self) -> bool {
+        self.order.lock().running()
     }
 
     /// The kernel published idle for `parent` (the iopub loop calls this).
@@ -534,5 +546,90 @@ mod tests {
         // the run is over: the next one is written at once
         assert_eq!(written(o.give(id(2), false, 2)), Some(2));
         invariant(&o);
+    }
+
+    /// `running()` is what a hover or a completion asks (rpc/exec.rs, with
+    /// `if_idle`): true from the execute the gate was given until both ends
+    /// of its answer came and no run is held behind it.
+    #[test]
+    fn running_is_true_from_a_given_execute_until_both_ends_came() {
+        for idle_first in [true, false] {
+            let mut o = Order::<u32>::new();
+            assert!(!o.running(), "nothing given: nothing runs");
+            assert_eq!(written(o.give(id(1), false, 1)), Some(1));
+            assert!(o.running(), "the run written is running");
+            let first = if idle_first { o.idle(&id(1)) } else { o.replied(&id(1)) };
+            assert!(first.write.is_none());
+            assert!(o.running(), "one end alone does not end the run (idle first: {idle_first})");
+            let last = if idle_first { o.replied(&id(1)) } else { o.idle(&id(1)) };
+            assert!(last.write.is_none());
+            assert!(!o.running(), "both ends came with nothing held: nothing runs (idle first: {idle_first})");
+            // and the next one starts a run again
+            assert_eq!(written(o.give(id(2), false, 2)), Some(2));
+            assert!(o.running());
+        }
+    }
+
+    #[test]
+    fn running_holds_while_a_run_is_held_behind_the_running_one() {
+        let mut o = Order::<u32>::new();
+        assert_eq!(written(o.give(id(1), false, 1)), Some(1));
+        assert_eq!(written(o.give(id(2), false, 2)), None);
+        assert!(o.running());
+        // run 1 ends: run 2, which was held, is the running one now
+        assert_eq!(end(&mut o, 1, true), Some(2));
+        assert!(o.running(), "the held run became the running one");
+        assert_eq!(end(&mut o, 2, false), None);
+        assert!(!o.running(), "the last run ended: nothing runs");
+    }
+
+    #[test]
+    fn running_ends_with_the_timer_of_a_run_whose_other_end_was_lost() {
+        // the idle status alone, then the 1 s timer (LOST_END): nothing held, so nothing runs
+        let mut o = Order::<u32>::new();
+        assert_eq!(written(o.give(id(1), false, 1)), Some(1));
+        let seq = o.idle(&id(1)).timer.unwrap();
+        assert!(o.running(), "before the timer the run is still on");
+        assert!(o.timed_out(seq).is_none());
+        assert!(!o.running(), "the timer ended the run");
+        // with a run held, the timer starts it: still running
+        assert_eq!(written(o.give(id(2), false, 2)), Some(2));
+        assert_eq!(written(o.give(id(3), false, 3)), None);
+        let seq = o.replied(&id(2)).timer.unwrap();
+        let (_, request) = o.timed_out(seq).expect("the held run is written");
+        assert_eq!(request.2, 3);
+        assert!(o.running(), "the run the timer started is running");
+        // a stale timer never ends the newer run
+        assert!(o.timed_out(seq).is_none());
+        assert!(o.running());
+    }
+
+    #[tokio::test]
+    async fn the_gate_reports_running_through_its_lock() {
+        let (gate, mut rx, _) = gate();
+        assert!(!gate.running(), "a fresh gate has no run");
+        gate.execute(id(1), false, frame("one")).unwrap();
+        assert_eq!(text(rx.try_recv().unwrap()), "one");
+        assert!(gate.running(), "the written run is in flight");
+        gate.execute(id(2), true, frame("two")).unwrap();
+        gate.on_idle(&id(1));
+        assert!(gate.running(), "its idle status alone does not end it");
+        gate.on_reply(&id(1));
+        assert_eq!(text(rx.try_recv().unwrap()), "two");
+        assert!(gate.running(), "the held run is the running one now");
+        gate.on_idle(&id(2));
+        gate.on_reply(&id(2));
+        assert!(!gate.running(), "both ends of the last run came");
+    }
+
+    #[tokio::test]
+    async fn the_gate_reports_running_until_the_timer_when_an_end_is_lost() {
+        let (gate, mut rx, _) = gate();
+        gate.execute(id(1), false, frame("one")).unwrap();
+        assert_eq!(text(rx.try_recv().unwrap()), "one");
+        gate.on_reply(&id(1));
+        assert!(gate.running(), "the reply alone: the idle status may still come");
+        tokio::time::sleep(LOST_END + Duration::from_millis(200)).await;
+        assert!(!gate.running(), "the timer ended the run the kernel never published idle for");
     }
 }

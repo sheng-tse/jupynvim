@@ -2794,22 +2794,24 @@ pub(crate) mod table {
             ],
             "A map with `msg_id` (string, the id of the execute request)."),
         method("Execution", "complete",
-            "Asks the kernel for completions at a cursor position. Errors: `kernel not started`, and `complete_request timed out` after 2 seconds.",
+            "Asks the kernel for completions at a cursor position. With `if_idle`, answers `{status: \"busy\"}` at once while a run is in flight on the kernel, asking it nothing: the kernel reads its shell socket only between runs, so a request made during a run waits for the run. Errors: `kernel not started`, and `complete_request timed out` after 2 seconds.",
             &[
                 SESSION,
                 req("code", "string", "The text before and after the cursor."),
                 req("cursor_pos", "integer", "The cursor's offset in `code`, in characters (the Jupyter `cursor_pos`)."),
+                opt("if_idle", "boolean", "Answer `{status: \"busy\"}` at once, without a request to the kernel, while a run is in flight on it (a run the backend gave the kernel whose idle status and reply have not both come). Default false: the request is made whatever the kernel is doing."),
             ],
-            "The kernel's `complete_reply`: a map with `status`, `matches` (array of strings), `cursor_start`, `cursor_end` and `metadata`."),
+            "The kernel's `complete_reply`: a map with `status`, `matches` (array of strings), `cursor_start`, `cursor_end` and `metadata`; or, with `if_idle` while a run is in flight, a map with `status` \"busy\" alone."),
         method("Execution", "inspect",
-            "Asks the kernel for the documentation of the object at a cursor position. Errors: `kernel not started`, and `inspect_request timed out` after 2 seconds.",
+            "Asks the kernel for the documentation of the object at a cursor position. With `if_idle`, answers `{status: \"busy\"}` at once while a run is in flight on the kernel, asking it nothing: the kernel reads its shell socket only between runs, so a request made during a run waits for the run. Errors: `kernel not started`, and `inspect_request timed out` after 2 seconds.",
             &[
                 SESSION,
                 req("code", "string", "The text before and after the cursor."),
                 req("cursor_pos", "integer", "The cursor's offset in `code`, in characters (the Jupyter `cursor_pos`)."),
                 opt("detail_level", "integer", "0 (the default) for a short answer, 1 for the full one."),
+                opt("if_idle", "boolean", "Answer `{status: \"busy\"}` at once, without a request to the kernel, while a run is in flight on it (a run the backend gave the kernel whose idle status and reply have not both come). Default false: the request is made whatever the kernel is doing."),
             ],
-            "The kernel's `inspect_reply`: a map with `status`, `found` (boolean), `data` (map of MIME type to text) and `metadata`."),
+            "The kernel's `inspect_reply`: a map with `status`, `found` (boolean), `data` (map of MIME type to text) and `metadata`; or, with `if_idle` while a run is in flight, a map with `status` \"busy\" alone."),
 
         // ---- Widgets ----
         method("Widgets", "widget_update",

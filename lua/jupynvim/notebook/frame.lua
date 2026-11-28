@@ -16,7 +16,9 @@
 --              decoration provider reads the output records' spans when it draws a row,
 --              and a record that arrived changes no text
 --
--- At most one frame runs per 33 ms. A request after a quiet spell is served on the next
+-- At most one frame runs per 33 ms, and at most 30 start in any second. The one exception
+-- to the 33 ms is the frame of a picture that has just gone up (`now`, below: one frame
+-- for each picture, within the 30). A request after a quiet spell is served on the next
 -- main loop tick; one that comes sooner waits for the rest of the 33 ms (a timer), and
 -- the last request is always served: whatever arrived while it waited is in the frame
 -- that ends the wait. The 33 ms are counted from the end of a frame, so a frame that
@@ -25,14 +27,32 @@
 --
 -- Render.refresh_sync is not a member: a layout change draws at once, by design.
 --
+-- A hold (Frame.hold, Frame.release, Frame.held) keeps the clock from running while
+-- something else owns the buffer's rows: the write of a notebook that fires save events
+-- (init.lua, M._bufwrite) holds it from before BufWritePre until BufWritePost has ended,
+-- the backend's save between them included, and each event (fire_save_event) holds it
+-- again until its hooks, the guard of lsp/savehooks.lua and conform's format on save have
+-- ended, so that nothing but their own work changes the rows, 'modifiable' and 'modified'
+-- in that time (a hook that waits on the event loop gives every timer and every kernel
+-- event a turn, and so does the save's round trip to the backend). Requests
+-- made while held merge into the state as usual and nothing is scheduled; a frame that was
+-- armed before the hold ends at once, keeping its work in the state. The last release
+-- arms the clock when work is waiting, and its first frame draws all of it. A hold is a
+-- count, so holds nest (a hook that writes another notebook holds that one's clock too).
+--
 -- Frame._stats[buf] = { frames, renders, modsets }: the frames run, the renders they made and
 -- the times one set the 'modified' flag (it is set only when it is not).
 local M = {}
 
 local INTERVAL_NS = 33 * 1000 * 1000
+-- At most this many frames start in any second, `now` frames included (arm): the
+-- proposal's "about 30 frames per second per buffer". (The clock's own 33 ms make no more
+-- than 30 in a second of frames that take no time, so a flood of text never meets it.)
+local PER_SECOND = 30
 local hrtime = vim.uv.hrtime
 
 local S = {}          -- buf -> state
+local H = {}          -- buf -> holds (a count): the clock of the buffer does not run while it is set
 M._stats = {}         -- buf -> { frames, renders }
 
 local function Log() return require("jupynvim.log") end
@@ -43,6 +63,11 @@ local function new_state(nb)
     timer = nil,
     -- a frame may run at once the first time
     last_ns = hrtime() - 2 * INTERVAL_NS,
+    starts = {},        -- the starts of the last PER_SECOND frames, a ring (`at`: the newest)
+    at = 0,
+    gen = 0,            -- the frame armed last: an earlier one that was taken over does not run
+    waiting = false,    -- the armed frame waits on the timer
+    now = false,        -- a `now` request came while a frame ran
     armed = false,      -- a frame is on its way (scheduled, or waiting on the timer)
     running = false,    -- a frame is running
     modified = false,
@@ -66,6 +91,7 @@ local function drop(buf)
     st.timer = nil
   end
   S[buf] = nil
+  H[buf] = nil
   M._stats[buf] = nil
 end
 
@@ -85,20 +111,28 @@ local arm
 local function run(buf, st)
   if S[buf] ~= st then return end  -- the buffer's state was dropped or replaced meanwhile
   st.armed = false
+  if H[buf] then return end        -- held: the work stays in `st`, the release arms the clock again
   local nb = st.nb
   if not vim.api.nvim_buf_is_valid(buf) then drop(buf); return end
   st.running = true
   local stats = M._stats[buf]
   if not stats then stats = { frames = 0, renders = 0, modsets = 0 }; M._stats[buf] = stats end
   stats.frames = stats.frames + 1
+  st.at = st.at % PER_SECOND + 1
+  st.starts[st.at] = hrtime()
 
   -- the work of this frame; what is asked from here on is the next frame's, except a
   -- Render.refresh before the render step, which joins this one
   local modified = st.modified
   local prefetch, sync, keep = st.prefetch, st.sync, st.keep_clean
   st.modified, st.prefetch, st.sync, st.keep_clean = false, {}, {}, true
+  -- Whether the buffer holds this notebook's rows. Not while it is unloaded (the notebook
+  -- was closed and its kernel goes on: marked modified, it stopped :qa for a notebook the
+  -- user closed), nor once the notebook is being read again (it was marked after its
+  -- request): what ends the read draws it. Then the flag and the rows are left alone.
+  local holds = vim.api.nvim_buf_is_loaded(buf) and not nb.reloading
 
-  if modified and not vim.bo[buf].modified then
+  if modified and holds and not vim.bo[buf].modified then
     guard("modified", function() vim.bo[buf].modified = true end)
     stats.modsets = stats.modsets + 1
   end
@@ -113,7 +147,7 @@ local function run(buf, st)
     end)
   end
 
-  if next(sync) ~= nil then
+  if next(sync) ~= nil and holds then
     guard("output sync", function()
       local J = require("jupynvim")
       if keep then J._sync_keep_clean(nb, sync) else J._apply_output_sync(nb, sync) end
@@ -147,24 +181,80 @@ local function run(buf, st)
   st.last_ns = hrtime()
   if not vim.api.nvim_buf_is_valid(buf) then drop(buf); return end
   -- asked during the frame, after the step that would have taken it
-  if any_work(st) then arm(st) end
+  local now = st.now
+  st.now = false
+  if any_work(st) then arm(st, now) end
 end
 
-arm = function(st)
-  if st.armed or st.running then return end
-  st.armed = true
+-- `now`: the frame of a picture that has just gone up to the terminal (Frame.request's
+-- `now`) does not wait for the rest of the 33 ms: it runs on the next main loop tick, and
+-- a frame that waits on the timer runs then instead (the same frame, with all its work).
+-- What still holds for it: no frame starts while PER_SECOND frames started in the last
+-- second, so a flood of pictures (an animation drawn by a loop that displays a picture
+-- after a picture) is held to the clock's rate as a flood of text is, and the next frame
+-- after it waits its 33 ms as after any other.
+-- While the clock is held nothing is scheduled; a `now` asked then is kept for the
+-- release, whose frame runs at once as it would have.
+arm = function(st, now)
+  if H[st.nb.buf] or st.running then
+    if now then st.now = true end
+    return
+  end
+  if st.armed and not (now and st.waiting) then return end
   local buf = st.nb.buf
-  local wait = INTERVAL_NS - (hrtime() - st.last_ns)
+  local t0 = hrtime()
+  local wait = now and 0 or INTERVAL_NS - (t0 - st.last_ns)
+  local oldest = st.starts[st.at % PER_SECOND + 1]
+  if oldest then wait = math.max(wait, oldest + 1e9 - t0) end
+  if st.armed and wait > 0 then return end   -- a `now` that cannot run sooner than the timer
+  st.armed = true
+  st.gen = st.gen + 1
+  local gen = st.gen
+  local function go()
+    if S[buf] ~= st or st.gen ~= gen then return end   -- a frame armed later took this one's place
+    st.waiting = false
+    run(buf, st)
+  end
+  local t = st.timer
+  if t and st.waiting then pcall(function() t:stop() end) end
   if wait <= 0 then
-    vim.schedule(function() run(buf, st) end)
+    st.waiting = false
+    vim.schedule(go)
   else
-    local t = st.timer
     if not t then t = vim.uv.new_timer(); st.timer = t end
+    st.waiting = true
     -- a timer counts from the loop's cached time, which is as old as the callback that is
     -- running; the 33 ms are from now
     vim.uv.update_time()
-    t:start(math.ceil(wait / 1e6), 0, vim.schedule_wrap(function() run(buf, st) end))
+    t:start(math.ceil(wait / 1e6), 0, vim.schedule_wrap(go))
   end
+end
+
+-- Hold the clock of buf: no frame runs until the matching release. Counted.
+function M.hold(buf)
+  H[buf] = (H[buf] or 0) + 1
+end
+
+-- One hold less. The last one arms the clock when requests are waiting (the frame that
+-- follows draws all of them), as a request would.
+function M.release(buf)
+  local n = H[buf]
+  if not n then return end
+  if n > 1 then
+    H[buf] = n - 1
+    return
+  end
+  H[buf] = nil
+  local st = S[buf]
+  if not st then return end
+  local now = st.now and not st.running
+  if now then st.now = false end
+  if vim.api.nvim_buf_is_valid(buf) and any_work(st) then arm(st, now) end
+end
+
+-- Is the clock of buf held?
+function M.held(buf)
+  return H[buf] ~= nil
 end
 
 local function each_id(v, set)
@@ -188,9 +278,16 @@ end
 --   repaint    true: the windows of the buffer draw again, no text changed; a table
 --              { redraw, statuscolumn } adds a :redraw before it and the statuscolumn
 --              evaluated again (a layout change leaves it stale on rows no mark changed)
+--   now        true: the frame draws a picture that has just gone up to the terminal; it
+--              runs on the next main loop tick, not after the rest of the 33 ms (arm)
 function M.request(nb, what)
   local buf = nb.buf
   if not vim.api.nvim_buf_is_valid(buf) then return end
+  -- A notebook being read again, or one another notebook replaced in its buffer (the read
+  -- marks it reloading), draws nothing: its buffer holds placeholder lines or the other
+  -- notebook, and whatever ends the read draws it. Dropped here, it never becomes the
+  -- notebook a frame of the buffer draws, in place of the one the buffer holds.
+  if nb.reloading then return end
   local st = S[buf]
   if not st then
     st = new_state(nb)
@@ -222,7 +319,17 @@ function M.request(nb, what)
       st.statuscolumn = st.statuscolumn or what.repaint.statuscolumn == true
     end
   end
-  arm(st)
+  arm(st, what.now == true)
+end
+
+-- A render made at once (Render.render_now) serves the render a frame waits to
+-- make: that frame keeps the rest of its work and makes no render of its own.
+-- One asked for after it is the next frame's, as usual. A frame that is
+-- running keeps its render.
+function M.take_render(buf)
+  local st = S[buf]
+  if not st or st.running then return end
+  st.render, st.win, st.exec_tick, st.no_image = false, nil, false, false
 end
 
 -- Is an output sync of buf asked for and not run yet? (The cells a running frame took are

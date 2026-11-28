@@ -433,6 +433,9 @@ local function find_remote_root(alias, start_dir, markers, cb)
   end)
 end
 
+-- the root of a remote notebook's language server, found the same way (lsp/root.lua)
+M.find_root = find_remote_root
+
 -- Start (or reuse) one server `spec` for `buf` rooted under `path`'s project.
 -- Fully async (provision -> root-find -> lsp_start are all background RPCs);
 -- the editor never blocks while a server installs or spawns. Concurrent

@@ -9,10 +9,24 @@ local M = {}
 
 local Notebook = require("jupynvim.notebook")
 local Render   = require("jupynvim.notebook.render")
+local Frame    = require("jupynvim.notebook.frame")
 local RPC      = require("jupynvim.rpc")
 local Keymaps  = require("jupynvim.notebook.keymaps")
 local Image    = require("jupynvim.notebook.image")
+local Notice   = require("jupynvim.notebook.notice")
 local Log      = require("jupynvim.log")
+local OT       = require("jupynvim.notebook.outtext")
+
+-- The kernel API (jupynvim.api), when it is loaded, is told what happens to a
+-- notebook's kernel that no note from the backend says: the notebook's
+-- session closed under it (:e!), a start or a restart that failed.
+local function api_tell(what, ...)
+  local api = package.loaded["jupynvim.api.kernel"]
+  local fn = api and api[what]
+  if not fn then return end
+  local ok, err = pcall(fn, ...)
+  if not ok then Log.warn("jupynvim.api: " .. what .. ": " .. tostring(err)) end
+end
 
 -- The local backend, shared by every local notebook. A remote notebook's
 -- backend is M.clients[alias]; per-notebook requests go through
@@ -23,21 +37,33 @@ M.config = {
   -- When jupynvim-core is missing, or older than the plugin because an update
   -- skipped the install hook, download the matching release prebuilt the
   -- first time a notebook opens. false only reports it; :JupynvimInstall
-  -- installs by hand.
+  -- installs by hand. A remote connect then fetches and uploads no release
+  -- either: dev_core and local_core still upload your own build.
   auto_install = true,
   python = nil,
   log_level = "info",
-  -- "placeholder": real PNG via Kitty Unicode placeholder protocol
+  -- "placeholder": real image via Kitty Unicode placeholder protocol
   --              (Ghostty 1.3.1+ supports it; image stays anchored to cell)
-  -- "kitty":       real PNG via direct placement (lives at fixed screen coords)
-  -- "chafa":       ASCII art fallback for terminals without graphics support
+  -- "kitty":       real image via direct placement (lives at fixed screen coords)
+  -- "text":        half blocks in the terminal's colors, chosen on its own on a
+  --              terminal other than kitty and Ghostty ("chafa" is accepted as its old name)
   image_renderer = "placeholder",
-  -- Inline image grid size in terminal cells (rows x cols). Default 16x48
-  -- works for typical matplotlib plots; bump if your terminal is large and
-  -- you want sharper output, or shrink for compact display. Affects the
-  -- Kitty Unicode placeholder rendering. Reported as #7 by medwatt.
-  image_rows = 16,
-  image_cols = 48,
+  -- Optional caps on an inline image's size in terminal cells (rows x cols).
+  -- Default: none. An image shows at its natural size, scaled down to fit the
+  -- window's text width (and at most 297 rows); a number caps it further.
+  image_rows = nil,
+  image_cols = nil,
+  -- CSS pixels to device pixels for images: "auto" asks macOS for the scale
+  -- of the terminal's display (elsewhere 1); a number sets it.
+  image_scale = "auto",
+  -- The terminal's image memory in MB; nil takes the terminal's default.
+  image_memory_mb = nil,
+  -- Fonts for SVG images: the library ships Noto Sans, Noto Sans Mono and Liberation Serif (used where the machine
+  -- has no face of the kind) and the Noto Sans faces of Arabic and Hebrew; text in Chinese, Japanese, Korean, emoji
+  -- and the Indic, South East Asian, Georgian, Armenian and Ethiopic scripts needs a face, and a machine with none
+  -- draws boxes. true downloads the face the first time an SVG needs it (one file of 20 KB to 16 MB, checked
+  -- against a pinned SHA-256, kept in stdpath("data")/jupynvim/fonts); false never downloads anything.
+  fetch_fonts = true,
   -- Per-action keymap overrides. Each value is a string (replace the lhs), a
   -- table { lhs = ..., mode = ... }, or `false` (disable). See
   -- lua/jupynvim/notebook/keymaps.lua for the full default list. nil/missing
@@ -53,16 +79,11 @@ M.config = {
   -- Set false to keep the old behavior of using only registered kernelspecs.
   auto_venv = true,
   -- LSP server names that should NOT attach to jupynvim buffers. Empty
-  -- by default: users opt in for the ones that misbehave.
-  --
-  -- Common candidate: `ty` (Astral). It advertises notebookDocumentSync
-  -- capability and assumes a `.ipynb` URI's buffer text must be the file's
-  -- JSON content. jupynvim's buffer is the rendered cell view, not the
-  -- on-disk JSON, so ty emits a "Failed to read notebook" diagnostic on
-  -- every notebook open. Add `lsp_blocklist = { "ty" }` to setup if you
-  -- hit this and don't need ty on notebooks. The proper long-term fix is
-  -- jupynvim implementing the LSP notebook protocol so ty (and future
-  -- notebook-aware LSPs) can do per-cell analysis. Tracked for v0.3.
+  -- by default: every server the user's configuration names for the
+  -- notebook's language attaches, each shown the notebook in the form it
+  -- understands (lsp/bridge.lua: the code view, or the LSP notebook protocol
+  -- for a server that supports it). Name a server here only when it should
+  -- stay off notebooks; it still attaches to ordinary files.
   lsp_blocklist = {},
   -- Named remote profiles for :JupynvimOpenRemote. Each entry maps an alias
   -- (used as `alias:relative/path` in the command) to a connection spec.
@@ -72,6 +93,8 @@ M.config = {
   --       host = "user@cluster.example.edu",
   --       core_path = "~/.local/bin/jupynvim-core",
   --       -- ssh_args = { "-J", "jumpbox" },  -- optional ProxyJump etc
+  --       -- dev_core = true,  -- upload your own build, not the signed release
+  --       -- local_core = "~/builds/jupynvim-core",  -- or upload the binary at this path
   --       -- slurm = "interact -p GPU-shared --gpus 1 -t 02:00:00", -- v0.3.x
   --     },
   --   }
@@ -85,15 +108,16 @@ M.config = {
   -- it ended. <leader>nl sets another number for one cell. 0 disables the cap.
   max_output_lines = 500,
   -- The in-process library, libjupynvim, runs heavy work on worker threads
-  -- inside Neovim, never on the UI thread. It is optional and everything
-  -- works without it. enabled = false never loads it; native = false is the
-  -- same. path = "<file>" loads a library you built instead of the one in
-  -- core/target/release, next to jupynvim-core; ~ and $VARS in it are
-  -- expanded, and a relative path is taken from the current directory when
-  -- the library first loads. workers = 0 picks one less than the CPU count,
-  -- at least 1 and at most 4; workers = N runs N threads, 1 to 64 (a larger
-  -- N runs 64). In the environment, JUPYNVIM_NATIVE=off turns it off and
-  -- JUPYNVIM_NATIVE=<file> loads that file, even with enabled = false.
+  -- inside Neovim, never on the UI thread. It is optional: the editor works
+  -- without it, and of the images only PNG shows. enabled = false never loads
+  -- it; native = false is the same. path = "<file>" loads a library you
+  -- built instead of the one in core/target/release, next to jupynvim-core;
+  -- ~ and $VARS in it are expanded, and a relative path is taken from the
+  -- current directory when the library first loads. workers = 0 picks one
+  -- less than the CPU count, at least 1 and at most 4; workers = N runs N
+  -- threads, 1 to 64 (a larger N runs 64). In the environment,
+  -- JUPYNVIM_NATIVE=off turns it off and JUPYNVIM_NATIVE=<file> loads that
+  -- file, even with enabled = false.
   native = {
     enabled = true,
     path = nil,
@@ -105,6 +129,46 @@ M.config = {
   -- on, which is otherwise Normal's background or, when Normal has none, the
   -- terminal's own. :JupynvimPalette lists every token and where it came from.
   palette = {},
+  -- The offscreen web engine renders HTML to pixels for the outputs and
+  -- widgets that need a browser. It runs in a helper process, jupynvim-web,
+  -- built next to jupynvim-core, and needs the in-process library above.
+  -- Nothing starts until the first render; the helper stops after idle_exit
+  -- seconds with nothing to do (0 never). enabled = false never starts it;
+  -- web = false is the same. engine = "auto" picks the system WebKit
+  -- (WKWebView on macOS, WebKitGTK on a Linux desktop), else headless
+  -- Chrome; "webkit" or "chrome" asks for that one only. path = "<file>"
+  -- runs a helper you built instead of the one in core/target/release; ~
+  -- and $VARS in it are expanded, and a relative path is taken from the
+  -- current directory. chrome = "<file>" (or a list of them) names a
+  -- Chrome, Chromium, Edge or Brave to try first. cache_mb bounds the
+  -- rendered frames kept in memory (the same render again is served from
+  -- there), max_fps the frames a second a live view sends (1 to 240),
+  -- render_views the pages rendered at once (1 to 8). network = true lets
+  -- static renders load from the network; live views may unless told not
+  -- to. In the environment, JUPYNVIM_WEB=off turns it off and
+  -- JUPYNVIM_WEB=<file> runs that helper, even with enabled = false;
+  -- JUPYNVIM_WEB_ENGINE overrides engine, JUPYNVIM_CHROME names the first
+  -- Chrome to try, and JUPYNVIM_WEB_LOG=debug logs more to
+  -- stdpath("cache")/jupynvim/web.log. :JupynvimWeb status shows its state,
+  -- :JupynvimWeb stop stops it, :checkhealth jupynvim checks it. Where no
+  -- engine of the system's runs, :JupynvimWeb install fetches Google's
+  -- headless Chrome (a pinned build, SHA-256 checked) into
+  -- stdpath("data")/jupynvim; nothing else ever downloads a browser.
+  web = {
+    enabled = true,
+    engine = "auto",
+    path = nil,
+    chrome = nil,
+    idle_exit = 600,
+    cache_mb = 96,
+    max_fps = 30,
+    network = false,
+    render_views = 2,
+    -- Linux: render inside the browser's sandbox. false renders without it
+    -- on hosts that forbid it (an engine exploit in an untrusted notebook's
+    -- HTML would then run as you without the browser's isolation).
+    sandbox = true,
+  },
 
   -- When an SSH session is active, these keys open the REMOTE tree explorer
   -- instead of the local one; with no active session they fall through to the
@@ -205,6 +269,11 @@ end
 -- Session dispatch + the session-only global keys live in their own module;
 -- install() writes onto M so every jupynvim.<fn> entry point is unchanged.
 require("jupynvim.backend.dispatch").install(M)
+
+-- Backend loss and recovery: detect an exit, respawn, restore every notebook
+-- bound to the dead backend from the editor's own copy, restart its kernel.
+require("jupynvim.backend.recover").install(M)
+
 --   jupynvim://psc/~/foo.py                →  "psc", "/~/foo.py"  (server expands ~)
 function M._parse_uri(uri)
   local alias, path = uri:match("^jupynvim://([^/]+)(/.*)$")
@@ -322,6 +391,48 @@ function M._remote_name(alias, p, cl)
   return M._remote_expand(alias, p), err
 end
 
+-- M._remote_name for an open that must not wait: the lookup of the home is
+-- a request answered later, with the same wait a remote request gets
+-- (M._remote_open_timeout_ms), and cb(named, err) is called with what
+-- M._remote_name would return. One lookup is in flight per alias: a name
+-- asked while it runs waits for the same answer.
+M._remote_open_timeout_ms = 30000
+local home_waiters = {}
+function M._remote_name_async(alias, p, cl, cb)
+  if not alias then return cb(p) end
+  p = clean_remote(p)
+  if not M._is_home_relative(p) or M._remote_homes[alias] ~= nil then
+    return cb(M._remote_expand(alias, p))
+  end
+  local function deliver(err) cb(M._remote_expand(alias, p), err) end
+  local waiters = home_waiters[alias]
+  if waiters then
+    waiters[#waiters + 1] = deliver
+    return
+  end
+  waiters = { deliver }
+  home_waiters[alias] = waiters
+  local done = false
+  local timer = vim.uv.new_timer()
+  local function finish(err)
+    if done then return end
+    done = true
+    timer:stop()
+    timer:close()
+    home_waiters[alias] = nil
+    for _, f in ipairs(waiters) do f(err) end
+  end
+  timer:start(M._remote_open_timeout_ms, 0, vim.schedule_wrap(function() finish("timeout") end))
+  cl:call("fs_stat", { path = "/~" }, function(err, res)
+    if done then return end
+    if not err then
+      M._note_remote_home(alias, type(res) == "table" and res.path or nil)
+      if M._remote_homes[alias] == nil then M._remote_homes[alias] = false end
+    end
+    finish(err)
+  end)
+end
+
 -- Parse a remote-open spec.
 --   "alias:relative/or/abs/path"   uses M.config.remote[alias]
 --   "user@host:/abs/path"          one-off; alias name defaults to user@host
@@ -344,32 +455,19 @@ function M._parse_remote_spec(s)
   return { host = prefix, path = path, label = prefix }
 end
 
--- Debounced rewrite of cells' output REGIONS (real buffer lines) after
--- kernel events. Bottom-up so line numbers stay valid across edits.
+-- Rewrite of cells' output REGIONS (real buffer lines) after kernel events, in the
+-- buffer's next frame (notebook/frame.lua): at most one per 33 ms, every cell asked
+-- for meanwhile in it. Bottom-up so line numbers stay valid across edits.
 -- opts.keep_clean: the sync changes a view of the notebook, not its text (a
--- widget redraw), so a buffer that was clean stays clean. A queue holds
+-- widget redraw), so a buffer that was clean stays clean. A frame holds
 -- keep_clean only while every request in it asked for that.
-local _out_sync = {}  -- buf -> { timer, ids, keep_clean }
 function M._queue_output_sync(buf, nb, cell_id, opts)
-  local q = _out_sync[buf]
-  if not q then q = { ids = {}, keep_clean = true }; _out_sync[buf] = q end
-  q.ids[cell_id] = true
-  if not (opts and opts.keep_clean) then q.keep_clean = false end
-  if q.timer then return end
-  q.timer = vim.uv.new_timer()
-  q.timer:start(150, 0, vim.schedule_wrap(function()
-    if q.timer then q.timer:stop(); q.timer:close(); q.timer = nil end
-    local ids, keep = q.ids, q.keep_clean
-    q.ids, q.keep_clean = {}, true
-    if not vim.api.nvim_buf_is_valid(buf) then return end
-    if keep then M._sync_keep_clean(nb, ids) else M._apply_output_sync(nb, ids) end
-  end))
+  Frame.request(nb, { sync = cell_id, keep_clean = opts and opts.keep_clean })
 end
 
 -- Is an output sync of buf queued and not run yet?
 function M._output_sync_pending(buf)
-  local q = _out_sync[buf]
-  return q ~= nil and q.timer ~= nil
+  return Frame.sync_pending(buf)
 end
 
 function M._apply_output_sync(nb, ids, opts)
@@ -403,6 +501,8 @@ function M._apply_output_sync(nb, ids, opts)
           local e0 = r.out_stop or s0
           if join or chained then pcall(vim.cmd, "undojoin") end
           pcall(vim.api.nvim_buf_set_lines, buf, s0, e0, false, rep)
+          -- the buffer now holds these rows, whatever the model says next
+          Notebook._shown_set(cell)
         end
       end
     end)
@@ -410,11 +510,35 @@ function M._apply_output_sync(nb, ids, opts)
   M._record_boundaries(nb, not join and before or nil, { chained = chained })
   vim.bo[buf].modifiable = not CellMode.is_command(buf) and was_modifiable or false
   if not CellMode.is_command(buf) then vim.bo[buf].modifiable = true end
+  -- The records of the rows just written are being built by the pool (the output event
+  -- started them). Give them a moment, so the colors are there in the first redraw
+  -- rather than one redraw later; what is not done by then arrives and redraws the window.
+  OT.await(8)
   Render.refresh(nb, vim.fn.bufwinid(buf))
   -- The cells are built: the tombstones of widgets closed while no cell showed them can
   -- go, unless a queued sync still has cells to build.
   require("jupynvim.notebook.widgets").sweep(nb.session_id, M._output_sync_pending(buf))
 end
+
+-- the notebook of a session, as the backend `from` speaks for it; nil and why
+-- ("unknown" or "foreign") otherwise. Only the notebook's own backend is
+-- listened to.
+local function owned_nb(p, from)
+  for buf, nb in pairs(Notebook.all()) do
+    if nb.session_id == p.session_id then
+      -- Compared with the client registered for its backend, live or not:
+      -- the exit callback clears a client's job at once, while its last
+      -- events and its on_exit (which unregisters it) are still queued, and
+      -- those last events are its own.
+      local own
+      if nb.alias then own = M.clients[nb.alias] else own = M.client end
+      if from and own ~= from then return nil, "foreign" end
+      return nb, buf
+    end
+  end
+  return nil, "unknown"
+end
+M._owned_nb = owned_nb
 
 -- `from` is the backend the event came from (nil when a caller hands one in
 -- directly). Only the notebook's own backend speaks for it.
@@ -424,50 +548,49 @@ function M._handle_cell_event(p, from)
     return
   end
   Log.debug("cell_event cell=" .. tostring(p.cell_id) .. " kind=" .. tostring(p.event and p.event.kind))
-  for buf, nb in pairs(Notebook.all()) do
-    if nb.session_id == p.session_id then
-      -- Compared with the client registered for its backend, live or not:
-      -- the exit callback clears a client's job at once, while its last
-      -- events and its on_exit (which unregisters it) are still queued, and
-      -- those last events are its own.
-      local own
-      if nb.alias then own = M.clients[nb.alias] else own = M.client end
-      if from and own ~= from then
-        Log.warn("cell_event for session " .. tostring(p.session_id) .. " from a backend it does not belong to; dropped")
-        return
-      end
-      local changed = nb:apply_cell_event(p.cell_id, p.event or {})
-      -- Output events change cell.outputs but not buffer TEXT, so vim's
-      -- "modified" flag stays false. That's why :wqa was a no-op after
-      -- running a cell - vim skipped :w because the buffer looked
-      -- unchanged. Mark modified so :w / :wqa trigger BufWriteCmd.
-      local ek = p.event and p.event.kind
-      local touched
-      if ek == "execute_input" or ek == "stream" or ek == "execute_result"
-         or ek == "display_data" or ek == "error" or ek == "clear_output" then
-        touched = { p.cell_id }
-      elseif ek == "update_display_data" then
-        touched = changed or {}
-      end
-      if touched and #touched > 0 then
-        vim.schedule(function()
-          if vim.api.nvim_buf_is_valid(buf) then
-            vim.bo[buf].modified = true
-          end
-        end)
-        for _, id in ipairs(touched) do M._queue_output_sync(buf, nb, id) end
-      end
-      -- Images are transmitted by the render the output sync triggers, one
-      -- per output. A second, eager transmit here used to write every new
-      -- image into the cell's single slot while the render wrote the first
-      -- one back, and which plot survived came down to timing (#34).
-      vim.schedule(function()
-        Render.refresh(nb, vim.fn.bufwinid(buf))
-      end)
-      return
+  local nb, why = owned_nb(p, from)
+  if not nb then
+    if why == "foreign" then
+      Log.warn("cell_event for session " .. tostring(p.session_id) .. " from a backend it does not belong to; dropped")
+    else
+      Log.warn("no buf for session " .. tostring(p.session_id))
+    end
+    return
+  end
+  -- The model takes the event at once; what it shows is the frame's, one
+  -- request per event (notebook/frame.lua).
+  local changed = nb:apply_cell_event(p.cell_id, p.event or {})
+  -- Being read again: the model has the event, and the buffer, which holds
+  -- placeholder lines, is drawn by whatever ends the read.
+  if nb.reloading then return end
+  -- Output events change cell.outputs but not buffer TEXT, so vim's
+  -- "modified" flag stays false. That's why :wqa was a no-op after
+  -- running a cell - vim skipped :w because the buffer looked
+  -- unchanged. Mark modified so :w / :wqa trigger BufWriteCmd.
+  local ek = p.event and p.event.kind
+  local touched
+  if ek == "execute_input" or ek == "stream" or ek == "execute_result"
+     or ek == "display_data" or ek == "error" or ek == "clear_output" then
+    touched = p.cell_id
+  elseif ek == "update_display_data" and changed and #changed > 0 then
+    touched = changed
+  end
+  -- touched: the cell's records are started on its new text in the frame, and its
+  -- output rows rewritten there. Images are transmitted by the render the output
+  -- sync triggers, one per output. A second, eager transmit here used to write
+  -- every new image into the cell's single slot while the render wrote the first
+  -- one back, and which plot survived came down to timing (#34).
+  Frame.request(nb, { modified = touched ~= nil, prefetch = touched, sync = touched, render = true })
+  -- an output with a picture: the picture is asked for now, not by the frame's
+  -- render, so that it is made while the frame waits (render.lua request_images)
+  if (ek == "display_data" or ek == "execute_result") and type(p.event.data) == "table"
+      and Image.first_image(p.event.data) then
+    local cell = nb:get_cell(p.cell_id)
+    if cell then
+      local ok, err = pcall(Render.request_images, nb, cell)
+      if not ok then Log.warn("request_images: " .. tostring(err)) end
     end
   end
-  Log.warn("no buf for session " .. tostring(p.session_id))
 end
 
 -- ---------- buffer lifecycle ----------
@@ -575,6 +698,374 @@ local function done_opening(abs)
   M._asking[abs] = nil
 end
 
+-- Wipe undo history. BufReadCmd pre-populates the buffer with one empty
+-- placeholder line per on-disk json line so plugins like snacks picker
+-- can call nvim_win_set_cursor without "Cursor position outside buffer"
+-- errors. _populate_buffer then replaces those placeholders with the
+-- rendered cells. Both writes land in the undo history, so a fresh `u`
+-- after open jumps back to a buffer of N empty lines under one giant
+-- "Markdown" cell. Clearing undolevels (then restoring) discards the
+-- pre-edit history without affecting future edits.
+local function wipe_undo(buf)
+  local prev = vim.bo[buf].undolevels
+  -- Force modifiable for the edit below: after :bd + reopen the reused
+  -- buffer can come back with 'modifiable' off (cellmode leaves it off in
+  -- command mode), and it would throw.
+  local prev_mod = vim.bo[buf].modifiable
+  vim.bo[buf].modifiable = true
+  vim.bo[buf].undolevels = -1
+  -- Any edit under undolevels = -1 drops the history, and this one inserts
+  -- no lines. Not :normal! a<BS><Esc>, the recipe of :help clear-undo:
+  -- leaving Insert clears the message row, and with it any notice that
+  -- came during the open (the background library install's). Not a line
+  -- written back over itself: that moves every extmark on the line.
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, {})
+  vim.bo[buf].undolevels = prev
+  vim.bo[buf].modifiable = prev_mod
+  -- The edit bumps `modified` even though the buffer text is unchanged.
+  -- Reset it so :q doesn't prompt to save on a freshly-opened file the user
+  -- hasn't actually edited.
+  vim.bo[buf].modified = false
+end
+
+-- Enable persistent undo so `u` works across nvim sessions. The undo file
+-- is keyed by the .ipynb absolute path; cell ids in the file are stable
+-- across opens, so replaying undo entries through replace_cells matches
+-- cells correctly. Vim's normal-load path auto-reads the undo file, but
+-- our BufReadCmd hijack bypasses that, so we rundo manually here.
+local function read_undo(buf, uf)
+  vim.bo[buf].undofile = true
+  vim.api.nvim_buf_call(buf, function()
+    if uf ~= "" and vim.fn.filereadable(uf) == 1 then
+      pcall(vim.cmd, "silent! rundo " .. vim.fn.fnameescape(uf))
+    end
+  end)
+end
+
+-- ---------- the placeholder of a remote open ----------
+--
+-- A remote open never waits: the notebook's own buffer, named by its remote
+-- path, is on screen at once with one line saying what is being opened, and
+-- the backend's answer fills it. <C-c> in it, or wiping it, stops the open.
+-- Until the home of the remote is known, a path relative to it ("~/x") has no
+-- name yet, and a scratch buffer stands in; the named one takes its place.
+
+-- abs -> the open waiting on its answer: { buf, abs, alias, opts, state, ... }
+-- state: "waiting", then "done", "cancelled" or "failed" (a timeout is a
+-- failure); an answer that comes in any state but "waiting" is closed
+M._open_ctx = M._open_ctx or {}
+-- the opens that are learning the name of their path (open_unnamed), each
+-- until it goes on under that name or ends
+M._unnamed_opens = M._unnamed_opens or {}
+
+local function opening_text(alias, name)
+  return "  Opening " .. alias .. ":" .. name .. " ...  (<C-c> stops)"
+end
+
+-- The marks of a placeholder, taken off: the key, the autocommands, the flag.
+local function clear_placeholder_marks(buf)
+  pcall(vim.api.nvim_del_augroup_by_name, "Jupynvim_opening_" .. buf)
+  pcall(vim.keymap.del, "n", "<C-c>", { buffer = buf })
+  pcall(function() vim.b[buf].jupynvim_opening = nil end)
+end
+
+-- The alternate file of window `w` (-1 for none).
+local function window_alt(w)
+  local ok, alt = pcall(vim.api.nvim_win_call, w, function() return vim.fn.bufnr("#") end)
+  return ok and alt or -1
+end
+
+-- `alt` made the alternate file of window `w` again, while both are there.
+-- Showing a buffer in a window makes the one it showed the window's
+-- alternate file, and so does a rename (the old name). The swaps an open
+-- makes beyond the first (the named placeholder over the scratch one, the
+-- window's own buffer back when the open ends with no notebook) and the
+-- rename of a placeholder are not the user's: each window keeps the
+-- alternate file an open that waited for its answer left it.
+local function set_window_alt(w, alt)
+  if not (alt and alt > 0 and vim.api.nvim_buf_is_valid(alt) and vim.api.nvim_win_is_valid(w)) then return end
+  if vim.api.nvim_win_get_buf(w) == alt or window_alt(w) == alt then return end
+  pcall(vim.api.nvim_win_call, w, function() vim.fn.setreg("#", alt) end)
+end
+
+-- Windows that show `buf`, each with what it showed before the placeholder
+-- took its place (ctx.prev[win]) and its alternate file then (ctx.alt[win]):
+-- both put back when the open ends with no notebook.
+local function remember_windows(ctx, wins)
+  ctx.prev = ctx.prev or {}
+  ctx.alt = ctx.alt or {}
+  for _, w in ipairs(wins) do
+    local shown = vim.api.nvim_win_get_buf(w)
+    if shown ~= ctx.buf and ctx.prev[w] == nil then
+      ctx.prev[w] = shown
+      ctx.alt[w] = window_alt(w)
+    end
+  end
+end
+
+-- The open ended with no notebook: windows showing the placeholder get back
+-- what they showed, and the placeholder is wiped. It holds only placeholder
+-- text, and a remote path left as a buffer would be read as a local file by
+-- :edit.
+local function discard_placeholder(ctx, later)
+  local buf = ctx.buf
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
+  clear_placeholder_marks(buf)
+  local function wipe()
+    if not vim.api.nvim_buf_is_valid(buf) then return end
+    for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+      local back = ctx.prev and ctx.prev[w]
+      if back and back ~= buf and vim.api.nvim_buf_is_valid(back) then
+        -- the swap back made the placeholder the alternate file: the one
+        -- the window had before the open is put back with its buffer
+        if pcall(vim.api.nvim_win_set_buf, w, back) then set_window_alt(w, ctx.alt and ctx.alt[w]) end
+      end
+    end
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  if later then vim.schedule(wipe) else wipe() end
+end
+
+-- The wait is over, whichever way: the timer, the request's marks, the name.
+local function end_wait(ctx)
+  if ctx.timer then
+    pcall(function() ctx.timer:stop(); ctx.timer:close() end)
+    ctx.timer = nil
+  end
+  if M._open_ctx[ctx.abs] == ctx then M._open_ctx[ctx.abs] = nil end
+  M._asking[ctx.abs] = nil
+end
+
+-- The open ended with no notebook. A notebook it was to replace (a read of
+-- its buffer, :e!) stays: the buffer gets it back (M._put_back), as after a
+-- local read that fails. Otherwise the placeholder goes. `later`: from an
+-- autocommand of the buffer (its wipe), so the work waits for the next turn.
+local function end_without_notebook(ctx, later)
+  local old = ctx.replaced
+  if old and Notebook.get(old.buf) == old then
+    if ctx.buf and vim.api.nvim_buf_is_valid(ctx.buf) then clear_placeholder_marks(ctx.buf) end
+    local function back()
+      if Notebook.get(old.buf) == old then M._put_back(old) end
+    end
+    if later then vim.schedule(back) else back() end
+    return
+  end
+  discard_placeholder(ctx, later)
+end
+
+-- Whether a remote open that waits for its answer is to replace notebook `nb`
+-- (a read of its buffer): that read does not put it back when M.open returns,
+-- the open does when it ends with no notebook.
+function M._open_replacing(nb)
+  for _, ctx in pairs(M._open_ctx) do
+    if ctx.replaced == nb and ctx.state == "waiting" then return true end
+  end
+  return false
+end
+
+-- The open failed (or timed out): the placeholder goes, or the notebook it
+-- was to replace comes back, and then `say()` says what failed.
+local function fail_open(ctx, say)
+  if ctx.state ~= "waiting" then return end
+  ctx.state = "failed"
+  end_wait(ctx)
+  done_opening(ctx.abs)
+  end_without_notebook(ctx)
+  say()
+end
+
+-- <C-c> on the placeholder, or its wipe: the open stops. A reply that comes
+-- later closes its session and does nothing else.
+function M._cancel_open(abs, from_event)
+  local ctx = M._open_ctx[abs]
+  if not ctx or ctx.state ~= "waiting" then return end
+  ctx.state = "cancelled"
+  end_wait(ctx)
+  done_opening(abs)
+  vim.notify(("jupynvim: stopped opening %s:%s"):format(ctx.alias, abs), vim.log.levels.INFO)
+  end_without_notebook(ctx, from_event)
+end
+
+-- The open's answer. An open that was stopped or timed out has nobody: the
+-- session it made is closed, and what the backend told of it is dropped.
+local function on_open_reply(ctx, err, result)
+  local sid = type(result) == "table" and result.session_id
+  if ctx.state ~= "waiting" then
+    if not err and type(sid) == "string" and ctx.cl then M._close_session(ctx.cl, sid) end
+    return
+  end
+  if not err and type(sid) ~= "string" then err = "no session in the backend's answer" end
+  if err then
+    -- The backend answered that it cannot read the file (a bad merge, say).
+    -- What the file holds is in no notebook now, so the one that stays must
+    -- not write over it unasked (BufWriteCmd). A backend that went away or
+    -- did not answer says nothing about the file.
+    if ctx.replaced and ctx.cl and ctx.cl.job and err ~= "timeout" then ctx.replaced.unread_file = true end
+    return fail_open(ctx, function()
+      M._call_failed(ctx.alias, "open", err, ctx.cl, { line = "jupynvim open failed: " .. tostring(err) })
+    end)
+  end
+  ctx.state = "done"
+  end_wait(ctx)
+  local buf = ctx.buf
+  clear_placeholder_marks(buf)
+  vim.bo[buf].modifiable = true
+  local ok, ferr = pcall(M._finish_open, ctx, result)
+  if not ok then
+    -- the notebook was half built: nothing of it stays, the session goes
+    done_opening(ctx.abs)
+    pcall(M._close_session, ctx.cl, sid)
+    pcall(Notebook.remove, buf)
+    ctx.state = "failed"
+    discard_placeholder(ctx)
+    M._call_failed(ctx.alias, "open", ferr, ctx.cl, { line = "jupynvim open failed: " .. tostring(ferr) })
+  end
+end
+
+-- The placeholder of an open whose name is known: the notebook's own buffer,
+-- shown in `wins` (the current window when none is given), redrawn.
+local function show_placeholder(ctx, wins)
+  local abs, buf = ctx.abs, nil
+  buf = vim.fn.bufadd(abs)
+  ctx.buf = buf
+  -- a buffer that held a notebook (a reopen) starts over: its marks, its
+  -- autocommands, its text
+  vim.api.nvim_buf_clear_namespace(buf, -1, 0, -1)
+  pcall(vim.api.nvim_del_augroup_by_name, "Jupynvim_" .. buf)
+  vim.bo[buf].buftype = "acwrite"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].modifiable = true
+  local prev = vim.bo[buf].undolevels
+  vim.bo[buf].undolevels = -1
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { opening_text(ctx.alias, abs) })
+  vim.bo[buf].undolevels = prev
+  vim.bo[buf].modified = false
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].buflisted = true
+  vim.b[buf].jupynvim_opening = true
+  vim.keymap.set("n", "<C-c>", function() M._cancel_open(abs) end,
+    { buffer = buf, nowait = true, silent = true, desc = "jupynvim: stop opening" })
+  local group = vim.api.nvim_create_augroup("Jupynvim_opening_" .. buf, { clear = true })
+  vim.api.nvim_create_autocmd({ "BufWipeout", "BufDelete" }, {
+    group = group, buffer = buf,
+    callback = function() M._cancel_open(abs, true) end,
+  })
+  if wins and #wins == 0 then
+    -- no window shows what the open began in (the user went elsewhere): the
+    -- notebook is shown where the user is when it is there
+  elseif wins then
+    -- the named placeholder over the scratch one: the window's alternate
+    -- file stays the one the scratch placeholder's swap gave it
+    remember_windows(ctx, wins)
+    for _, w in ipairs(wins) do
+      local alt = window_alt(w)
+      if pcall(vim.api.nvim_win_set_buf, w, buf) then set_window_alt(w, alt) end
+    end
+  else
+    remember_windows(ctx, { vim.api.nvim_get_current_win() })
+    vim.api.nvim_set_current_buf(buf)
+  end
+  pcall(vim.cmd, "redraw")
+  return buf
+end
+
+-- The request of a remote open, once its placeholder is up: the backend (its
+-- binary verified without a wait on first use), then `open`, with the wait a
+-- remote request gets.
+local function request_open(ctx, start)
+  M._open_ctx[ctx.abs] = ctx
+  M._asking[ctx.abs] = true
+  M.client_for_async(ctx.alias, function(cl, err)
+    if ctx.state ~= "waiting" then return end
+    -- a backend that cannot be had is a setup problem with a fix to point
+    -- at, not a stack trace out of a callback
+    if not cl then return fail_open(ctx, function() M._core_failed(err) end) end
+    ctx.cl = cl
+    local timer = vim.uv.new_timer()
+    ctx.timer = timer
+    -- an answer that comes after is closed (on_open_reply)
+    timer:start(M._remote_open_timeout_ms, 0, vim.schedule_wrap(function()
+      fail_open(ctx, function()
+        M._call_failed(ctx.alias, "open", "timeout", ctx.cl, { line = "jupynvim open failed: timeout" })
+      end)
+    end))
+    cl:call("open", { path = ctx.abs, start_kernel = start, stand_ins = true }, function(rerr, result)
+      on_open_reply(ctx, rerr, result)
+    end)
+  end)
+end
+
+-- The open of a path relative to the remote's home, whose home is not known:
+-- a scratch buffer says so while the backend is reached and asked, then the
+-- open goes on under the name it learned, in the windows that show it.
+local function open_unnamed(opts, alias, p)
+  local win = vim.api.nvim_get_current_win()
+  local tbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[tbuf].buftype = "nofile"
+  vim.bo[tbuf].bufhidden = "wipe"
+  vim.bo[tbuf].swapfile = false
+  vim.api.nvim_buf_set_lines(tbuf, 0, -1, false, { opening_text(alias, p) })
+  vim.bo[tbuf].modifiable = false
+  vim.b[tbuf].jupynvim_opening = true
+  local tr = { buf = tbuf, alias = alias, abs = p, state = "waiting" }
+  M._unnamed_opens[tr] = true
+  remember_windows(tr, { win })
+  vim.keymap.set("n", "<C-c>", function()
+    if tr.state ~= "waiting" then return end
+    tr.state = "cancelled"
+    M._unnamed_opens[tr] = nil
+    vim.notify(("jupynvim: stopped opening %s:%s"):format(alias, p), vim.log.levels.INFO)
+    discard_placeholder(tr)
+  end, { buffer = tbuf, nowait = true, silent = true, desc = "jupynvim: stop opening" })
+  -- Only <C-c> stops this open. The buffer is wiped when the window shows
+  -- something else (the user went on, or another open took the window); the
+  -- open goes on under its name and its notebook is shown where the user is.
+  vim.api.nvim_win_set_buf(win, tbuf)
+  pcall(vim.cmd, "redraw")
+  -- the open ends with no notebook; `say()` then says why
+  local function stop(say)
+    if tr.state ~= "waiting" then return end
+    tr.state = "failed"
+    M._unnamed_opens[tr] = nil
+    discard_placeholder(tr)
+    if say then say() end
+  end
+  M.client_for_async(alias, function(cl, err)
+    if tr.state ~= "waiting" then return end
+    -- a backend that cannot be had is a setup problem with a fix to point at
+    -- (connect.lua _core_failed)
+    if not cl then return stop(function() M._core_failed(err) end) end
+    M._remote_name_async(alias, p, cl, function(named, nerr)
+      if tr.state ~= "waiting" then return end
+      -- the backend did not answer the home lookup in the whole wait a remote
+      -- open gets. The open would wait as long again: one open waits once.
+      if nerr == "timeout" then
+        return stop(function() vim.notify("jupynvim open failed: timeout", vim.log.levels.ERROR) end)
+      end
+      -- The backend went away before it answered (one that could not start):
+      -- the open fails with that call's error, said as any failed call's is
+      -- (M._call_failed: a line the start said already is not said again).
+      -- Asking again would start one more backend that cannot start.
+      if nerr and (cl.dead or not cl.job) then
+        return stop(function()
+          M._call_failed(alias, "open", nerr, cl, { line = "jupynvim open failed: " .. tostring(nerr) })
+        end)
+      end
+      tr.state = "named"
+      M._unnamed_opens[tr] = nil
+      M._open_named(opts, alias, named, tr)
+    end)
+  end)
+  return tbuf
+end
+
+-- One buffer per name: the buffer an earlier open of `abs` made, found by
+-- the whole name (bufnr reads it as a pattern, bufexists and bufadd never do).
+local function buffer_named(abs)
+  return vim.fn.bufexists(abs) == 1 and vim.fn.bufadd(abs) or -1
+end
+
 function M.open(path, opts)
   opts = opts or {}
   -- The notebook's backend is fixed by opts.alias alone: a remote alias for a
@@ -585,8 +1076,6 @@ function M.open(path, opts)
   if alias == "" or alias == "local" then alias = nil end
   -- A remote path is the remote's own, never expanded here.
   local abs, path_err
-  -- the backend, when the name needs it (a home not learned yet)
-  local cl
   if alias then
     abs, path_err = M._remote_path(path)
     if not abs then
@@ -594,26 +1083,26 @@ function M.open(path, opts)
       return nil
     end
     -- One name per file: a home-relative path is spelled out as the backend
-    -- spells it, so the lookup below meets the explorer's absolute name
+    -- spells it, so the lookup below meets the explorer's absolute name.
+    -- Learning the home takes the backend, so it is asked without a wait.
+    abs = clean_remote(abs)
     if M._is_home_relative(abs) and M._remote_homes[alias] == nil then
-      local okc, c = pcall(M.client_for, alias)
-      if not okc then
-        vim.notify(tostring(c), vim.log.levels.ERROR)
-        return nil
-      end
-      cl = c
+      return open_unnamed(opts, alias, abs)
     end
-    local name_err
-    abs, name_err = M._remote_name(alias, abs, cl)
-    -- The backend did not answer the home lookup in the whole wait a remote
-    -- open gets (a remote still starting, a link that hangs). The open would
-    -- wait as long again: one open waits once.
-    if name_err == "timeout" then
-      vim.notify("jupynvim open failed: timeout", vim.log.levels.ERROR)
-      return nil
-    end
+    abs = M._remote_expand(alias, abs)
   else
     abs = vim.fn.fnamemodify(path, ":p")
+  end
+  return M._open_named(opts, alias, abs)
+end
+
+-- The open of a notebook whose name is known. `tr` is the scratch placeholder
+-- of an open that had to learn its name first, still on screen.
+function M._open_named(opts, alias, abs, tr)
+  -- the open ends here, with nothing opened: the scratch placeholder goes
+  local function bail(ret)
+    if tr then discard_placeholder(tr) end
+    return ret
   end
   -- Clear stray direct placements left by file explorers (snacks.image
   -- previews .ipynb files and the placement survives past the explorer
@@ -634,7 +1123,7 @@ function M.open(path, opts)
   -- name that exists. Both also take the buffer of the same file on this
   -- machine under another name (through a symlink, and on macOS a name that
   -- differs only by case), as Neovim does for every local file.
-  local existing_buf = vim.fn.bufexists(abs) == 1 and vim.fn.bufadd(abs) or -1
+  local existing_buf = buffer_named(abs)
   local force = opts.force
   if existing_buf > 0 then
     local existing_nb = Notebook.get(existing_buf)
@@ -647,7 +1136,7 @@ function M.open(path, opts)
     if existing_nb and existing_nb.alias ~= alias then
       if vim.fn.buflisted(existing_buf) == 1 then
         refuse_other_backend(abs, existing_nb.alias, alias)
-        return nil
+        return bail(nil)
       end
       force = true
     end
@@ -664,6 +1153,7 @@ function M.open(path, opts)
       -- window. Re-displaying (e.g. when the explorer opens the same file)
       -- duplicated the notebook into the explorer's pane and forced a stale
       -- re-render. Only fall back to set_current_buf when no window shows it.
+      if tr then discard_placeholder(tr) end
       local wins = vim.fn.win_findbuf(existing_buf)
       if #wins > 0 then
         pcall(vim.api.nvim_set_current_win, wins[1])
@@ -675,62 +1165,141 @@ function M.open(path, opts)
     end
   end
 
-  -- Idempotency #2: re-entrancy guard. The first M.open is mid-flight
-  -- (likely blocked in call_sync's vim.wait). A second BufReadCmd that fires
-  -- during the wait must NOT touch the notebook the first call is building
-  -- (including the force-tear-down path below, which would wipe the new nb
-  -- before the outer call finishes).
+  -- Force reload: the notebook in this buffer goes once the new open has
+  -- answered (M._finish_open), and stays when it does not (the read that
+  -- began this open puts it back, and so does a remote open that fails or
+  -- is stopped). Nothing answers for a notebook the recovery gave up on,
+  -- and a read would start nothing: it is refused with the line its calls
+  -- fail with, which names the way back.
+  local replaced = existing_buf > 0 and force and Notebook.get(existing_buf) or nil
+  -- What a read that fails says comes after the buffer is put back, and after
+  -- a redraw: the put back leaves insert mode, and the next screen update
+  -- clears the message row. Not while an earlier message waits for Enter: a
+  -- redraw then wipes it before it was read. `show` shows it, then: a line of
+  -- the editor's own is fitted to the message area of that moment.
+  local function say(show)
+    if not (replaced and replaced.reloading) then return show() end
+    vim.schedule(function()
+      if vim.fn.state("s") == "" then pcall(vim.cmd.redraw) end
+      show()
+    end)
+  end
+  if replaced and replaced.alias == alias and replaced.detached and replaced.detached.blocked then
+    local why = replaced.detached.message or M._notice_text.blocked_call
+    say(function() M._call_failed(alias, "open", why, nil, { line = "jupynvim open failed: " .. tostring(why) }) end)
+    return bail(existing_buf)
+  end
+
+  -- Idempotency #2: re-entrancy guard. The first M.open is mid-flight (a
+  -- remote one waits for its answer, a local one for the pipe). A second
+  -- BufReadCmd, explorer click or open of the name that comes in that time
+  -- must NOT touch the notebook the first call is building (including the
+  -- force-tear-down path below, which would wipe the new nb before the
+  -- first open finishes). A remote open's placeholder is shown, as a click
+  -- on a notebook already open focuses it.
   -- One from another backend is refused, and says so.
   if M._opening[abs] then
     opening_elsewhere(abs, alias)
+    if tr then discard_placeholder(tr) end
+    if existing_buf > 0 and vim.b[existing_buf].jupynvim_opening then
+      local wins = vim.fn.win_findbuf(existing_buf)
+      if #wins > 0 then
+        pcall(vim.api.nvim_set_current_win, wins[1])
+      else
+        pcall(vim.api.nvim_set_current_buf, existing_buf)
+      end
+    end
     return existing_buf > 0 and existing_buf or nil
   end
   start_opening(abs, alias)
 
   -- Resolved only now, so a refocus or a refused open spawns nothing. A
   -- missing backend is a setup problem with a fix to point at, not a stack
-  -- trace out of a scheduled callback.
-  if not cl then
-    local ok, c
-    if alias then ok, c = pcall(M.client_for, alias) else ok, c = pcall(M._ensure_client) end
+  -- trace out of a scheduled callback: one line that names it, the whole of
+  -- it in :messages and the log (connect.lua _core_failed). A remote backend
+  -- is reached by the request below, with no wait.
+  local cl
+  if not alias then
+    local ok, c = pcall(M._ensure_client)
     if not ok then
       done_opening(abs)
-      vim.notify(tostring(c), vim.log.levels.ERROR)
+      say(function() M._core_failed(c) end)
       return
     end
     cl = c
   end
+  -- The open goes ahead: start loading the library that builds the output rows and
+  -- the images, away from this thread (the outputs of the notebook are built within
+  -- the next moments). After the backend check, so an open that stops there loads nothing.
+  OT.warm()
 
-  -- Force reload: tear down old session BEFORE creating new one. Safe to do
-  -- now that the re-entrancy guard is set. The old session is closed on the
-  -- backend that holds it.
-  if existing_buf > 0 then
-    local existing_nb = Notebook.get(existing_buf)
-    if existing_nb and force then
-      local old = M._live_client(existing_nb)
-      if old then old:call("close", { session_id = existing_nb.session_id }, function() end) end
-      Notebook.remove(existing_buf)
-      pcall(function() require("jupynvim.notebook.image").clear_all() end)
-      -- A notebook-aware server (ty) still holds the old document, and on
-      -- reopen the same client re-attaches, which is taken as already open,
-      -- so it never saw the notebook as read again. Close it so the attach
-      -- that follows sends a fresh didOpen.
-      pcall(function() require("jupynvim.lsp.notebook").on_close(existing_buf) end)
+  -- The open starts the notebook's kernel: the backend answers with the
+  -- notebook at once and boots the kernel in a task of its own, telling
+  -- kernel_starting, kernel_start_done and kernel_ready as it goes. The Lua
+  -- side then neither probes for a project env (auto_venv is the backend's
+  -- walk) nor sends a start of its own. Not carried for a path still
+  -- relative to a remote home: an old backend's rename of it may close the
+  -- session, and the start goes by the RPC after the paint then.
+  local start = not (alias and M._is_home_relative(abs)) and { auto_venv = M.config.auto_venv ~= false } or nil
+
+  if alias then
+    -- The notebook's own buffer says what is being opened, in the window
+    -- that began the open, and the backend's answer fills it. Nothing waits:
+    -- the editor keeps running, and <C-c> in the placeholder stops it. A
+    -- notebook read again stays registered until the answer: an open that
+    -- ends with no notebook puts it back (end_without_notebook).
+    local ctx = { abs = abs, alias = alias, opts = opts, state = "waiting", replaced = replaced }
+    local wins
+    if tr then
+      wins = vim.fn.win_findbuf(tr.buf)
+      ctx.prev, ctx.alt = tr.prev, tr.alt
     end
+    local buf = show_placeholder(ctx, wins)
+    -- a scratch placeholder the named one replaced is wiped once nothing shows it
+    if tr and vim.api.nvim_buf_is_valid(tr.buf) then pcall(vim.api.nvim_buf_delete, tr.buf, { force = true }) end
+    request_open(ctx, start)
+    return vim.api.nvim_buf_is_valid(buf) and buf or nil
   end
 
-  -- Remote backends (SSH-spawned) take longer to first-respond because of
-  -- ssh connect + scheduler attach (srun, etc) + binary startup. Bump to 30s
-  -- so a slow PSC node doesn't time out before jupynvim-core is ready.
-  local open_timeout = alias and 30000 or 5000
+  -- A reply that comes after the wait ended has nobody: its session is closed
+  -- and what the backend told of it is dropped.
+  local function on_late(lerr, late)
+    local lsid = type(late) == "table" and late.session_id
+    if lerr or type(lsid) ~= "string" then return end
+    M._close_session(cl, lsid)
+  end
   M._asking[abs] = true
-  local err, result = cl:call_sync("open", { path = abs }, open_timeout)
+  -- Nothing queued may run while this waits (a timer, a callback of an
+  -- earlier call, a second open): the answer is read from the backend's
+  -- pipe, not through the event loop.
+  -- (stand_ins: each image of an output comes as its box and a reference, and
+  -- its bytes when it nears a window: notebook/image_fetch.lua; a backend
+  -- that predates them ignores the flag and sends the bytes)
+  local err, result, answered = cl:call_blocking("open", { path = abs, start_kernel = start, stand_ins = true }, 5000, on_late)
   M._asking[abs] = nil
   if err then
     done_opening(abs)
-    vim.notify("jupynvim open failed: " .. tostring(err), vim.log.levels.ERROR)
+    -- The backend answered that it cannot read the file (a bad merge, say).
+    -- What the file holds is in no notebook now, so the one that stays must
+    -- not write over it unasked (BufWriteCmd). A backend that went away or
+    -- did not answer says nothing about the file: call_blocking tells which
+    -- (`answered`), and a call that went by call_sync is judged as before.
+    local said = answered == true or (answered == nil and cl.job and err ~= "timeout")
+    if replaced and said then replaced.unread_file = true end
+    say(function() M._call_failed(alias, "open", err, cl, { line = "jupynvim open failed: " .. tostring(err) }) end)
     return
   end
+  return M._finish_open({ abs = abs, alias = alias, opts = opts, cl = cl, replaced = replaced }, result)
+end
+
+-- The part of an open after the backend answered: the buffer, the notebook,
+-- the first paint, the kernel the open started, and what waits for the paint.
+-- `ctx` is { abs, alias, opts, cl, buf?, replaced? }: the notebook's name, its
+-- backend (alias nil for this machine), the open's options and client, the
+-- buffer a placeholder already holds, when one does, and the notebook a read
+-- of the buffer replaces, which goes now that the new open has answered.
+function M._finish_open(ctx, result)
+  local abs, alias, opts, cl = ctx.abs, ctx.alias, ctx.opts, ctx.cl
   local sid = result.session_id
   local snap = result.snapshot
 
@@ -748,22 +1317,66 @@ function M.open(path, opts)
     abs = snap.path
     local eb = vim.fn.bufexists(abs) == 1 and vim.fn.bufadd(abs) or -1
     if M._opening[abs] then
-      cl:call("close", { session_id = sid }, function() end)
+      M._close_session(cl, sid)
+      -- no notebook of this open stays: the placeholder it made goes
+      if ctx.buf then discard_placeholder(ctx) end
       opening_elsewhere(abs, alias)
       return eb > 0 and eb or nil
     end
     if eb > 0 and Notebook.get(eb) then
-      cl:call("close", { session_id = sid }, function() end)
+      M._close_session(cl, sid)
+      if ctx.buf then discard_placeholder(ctx) end
       return M.open(abs, opts)
     end
     start_opening(abs, alias)
   end
 
+  -- The new open answered: the notebook it replaces goes, its session closed
+  -- on the backend that holds it. Nothing of it draws from here on: an output
+  -- sync or a refresh still on its way would land in the new notebook's buffer.
+  local replaced = ctx.replaced
+  if replaced and Notebook.get(replaced.buf) == replaced then
+    replaced.reloading = true
+    local old = M._live_client(replaced)
+    if old then M._close_session(old, replaced.session_id) end
+    Notebook.remove(replaced.buf)
+    -- the old session's kernel went with it, and no note says so
+    api_tell("_on_notebook_replaced", replaced.buf)
+    -- this notebook's images only: another notebook's stay in the terminal
+    pcall(Image.release_buffer, replaced.buf)
+    -- A notebook-aware server (ty) still holds the old document, and on
+    -- reopen the same client re-attaches, which is taken as already open,
+    -- so it never saw the notebook as read again. Close it so the change
+    -- that follows opens it afresh.
+    pcall(function() require("jupynvim.lsp").close(replaced.buf) end)
+  end
+
   -- Create or reuse the buffer of exactly this file (bufadd never takes a
   -- name this path is only part of or matches as a pattern, which
   -- bufnr(abs, true) did)
-  local buf = vim.fn.bufadd(abs)
-  vim.api.nvim_buf_set_name(buf, abs)
+  local buf = ctx.buf or vim.fn.bufadd(abs)
+  local was_named = ctx.buf and vim.api.nvim_buf_get_name(buf) or nil
+  -- A placeholder already carries its name. Setting it again, on a buffer a
+  -- window shows, makes the buffer its own alternate file.
+  if not (ctx.buf and buffer_named(abs) == buf) then
+    -- a placeholder named relative to the remote's home, shown: the rename
+    -- makes its old name, which goes below, the window's alternate file
+    local alts = {}
+    if ctx.buf then
+      for _, w in ipairs(vim.fn.win_findbuf(buf)) do alts[w] = window_alt(w) end
+    end
+    vim.api.nvim_buf_set_name(buf, abs)
+    for w, alt in pairs(alts) do set_window_alt(w, alt) end
+  end
+  -- A placeholder named relative to the remote's home was renamed to the
+  -- name the backend opened: the old name is left behind as a buffer of its
+  -- own, which a later :edit of it would read as a file of this machine.
+  if was_named and was_named ~= vim.api.nvim_buf_get_name(buf) then
+    local stale = vim.fn.bufexists(was_named) == 1 and vim.fn.bufadd(was_named) or -1
+    if stale > 0 and stale ~= buf and not Notebook.get(stale) then
+      pcall(vim.api.nvim_buf_delete, stale, { force = true })
+    end
+  end
   -- acwrite forces :w through our BufWriteCmd. With "" Neovim sometimes
   -- falls through to native write that dumps the visible cell-rendered
   -- text to disk, breaking save. Neovim's vim.lsp.enable callback
@@ -782,58 +1395,64 @@ function M.open(path, opts)
   -- before anything can send a request for it
   nb.alias = alias
   vim.b[buf].jupynvim_alias = alias
-  nb.notebook_meta = { language = ft }
+  -- the backend process that answered this open holds the notebook's session
+  -- (recovery finds the notebooks a dead backend left through it)
+  nb.client = cl
+  -- label: the language the file names, shown in the footers until a kernel starts
+  nb.notebook_meta = { language = ft, label = Notebook.label_from_metadata(snap.metadata) }
+  -- The kernel the open started: the notebook knows its start is in flight
+  -- before anything can ask for a run.
+  if result.kernel_start == "started" then
+    M.start_kernel(buf, nil, { carried = true })
+  end
   -- the undo file read back below holds outputs as the last save showed them
   local uf = vim.api.nvim_buf_call(buf, function() return vim.fn.undofile(abs) end)
   M._restore_views(nb, uf)
-  M._populate_buffer(nb)
+  -- BufReadCmd pre-populates the buffer with one empty placeholder line per
+  -- on-disk json line so plugins like snacks picker can call
+  -- nvim_win_set_cursor without "Cursor position outside buffer" errors.
+  -- _populate_buffer then replaces those placeholders with the rendered
+  -- cells, and neither write may leave an undo step: a fresh `u` after open
+  -- would jump back to a buffer of N empty lines under one giant "Markdown"
+  -- cell. With 'undolevels' at -1 a change is not recorded and the history
+  -- before it is dropped (the way :help clear-undo does it, without an
+  -- insert that fires InsertEnter).
+  do
+    local prev = vim.bo[buf].undolevels
+    vim.bo[buf].undolevels = -1
+    local ok, err = pcall(M._populate_buffer, nb)
+    vim.bo[buf].undolevels = prev
+    if not ok then error(err, 0) end
+  end
   -- Snapshot the rendered buffer text as the "saved" baseline. TextChanged
   -- compares against this to decide whether to force modified=true. Without
   -- a baseline, an open with no edits would still flip modified on the
   -- first internal repaint that fires TextChanged.
   nb.saved_hash = vim.fn.sha256(
     table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
-  -- Wipe undo history. BufReadCmd pre-populates the buffer with one empty
-  -- placeholder line per on-disk json line so plugins like snacks picker
-  -- can call nvim_win_set_cursor without "Cursor position outside buffer"
-  -- errors. _populate_buffer then replaces those placeholders with the
-  -- rendered cells. Both writes land in the undo history, so a fresh `u`
-  -- after open jumps back to a buffer of N empty lines under one giant
-  -- "Markdown" cell. Clearing undolevels (then restoring) discards the
-  -- pre-edit history without affecting future edits.
-  do
-    local prev = vim.bo[buf].undolevels
-    -- Force modifiable for the no-op insert: after :bd + reopen the reused
-    -- buffer can come back with 'modifiable' off (cellmode leaves it off in
-    -- command mode), which made this normal! a<BS> throw E21.
-    local prev_mod = vim.bo[buf].modifiable
-    vim.bo[buf].modifiable = true
-    vim.bo[buf].undolevels = -1
-    vim.api.nvim_buf_call(buf, function()
-      vim.cmd('exe "normal! a \\<BS>\\<Esc>"')
-    end)
-    vim.bo[buf].undolevels = prev
-    vim.bo[buf].modifiable = prev_mod
-    -- The no-op insert/backspace bumps `modified` even though buffer text is
-    -- unchanged. Reset it so :q doesn't prompt to save on a freshly-opened
-    -- file the user hasn't actually edited.
-    vim.bo[buf].modified = false
-  end
-  -- Enable persistent undo so `u` works across nvim sessions. The undo file
-  -- is keyed by the .ipynb absolute path; cell ids in the file are stable
-  -- across opens, so replaying undo entries through replace_cells matches
-  -- cells correctly. Vim's normal-load path auto-reads the undo file, but
-  -- our BufReadCmd hijack bypasses that, so we rundo manually here.
-  vim.bo[buf].undofile = true
-  vim.api.nvim_buf_call(buf, function()
-    if uf ~= "" and vim.fn.filereadable(uf) == 1 then
-      pcall(vim.cmd, "silent! rundo " .. vim.fn.fnameescape(uf))
-    end
-  end)
+  -- the populate must not leave `modified` set, so :q does not prompt to save
+  -- a freshly-opened file the user hasn't actually edited
+  vim.bo[buf].modified = false
+  read_undo(buf, uf)
   -- the cell guard's undo numbers from the populate above named states the
   -- wipe and the rundo replaced
   M._start_history(nb, uf)
   M._attach_autocmds(buf)
+  -- The first render now, before the screen is first drawn with the notebook
+  -- in it (the command mode cellmode.attach enters redraws at once, and the
+  -- render it asks for comes on a later turn of the loop): drawn later, the
+  -- first paint was the buffer's bare lines, with no cell frames and no rows
+  -- for the images, and the notebook moved under the user a moment after it
+  -- showed (D32: the first paint is the notebook as it stays). The render
+  -- cellmode asks for draws it again once the window is set up below. It
+  -- draws in the mode the notebook opens in (command): in the mode cellmode
+  -- gives a buffer it does not know yet (edit), a markdown or raw cell 1 was
+  -- its edit box in the first frame, and the notebook moved up a moment later.
+  do
+    require("jupynvim.notebook.cellmode").opening(buf)
+    local w = vim.fn.bufwinid(buf)
+    pcall(Render.refresh_sync, nb, w ~= -1 and w or vim.api.nvim_get_current_win(), { defer_images = true })
+  end
   Keymaps.attach(buf, M)
   require("jupynvim.notebook.cellmode").attach(buf, M)
 
@@ -841,8 +1460,23 @@ function M.open(path, opts)
   -- option-setting that follows. Without this, win_findbuf is empty and
   -- conceallevel doesn't get applied before the first redraw - which made
   -- the literal "# %%[jupynvim:cell-sep]" markers flash visible on open.
-  vim.api.nvim_set_current_buf(buf)
-  local cur_win = vim.api.nvim_get_current_win()
+  -- An open that showed a placeholder fills it where it is shown: the
+  -- window the user is in when that shows it, else the first that does.
+  -- With none showing it (the user went elsewhere) the notebook is shown
+  -- here, in the current window.
+  local cur_win
+  local placeholder_wins = ctx.buf and vim.fn.win_findbuf(buf) or {}
+  if #placeholder_wins > 0 then
+    cur_win = vim.api.nvim_get_current_win()
+    if not vim.tbl_contains(placeholder_wins, cur_win) then cur_win = placeholder_wins[1] end
+  else
+    vim.api.nvim_set_current_buf(buf)
+    cur_win = vim.api.nvim_get_current_win()
+  end
+  -- A read typed in the window the cursor is in (an :edit in a zen float) has
+  -- the buffer current there already: no BufEnter follows the attach above, so
+  -- this window is the notebook's own from here (see _place_win).
+  if cur_win == M._entered_win then nb._user_win = cur_win end
   M._disable_indent_guides(buf)
 
   -- Force a single window for the notebook buffer. Other plugins (LazyVim
@@ -887,15 +1521,65 @@ function M.open(path, opts)
   -- Restore where the cursor last sat (each cell's remembered line + the active
   -- position) from the sidecar, so reopening lands you where you left off.
   pcall(M._restore_cursor_positions, nb, buf, cur_win)
+  -- the frames exist before anything can paint, FileType handlers included
+  Render.render_now(nb, cur_win)
 
+  -- The language servers wait for the first frame: M._after_paint attaches
+  -- them with the interpreter the kernel's start names (kernel_starting),
+  -- which pyright needs in its settings to resolve imports the way the kernel
+  -- does.
+  nb.kernel_python_path = nil
+  nb.kernel_extra_paths = {}
+  M._attach_language(nb, { open = true })
+
+  done_opening(abs)
+  -- What the backend said of the kernel's start before the notebook existed (an
+  -- open that waited in the event loop) is told now, in the order it came,
+  -- to a notebook that is built and shown.
+  M._drain_early_kernel(sid)
+  -- The first frame goes out now, before anything that has no part in it:
+  -- the language servers, the interpreter's site-packages and the kernel's
+  -- start run after it (M._after_paint, a start the open did not carry).
+  -- A notice or a timer that ran inside the open would delay it.
+  pcall(vim.cmd, "redraw")
+  vim.schedule(function() M._after_paint(buf, nb) end)
+  -- a backend that does not carry the start (an older one, or a path still
+  -- relative to a remote home) is asked by the RPC, as before
+  if result.kernel_start ~= "started" then
+    -- the start is in flight from here: a run asked for before it is sent
+    -- waits for it, and a plain start (the start key, the API) joins it, as it
+    -- joins a start whose request went out (M.start_kernel): it takes the
+    -- start's join number now
+    local seq = M._begin_start(nb)
+    nb.kernel_starting = true
+    nb._start_ask = M._kernel_ask(nb)
+    vim.schedule(function() M._start_marked(buf, nil, seq) end)
+  end
+
+  return buf
+end
+
+-- What a read of the buffer takes and no model holds, given back once the text
+-- is in: the filetype with its syntax, ftplugin and indent, the treesitter scope
+-- and the language clients. :e! takes all of it, as it unloads the buffer. An
+-- open ends here, and so does a read that stays on the notebook it had
+-- (M._put_back), so the two cannot differ. The language servers of an open
+-- (opts.open) wait for its first frame: M._after_paint attaches them with the
+-- interpreter the kernel's start names. A notebook put back knows its
+-- interpreter, and they attach at once. The buffer may be hidden by then
+-- (:bufdo e!), and shows in no window.
+function M._attach_language(nb, opts)
+  opts = opts or {}
+  local buf = nb.buf
+  local ft = nb.notebook_meta.language
   -- Set filetype AFTER buffer display + window setup so FileType-driven
-  -- plugins (treesitter, snippets, copilot) see a fully-prepared buffer.
+  -- plugins (treesitter, snippets, completion) see a fully-prepared buffer.
   -- Setting `filetype` fires FileType, which in turn loads ftplugin/indent
   -- via Neovim's runtime autocmds. For buffers created via nvim_buf_set_lines
   -- (instead of `:edit`) the indent file occasionally doesn't get sourced;
   -- explicitly source it so `for i in range(...):<CR>` auto-indents.
   vim.bo[buf].filetype = ft
-  vim.api.nvim_win_call(cur_win, function()
+  vim.api.nvim_buf_call(buf, function()
     pcall(vim.cmd, "runtime! ftplugin/" .. ft .. ".vim")
     pcall(vim.cmd, "runtime! ftplugin/" .. ft .. "/*.vim")
     pcall(vim.cmd, "runtime! indent/" .. ft .. ".vim")
@@ -917,72 +1601,26 @@ function M.open(path, opts)
   -- cells are highlighted even if no edit (which also re-syncs) ever happens.
   pcall(M._sync_treesitter_ranges, nb)
 
-  -- Look up the kernel python BEFORE LSP attaches so we can inject
-  -- settings.python.pythonPath + analysis.extraPaths into the config.
-  -- basedpyright doesn't execute the interpreter to discover sys.path - it
-  -- probes the filesystem under <pythonPath>/../lib/.../site-packages. With
-  -- Homebrew Python that path is empty (numpy actually lives at
-  -- /opt/homebrew/lib/python3.14/site-packages). We run the kernel python
-  -- once to harvest its real site-packages directories.
-  local py_path
-  local extra_paths = {}
-  local is_remote = alias ~= nil
-  -- Local-only: .venv discovery walks the local filesystem and the python
-  -- introspection runs locally. For remote notebooks the kernel lives on the
-  -- remote backend; the LSP work that wants sys.path won't make sense anyway
-  -- until we implement Phase 6 (remote LSP relay). Skip both for now.
-  -- Python notebooks only. For any other kernel argv[1] is its own runtime,
-  -- and probing it with `-c "import sys"` handed a julia binary to pyright
-  -- as the python path.
-  if not is_remote and ft == "python" then
-    if M.config.auto_venv ~= false then
-      local nb_dir = vim.fn.fnamemodify(abs, ":h")
-      py_path = find_local_venv_python(nb_dir)
+  if not opts.open then
+    -- Clients the read took that no configuration here starts again: a remote's
+    -- relayed server, one a plugin attached. Before the attach below, which then
+    -- finds them in place instead of starting more.
+    for _, id in ipairs(nb._read_clients or {}) do
+      local client = vim.lsp.get_client_by_id(id)
+      if client and not client:is_stopped() then pcall(vim.lsp.buf_attach_client, buf, id) end
     end
-    if not py_path then
-      local kspec_name = (snap.metadata and snap.metadata.kernelspec and snap.metadata.kernelspec.name) or "python3"
-      local kerr, kres = cl:call_sync("list_kernels", {}, 2000)
-      if not kerr and type(kres) == "table" then
-        for _, k in ipairs(kres) do
-          if k.name == kspec_name and k.argv and k.argv[1] then
-            py_path = k.argv[1]
-            break
-          end
-        end
-      end
-    end
-    -- Belt-and-braces: even when is_remote is false, refuse to spawn a
-    -- python that isn't executable here. A stale local kernelspec pointing
-    -- at a remote-only path (PSC anaconda etc) was producing E475.
-    if py_path and vim.fn.executable(py_path) == 1 then
-      local sys_path = vim.fn.system({ py_path, "-c", "import sys; print('\\n'.join(p for p in sys.path if p))" })
-      if vim.v.shell_error == 0 then
-        for line in sys_path:gmatch("[^\r\n]+") do
-          if line:find("site%-packages") or line:find("dist%-packages") then
-            table.insert(extra_paths, line)
-          end
-        end
-      end
-    elseif py_path then
-      Log.warn("kernel python path '" .. py_path .. "' is not executable locally; skipping sys.path probe")
-      py_path = nil
-    end
+    M._attach_lsp(buf, ft, nb.kernel_python_path, nb.kernel_extra_paths)
+    -- Kernel-backed completion + hover via virtual LSP. Language-agnostic:
+    -- the kernel's complete_request/inspect_request handle the actual work,
+    -- so the same code path serves Python, Julia, R, anything with a kernel.
+    -- Asked of the notebook's own backend, and only while it runs.
+    pcall(function()
+      require("jupynvim.lsp.kernel").attach(buf,
+        function() return Notebook.get(buf) end,
+        function() return M._live_client(Notebook.get(buf)) end)
+    end)
+    Render.refresh(nb, vim.fn.bufwinid(buf))
   end
-  nb.kernel_python_path = py_path
-  nb.kernel_extra_paths = extra_paths
-  M._attach_lsp(buf, ft, py_path, extra_paths)
-  -- Kernel-backed completion + hover via virtual LSP. Language-agnostic:
-  -- the kernel's complete_request/inspect_request handle the actual work,
-  -- so the same code path serves Python, Julia, R, anything with a kernel.
-  -- Asked of the notebook's own backend, and only while it runs.
-  pcall(function()
-    require("jupynvim.lsp.kernel").attach(buf,
-      function() return Notebook.get(buf) end,
-      function() return M._live_client(Notebook.get(buf)) end)
-  end)
-
-  Render.refresh(nb, cur_win)
-  done_opening(abs)
 
   -- Fast follow-up render + redraw. The first paint can be incomplete if the
   -- user fires a command the instant the notebook opens (e.g. run-all), so
@@ -1009,199 +1647,113 @@ function M.open(path, opts)
       if vim.api.nvim_buf_is_valid(buf) then pcall(M._sync_treesitter_ranges, nb) end
     end, delay)
   end
-
-  -- Auto-start kernel based on notebook metadata
-  vim.defer_fn(function() M.start_kernel(buf) end, 50)
-  return buf
 end
 
--- Attach LSP clients manually. Two problems we work around here:
---
--- 1. Many LazyVim-style configs lazy-load nvim-lspconfig / mason-lspconfig on
---    `BufReadPre, BufNewFile`. But .ipynb opens go through our `BufReadCmd`
---    hijack, and Vim's "Cmd" events SUPPRESS BufReadPre, so the LSP plugin
---    never loads → vim.lsp._enabled_configs stays empty. We force-load it
---    via lazy.nvim's API.
---
--- 2. Even with configs registered, Neovim's own FileType callback for
---    vim.lsp.enable bails on `buftype ~= ''` (runtime/lua/vim/lsp.lua,
---    lsp_enable_callback). We need buftype='acwrite' for save hijack, so
---    we replicate the callback body (filetype filter + vim.lsp.start) but
---    skip the buftype guard.
-function M._attach_lsp(buf, ft, py_path, extra_paths)
-  -- Force-load any LSP plugins gated on BufReadPre that our BufReadCmd skipped.
-  -- Only attempt plugins lazy.nvim actually knows about. Without the per-name
-  -- check, lazy.load emits "Plugin X not found" notifications for users who
-  -- don't have nvim-lspconfig / mason installed. (Reported in #6 by medwatt.)
+-- What waits for the first frame: the kernel's completion and hover, and the
+-- language servers. A python notebook's servers are given the interpreter the
+-- kernel's spec names and its site-packages (basedpyright does not run the
+-- interpreter to find them: it probes the filesystem under
+-- <pythonPath>/../lib, and with Homebrew Python that path is empty), so they
+-- wait for kernel_starting, which the backend sends right after it resolves
+-- the kernel, and for the probe of the interpreter, a process that runs once
+-- for an interpreter and is then remembered (backend/probes.lua). A remote
+-- notebook's kernel is not on this machine, so it and any other language
+-- attach at once.
+function M._after_paint(buf, nb)
+  if not vim.api.nvim_buf_is_valid(buf) or Notebook.get(buf) ~= nb then return end
+  local ft = (nb.notebook_meta or {}).language or "python"
+  -- the commands of the formatter plugins that read the whole buffer, on this notebook from its first frame
+  -- (the servers below wait for the kernel's interpreter; lsp/savehooks.lua)
+  pcall(function() require("jupynvim.lsp.savehooks").install(buf) end)
+  -- Kernel-backed completion + hover via virtual LSP. Language-agnostic:
+  -- the kernel's complete_request/inspect_request handle the actual work,
+  -- so the same code path serves Python, Julia, R, anything with a kernel.
+  -- Asked of the notebook's own backend, and only while it runs.
   pcall(function()
-    local ok_lazy, lazy = pcall(require, "lazy")
-    if not ok_lazy then return end
-    local known = require("lazy.core.config").plugins or {}
-    local to_load = {}
-    for _, name in ipairs({ "nvim-lspconfig", "mason-lspconfig.nvim", "mason.nvim" }) do
-      if known[name] then table.insert(to_load, name) end
-    end
-    if #to_load > 0 then lazy.load({ plugins = to_load }) end
+    require("jupynvim.lsp.kernel").attach(buf,
+      function() return Notebook.get(buf) end,
+      function() return M._live_client(Notebook.get(buf)) end)
   end)
-  -- Some setups also register configs by firing BufReadPre at FileType time.
-  pcall(vim.api.nvim_exec_autocmds, "BufReadPre", { buffer = buf, modeline = false })
-
-  local lsp = vim.lsp
-  if not (lsp and lsp.config and lsp._enabled_configs) then
-    pcall(vim.cmd, "LspStart")
+  if nb.alias or ft ~= "python" then
+    M._attach_lsp(buf, ft, nil, {})
     return
   end
-  if not next(lsp._enabled_configs) then
-    -- No configs registered yet; try once more after a short defer in case
-    -- mason-lspconfig is still finishing its async registry refresh.
-    vim.defer_fn(function()
-      if vim.api.nvim_buf_is_valid(buf) then M._attach_lsp(buf, ft, py_path, extra_paths) end
-    end, 200)
-    return
-  end
-  -- LSP servers the user blocked from attaching to jupynvim buffers. ty,
-  -- for example, treats `.ipynb` URIs as raw notebooks and emits a
-  -- "Failed to read notebook ... isn't valid JSON" diagnostic on every
-  -- buffer because our rendered cell view isn't JSON.
-  local blocklist = {}
-  for _, n in ipairs(M.config.lsp_blocklist or {}) do blocklist[n] = true end
-  for name in pairs(lsp._enabled_configs) do
-    if blocklist[name] then goto continue end
-    local config = lsp.config[name]
-    local ft_ok = config
-      and (not config.filetypes or vim.tbl_contains(config.filetypes, ft))
-    if ft_ok then
-      local cfg = vim.deepcopy(config)
-      -- Force Full sync ONLY for Python LSPs. The cleaned-text patch in
-      -- jupynvim.lsp's _buf_get_full_text only blanks markdown for Python
-      -- (basedpyright would otherwise parse markdown as code), and Full
-      -- sync routes didChange through that patch. For Julia/R/etc. there's
-      -- no cleaning to apply, and forcing Full sync can destabilise some
-      -- servers (julials dies on startup with Full sync). Default to
-      -- whatever sync the server announces.
-      if name == "basedpyright" or name == "pyright" or name == "pylsp" or name == "ruff" then
-        require("jupynvim.lsp").force_full_sync(cfg)
-      end
-      -- Inject the kernel's interpreter AND its real site-packages dirs.
-      -- pythonPath alone is not enough for basedpyright because it probes
-      -- <pythonPath>/../lib for site-packages instead of running the
-      -- interpreter, and Homebrew Python's site-packages live elsewhere.
-      if py_path and py_path ~= ""
-         and (name == "basedpyright" or name == "pyright" or name == "pylsp" or name == "ruff") then
-        cfg.settings = vim.tbl_deep_extend("force", cfg.settings or {}, {
-          python = { pythonPath = py_path, analysis = { extraPaths = extra_paths or {} } },
-          basedpyright = {
-            python = { pythonPath = py_path },
-            analysis = { extraPaths = extra_paths or {} },
-          },
-        })
-        cfg.init_options = vim.tbl_deep_extend("force", cfg.init_options or {}, {
-          settings = {
-            python = { pythonPath = py_path },
-            basedpyright = { analysis = { extraPaths = extra_paths or {} } },
-          },
-        })
-      end
-      -- For Mason's julials wrapper: the wrapper script hard-fails with
-      -- "Usage: julia-lsp <julia-env-path>" when launched without an env
-      -- path. nvim-lspconfig + mason-lspconfig set this via a before_init
-      -- hook, but in our manual vim.lsp.start path before_init's mutation
-      -- of cfg.cmd doesn't always reach the process spawn. Resolve the env
-      -- path ourselves and set cfg.cmd directly so the spawn always sees it.
-      if name == "julials" then
-        if not cfg.julia_env_path then
-          local home = vim.env.HOME or os.getenv("HOME")
-          if home then
-            local guess = home .. "/.julia/environments"
-            local entries = vim.fn.glob(guess .. "/v*", true, true)
-            table.sort(entries, function(a, b) return a > b end)  -- newest first
-            if entries[1] and vim.fn.isdirectory(entries[1]) == 1 then
-              cfg.julia_env_path = entries[1]
-            end
-          end
-        end
-        if cfg.julia_env_path then
-          cfg.cmd = { "julia-lsp", vim.fn.expand(cfg.julia_env_path) }
-        end
-      end
-      local python_server = name == "basedpyright" or name == "pyright" or name == "pylsp" or name == "ruff"
-      local opts = {
-        bufnr = buf,
-        -- Don't reuse a client started for a different interpreter, or its
-        -- settings.python.pythonPath would not apply. One started for this
-        -- interpreter and root is fine to reuse. Refusing every client made
-        -- each reopen of a notebook start another pyright and leave the old
-        -- one running with no buffer.
-        reuse_client = (py_path or python_server) and function(client, conf)
-          if client:is_stopped() or client.name ~= conf.name
-             or client.config.root_dir ~= conf.root_dir then
-            return false
-          end
-          if not python_server then return true end
-          -- It must sync in full, as force_full_sync set it up above: the
-          -- cleaned text in jupynvim.lsp only reaches the server that way.
-          -- One vim.lsp.enable started for a .py file syncs incrementally,
-          -- and taking it over sent the notebook's raw markdown and output
-          -- lines to the server.
-          if (client.flags or {}).allow_incremental_sync ~= false then return false end
-          -- A Python server is pointed at ONE notebook's kernel for every
-          -- buffer it serves (_sync_lsp_python_path), so one another notebook
-          -- is using is not shared: switching that notebook's kernel would
-          -- move this one's imports too. One no buffer uses, left behind by
-          -- :bdelete, is reused whatever its interpreter; LspAttach points
-          -- it at this notebook's. Refusing those made every reopen start
-          -- another server and leave the old one running.
-          for b in pairs(client.attached_buffers or {}) do
-            if b ~= buf then return false end
-          end
-          return true
-        end or cfg.reuse_client,
-        _root_markers = cfg.root_markers,
-      }
-      -- Fallback root_dir for servers whose strict root_markers don't match.
-      -- Mason's julia-lsp wrapper hard-fails without an env-path argument
-      -- (which nvim-lspconfig builds from root_dir), so we'd see "Client
-      -- julials quit with exit code 1" for any notebook outside a Julia
-      -- project. Use the buffer's directory as a last resort so the LSP
-      -- always has SOME root to work with. Only applies if the config didn't
-      -- already specify a root_dir.
-      local function resolve_root(root_dir)
-        if not root_dir or root_dir == "" then
-          local bufpath = vim.api.nvim_buf_get_name(buf)
-          if bufpath ~= "" then
-            root_dir = vim.fs.dirname(bufpath)
-          end
-        end
-        return root_dir
-      end
-      local function start_with_log()
-        local ok, res = pcall(lsp.start, cfg, opts)
-        if not ok then
-          vim.schedule(function()
-            vim.notify(("jupynvim LSP %s: %s"):format(name, tostring(res)),
-              vim.log.levels.WARN)
-          end)
-        end
-      end
-      if type(cfg.root_dir) == "function" then
-        cfg.root_dir(buf, function(root_dir)
-          cfg.root_dir = resolve_root(root_dir)
-          vim.schedule(function()
-            if vim.api.nvim_buf_is_valid(buf) then start_with_log() end
-          end)
-        end)
-      else
-        if not cfg.root_dir and cfg.root_markers then
-          local found = vim.fs.root(buf, cfg.root_markers)
-          cfg.root_dir = resolve_root(found)
-        elseif not cfg.root_dir then
-          cfg.root_dir = resolve_root(nil)
-        end
-        start_with_log()
-      end
+  M._with_kernel_python(nb, function(py)
+    if not vim.api.nvim_buf_is_valid(buf) or Notebook.get(buf) ~= nb then return end
+    if not py then
+      M._attach_lsp(buf, ft, nil, {})
+      return
     end
-    ::continue::
+    require("jupynvim.backend.probes").site_paths(py, function(extra)
+      if not vim.api.nvim_buf_is_valid(buf) or Notebook.get(buf) ~= nb then return end
+      nb.kernel_python_path, nb.kernel_extra_paths = py, extra
+      nb._lsp_py, nb._lsp_extra = py, extra
+      M._attach_lsp(buf, ft, py, extra)
+    end)
+  end)
+end
+
+-- `cb(py)` with the interpreter of the notebook's kernel as soon as it is
+-- known: the first argument of its spec when that is a python this machine
+-- can run, nil when it is not, when the start failed or when none is running.
+-- While a start is in flight and has not named its spec yet, `cb` waits.
+function M._with_kernel_python(nb, cb)
+  local spec = nb.kernel_spec
+  if spec then
+    local py = type(spec.argv) == "table" and spec.argv[1] or nil
+    local is_py = tostring(spec.language or ""):lower() == "python"
+    cb(is_py and type(py) == "string" and vim.fn.executable(py) == 1 and py or nil)
+    return
   end
+  if not nb.kernel_starting then
+    cb(nil)
+    return
+  end
+  nb._spec_waiters = nb._spec_waiters or {}
+  table.insert(nb._spec_waiters, cb)
+end
+
+-- the notebook's kernel spec is known (or the start failed: spec nil): every
+-- waiter of _with_kernel_python goes on
+local function flush_spec_waiters(nb)
+  local waiters = nb._spec_waiters
+  nb._spec_waiters = nil
+  if not waiters then return end
+  for _, w in ipairs(waiters) do
+    local ok, err = pcall(M._with_kernel_python, nb, w)
+    if not ok then Log.warn("kernel python waiter: " .. tostring(err)) end
+  end
+end
+M._flush_spec_waiters = flush_spec_waiters
+
+-- A start whose number and in-flight mark were taken when it was decided on
+-- (the open's own, for a backend that does not carry it; the picker's): it is
+-- made here, and when its request cannot even be made (a remote backend that
+-- could not be reached) nothing is in flight any more, so the runs and the
+-- language server that wait for it go on. The error is raised as before.
+function M._start_marked(buf, kernel_name, seq)
+  local nb = Notebook.get(buf)
+  local ok, err = pcall(M.start_kernel, buf, kernel_name, { seq = seq })
+  if ok then return end
+  if nb and Notebook.get(buf) == nb and nb._start_seq == seq then
+    nb.kernel_starting = nil
+    flush_spec_waiters(nb)
+    M._fail_pending_runs(nb)
+    -- the plain starts that joined it get its error, once
+    local waiters = nb._start_waiters
+    nb._start_waiters = nil
+    for _, w in ipairs(waiters or {}) do
+      local wok, werr = pcall(w, tostring(err), nil)
+      if not wok then Log.warn("start waiter: " .. tostring(werr)) end
+    end
+  end
+  error(err, 0)
+end
+
+-- Attach LSP clients manually: lua/jupynvim/lsp/init.lua (M.attach) says why
+-- and how.
+function M._attach_lsp(buf, ft, py_path, extra_paths)
+  return require("jupynvim.lsp").attach(buf, ft, py_path, extra_paths)
 end
 
 -- ---------- cell boundaries ----------
@@ -1685,6 +2237,9 @@ end
 -- <BS> that broke a boundary, and ":s/x/y/ | w" saves before TextChanged
 -- fires at all, so both synced a broken layout into the cells.
 function M._sync_model(nb)
+  -- Being read again, the buffer holds placeholder lines, not the notebook;
+  -- closed, it holds nothing, and the model is the truth.
+  if nb.reloading or not vim.api.nvim_buf_is_loaded(nb.buf) then return end
   if nb._good and vim.api.nvim_buf_get_changedtick(nb.buf) ~= nb._guard_tick then
     M._guard_boundaries(nb)
   end
@@ -1806,6 +2361,11 @@ function M._populate_buffer(nb, how)
   end)
   M._record_boundaries(nb, before, how)
   vim.bo[nb.buf].modified = false
+  -- the rows just written are what to_lines built: the colors paint from them
+  for _, c in ipairs(nb.cells) do
+    if c.cell_type == "code" then Notebook._shown_set(c) end
+  end
+  OT.await(8)
   -- cell command mode keeps the buffer non-modifiable; restore the lock
   -- after this (possibly async) repopulation
   if require("jupynvim.notebook.cellmode").is_command(nb.buf) then
@@ -1851,6 +2411,57 @@ function M._populate_buffer(nb, how)
   M._sync_treesitter_ranges(nb)
 end
 
+-- A read of the notebook (:e!, or :edit after :bdelete) unloaded the buffer
+-- before the open ran: its text and autocommands went, and what M._attach_language
+-- gives back, and after :bdelete its b: vars, keys and cell mode as well (Neovim
+-- itself gives the window its options back). It did not end in a new notebook
+-- (the backend is gone, the file no longer parses, the open was refused), so the
+-- model and its session are as they were: the buffer gets them back, as the open
+-- built them. The undo history is the open's too, read back from the undo file
+-- when it fits, and the buffer reads as modified when it differs from what was
+-- last saved.
+function M._put_back(nb)
+  local buf = nb.buf
+  nb.reloading = nil
+  -- wiped during the wait, when it had no autocommand to close the session
+  if not vim.api.nvim_buf_is_valid(buf) then
+    local cl = M._live_client(nb)
+    if cl then cl:call("close", { session_id = nb.session_id }, function() end) end
+    Notebook.remove(buf)
+    return
+  end
+  -- :bdelete resets the b: vars with the keys and the options. :e! keeps them,
+  -- and the place each cell remembers, which attaching again would forget.
+  local closed = vim.b[buf].jupynvim_filetype == nil
+  if closed then
+    vim.b[buf].jupynvim_filetype = nb.notebook_meta.language
+    vim.b[buf].jupynvim_alias = nb.alias
+    vim.bo[buf].swapfile = false
+  end
+  M._populate_buffer(nb)
+  wipe_undo(buf)
+  local uf = vim.api.nvim_buf_call(buf, function() return vim.fn.undofile(nb.path) end)
+  read_undo(buf, uf)
+  M._start_history(nb, uf)
+  M._attach_autocmds(buf)
+  -- every time: it binds again after the FileType below, whose plugins map the
+  -- same keys buffer-locally, as after an open
+  Keymaps.attach(buf, M)
+  if closed then
+    require("jupynvim.notebook.cellmode").attach(buf, M)
+    pcall(M._restore_cursor_positions, nb, buf, vim.fn.bufwinid(buf))
+  end
+  for win, view in pairs(nb._read_views or {}) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+      vim.api.nvim_win_call(win, function() vim.fn.winrestview(view) end)
+    end
+  end
+  nb._read_views = nil
+  local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  vim.bo[buf].modified = vim.fn.sha256(text) ~= nb.saved_hash
+  M._attach_language(nb)
+end
+
 -- Restrict the treesitter Python parser to code-cell line ranges only.
 -- Markdown cells contain words like "with both side bars" that the Python
 -- parser tries to interpret as a `with` statement, which throws it into
@@ -1860,7 +2471,7 @@ end
 -- parser to ignore everything outside these byte ranges, so the Python
 -- AST sees only code.
 function M._sync_treesitter_ranges(nb)
-  if not vim.treesitter then return end
+  if not vim.treesitter or not vim.api.nvim_buf_is_loaded(nb.buf) then return end
   local ft = vim.bo[nb.buf].filetype
   local ok, parser = pcall(vim.treesitter.get_parser, nb.buf,
     vim.treesitter.language.get_lang(ft) or ft)
@@ -1993,14 +2604,13 @@ function M._attach_autocmds(buf)
     end,
   })
 
+  -- A Vimscript command, not a Lua callback: `call interrupt()` in a Vimscript
+  -- autocommand stops the rest of the typed line or mapping (an error raised
+  -- from a Lua callback does not), which is what a failed write of a plain
+  -- file does (M._bufwrite).
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     group = group, buffer = buf,
-    callback = function()
-      local nb = Notebook.get(buf)
-      if not nb then return end
-      M._save(nb)
-      pcall(M._persist_cursor_positions, nb, buf)
-    end,
+    command = ("if !v:lua.require'jupynvim'._bufwrite(%d, 'nb') | call interrupt() | endif"):format(buf),
   })
   -- LSP may attach after the kernel started (timing depends on lazy
   -- loading). If so, the start_kernel didChangeConfiguration call missed
@@ -2015,17 +2625,15 @@ function M._attach_autocmds(buf)
       for _, n in ipairs(M.config.lsp_blocklist or {}) do blocklist[n] = true end
       local client = vim.lsp.get_client_by_id(args.data.client_id)
       if client and blocklist[client.name] then
-        pcall(vim.lsp.buf_detach_client, args.buf, args.data.client_id)
+        require("jupynvim.lsp").detach(args.buf, args.data.client_id)
         return
       end
       local nb = Notebook.get(buf)
-      -- For clients that advertise notebookDocumentSync (ty etc.), send
-      -- the LSP notebook protocol's didOpen so they receive proper cell
-      -- structure instead of choking on our rendered-cell textDocument view.
+      -- Bridge the client: a server without notebook support gets the code
+      -- view, one that advertises notebookDocumentSync (ty etc.) the LSP
+      -- notebook protocol, instead of choking on our rendered-cell view.
       if nb and client then
-        pcall(function()
-          require("jupynvim.lsp.notebook").on_attach(buf, nb, client)
-        end)
+        pcall(function() require("jupynvim.lsp").on_attach(buf, client) end)
       end
       if nb and nb.kernel_python_path then
         vim.schedule(function()
@@ -2073,9 +2681,11 @@ function M._attach_autocmds(buf)
       -- treesitter region updates, etc.) that fire TextChanged but don't
       -- actually change visible text.
       -- Only while the flag is off: setting it again when it is on marks the
-      -- status lines and the window for another redraw, and a typed key then
-      -- brought two redraw cycles instead of one (and the hash of the whole
-      -- buffer on every key).
+      -- status lines and the window for another redraw, so a typed key brought
+      -- two redraw cycles instead of one (and the hash of the whole buffer on
+      -- every key), and every frame of a stream output (its text change lands
+      -- here) paid a second flush for it. A buffer that is modified stays so,
+      -- whatever the hash says, so there is nothing to compare either.
       if nb.saved_hash and not vim.bo[buf].modified then
         local current = vim.fn.sha256(table.concat(lines, "\n"))
         if current ~= nb.saved_hash then
@@ -2123,21 +2733,92 @@ function M._attach_autocmds(buf)
       end
       Render.refresh(nb, vim.fn.bufwinid(buf))
       M._sync_treesitter_ranges(nb)
-      -- Push cell-array diff to notebook-aware LSPs (ty etc.).
-      pcall(function() require("jupynvim.lsp.notebook").on_text_change(buf, nb) end)
+    end,
+  })
+  -- An unload detaches every client just before BufUnload, in one turn: what
+  -- detaches in that turn is what the buffer had.
+  vim.api.nvim_create_autocmd("LspDetach", {
+    group = group, buffer = buf,
+    callback = function(args)
+      local nb = Notebook.get(buf)
+      if not nb then return end
+      if not nb._detached then
+        nb._detached = {}
+        vim.schedule(function() nb._detached = nil end)
+      end
+      table.insert(nb._detached, args.data.client_id)
+    end,
+  })
+  -- The window the cursor went into last with this notebook: a float counts
+  -- for its place only when it is that one (_place_win). A picker's preview
+  -- shows the buffer without the cursor going into it, with nvim_win_set_buf,
+  -- which fires this BufEnter with the preview current but no WinEnter: a
+  -- BufEnter counts only in the window the cursor entered (M._entered_win).
+  vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
+    group = group, buffer = buf,
+    callback = function(ev)
+      local nb = Notebook.get(buf)
+      local win = vim.api.nvim_get_current_win()
+      if nb and (ev.event == "WinEnter" or win == M._entered_win) then nb._user_win = win end
+    end,
+  })
+  -- Leaving its last window: where the cursor was is the place the quit and a
+  -- :wa save for a notebook no window shows.
+  vim.api.nvim_create_autocmd("BufWinLeave", {
+    group = group, buffer = buf,
+    callback = function()
+      local nb = Notebook.get(buf)
+      if nb then pcall(M._note_place_left, nb, buf) end
+    end,
+  })
+  -- The last moment the windows' views are known: a read (:e!) empties the
+  -- buffer, and the cursors with it. They and the clients come back when the
+  -- read does not end in a new notebook (M._put_back).
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = group, buffer = buf,
+    callback = function()
+      local nb = Notebook.get(buf)
+      if not nb then return end
+      -- and the last moment its place can be read: :bdelete and a 'nohidden'
+      -- switch unload it, and once unloaded it has no cells to read one from
+      pcall(M._persist_cursor_positions, nb, buf)
+      nb._read_views = {}
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+        if ok then nb._read_views[win] = view end
+      end
+      nb._read_clients = nb._detached
     end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = group, buffer = buf,
     callback = function()
       local nb = Notebook.get(buf)
+      -- A detached notebook has no session to close: it died with its backend,
+      -- and a restore still in flight closes the one it made (Recover's reply).
       -- On its own backend, and only while that runs: a wipe never spawns a
       -- backend to close a session it never had.
-      local cl = nb and nb.session_id and M._live_client(nb)
-      if cl then cl:call("close", { session_id = nb.session_id }, function() end) end
-      pcall(function() require("jupynvim.lsp.notebook").on_close(buf) end)
+      local cl = nb and nb.session_id and not nb.detached and M._live_client(nb)
+      if cl then M._close_session(cl, nb.session_id) end
+      pcall(function() require("jupynvim.lsp").close(buf) end)
+      -- the markdown images of this notebook's cells, unless a second copy of
+      -- the notebook (same cell ids) still shows them
+      local md_keys = {}
+      for _, c in ipairs(nb and nb.cells or {}) do
+        for _, img in ipairs(require("jupynvim.notebook.embedded").list_images(c.id) or {}) do
+          md_keys[#md_keys + 1] = c.id .. "_md_" .. img.idx
+        end
+      end
       Notebook.remove(buf)
-      pcall(Image.delete_all)
+      for _, onb in pairs(Notebook.all()) do
+        for _, c in ipairs(onb.cells or {}) do
+          for i = #md_keys, 1, -1 do
+            if md_keys[i]:sub(1, #c.id + 4) == c.id .. "_md_" then table.remove(md_keys, i) end
+          end
+        end
+      end
+      -- this notebook's images only: another notebook's stay in the terminal
+      pcall(Image.release_buffer, buf, md_keys)
     end,
   })
   -- Refresh borders whenever window dimensions or buffer focus changes;
@@ -2160,7 +2841,7 @@ end
 
 -- Persist where the cursor last sat in each cell + the active position, to a
 -- sidecar state file, so reopening this notebook restores it (see
--- _restore_cursor_positions). Called on save and on quit.
+-- _restore_cursor_positions). Called on save, on unload and on quit.
 -- Cell identity for the sidecar: in-memory cell ids are regenerated on every
 -- open (they aren't written to disk), so they can't key positions across a
 -- reopen. We key by cell INDEX and validate with the cell's first source line
@@ -2170,8 +2851,46 @@ local function _cell_fp(buf, r)
   return vim.api.nvim_buf_get_lines(buf, r.start, r.start + 1, false)[1] or ""
 end
 
+-- The window whose cursor is a notebook's place: the current one, else one in
+-- this tab page, else one in another, of the windows that are not floating,
+-- else the float the cursor went into last with it and has left. A float only
+-- when it is the one the cursor went into with this notebook (nb._user_win:
+-- the window of its BufEnter or WinEnter that the cursor entered, and, for a
+-- notebook opened by an :edit typed in a float, the float M.open ran in): a
+-- picker's preview places its own cursor, and is current only while
+-- nvim_win_set_buf shows a buffer in it. Never the window Neovim lends an
+-- autocommand: a :wa writes a notebook no window shows from there, with its
+-- cursor on line 1.
+local function _place_win(nb, buf)
+  local cur, tab = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_tabpage()
+  local here, there, user
+  for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+    local kind = vim.fn.win_gettype(w)
+    if w == cur and (kind == "" or w == nb._user_win) then return w end
+    if kind == "" then
+      if vim.api.nvim_win_get_tabpage(w) == tab then here = here or w else there = there or w end
+    elseif w == nb._user_win then
+      user = w
+    end
+  end
+  return here or there or user
+end
+
+-- Where the cursor was when the notebook left its last window, in cell terms:
+-- a reply that redraws it in the background rewrites its lines, which takes
+-- Neovim's own mark of that place with them.
+function M._note_place_left(nb, buf)
+  local win = _place_win(nb, buf)
+  if not win then return end
+  local cl = vim.api.nvim_win_get_cursor(win)
+  local idx, r = require("jupynvim.notebook.cellmode").cell_idx_at(buf, cl[1])
+  if r then nb._left_at = { idx = idx, line = cl[1] - 1 - r.start, col = cl[2] } end
+end
+
 function M._persist_cursor_positions(nb, buf)
-  if not (nb and buf and vim.api.nvim_buf_is_valid(buf)) then return end
+  -- A closed notebook has no cells to read a place from: what its unload
+  -- wrote (BufUnload) stands.
+  if not (nb and buf and vim.api.nvim_buf_is_loaded(buf)) then return end
   local key = vim.api.nvim_buf_get_name(buf)
   if not key or key == "" then return end
   local CellMode = require("jupynvim.notebook.cellmode")
@@ -2184,16 +2903,30 @@ function M._persist_cursor_positions(nb, buf)
         { idx = idx, line = pos[1] - 1 - r.start, col = pos[2] or 0, fp = _cell_fp(buf, r) })
     end
   end
-  local win = vim.fn.bufwinid(buf)
-  if win ~= -1 then
+  local CP = require("jupynvim.notebook.cursor_persist")
+  local win = _place_win(nb, buf)
+  if win then
     local cl = vim.api.nvim_win_get_cursor(win)
     local idx = CellMode.cell_idx_at(buf, cl[1])
     local r = ranges[idx]
     if r then
       entry.last = { idx = idx, line = cl[1] - 1 - r.start, col = cl[2], fp = _cell_fp(buf, r) }
     end
+  else
+    -- shown in no window: where it left its last one (on the last cell when
+    -- a reply took the cells after it, as a window showing it would be), or,
+    -- with no such place, what the last save wrote
+    local left = nb._left_at
+    local idx = left and math.min(left.idx, #ranges)
+    local r = idx and ranges[idx]
+    if r then
+      entry.last = { idx = idx, line = left.line, col = left.col, fp = _cell_fp(buf, r) }
+    else
+      local ok, old = pcall(CP.load, key)
+      entry.last = ok and type(old) == "table" and old.last or nil
+    end
   end
-  pcall(require("jupynvim.notebook.cursor_persist").save, key, entry)
+  pcall(CP.save, key, entry)
 end
 
 -- Restore per-cell remembered lines (the orange anchors) and the active cursor
@@ -2221,44 +2954,11 @@ function M._restore_cursor_positions(nb, buf, win)
   end
 end
 
-function M._save(nb)
-  M._sync_model(nb)
-  local cl = M._nb_client(nb)
-  -- a remote round trip can take far longer than a local one
-  local timeout = nb.alias and 30000 or 5000
-  local Embedded = require("jupynvim.notebook.embedded")
-  local incoming = {}
-  for _, c in ipairs(nb.cells) do
-    local src = c.source or ""
-    if c.cell_type == "markdown" then
-      src = Embedded.postprocess(c.id, src)
-    end
-    table.insert(incoming, {
-      id = c.id,
-      cell_type = c.cell_type or "code",
-      source = src,
-    })
-  end
-  -- Synchronous RPC. BufWriteCmd has to block until the on-disk file is
-  -- actually written; if we return early, :wqa quits before the save
-  -- completes and the file is left in whatever state was before this
-  -- write, which is what was making :wqa appear to drop changes.
-  local rerr, rres = cl:call_sync("replace_cells",
-    { session_id = nb.session_id, cells = incoming }, timeout)
-  if rerr then
-    vim.notify("replace_cells failed: " .. tostring(rerr), vim.log.levels.ERROR)
-    return
-  end
-  if rres and rres.ids then
-    for i, new_id in ipairs(rres.ids) do
-      if nb.cells[i] then nb.cells[i].id = new_id end
-    end
-  end
-  local serr = cl:call_sync("save", { session_id = nb.session_id }, timeout)
-  if serr then
-    vim.notify("save failed: " .. tostring(serr), vim.log.levels.ERROR)
-    return
-  end
+-- What a save does once the backend has written the file: the buffer is not
+-- modified any more, its saved text is the baseline for TextChanged, and the
+-- undo history goes to disk.
+function M._after_save(nb)
+  nb.unread_file = nil
   if vim.api.nvim_buf_is_valid(nb.buf) then
     vim.bo[nb.buf].modified = false
     -- Refresh the saved-state hash so subsequent TextChanged checks compare
@@ -2281,7 +2981,628 @@ function M._save(nb)
   end
 end
 
+-- One save through the backend. Returns nil when the file is written, else
+-- the message of the call that failed and whether that call timed out (the
+-- backend is alive and answers nothing).
+local function backend_save(nb)
+  local cl = M._nb_client(nb)
+  -- a remote round trip can take far longer than a local one
+  local timeout = nb.alias and 30000 or 5000
+  local Embedded = require("jupynvim.notebook.embedded")
+  local incoming = {}
+  for _, c in ipairs(nb.cells) do
+    local src = c.source or ""
+    if c.cell_type == "markdown" then
+      src = Embedded.postprocess(c.id, src)
+    end
+    table.insert(incoming, {
+      id = c.id,
+      cell_type = c.cell_type or "code",
+      source = src,
+    })
+  end
+  -- Synchronous RPC. BufWriteCmd has to block until the on-disk file is
+  -- actually written; if we return early, :wqa quits before the save
+  -- completes and the file is left in whatever state was before this
+  -- write, which is what was making :wqa appear to drop changes.
+  local rerr, rres = cl:call_sync("replace_cells",
+    { session_id = nb.session_id, cells = incoming }, timeout)
+  if rerr then return "replace_cells failed: " .. tostring(rerr), rerr == "timeout" end
+  if rres and rres.ids then
+    for i, new_id in ipairs(rres.ids) do
+      if nb.cells[i] then nb.cells[i].id = new_id end
+    end
+  end
+  local serr = cl:call_sync("save", { session_id = nb.session_id }, timeout)
+  if serr then return "save failed: " .. tostring(serr) end
+end
+
+-- Returns true when the notebook's own file was written.
+function M._save(nb)
+  M._sync_model(nb)
+  -- The editor is leaving: its VimLeavePre stopped the backend on purpose and no one recovers it. A write now
+  -- (the save of an asynchronous formatter that Neovim waits for as it exits: conform's format_after_save) is made
+  -- from the editor's copy, which writes the bytes a backend save does. (A notebook on a remote is saved as before.)
+  if M._leaving and not nb.alias then return M._save_from_model(nb) == true end
+  -- A notebook whose backend is being replaced waits for its restore (a remote
+  -- one for longer, its backend takes longer to start), so the save goes to
+  -- the session that holds the notebook's edits.
+  local wait_ms = nb.alias and 30000 or 5000
+  local err, stalled
+  for _ = 1, 2 do
+    if nb.detached and not nb.detached.blocked then M._recover_wait(nb, wait_ms) end
+    if nb.detached then break end
+    local gen = nb._recover_gen
+    err, stalled = backend_save(nb)
+    if not err then
+      M._after_save(nb)
+      return true
+    end
+    -- an error of the backend that is still the notebook's own is the answer;
+    -- one that went away during the call is replaced, so save once more
+    if not (nb.detached or nb._recover_gen ~= gen) then break end
+  end
+  -- Without a backend (the recovery gave up on it, or its restore does not
+  -- answer in time, or it was lost again), or with a local one that is alive
+  -- and answers nothing within the wait (a stopped process, a thrashing
+  -- machine): the file is written from the editor's copy. :w never refuses.
+  -- Only the replace_cells that timed out gives that: a timed out save may be
+  -- the disk itself, which the Lua writer would meet inside the editor. Not a
+  -- remote notebook: its stall ends in a dropped link within its wait, and the
+  -- exit path takes over.
+  if nb.detached or (stalled and not nb.alias) then return M._save_from_model(nb) == true end
+  if err then M._notify_write(err, vim.log.levels.ERROR) end
+  return false
+end
+
+-- ---------- the write of a notebook or of a jupynvim:// file ----------
+
+-- A failed write stops the rest of the typed line or mapping, as a failed
+-- write of a plain file does: the BufWriteCmd is a Vimscript command that
+-- calls M._bufwrite and `call interrupt()` when it answers 0 (an error raised
+-- from a Lua callback does not stop a line). What is told to the user is said
+-- after the write (M._notify_write): inside the autocommand an error comes
+-- with Neovim's header, "Error in BufWriteCmd Autocommands", and waits for
+-- Enter.
+--
+-- Not stopped: a write no typed line or key drives (an autosave on another
+-- event, a timer) and a write while Neovim starts (M._unattended_write); and
+-- a write-all (:wa, :wqa, :xa) goes on to write the other buffers, and
+-- stops after the last one it writes: a failing buffer leaves
+-- g:jupynvim_interrupt_at at the last modified buffer after it, and that
+-- buffer's write interrupts (its BufWritePost, or its BufWriteCmd for a
+-- notebook or a jupynvim:// file). The record lives until the loop is idle or
+-- the next line is typed (the autocommands of group jupynvim_write_chain,
+-- backend/commands.lua).
+--
+-- The editor stays in the mode the write was asked in, as it does after a
+-- failed write of a plain file. An interrupt keeps the mode only where
+-- something takes it back before the next key is read (interrupt_keeps_mode):
+-- the loop of Insert, Replace, Command-line and Terminal mode reads it as
+-- CTRL-C and leaves the mode. There the write interrupts nothing and the keys
+-- the mapping still holds are dropped instead (M._drop_rest: the vim.on_key
+-- listener drops every key no one typed up to M._DROP_END, a typed key or the
+-- loop being idle), as the error of a plain file's write drops them.
+--
+-- What a write a typed line or key drives says at WARN or above stays
+-- readable until a key is pressed. Where Neovim draws a line of its own over
+-- the last row (M._mode_line_covers: the mode line of Insert, Replace, Visual,
+-- Select or Terminal mode, "recording @q"), the line is said after the write
+-- with a newline at its end, so Neovim holds it under its own prompt, as it
+-- holds a plain file's failed write; after the key the mode is the one
+-- before. Nowhere else does a prompt come: not in Normal or Command-line mode,
+-- not with 'showmode' off or 'cmdheight' other than 1, not for a notifier in
+-- place of vim.notify, and not for a write no typed line or key drives.
+local WRITE_ALL = {
+  wa = true, wal = true, wall = true, wqa = true, wqal = true, wqall = true,
+  xa = true, xal = true, xall = true,
+}
+-- the modifiers a typed write-all can start with: the shortest form Vim takes,
+-- and the whole word
+local WRITE_MODIFIERS = {
+  { "sil", "silent" }, { "keepa", "keepalt" }, { "keepj", "keepjumps" },
+  { "lockm", "lockmarks" }, { "conf", "confirm" }, { "uns", "unsilent" },
+}
+local function is_modifier(word)
+  for _, m in ipairs(WRITE_MODIFIERS) do
+    if #word >= #m[1] and m[2]:sub(1, #word) == word then return true end
+  end
+  return false
+end
+
+-- The first command of a typed line, after `:`, blanks and the modifiers
+-- (with their `!`): "wa" for ":silent! wa | qa".
+function M._first_command(line)
+  line = tostring(line or ""):gsub("^[%s:]+", "")
+  for _ = 1, 8 do
+    local word, rest = line:match("^(%a+)!?%s+(.*)$")
+    if not (word and is_modifier(word)) then break end
+    line = rest:gsub("^[%s:]+", "")
+  end
+  return line:match("^(%a+)")
+end
+
+-- Whether the write that runs is one of a write-all: the typed line starts
+-- with a write-all, or Neovim writes a buffer that is not the current one in
+-- an autocommand window.
+local function in_write_all()
+  local line = M._cmdline_now
+  if line ~= nil and WRITE_ALL[M._first_command(line) or ""] then return true end
+  return vim.fn.win_gettype() == "autocmd"
+end
+
+-- The highest buffer, above `buf`, that a write-all still writes: modified,
+-- loaded, named, and a buffer a write goes through (a plain file or one the
+-- editor writes itself). 0 when there is none.
+local function last_write_after(buf)
+  local last = 0
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if b > buf and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified
+        and vim.api.nvim_buf_get_name(b) ~= ""
+        and (vim.bo[b].buftype == "" or vim.bo[b].buftype == "acwrite") then
+      last = b
+    end
+  end
+  return last
+end
+
+-- True when no typed line or key drives the write that runs, so an interrupt
+-- would reach code that is not the user's line:
+--   - Neovim is still starting (a -c command: an interrupt there drops every
+--     later -c, so a script that writes and quits never exits);
+--   - a timer or job callback runs it (state() has "c": vim.fn.timer_start,
+--     jobstart callbacks);
+--   - an autocommand of another event runs it (an autosave on FocusLost,
+--     BufLeave, InsertLeave, TextChanged: the interrupt would reach the code
+--     that fired the event, also when a typed line fired it);
+--   - no key was read since the loop was last idle (M._key_seen, set by
+--     vim.on_key and cleared at SafeState: a vim.defer_fn or vim.schedule
+--     callback, a remote client's command; neither carries "c" in state()).
+-- A key-driven chain (a typed line, a mapping, a Lua callback mapping) has a
+-- key read since the last idle loop, and its write interrupts.
+function M._unattended_write()
+  if vim.v.vim_did_enter == 0 then return true end
+  if vim.fn.state():find("c", 1, true) then return true end
+  -- "<stack>" has no value outside a sourced script, a function or an
+  -- autocommand (E489), which a call from a test or a script can be
+  local sok, stack = pcall(vim.fn.expand, "<stack>")
+  for event in (sok and stack or ""):gmatch("(%w+) Autocommands for") do
+    if event ~= "BufWriteCmd" then return true end
+  end
+  if not M._key_seen then return true end
+  return false
+end
+
+-- Whether an interrupt stops the line that runs the write and leaves the
+-- editor in its mode. Neovim's Normal mode loop (Normal, Visual, Select and
+-- Operator-pending mode) takes the interrupt back before it reads the next
+-- key. The loop of Insert, Replace, Command-line and Terminal mode reads it as
+-- CTRL-C and leaves the mode, and so does a Normal mode command run from one of
+-- them (CTRL-O: "niI", "niR", "niV", "ntT"), since that mode comes back before
+-- the next key. A Lua call into the editor (vim.cmd, vim.fn, nvim_exec2)
+-- below the write takes it back in any mode, and returns it to its caller
+-- as an error that stops the caller's code; nvim_feedkeys is the one call that
+-- runs keys without taking it back. Asked only after a failed write.
+local function interrupt_keeps_mode()
+  local m = vim.fn.mode(1)
+  local c = m:sub(1, 1)
+  if c == "v" or c == "V" or c == "\22" or c == "s" or c == "S" or c == "\19"
+      or (c == "n" and m:sub(1, 2) ~= "ni" and m ~= "ntT") then
+    return true
+  end
+  -- level 1 is this function, 2 is M._bufwrite, 3 what called it: nothing
+  -- when the write came from a key or a typed line
+  for level = 3, 200 do
+    local info = debug.getinfo(level, "Sf")
+    if not info then return false end
+    if info.what == "C" then return info.func ~= vim.api.nvim_feedkeys end
+  end
+  return false
+end
+
+-- The record a typed line and a write-all leave ends when the loop is idle
+-- (SafeState) and when the next line is typed (CmdlineLeave), never on a
+-- vim.schedule: a notebook whose save waits on the loop would run that first.
+function M._chain_clear()
+  M._cmdline_now = nil
+  local at = vim.g.jupynvim_interrupt_at
+  if at ~= nil and at ~= 0 then vim.g.jupynvim_interrupt_at = 0 end
+end
+
+-- The key that ends the drop of a failed write's mapping (M._bufwrite): a key
+-- that does nothing in every mode.
+M._DROP_END = vim.api.nvim_replace_termcodes("<Ignore>", true, false, true)
+
+-- The loop is idle (SafeState): no key is being run, so a write that comes
+-- now is a timer's or an event's (M._unattended_write), and no mapping is
+-- left whose keys a failed write drops.
+function M._chain_idle()
+  M._chain_clear()
+  M._key_seen = false
+  M._drop_rest = nil
+end
+
+-- The write of the notebook in `buf`. Returns false when there is none, else
+-- true and whether the file was written (a refused write, an unread file, is
+-- not).
+local function write_notebook(buf)
+  local nb = Notebook.get(buf)
+  if not nb then return false end
+  if nb.unread_file and vim.v.cmdbang ~= 1 then
+    M._notify_write(M._unread_file_text(), vim.log.levels.ERROR)
+    return true, false
+  end
+  local saved = M._save(nb)
+  pcall(M._persist_cursor_positions, nb, buf)
+  return true, saved
+end
+
+-- The write of the jupynvim:// file in `buf`: true and whether it was written.
+local function write_remote(buf)
+  local alias = vim.b[buf].jupynvim_alias
+  local path = vim.b[buf].jupynvim_remote_path
+  if not alias or not path then
+    M._notify_write("jupynvim: buffer missing remote metadata", vim.log.levels.ERROR)
+    return true, false
+  end
+  local client = M.client_for(alias)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local content = table.concat(lines, "\n") .. "\n"
+  local b64 = vim.base64.encode(content)
+  local err, _ = client:call_sync("fs_write",
+    { path = path, content_b64 = b64 }, 30000)
+  if err then
+    -- the write's own failure: said at ERROR after the write (M._call_failed)
+    M._call_failed(alias, "fs_write", err, client, { write = true })
+    return true, false
+  end
+  vim.bo[buf].modified = false
+  vim.notify(string.format("written %d lines to %s:%s", #lines, alias, path),
+             vim.log.levels.INFO)
+  return true, true
+end
+
+-- The buffers whose save events (BufWritePre, BufWritePost) a write is firing.
+-- A write a hook starts for the same buffer (conform's update after an
+-- asynchronous format, a hook that calls :w) fires nothing again: the events
+-- fire once per outer write.
+M._save_events = {}
+
+-- Whether the write of `buf` that runs is firing its save events (a notebook or a
+-- jupynvim:// file written by M._bufwrite).
+function M._firing_save_events(buf) return M._save_events[buf] == true end
+
+-- the event fire_save_event is firing, which M._exec_save_event reads
+local firing = {}
+
+-- The name the save events of `buf` give a hook (<afile>, <amatch>, the
+-- event's file and match), nil for the buffer's own name. A notebook on a
+-- remote is named by its path there, which a hook would take for a path of
+-- this machine (a hook that makes the folder of the file on save would make
+-- the remote's folders here, or fail on them): its events name it by its
+-- address, jupynvim://<alias><path>, as a file of a remote is named, and a
+-- hook that leaves the files of other machines alone (a name with a scheme,
+-- as scp:// of netrw) leaves it alone too.
+local function save_event_name(buf)
+  local nb = Notebook.get(buf)
+  -- (the path the remote opened, an absolute one)
+  if nb and nb.alias and nb.path then return "jupynvim://" .. nb.alias .. nb.path end
+  return nil
+end
+
+-- The notebooks whose buffer is named by its address for the length of a save event (as_address below), each with
+-- the name it has the rest of the time and the file URI that name makes. A language server holds the notebook
+-- under that URI, so every LSP URI of the buffer stays on it (lsp/init.lua, wrap_uris), Neovim's LSP client finds
+-- the buffer by that name and reads that name for it (lsp/init.lua, wrap_file_names: the change tracking never takes
+-- the address for a rename, the diagnostics land on the notebook), and the plugin's own code reads the buffer's real
+-- name through M._file_name, never nvim_buf_get_name.
+M._renamed = {}
+
+-- The name of `buf` (0: the current buffer) the plugin goes by: its own name, and not the address a save event
+-- gives it for its hooks.
+function M._file_name(buf)
+  if buf == nil or buf == 0 then buf = vim.api.nvim_get_current_buf() end
+  local r = M._renamed[buf]
+  if r then return r.name end
+  return vim.api.nvim_buf_get_name(buf)
+end
+
+local function is_folder(path)
+  local st = vim.uv.fs_stat(path)
+  return st ~= nil and st.type == "directory"
+end
+
+-- The folders a hook made for address `A` under `J`, the folder the name `jupynvim:` makes under the working
+-- folder (a hook that makes the folder of a file on save makes the folder of an address too, as it is a relative
+-- path to it) and that were not there before the event: the empty ones on A's head, deepest first, and `J` last.
+-- A folder with something in it stays (rmdir refuses it) and so do the folders above it.
+local function remove_made_folders(J, A)
+  local parts = {}
+  for part in (A:gsub("^%a[%w+.-]*://", "")):gmatch("[^/]+") do parts[#parts + 1] = part end
+  -- (the last part is the file's own name: the head is the folder it is in)
+  parts[#parts] = nil
+  for i = #parts, 1, -1 do
+    if not vim.uv.fs_rmdir(J .. "/" .. table.concat(parts, "/", 1, i)) then return end
+  end
+  vim.uv.fs_rmdir(J)
+end
+
+-- `run` (the autocmds of a save event) for notebook `buf` of a remote, which goes by its address `A`
+-- (jupynvim://<alias><path>) while they run, as a jupynvim:// file and a file of netrw's scp:// do. The notebook's
+-- buffer is named by its path on the remote, which a hook that reads `%` takes for a path of this machine (vim-mkdir
+-- makes its folder here or fails on it, and an error of one hook ends the event for the hooks after it); a name with
+-- a scheme keeps those hooks quiet, as the event's own name (save_event_name) does for the hooks that read
+-- <afile>. The rename is made and undone with every event ignored and 'autochdir' off, and nothing of it stays: the
+-- name, the alternate file of each window (a rename makes the old name one), the buffer a rename leaves behind, the
+-- folder a hook made for the address. Every LSP URI of the buffer stays its file URI (M._renamed) and the plugin
+-- reads its real name through M._file_name. A buffer that already has the address as its name is left alone (its
+-- hooks read the notebook's own path, as before). Answers what `run` answers; an error of it is raised after
+-- everything is put back.
+local function as_address(buf, A, run)
+  local R = M._renamed
+  if R[buf] then return run() end
+  if vim.fn.bufexists(A) == 1 then
+    Log.info(("save events: %s is the name of another buffer; the events of buffer %d keep its own name"):format(A, buf))
+    return run()
+  end
+  -- (Neovim's LSP client finds the notebook by its own name while it goes by the address: lsp/init.lua)
+  pcall(function() require("jupynvim.lsp")._wrap_file_names() end)
+  local N0, res, autochdir
+  local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+    N0 = vim.api.nvim_buf_get_name(buf)
+    local alts = {}
+    for _, w in ipairs(vim.fn.win_findbuf(buf)) do alts[w] = window_alt(w) end
+    local last = vim.fn.bufnr("$")
+    -- (the name as the buffer shows it, `%` and bufname(): the one it was given, not the full name Neovim made of it,
+    -- which follows the symlinks of the path as they are on this machine)
+    local shown = vim.fn.bufname(buf)
+    local cwd = vim.fn.getcwd()
+    local J = cwd .. "/jupynvim:"
+    local had = is_folder(J)
+    local ei = vim.o.eventignore
+    autochdir = vim.o.autochdir
+    R[buf] = { name = N0, uri = vim.uri_from_bufnr(buf) }
+    vim.o.eventignore = "all"
+    vim.o.autochdir = false
+    local renamed = pcall(vim.api.nvim_buf_set_name, buf, A)
+    vim.o.eventignore = ei
+    if not renamed then R[buf] = nil end
+    res = vim.F.pack_len(pcall(run))
+    -- every path from here: the name and the leftover buffers, with every event ignored
+    ei = vim.o.eventignore
+    vim.o.eventignore = "all"
+    if renamed and vim.api.nvim_buf_is_valid(buf) then
+      -- (given as it was shown when that is the same file: an absolute name, or a relative one in the folder it was
+      -- relative to; the full name when a hook changed the folder)
+      local back = shown
+      if back == "" or not (back:find("^/") or back:find("^%a[%w+.-]*://") or vim.fn.getcwd() == cwd) then back = N0 end
+      pcall(vim.api.nvim_buf_set_name, buf, back)
+      if vim.api.nvim_buf_get_name(buf) ~= N0 then pcall(vim.api.nvim_buf_set_name, buf, N0) end
+    end
+    R[buf] = nil
+    for b = last + 1, vim.fn.bufnr("$") do
+      if b ~= buf and vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) == A
+          and not vim.api.nvim_buf_is_loaded(b) and not vim.bo[b].buflisted then
+        pcall(vim.api.nvim_buf_delete, b, { force = true })
+      end
+    end
+    vim.o.eventignore = ei
+    for w, alt in pairs(alts) do set_window_alt(w, alt) end
+    if not had and is_folder(J) then pcall(remove_made_folders, J, A) end
+  end)
+  -- ('autochdir' back after the notebook is no longer the current buffer of the call: turning it on changes the
+  -- folder to that of the current buffer, which is the user's own)
+  if autochdir and not vim.o.autochdir then vim.o.autochdir = true end
+  if not ok then
+    -- (the window could not be made: nothing of it stays, and the events run under the notebook's own name)
+    Log.error(("save events: the address of buffer %d could not be given: %s"):format(buf, tostring(err)))
+    R[buf] = nil
+    if N0 and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_name(buf) == A then
+      local ei = vim.o.eventignore
+      vim.o.eventignore = "all"
+      pcall(vim.api.nvim_buf_set_name, buf, N0)
+      vim.o.eventignore = ei
+    end
+  end
+  if not res then res = vim.F.pack_len(pcall(run)) end
+  if not res[1] then error(res[2], 0) end
+  return unpack(res, 2, res.n)
+end
+
+-- `run` for a jupynvim:// file: its name is its address already; a hook that makes the folder of the file makes
+-- one here for it (a relative path), taken away after the event when it was not there before.
+local function around_file(buf, run)
+  local J = vim.fn.getcwd() .. "/jupynvim:"
+  if is_folder(J) then return run() end
+  local res = vim.F.pack_len(pcall(run))
+  if is_folder(J) then pcall(remove_made_folders, J, vim.api.nvim_buf_get_name(buf)) end
+  if not res[1] then error(res[2], 0) end
+  return unpack(res, 2, res.n)
+end
+
+-- `run`, the autocmds of a save event of `buf`, as the kind of buffer it is needs them run: a notebook of a remote
+-- under its address (as_address), a jupynvim:// file with the check of the folders, a notebook of this machine as
+-- it is.
+local function around_save_event(buf, run)
+  local A = save_event_name(buf)
+  if A then return as_address(buf, A, run) end
+  if Notebook.get(buf) == nil and vim.b[buf].jupynvim_remote_path ~= nil then return around_file(buf, run) end
+  return run()
+end
+M._around_save_event = around_save_event
+
+-- Runs the autocmds of the event being fired, inside the command
+-- fire_save_event gives Vim as a command: an error of a hook (a Lua callback or
+-- a Vimscript command) is an error of that command, which the caller reads,
+-- and never a message of Neovim's over the write. A name of its own
+-- (save_event_name) is the event's pattern, fired with `buf` current: its own
+-- autocmds (a language server's willSave and didSave) run as with `buffer`,
+-- and every pattern is matched against that name.
+function M._exec_save_event()
+  local buf, name, event = firing.buf, firing.name, firing.event
+  if not name then
+    vim.api.nvim_exec_autocmds(event, { buffer = buf, modeline = false })
+  else
+    vim.api.nvim_buf_call(buf, function()
+      vim.api.nvim_exec_autocmds(event, { pattern = name, modeline = false })
+    end)
+  end
+  return 1
+end
+
+-- the text of an error of a hook for the line that says it: the first line,
+-- without the chain of autocommand names Neovim puts before it
+local function hook_error(err)
+  local line = tostring(err):match("^[^\n]*")
+  line = line:gsub('^.*Autocommands for "[^"]*": ', ""):gsub("^Vim%(%a+%):", ""):gsub("^Lua callback: ", "")
+  return line
+end
+
+-- The work of an event: its hooks through the guard of a notebook, and what conform's own
+-- format-on-save would run for it (lsp/format.lua).
+local function save_event_work(buf, event, errs, warns)
+  firing.event, firing.buf, firing.name = event, buf, save_event_name(buf)
+  local function run()
+    return around_save_event(buf, function()
+      return pcall(vim.api.nvim_cmd, { cmd = "call", args = { "v:lua.require'jupynvim'._exec_save_event()" } }, {})
+    end)
+  end
+  -- (a notebook's hooks run through the guard of lsp/savehooks.lua: they change its code rows only)
+  local fired, ok, err, warn = pcall(function() return require("jupynvim.lsp.savehooks").fire(buf, event, run) end)
+  if not fired then
+    errs[#errs + 1] = ("jupynvim: %s: %s"):format(event, hook_error(ok))
+  elseif not ok then
+    errs[#errs + 1] = ("jupynvim: %s: %s"):format(event, hook_error(err))
+  end
+  if fired and warn and not vim.tbl_contains(warns, warn) then warns[#warns + 1] = warn end
+  ok, err = pcall(function()
+    require("jupynvim.lsp.format").on_save(buf, event == "BufWritePre" and "pre" or "post")
+  end)
+  if not ok then errs[#errs + 1] = ("jupynvim: %s: %s"):format(event, hook_error(err)) end
+end
+
+-- Fires `event` for the write of `buf`, as the write of any other buffer does
+-- (a BufWriteCmd has to fire them itself, :help Cmd-event). The errors of a hook are
+-- put in `errs`: the save goes on and they are said after it.
+--
+-- From here until the work of the event has ended (the hooks, the guard of a notebook's
+-- hooks and conform's format on save), nothing but that work changes the rows, the
+-- 'modifiable' option and the 'modified' flag of a notebook: its frame clock is held
+-- (notebook/frame.lua), so the outputs and the redraws that arrive while a hook waits on
+-- the event loop are drawn by the first frame after the event, and the rows a hook, the
+-- guard and a formatter compare are the rows they were given. The hold is given back on
+-- every path, an error of the work included.
+local function fire_save_event(buf, event, errs, warns)
+  local held = Notebook.get(buf) ~= nil
+  if held then Frame.hold(buf) end
+  local ok, err = pcall(save_event_work, buf, event, errs, warns)
+  if held then pcall(Frame.release, buf) end
+  if not ok then errs[#errs + 1] = ("jupynvim: %s: %s"):format(event, hook_error(err)) end
+end
+
+-- Called from the BufWriteCmd of a notebook (kind "nb") and of a jupynvim://
+-- file (kind "remote"): writes the buffer and answers 1 (go on) or 0 (the
+-- command interrupts). Raises nothing: an error of the write becomes an
+-- ERROR said after it, and the write failed. A write failed when the buffer
+-- is still modified after it.
+--
+-- A write fires BufWritePre before the buffer is read and BufWritePost after a
+-- save that succeeded (never after a failed or refused one), as the write of a
+-- plain file does: the hooks of an editor setup (format on save, a language
+-- server's willSave and didSave) run for a notebook as for a file. A notebook's
+-- hooks change its code rows only, in either cell mode (lsp/savehooks.lua): a
+-- change of any other row is put back, and one that took a code row with it is
+-- said once at WARN after the write.
+function M._bufwrite(buf, kind)
+  buf = tonumber(buf) or buf
+  -- A write a hook starts while a notebook of a remote goes by its address (as_address) is met by the write command
+  -- of jupynvim:// files as well as by the notebook's own, which writes it: this one has nothing to do.
+  if kind == "remote" and M._renamed[buf] then return 1 end
+  -- the outermost write of a typed line or key, where the mode line covers the
+  -- last row, keeps its WARN lines too and marks what it kept (show_said)
+  local outer = M._write_depth == 0
+  if outer then M._write_holds = M._mode_line_covers() and not M._unattended_write() end
+  M._write_enter()
+  local events = type(buf) == "number" and not M._save_events[buf]
+    and vim.api.nvim_buf_is_valid(buf) and (kind == "remote" or Notebook.get(buf) ~= nil)
+  local errs, warns = {}, {}
+  local held = false
+  if events then
+    M._save_events[buf] = true
+    pcall(function() require("jupynvim.lsp.format").install() end)
+    -- a formatter plugin's commands on this notebook (lsp/savehooks.lua): the plugin may have loaded since the open
+    pcall(function() require("jupynvim.lsp.savehooks").install(buf) end)
+    -- A cell action in flight (a call of the API a `:w` follows) lands before the first event: its reply
+    -- redraws the cells, which no hook, the guard or a formatter may meet in the middle of its work. The
+    -- frame clock is held from there until the last event has ended, the backend's save between the events
+    -- included (it waits on the loop too): the rows the hooks, the guard and the save read are the rows
+    -- the save leaves.
+    held = Notebook.get(buf) ~= nil
+    if held then
+      pcall(M._settle, buf)
+      Frame.hold(buf)
+    end
+    fire_save_event(buf, "BufWritePre", errs, warns)
+  end
+  local ok, wrote, saved = pcall(kind == "remote" and write_remote or write_notebook, buf)
+  if not ok then
+    pcall(M._notify_write, "jupynvim: write failed: " .. tostring(wrote):match("^[^\n]*"), vim.log.levels.ERROR)
+  end
+  local valid = type(buf) == "number" and vim.api.nvim_buf_is_valid(buf)
+  -- whether the write failed, judged before a hook of BufWritePost can change the buffer
+  local failed = not ok or (valid and vim.bo[buf].modified == true)
+  if events then
+    if ok and wrote and saved ~= false and valid and not failed then fire_save_event(buf, "BufWritePost", errs, warns) end
+    if held then pcall(Frame.release, buf) end
+    M._save_events[buf] = nil
+    for _, e in ipairs(errs) do pcall(M._notify_write, e, vim.log.levels.ERROR) end
+    for _, w in ipairs(warns) do pcall(M._notify_write, w, vim.log.levels.WARN) end
+  end
+  if outer then
+    if M._write_holds and #M._said_in_write > 0 then M._said_in_write.wait = true end
+    M._write_holds = nil
+  end
+  M._write_leave()
+  if ok and not wrote then return 1 end
+  valid = type(buf) == "number" and vim.api.nvim_buf_is_valid(buf)
+  if not failed then
+    -- the write of the buffer a write-all stops at: it worked, and the line stops
+    if valid and vim.g.jupynvim_interrupt_at == buf then
+      vim.g.jupynvim_interrupt_at = 0
+      return 0
+    end
+    return 1
+  end
+  if M._unattended_write() then return 1 end
+  if not interrupt_keeps_mode() then
+    -- Insert, Replace or Command-line mode: the mode stays and the keys the
+    -- mapping still holds are dropped; a write-all writes every other buffer
+    M._drop_rest = true
+    -- the drop ends at a key put after every key there is now: what comes
+    -- after it was not in the line (a typed key it would keep anyway, or the
+    -- <Esc> :normal makes when its keys run out, which must not be dropped)
+    vim.api.nvim_feedkeys(M._DROP_END, "nt", false)
+    return 1
+  end
+  if in_write_all() then
+    local last = valid and last_write_after(buf) or 0
+    if last > 0 then
+      vim.g.jupynvim_interrupt_at = last
+      return 1
+    end
+  end
+  return 0
+end
+
 -- ---------- public API (called by keymaps) ----------
+
+-- An error that is a line of the editor's own (text starting `jupynvim:`, such
+-- as a blocked notebook's hint or the recovery's "the kernel is restarting"):
+-- it says why no backend answered, not what a backend refused.
+local function own_line(err)
+  return tostring(err):sub(1, 9) == "jupynvim:"
+end
+M._own_line = own_line
 
 -- An execute the backend refused, shown. "kernel not started" alone is
 -- unactionable: while a start is in flight (first use may be pip-installing
@@ -2291,21 +3612,79 @@ end
 local function show_execute_error(nb, err, retry)
   if tostring(err):find("kernel not started") then
     if nb.kernel_starting then
-      vim.notify("jupynvim: kernel is still starting (first use of an env may install ipykernel; can take a minute). "
-        .. (retry or "Run the cell again") .. " once \"kernel started\" appears.",
-        vim.log.levels.WARN)
+      local again = retry or "Run the cell again"
+      local whole = "jupynvim: kernel is still starting (first use of an env may install ipykernel; can take a minute). "
+        .. again .. " once \"kernel started\" appears."
+      -- the request to run again is the way back: kept in every form
+      M._forms_of(whole, {
+        whole,
+        "jupynvim: kernel is still starting. " .. again .. " once \"kernel started\" appears.",
+        "jupynvim: kernel is still starting; " .. again:lower(),
+        "jupynvim: kernel starting; " .. again:lower(),
+      })
+      M._say_own(whole, vim.log.levels.WARN)
       return
     elseif nb.kernel_error then
-      err = tostring(err) .. "\n  last start_kernel error: " .. nb.kernel_error
+      err = tostring(err) .. "\n  last start_kernel error: " .. (M._start_error_text(nb.kernel_error))
     end
   end
-  vim.notify("execute: " .. tostring(err), vim.log.levels.ERROR)
+  M._call_failed(nb.alias, "execute", err, M._nb_client(nb), { line = "execute: " .. tostring(err) })
+end
+
+-- ---------- runs asked for while the kernel starts ----------
+--
+-- A run asked for while the notebook's kernel is starting (the open's own
+-- start, a start by request, a restart, the kernel picker's start) waits: its
+-- cells show as queued, nothing is sent (the backend has no kernel to run it
+-- and would refuse it), and the runs go to the kernel, in the order they were
+-- asked for, once the start succeeded (M._flush_pending_runs). A start that
+-- fails (M._fail_pending_runs), a stop, a restart, a kernel that dies and a
+-- backend that exits release them (M._release_pending), an interrupt takes
+-- back the ones not sent yet (M._take_back_pending_runs), and a closed
+-- notebook drops them; none of them says anything of its own, the start's
+-- one line is the only message. A session whose kernel calls a recovery
+-- holds (w1-restart) queues nothing here: its runs go to that hold.
+-- `nb._pending_runs` is the list of the entries still to be sent, each
+-- { cells = { cell, ... }, retry = "...", sending = bool }. The entry being
+-- sent stays at its head until its last request was answered, so a run asked
+-- for in the meantime waits behind it and a release reaches the entries that
+-- did not start.
+
+-- whether a run asked for now waits: earlier ones are still to be sent, or the
+-- kernel is not up and a start is in flight
+local function must_queue(nb, cl)
+  if nb._pending_runs and #nb._pending_runs > 0 then return true end
+  if not (nb.kernel_starting and not nb.kernel_started) then return false end
+  -- A recovery holds the session's kernel calls in the RPC client until its
+  -- kernel is up (rpc.lua's hold, w1-restart), and says what becomes of them:
+  -- they go out on kernel_ready, fail with the stalled line, an interrupt takes
+  -- them back. A run then goes there, as it did, not into this queue.
+  if nb.detached or (cl and cl.held_kernel and cl:held_kernel(nb.session_id)) then return false end
+  return true
+end
+
+-- `cells` wait for the start: marked queued, as one entry
+local function queue_run(nb, cl, cells, retry)
+  for _, c in ipairs(cells) do nb:mark_queued(c.id) end
+  nb:ran_through(cl)
+  local list = nb._pending_runs
+  if not list then
+    list = {}
+    nb._pending_runs = list
+  end
+  list[#list + 1] = { cells = cells, retry = retry }
+  Render.refresh(nb, vim.fn.bufwinid(nb.buf))
 end
 
 function M.run_cell(buf, opts)
   opts = opts or {}
   local nb = Notebook.get(buf)
   if not nb then return end
+  -- an interrupt made while the kernel's calls are held (M.interrupt_kernel)
+  -- takes back every run made before it: this run is one when the count has
+  -- moved by the time its source is answered
+  local ti = nb._interrupts or 0
+  Notice.clear(nb, "restored")
   M._sync_model(nb)
   local lnum = vim.api.nvim_win_get_cursor(0)[1]
   local cell_id, range = nb:cell_at_line(lnum)
@@ -2315,12 +3694,22 @@ function M.run_cell(buf, opts)
   local cl = M._nb_client(nb)
   cl:call("update_cell_source", { session_id = nb.session_id, cell_id = cell.id, source = cell.source }, function(err)
     if err then
-      vim.notify("update_cell_source: " .. tostring(err), vim.log.levels.ERROR)
+      M._call_failed(nb.alias, "update_cell_source", err, cl, { line = "update_cell_source: " .. tostring(err) })
       return
     end
     -- For markdown cells, just re-render
     if cell.cell_type == "markdown" then
       vim.schedule(function() Render.refresh(nb, vim.fn.bufwinid(buf)) end)
+      if opts.advance then vim.schedule(function() M._advance_after_run(buf) end) end
+      return
+    end
+    if (nb._interrupts or 0) ~= ti then
+      Log.info("run_cell: taken back by an interrupt made while the kernel's calls were held; nothing was queued")
+      return
+    end
+    -- the kernel is starting: the run waits for it (see queue_run)
+    if must_queue(nb, cl) then
+      queue_run(nb, cl, { cell })
       if opts.advance then vim.schedule(function() M._advance_after_run(buf) end) end
       return
     end
@@ -2331,7 +3720,8 @@ function M.run_cell(buf, opts)
       if err2 then
         nb:unqueue(cell.id)
         Render.refresh(nb, vim.fn.bufwinid(buf))
-        show_execute_error(nb, err2)
+        -- taken back by an interrupt: the run was cancelled, not refused
+        if err2 ~= RPC.TAKEN_BACK then show_execute_error(nb, err2) end
       end
     end)
     if opts.advance then
@@ -2374,33 +3764,63 @@ end
 -- not started yet, a session the backend does not have), and none of them
 -- was asked for alone. The cells that never made it are released.
 -- `retry` names the run to ask for again while the kernel is still starting.
-local function run_chain(nb, cells, retry)
-  if #cells == 0 then return end
+-- While the kernel is starting the run waits as one entry (queue_run).
+-- `on_done` runs once the last request was answered, or the run failed.
+-- `premarked`: the cells were queued already (an entry of nb._pending_runs,
+-- sent by M._flush_pending_runs): nothing waits, nothing is marked again.
+local function run_chain(nb, cells, retry, on_done, premarked)
+  if #cells == 0 then
+    if on_done then on_done() end
+    return
+  end
   local buf = nb.buf
   -- resolve the client BEFORE marking anything: a remote backend that has
   -- to be respawned can raise here, and nothing would release the cells
   local cl = M._nb_client(nb)
-  for _, c in ipairs(cells) do nb:mark_queued(c.id) end
-  nb:ran_through(cl)
-  Render.refresh(nb, vim.fn.bufwinid(buf))
+  -- an interrupt made while the kernel's calls are held, or while the runs
+  -- wait for a start (M.interrupt_kernel), takes the rest of the chain back,
+  -- as it does a single run
+  local ti = nb._interrupts or 0
+  local function taken() return (nb._interrupts or 0) ~= ti end
+  if not premarked then
+    if must_queue(nb, cl) then return queue_run(nb, cl, cells, retry) end
+    for _, c in ipairs(cells) do nb:mark_queued(c.id) end
+    nb:ran_through(cl)
+    Render.refresh(nb, vim.fn.bufwinid(buf))
+  end
   local i = 0
+  local function finish()
+    if on_done then on_done() end
+  end
   local function fail(show)
     for j = i, #cells do nb:unqueue(cells[j].id) end
     -- the notebook was closed while the run was still being submitted:
     -- "no session" is expected, not news
-    if Notebook.get(buf) ~= nb then return end
+    if Notebook.get(buf) ~= nb then return finish() end
     Render.refresh(nb, vim.fn.bufwinid(buf))
-    show()
+    if show then show() end
+    finish()
   end
   local function step()
     i = i + 1
     local c = cells[i]
-    if not c then return end
+    if not c then return finish() end
+    if taken() then
+      Log.info("run chain: taken back by an interrupt made while the kernel's calls were held")
+      return fail()
+    end
     cl:call("update_cell_source", { session_id = nb.session_id, cell_id = c.id, source = c.source }, function(err)
       if err then
-        return fail(function() vim.notify("update_cell_source: " .. tostring(err), vim.log.levels.ERROR) end)
+        return fail(function()
+          M._call_failed(nb.alias, "update_cell_source", err, cl, { line = "update_cell_source: " .. tostring(err) })
+        end)
+      end
+      if taken() then
+        Log.info("run chain: taken back by an interrupt made while the kernel's calls were held")
+        return fail()
       end
       cl:call("execute", { session_id = nb.session_id, cell_id = c.id }, function(err2)
+        if err2 == RPC.TAKEN_BACK then return fail() end
         if err2 then
           return fail(function() show_execute_error(nb, err2, retry) end)
         end
@@ -2411,9 +3831,101 @@ local function run_chain(nb, cells, retry)
   step()
 end
 
+-- The start of the notebook's kernel succeeded: the runs that waited for it
+-- go to the kernel, in the order they were asked for, each entry sent once
+-- the one before it was. The source they run is the one the cells hold now,
+-- as a pending cell of VS Code runs the text it has when the kernel is up; a
+-- cell that was deleted or turned into text meanwhile is not run.
+function M._flush_pending_runs(nb)
+  local list = nb._pending_runs
+  if not list then return end
+  M._sync_model(nb)
+  local function step()
+    -- released meanwhile (a stop, a restart, a death, the backend), or the
+    -- notebook was closed: nothing of it runs any more
+    if nb._pending_runs ~= list then return end
+    if Notebook.get(nb.buf) ~= nb then
+      nb._pending_runs = nil
+      return
+    end
+    local entry = list[1]
+    if not entry then
+      nb._pending_runs = nil
+      return
+    end
+    entry.sending = true
+    local cells, dropped = {}, false
+    for _, c in ipairs(entry.cells) do
+      local cur = nb:get_cell(c.id)
+      if cur and cur.cell_type == "code" then
+        cells[#cells + 1] = cur
+      else
+        dropped = nb:unqueue(c.id) or dropped
+      end
+    end
+    if dropped then Render.refresh(nb, vim.fn.bufwinid(nb.buf)) end
+    local function done()
+      if nb._pending_runs ~= list then return end
+      table.remove(list, 1)
+      step()
+    end
+    local ok, err = pcall(run_chain, nb, cells, entry.retry, done, true)
+    if not ok then
+      for _, c in ipairs(cells) do nb:unqueue(c.id) end
+      Render.refresh(nb, vim.fn.bufwinid(nb.buf))
+      vim.notify("execute: " .. tostring(err), vim.log.levels.ERROR)
+      done()
+    end
+  end
+  step()
+end
+
+-- The start failed (the newest one's outcome): the runs that waited for it are
+-- released and the cells show what they showed before. The start's own line
+-- is the message; nothing is added.
+function M._fail_pending_runs(nb)
+  local list = nb._pending_runs
+  if not list then return end
+  nb._pending_runs = nil
+  local changed = false
+  for _, entry in ipairs(list) do
+    -- an entry being sent keeps its own books
+    if not entry.sending then
+      for _, c in ipairs(entry.cells) do changed = nb:unqueue(c.id) or changed end
+    end
+  end
+  if changed then Render.refresh(nb, vim.fn.bufwinid(nb.buf)) end
+end
+
+-- An interrupt (M.interrupt_kernel): the runs that wait for the start and
+-- were not sent yet are taken back, and their cells show what they showed
+-- before; an entry being sent stays, the interrupt reaches its kernel. Returns
+-- how many entries were taken back.
+function M._take_back_pending_runs(nb)
+  local list = nb._pending_runs
+  if not list then return 0 end
+  local keep, taken, changed = {}, 0, false
+  for _, entry in ipairs(list) do
+    if entry.sending then
+      keep[#keep + 1] = entry
+    else
+      taken = taken + 1
+      for _, c in ipairs(entry.cells) do changed = nb:unqueue(c.id) or changed end
+    end
+  end
+  -- the same list stays (the flush in progress compares it), with only the
+  -- entry being sent in it
+  for i = #list, 1, -1 do list[i] = nil end
+  for i, entry in ipairs(keep) do list[i] = entry end
+  if #list == 0 then nb._pending_runs = nil end
+  if changed then Render.refresh(nb, vim.fn.bufwinid(nb.buf)) end
+  return taken
+end
+
 function M.run_all(buf)
   local nb = Notebook.get(buf)
   if not nb then return end
+  Notice.clear(nb, "restored")
   M._sync_model(nb)
   local cells = {}
   for _, c in ipairs(nb.cells) do
@@ -2426,6 +3938,7 @@ end
 function M.run_above(buf)
   local nb = Notebook.get(buf)
   if not nb then return end
+  Notice.clear(nb, "restored")
   M._sync_model(nb)
   local cur_id = nb:cell_at_line(vim.api.nvim_win_get_cursor(0)[1])
   local cells = {}
@@ -2440,6 +3953,7 @@ end
 function M.run_below(buf)
   local nb = Notebook.get(buf)
   if not nb then return end
+  Notice.clear(nb, "restored")
   M._sync_model(nb)
   local cur_id = nb:cell_at_line(vim.api.nvim_win_get_cursor(0)[1])
   local seen = false
@@ -2482,10 +3996,22 @@ local function record_undo(buf, entry, no_record)
   pcall(function() require("jupynvim.notebook.cellmode").push_undo(buf, entry) end)
 end
 
+-- A cell action's reply redraws the cells. One that comes after the notebook
+-- closed (it waited for a backend being replaced, or for a slow remote) leaves
+-- its change in the model: a write would load the buffer, which reads the file
+-- over the notebook. Returns whether it drew.
+local function redraw_cells(nb)
+  if not vim.api.nvim_buf_is_loaded(nb.buf) then return false end
+  M._populate_buffer(nb)
+  Render.refresh(nb, vim.fn.bufwinid(nb.buf))
+  return true
+end
+
 -- `cb(index)` fires once the cell actually exists, after the backend answers
 -- and the buffer has been repopulated. Callers that need to fill the new cell
 -- must use it: the insert is async, so anything scheduled on the next tick
--- races the RPC and writes into the pre-insert buffer layout.
+-- races the RPC and writes into the pre-insert buffer layout. A reply that
+-- comes after the notebook closed puts the cell in the model and skips `cb`.
 -- `no_record` suppresses the undo entry while an undo is being replayed.
 function M.add_cell(buf, where, cb, no_record)
   M._settle(buf)
@@ -2507,11 +4033,13 @@ function M.add_cell(buf, where, cb, no_record)
   cellop_begin(buf)
   cl:call("insert_cell", { session_id = nb.session_id, after_index = insert_at, cell_type = "code" }, function(err, res)
     cellop_end(buf)
-    if err then vim.notify("insert: " .. tostring(err), vim.log.levels.ERROR); return end
+    if err then
+      M._call_failed(nb.alias, "insert", err, cl, { line = "insert: " .. tostring(err) })
+      return
+    end
     -- Insert into local cells
     table.insert(nb.cells, insert_at + 2, { id = res.cell_id, cell_type = "code", source = "", outputs = {} })
-    M._populate_buffer(nb)
-    Render.refresh(nb, vim.fn.bufwinid(buf))
+    if not redraw_cells(nb) then return end
     -- Into the new cell, and while editing, keep editing there
     require("jupynvim.notebook.cellmode").goto_cell(buf, insert_at + 2)
     record_undo(buf, { op = "insert", id = res.cell_id }, no_record)
@@ -2538,14 +4066,16 @@ function M.set_cell_content(buf, idx, lines, cell_type)
   cl:call("update_cell_source",
     { session_id = nb.session_id, cell_id = cell.id, source = cell.source }, function(err)
       if err then
-        vim.notify("update_cell_source backend sync failed: " .. tostring(err), vim.log.levels.WARN)
+        M._call_failed(nb.alias, "update_cell_source", err, cl, {
+          line = "update_cell_source backend sync failed: " .. tostring(err), level = vim.log.levels.WARN })
       end
     end)
   if cell_type and cell_type ~= "code" then
     cl:call("set_cell_type",
       { session_id = nb.session_id, cell_id = cell.id, cell_type = cell_type }, function(err)
         if err then
-          vim.notify("set_cell_type backend sync failed: " .. tostring(err), vim.log.levels.WARN)
+          M._call_failed(nb.alias, "set_cell_type", err, cl, {
+            line = "set_cell_type backend sync failed: " .. tostring(err), level = vim.log.levels.WARN })
         end
       end)
   end
@@ -2572,7 +4102,10 @@ function M.delete_cell(buf, no_record)
   cellop_begin(buf)
   cl:call("delete_cell", { session_id = nb.session_id, cell_id = cur_id }, function(err)
     cellop_end(buf)
-    if err then vim.notify("delete: " .. tostring(err), vim.log.levels.ERROR); return end
+    if err then
+      M._call_failed(nb.alias, "delete", err, cl, { line = "delete: " .. tostring(err) })
+      return
+    end
     -- Remove locally
     for i, c in ipairs(nb.cells) do
       if c.id == cur_id then table.remove(nb.cells, i); break end
@@ -2582,14 +4115,12 @@ function M.delete_cell(buf, no_record)
       cellop_begin(buf)
       cl:call("insert_cell", { session_id = nb.session_id, after_index = -1, cell_type = "code" }, function(err, res)
         cellop_end(buf)
-        if err then vim.notify("insert: " .. tostring(err), vim.log.levels.ERROR) end
+        if err then M._call_failed(nb.alias, "insert", err, cl, { line = "insert: " .. tostring(err) }) end
         if res then table.insert(nb.cells, { id = res.cell_id, cell_type = "code", source = "", outputs = {} }) end
-        M._populate_buffer(nb)
-        Render.refresh(nb, vim.fn.bufwinid(buf))
+        redraw_cells(nb)
       end)
     else
-      M._populate_buffer(nb)
-      Render.refresh(nb, vim.fn.bufwinid(buf))
+      redraw_cells(nb)
     end
   end)
 end
@@ -2606,7 +4137,10 @@ function M.move_cell(buf, delta, no_record)
   cellop_begin(buf)
   cl:call("move_cell", { session_id = nb.session_id, cell_id = cur_id, delta = delta }, function(err, res)
     cellop_end(buf)
-    if err then vim.notify("move: " .. tostring(err), vim.log.levels.ERROR); return end
+    if err then
+      M._call_failed(nb.alias, "move", err, cl, { line = "move: " .. tostring(err) })
+      return
+    end
     -- Apply locally
     local idx
     for i, c in ipairs(nb.cells) do if c.id == cur_id then idx = i; break end end
@@ -2617,8 +4151,7 @@ function M.move_cell(buf, delta, no_record)
     if new_idx ~= idx then
       record_undo(buf, { op = "move", id = cur_id, delta = new_idx - idx }, no_record)
     end
-    M._populate_buffer(nb)
-    Render.refresh(nb, vim.fn.bufwinid(buf))
+    if not redraw_cells(nb) then return end
     -- The selection travels with the cell. Left behind, a second <leader>nj
     -- moved the cell that had swapped into its place, undoing the first.
     require("jupynvim.notebook.cellmode").goto_cell(buf, new_idx)
@@ -2642,6 +4175,11 @@ function M.set_cell_type(buf, t)
   cell.cell_type = t
   if t ~= "code" then cell.outputs = {}; cell.execution_count = nil end
   pcall(vim.api.nvim_set_option_value, "modified", true, { buf = buf })
+  -- The buffer text is unchanged, but what a language server is told is not
+  -- (a markdown cell is blank in the code view): drop the cached view and
+  -- send the servers the new one.
+  nb._lsp_gen = (nb._lsp_gen or 0) + 1
+  pcall(function() require("jupynvim.lsp").refresh(buf) end)
   M._sync_treesitter_ranges(nb)
   Render.refresh(nb, vim.fn.bufwinid(buf))
   -- LSPs aren't notified of cell-type changes (no didChange fires - the
@@ -2660,143 +4198,643 @@ function M.set_cell_type(buf, t)
   local cl = M._nb_client(nb)
   cl:call("set_cell_type", { session_id = nb.session_id, cell_id = cur_id, cell_type = t }, function(err)
     if err then
-      vim.notify("set_cell_type backend sync failed: " .. tostring(err), vim.log.levels.WARN)
+      M._call_failed(nb.alias, "set_cell_type", err, cl, {
+        line = "set_cell_type backend sync failed: " .. tostring(err), level = vim.log.levels.WARN })
     end
   end)
 end
 
--- Push a python interpreter path to any pyright/basedpyright/pylsp clients
--- attached to this buffer. Without this, basedpyright uses its bundled
--- interpreter (no numpy / no project deps) and shows spurious
--- "Import 'numpy' could not be resolved" diagnostics on every notebook.
+-- Push a python interpreter path to the Python language servers attached to
+-- this buffer. Without this, basedpyright uses its bundled interpreter (no
+-- numpy / no project deps) and shows spurious "Import 'numpy' could not be
+-- resolved" diagnostics on every notebook. Each server is told in the form it
+-- reads (lua/jupynvim/lsp/env.lua).
 function M._sync_lsp_python_path(buf, py_path, extra_paths)
-  if not py_path or py_path == "" then return end
-  extra_paths = extra_paths or {}
-  local clients = vim.lsp.get_clients({ bufnr = buf })
-  for _, client in ipairs(clients) do
-    local n = client.name or ""
-    if n == "basedpyright" or n == "pyright" or n == "pylsp" or n == "ruff" then
-      client.settings = vim.tbl_deep_extend("force", client.settings or {}, {
-        python = { pythonPath = py_path, analysis = { extraPaths = extra_paths } },
-        basedpyright = {
-          python = { pythonPath = py_path },
-          analysis = { extraPaths = extra_paths },
-        },
-      })
-      -- Per LSP spec, settings=null tells the server to re-fetch via
-      -- workspace/configuration. Sending the settings inline doesn't always
-      -- trigger basedpyright's module-resolution refresh - lspconfig's own
-      -- :LspPyrightSetPythonPath command uses settings=nil for this reason.
-      pcall(client.notify, client, "workspace/didChangeConfiguration", { settings = vim.NIL })
+  return require("jupynvim.lsp.env").python_change(buf, py_path, extra_paths)
+end
+
+-- The Python language servers of the notebook follow the interpreter of the
+-- kernel that started, so import resolution matches what `pip list` in that
+-- env reports. Local-only, since the servers run on the user's machine and
+-- cannot introspect a remote python. Its site-packages directories come from
+-- backend/probes.lua (asked without blocking, remembered). Nothing is sent to
+-- a server that was given this interpreter and these directories when it
+-- attached (M._after_paint) or by an earlier start.
+local function sync_kernel_python(nb, py)
+  nb.kernel_python_path = py
+  -- Defensive: don't try to run a python path that isn't here
+  if vim.fn.executable(py) ~= 1 then return end
+  require("jupynvim.backend.probes").site_paths(py, function(extra)
+    if Notebook.get(nb.buf) ~= nb then return end
+    nb.kernel_extra_paths = extra
+    if nb._lsp_py == py and vim.deep_equal(nb._lsp_extra or {}, extra) then return end
+    nb._lsp_py, nb._lsp_extra = py, extra
+    M._sync_lsp_python_path(nb.buf, py, extra)
+  end)
+end
+
+-- Each start and stop of a notebook's kernel takes the next number of
+-- nb._kernel_ask, the order they were made in: their answers come in any
+-- order, since the backend runs each in a task of its own.
+local function kernel_ask(nb)
+  nb._kernel_ask = (nb._kernel_ask or 0) + 1
+  return nb._kernel_ask
+end
+M._kernel_ask = kernel_ask
+
+-- A caller's on_done runs where the answer is: one that raises is reported and
+-- the code after it (the rest of a start) goes on.
+local function call_done(fn, ...)
+  -- what a callback raised is no error of a call (those go through
+  -- M._call_failed): it is reported here, and the code after it goes on
+  local ok, raised = pcall(fn, ...)
+  if not ok then vim.notify("jupynvim: a callback failed: " .. tostring(raised), vim.log.levels.ERROR) end
+end
+
+-- A kernel runs in the notebook's session now. Whatever brought it says so
+-- here: the answer of a start (`ask`, its number) or of a restart (a restart
+-- of a kernel that died or was stopped brings one back too), or the backend's
+-- note that a kernel started, which comes just before that answer (the kernel
+-- API passes it on, so what it tells of the new kernel finds the notebook
+-- up). `info` is the reply or the note. The answer of a start made before
+-- another start still on its way leaves the notebook starting.
+function M._kernel_up(nb, info, ask)
+  if ask == nil or nb._start_ask == ask then nb.kernel_starting = nil end
+  nb.kernel_error = nil
+  nb.kernel_started = true
+  -- the language of the kernel that started is the footers' label (a reply without
+  -- one, from an older backend, keeps the earlier label)
+  if type(info) == "table" and type(info.language) == "string" and info.language ~= "" then
+    local was = Notebook.language_label(nb)
+    nb.kernel_language = info.language
+    -- a kernel of another language than the file's changes the code view
+    -- (the IPython rules apply to Python only): tell the servers
+    if Notebook.language_label(nb) ~= was then
+      pcall(function() require("jupynvim.lsp").refresh(nb.buf) end)
+    end
+  end
+  -- the language servers of the notebook learn the kernel's environment: its
+  -- project or libraries (lsp/env.lua; a Python server's interpreter comes with
+  -- the start's reply, M.start_kernel)
+  pcall(function() require("jupynvim.lsp").on_kernel(nb.buf, nb, info) end)
+end
+
+-- ---------- start errors that name a kernel ----------
+-- The backend fails a start that names a kernelspec whose interpreter cannot
+-- be found with one line, `kernel '<name>' cannot start: <path> is missing`
+-- (or `<name> was not found on PATH`); a default start that matched only such
+-- kernelspecs with `no working kernel for '<name>': ...`; and a notebook whose
+-- kernelspec and language match nothing with `no kernelspec found for ...`.
+-- Each is said with the way out, the kernel picker.
+
+-- The text of a start error for the user (without the editor's own prefix),
+-- and whether it is one of those above.
+function M._start_error_text(err)
+  err = tostring(err)
+  if err:find("^kernel '[^']+' cannot start: ") then
+    return err .. ". Pick another kernel with :JupynvimKernel.", true
+  end
+  if err:find("^no working kernel for ") or err:find("^no kernelspec found for ") then
+    return err .. ". Pick a kernel with :JupynvimKernel.", true
+  end
+  return err, false
+end
+
+-- The one line a failed start shows. `prefix` words an error that is none of
+-- the above, as the site always did ("start_kernel" unless given).
+function M._start_error_line(err, prefix)
+  local text, named = M._start_error_text(err)
+  if named then return "jupynvim: " .. text end
+  return (prefix or "start_kernel") .. ": " .. text
+end
+
+-- Why a kernelspec of the kernel list cannot start, as the backend words it
+-- in a start error.
+local function broken_why(b)
+  if b.reason == "not on PATH" then return tostring(b.path) .. " was not found on PATH" end
+  return tostring(b.path) .. " is " .. tostring(b.reason)
+end
+
+-- A default start (or a restart, which resolves the notebook's kernel again)
+-- found no kernel to take: the kernel picker opens for the notebook, once, and
+-- only with a UI attached. An explicit choice, or a failure that names one
+-- kernel, never opens it.
+function M._offer_kernel_picker(nb, err)
+  err = tostring(err)
+  if not (err:find("^no working kernel for ") or err:find("^no kernelspec found for ")) then return end
+  if nb._picker_offered or #vim.api.nvim_list_uis() == 0 then return end
+  nb._picker_offered = true
+  local buf = nb.buf
+  vim.schedule(function()
+    if Notebook.get(buf) == nb and vim.api.nvim_buf_is_valid(buf) then M.kernel_picker(buf) end
+  end)
+end
+
+-- A start that failed: its one line, the error kept for a run the kernel
+-- refuses later, and the picker offered when a default start found no kernel.
+-- `opts.prefix` words an error that names no kernel, `opts.default` is a start
+-- that named none (so there was no choice of the user's to fail).
+-- `opts.client` is the backend that answered: the line is said as any failed
+-- call's is (M._call_failed: a remote's notice, a line said once).
+function M._start_failed(nb, err, opts)
+  opts = opts or {}
+  nb.kernel_error = tostring(err)
+  M._call_failed(nb.alias, opts.prefix or "start_kernel", err, opts.client,
+    { line = M._start_error_line(err, opts.prefix) })
+  if opts.default then M._offer_kernel_picker(nb, err) end
+end
+
+-- The notice of a kernel that started or restarted in place of the
+-- notebook's own, which cannot: what replaced it, and why.
+local function replaced_note(res)
+  local rep = type(res) == "table" and res.replaced
+  if type(rep) ~= "table" or not rep.kernel_name then return "" end
+  return " (the notebook's kernel '" .. tostring(rep.kernel_name) .. "' cannot start: "
+    .. tostring(rep.path) .. " is " .. tostring(rep.reason) .. ")"
+end
+
+-- The kernel starts of a notebook are numbered in the order this editor asks
+-- for them (a start, the picker's start, a restart). A start that ends
+-- because its notebook was closed or reloaded, or because a newer start
+-- replaced it, is not a failure for the user to read: only the newest
+-- start's outcome clears kernel_starting, and only its error is shown and
+-- kept in kernel_error. An older start that did start its kernel is still
+-- told, as every start was before the backend stopped replaced ones, unless
+-- a newer start's outcome was told first.
+function M._begin_start(nb)
+  nb._start_seq = (nb._start_seq or 0) + 1
+  return nb._start_seq
+end
+
+-- What the outcome of start `seq` of `nb` is to the editor: "newest", "older"
+-- (a newer start began, and no outcome of a newer one was told yet) or
+-- "gone" (the notebook was closed or reloaded, or a newer outcome was told).
+-- A "newest" or "older" outcome that is told is marked with M._start_told.
+function M._start_outcome(nb, seq)
+  if Notebook.get(nb.buf) ~= nb then return "gone" end
+  if seq == nb._start_seq then return "newest" end
+  if seq > (nb._start_told or 0) then return "older" end
+  return "gone"
+end
+
+function M._start_told(nb, seq)
+  nb._start_told = seq
+end
+
+-- What the editor sets up in a python kernel it starts, silently, so figures
+-- show inline. It must not import matplotlib: that import alone takes some
+-- 300 ms of the kernel's first moments, and most notebooks never plot. When
+-- matplotlib is loaded already the magic runs; otherwise the backend is chosen
+-- through MPLBACKEND, which matplotlib reads when a cell first imports it.
+M._INLINE_PLOTS = "try:\n"
+  .. "    import sys as _jnv_s\n"
+  .. "    if 'matplotlib' in _jnv_s.modules:\n"
+  .. "        get_ipython().run_line_magic('matplotlib', 'inline')\n"
+  .. "    else:\n"
+  .. "        import os as _jnv_o, importlib.util as _jnv_u\n"
+  .. "        _jnv_o.environ['MPLBACKEND'] = 'module://matplotlib_inline.backend_inline' if _jnv_u.find_spec('matplotlib_inline') else 'module://ipykernel.pylab.backend_inline'\n"
+  .. "        del _jnv_o, _jnv_u\n"
+  .. "    del _jnv_s\n"
+  .. "except Exception:\n"
+  .. "    pass\n"
+
+-- ---------- what the backend says of a kernel start ----------
+--
+-- An open starts the notebook's kernel (its `start_kernel` param), and the
+-- backend tells how it goes: kernel_starting once the spec is resolved (its
+-- interpreter, before it is spawned), kernel_start_done when the start ends
+-- (the result of start_kernel, or its error) and kernel_ready when the kernel
+-- answers kernel_info (idle). A start by RPC (the picker, a restart) gets the
+-- same kernel_ready after its reply. A notice for a session this editor does
+-- not know yet, because the open it belongs to has not returned, is kept
+-- for the notebook to take (_drain_early_kernel).
+
+M._early_kernel = M._early_kernel or {}   -- sid -> { at, items = { { kind, p, from } } }
+M._ready_seen = M._ready_seen or {}       -- kernel id -> kernel_ready, before its start result
+M._ready_order = M._ready_order or {}
+M._closed_sids = M._closed_sids or {}     -- sid -> true: a session this editor closed; what comes of it is dropped
+M._closed_order = M._closed_order or {}
+
+
+local function remember_bounded(map, order, key, value, max)
+  if map[key] == nil then
+    order[#order + 1] = key
+    if #order > max then map[table.remove(order, 1)] = nil end
+  end
+  map[key] = value
+end
+
+-- a notice that came before its notebook: kept (at most 8 per session, 64
+-- sessions, 60 s) until the open that owns it finishes
+local function remember_early(kind, p, from)
+  local sid = p.session_id
+  if M._closed_sids[sid] then return end
+  local now = vim.uv.hrtime() / 1e6
+  local n = 0
+  for k, e in pairs(M._early_kernel) do
+    if now - e.at > 60000 then M._early_kernel[k] = nil else n = n + 1 end
+  end
+  local e = M._early_kernel[sid]
+  if not e then
+    if n >= 64 then return end
+    e = { at = now, items = {} }
+    M._early_kernel[sid] = e
+  end
+  if #e.items < 8 then e.items[#e.items + 1] = { kind = kind, p = p, from = from } end
+end
+
+-- the notices kept for session `sid` go to its notebook, in the order they came
+function M._drain_early_kernel(sid)
+  local e = M._early_kernel[sid]
+  M._early_kernel[sid] = nil
+  if not e then return end
+  local handlers = {
+    starting = M._on_kernel_starting, start_done = M._on_kernel_start_done, ready = M._on_kernel_ready }
+  for _, it in ipairs(e.items) do
+    local h = handlers[it.kind]
+    if h then
+      local ok, err = pcall(h, it.p, it.from)
+      if not ok then Log.warn("kernel notice " .. it.kind .. ": " .. tostring(err)) end
     end
   end
 end
 
-function M.start_kernel(buf, kernel_name)
+-- a session this editor closes (a wipe, a reload, an open answered after its
+-- wait ended, a name the open found taken): neither what was kept of it nor
+-- what the backend still says of it (the end of a start it was running) is
+-- kept
+function M._forget_session(sid)
+  M._early_kernel[sid] = nil
+  remember_bounded(M._closed_sids, M._closed_order, sid, true, 64)
+end
+
+-- close `sid` on `cl`
+function M._close_session(cl, sid)
+  M._forget_session(sid)
+  cl:call("close", { session_id = sid }, function() end)
+end
+
+local function spec_of(p)
+  return { name = p.kernel_name, display_name = p.display_name, language = p.language, argv = p.argv }
+end
+
+-- the backend resolved the notebook's kernel: what and which interpreter, before
+-- it is spawned
+function M._on_kernel_starting(p, from)
+  if type(p) ~= "table" or type(p.session_id) ~= "string" then return end
+  local nb, why = owned_nb(p, from)
+  if not nb then
+    if why == "unknown" then remember_early("starting", p, from) end
+    return
+  end
+  nb.kernel_spec = spec_of(p)
+  flush_spec_waiters(nb)
+end
+
+-- The starts an open carried, by session id: { nb, waiter, client }, until
+-- kernel_start_done (or the exit of their backend) ends them. Found by the
+-- session, not through the open notebooks: a notebook closed while its start
+-- runs still has that start end, so the starts that joined it are answered
+-- and its mark is cleared.
+M._carried = M._carried or {}
+
+-- the carried start ended: the handler of that start gets what start_kernel's
+-- reply would give it
+function M._on_kernel_start_done(p, from)
+  if type(p) ~= "table" or type(p.session_id) ~= "string" then return end
+  local c = M._carried[p.session_id]
+  if c and (from == nil or c.client == nil or c.client == from) then
+    M._carried[p.session_id] = nil
+    if c.nb._start_waiter == c.waiter then c.nb._start_waiter, c.nb._start_client = nil, nil end
+    c.waiter(p.error, p.result)
+    return
+  end
+  local nb, why = owned_nb(p, from)
+  if not nb then
+    if why == "unknown" then remember_early("start_done", p, from) end
+    return
+  end
+  local waiter = nb._start_waiter
+  nb._start_waiter, nb._start_client = nil, nil
+  if waiter then waiter(p.error, p.result) end
+end
+
+-- the seam: the kernel of `nb` answered kernel_info and is idle
+function M._kernel_became_ready(nb, p)
+  nb.kernel_ready = true
+  Log.info(("kernel ready: %s (idle %s ms after spawn)"):format(tostring(nb.kernel_id),
+    tostring(type(p) == "table" and p.idle_ms or "?")))
+end
+
+function M._on_kernel_ready(p, from)
+  if type(p) ~= "table" or type(p.session_id) ~= "string" or type(p.kernel_id) ~= "string" then return end
+  local nb, why = owned_nb(p, from)
+  if not nb then
+    if why == "unknown" then remember_early("ready", p, from) end
+    return
+  end
+  if nb.kernel_id == p.kernel_id then
+    M._kernel_became_ready(nb, p)
+  else
+    -- the start's result has not come yet: it asks for this when it does
+    remember_bounded(M._ready_seen, M._ready_order, p.kernel_id, p, 64)
+  end
+end
+
+-- Starts the notebook's kernel. `kernel_name` names the kernelspec; none: the
+-- notebook's own, or the project's environment (the backend's walk, for a
+-- local notebook as for a remote one: auto_venv). A start with no
+-- `kernel_name` while one is on its way (the open's own, the start key, the
+-- API) sends nothing: it joins that start and gets its answer (a named start
+-- replaces the kernel, so it always goes out, and so does a recovery's).
+-- Every start, joined or not, is numbered twice: by nb._kernel_ask with the
+-- stops (kernel_ask), for the joins, and by M._begin_start with the restarts
+-- and the picker's starts, for whose outcome the user is told
+-- (M._start_outcome).
+-- opts (all optional; quiet, client and now are used by the recovery that
+-- restarts a lost kernel):
+--   quiet    no "kernel started" and no start error notify
+--   client   the RPC client to start the kernel on (default: the notebook's)
+--   now      sent at once (call_now): the restart's own start, the one the
+--            kernel calls of the restored session wait for
+--   carried  the open already asked the backend for this start (its
+--            start_kernel param): nothing is sent, and the outcome comes with
+--            kernel_start_done (M._on_kernel_start_done)
+--   seq      the start's number, taken when it was decided on (the open's
+--            own for a backend that does not carry it, the picker's): that
+--            start is this one, never a join
+--   on_done  called once, last, on every path, with (err, res): the backend's
+--            reply when the kernel started, its error when it did not,
+--            (nil, nil) when a kernel already runs, "no such notebook" when
+--            there is none, and an error when the reply was dropped for a
+--            notebook detached or closed meanwhile
+function M.start_kernel(buf, kernel_name, opts)
+  opts = type(opts) == "table" and opts or {}
+  local on_done = type(opts.on_done) == "function" and opts.on_done or nil
   local nb = Notebook.get(buf)
-  if not nb then return end
+  if not nb then
+    if on_done then call_done(on_done, "no such notebook", nil) end
+    return
+  end
+  -- the notebook's own buffer, also when called with 0 (the current one),
+  -- since the reply may come while another buffer is current
+  buf = nb.buf
   -- Don't auto-restart if a kernel is already running for this notebook.
   -- The auto-start in M.open could otherwise run multiple times (e.g.
   -- BufReadCmd re-firing) and orphan ipykernel processes.
-  if nb.kernel_started and not kernel_name then return end
-  -- The notebook's own backend: its remote for a remote notebook.
-  local cl = M._nb_client(nb)
-  -- Auto-venv, local flavor: probe the local filesystem and pass the python
-  -- directly. For REMOTE notebooks the backend does the equivalent walk-up on
-  -- its own filesystem when we pass auto_venv (same .venv/venv/env/Pixi semantics).
-  local python_path = nil
-  local nb_lang = (nb.notebook_meta and nb.notebook_meta.language) or "python"
-  -- A .venv beside a Julia or R notebook is not its kernel. Passing its python
-  -- here started a Python kernel for them.
-  if not kernel_name and M.config.auto_venv ~= false and not nb.alias and nb_lang == "python" then
-    local nb_dir = nb.path and vim.fn.fnamemodify(nb.path, ":h") or nil
-    if nb_dir then
-      python_path = find_local_venv_python(nb_dir)
-      if python_path then
-        Log.info("auto_venv: using " .. python_path)
-      end
-    end
+  if nb.kernel_started and not kernel_name then
+    if on_done then call_done(on_done, nil, nil) end
+    return
   end
+  -- Nor a second kernel while the first is on its way: it would replace it.
+  -- A recovery's start always goes out: a start the user made while the
+  -- notebook was detached waits behind it, held with the session's calls. So
+  -- does a start made after a stop that came after the start on its way: that
+  -- stop ends the kernel the start on its way gives, and this start is the
+  -- one that gives the kernel.
+  if nb.kernel_starting and not kernel_name and not opts.now and not opts.carried and not opts.seq
+      and (nb._stop_ask or 0) < (nb._start_ask or 0) then
+    if on_done then
+      nb._start_waiters = nb._start_waiters or {}
+      table.insert(nb._start_waiters, on_done)
+    end
+    return
+  end
+  local nb_lang = (nb.notebook_meta and nb.notebook_meta.language) or "python"
+  -- The notebook's own backend: its remote for a remote notebook. A start the
+  -- open carried asks nothing of it now (its result's work takes the live one).
+  local cl = opts.client or (not opts.carried and M._nb_client(nb) or nil)
   nb.kernel_starting = true
-  cl:call("start_kernel", {
+  nb.kernel_ready, nb.kernel_id = nil, nil
+  local ask = kernel_ask(nb)
+  nb._start_ask = ask
+  -- a start whose number was taken when it was decided on (the picker's)
+  -- keeps that number
+  local seq = opts.seq or M._begin_start(nb)
+  -- A notebook detached after this call went out belongs to a recovery, which
+  -- restarts its kernel and tells the user; this reply is then no news.
+  local gen = nb._recover_gen
+  local params = {
     session_id = nb.session_id,
     kernel_name = kernel_name,
-    python_path = python_path,
     auto_venv = M.config.auto_venv ~= false,
-  }, function(err, res)
-    nb.kernel_starting = nil
+  }
+  -- The answer goes to this call's on_done and, once, to the starts that
+  -- joined (D10): to all of them when this start is the last one on its way
+  -- or its reply was dropped; a start made after it answers them otherwise.
+  local function answer(err, res, dropped)
+    if on_done then call_done(on_done, err, res) end
+    if dropped or nb._start_ask == ask then
+      local waiters = nb._start_waiters
+      nb._start_waiters = nil
+      for _, w in ipairs(waiters or {}) do call_done(w, err, res) end
+    end
+  end
+  local function on_result(err, res)
+    if nb._recover_gen ~= gen then
+      Log.info("start_kernel: dropped the reply for a notebook detached meanwhile")
+      answer(tostring(err or "detached"), nil, true)
+      return
+    end
+    -- The notebook was closed or reopened while its kernel started. The
+    -- backend has stopped that kernel; there is nothing left to report. The
+    -- reply clears the mark first, as it does for a notebook that stays.
+    if Notebook.get(nb.buf) ~= nb then
+      if nb._start_ask == ask then nb.kernel_starting = nil end
+      Log.info("start_kernel: dropped the reply for a notebook that was closed")
+      answer(tostring(err or "closed"), nil, true)
+      return
+    end
+    -- A start that a newer start of this editor replaced is no news: its
+    -- error is not the user's to read, and once a newer outcome was told
+    -- neither is its success (see M._begin_start)
+    local outcome = M._start_outcome(nb, seq)
+    if outcome == "gone" or (err and outcome == "older") then
+      answer(err and tostring(err) or nil, err == nil and res or nil)
+      return
+    end
+    M._start_told(nb, seq)
+    if outcome == "newest" then nb.kernel_starting = nil end
     if err then
-      nb.kernel_error = tostring(err)  -- surfaced by later "kernel not started"
-      vim.notify("start_kernel: " .. tostring(err), vim.log.levels.ERROR)
+      -- Surfaced by a later "kernel not started". A line of the editor's own
+      -- is no start that failed: nothing was tried, and that run may come when
+      -- the backend is back. The start's one line names the way out (the
+      -- kernel picker), and a default start that found no kernel offers it.
+      if own_line(err) then
+        if not opts.quiet then
+          M._call_failed(nb.alias, "start_kernel", err, cl, { line = "start_kernel: " .. tostring(err) })
+        end
+      elseif opts.quiet then
+        nb.kernel_error = tostring(err)
+      else
+        M._start_failed(nb, err, { default = kernel_name == nil })
+      end
+      if outcome == "newest" then
+        flush_spec_waiters(nb)
+        M._fail_pending_runs(nb)
+      end
+      api_tell("_on_notebook_failed", nb.buf, tostring(err), "start")
+      answer(tostring(err), nil)
+      return
+    end
+    -- A start held behind the restart's kernel start found, as it went out,
+    -- that the kernel runs: nothing was sent, so nothing is said and the
+    -- kernel is the one that runs (D51)
+    if type(res) == "table" and res.skipped then
+      Log.info("start_kernel: not sent, the notebook's kernel was running when the held start was released")
+      if outcome == "newest" then
+        flush_spec_waiters(nb)
+        M._flush_pending_runs(nb)
+      end
+      answer(nil, nil)
       return
     end
     nb.kernel_error = nil
     nb.kernel_started = true
-    vim.notify("jupynvim: kernel '" .. (res.kernel_name or "?") .. "' started", vim.log.levels.INFO)
-    -- Gate on the kernel that actually started. After a picker switch it is
-    -- not the language the notebook was opened with, and older backends that
-    -- do not report it get a guess from the kernel name.
-    local lang = (type(res.language) == "string" and res.language ~= "") and res.language:lower()
-      or ((res.kernel_name or ""):lower():find("python") and "python")
-      or nb_lang
-    -- Auto-inject inline plotting magic for python kernels (silent, no output)
-    if lang == "python" then
-      cl:call("execute_silent", {
-        session_id = nb.session_id,
-        code = "try:\n    get_ipython().run_line_magic('matplotlib', 'inline')\nexcept Exception:\n    pass\n",
-      }, function() end)
+    -- the language of the kernel that started is the footers' label (a reply without
+    -- one, from an older backend, keeps the earlier label)
+    if type(res.language) == "string" and res.language ~= "" then
+      local was = Notebook.language_label(nb)
+      nb.kernel_language = res.language
+      -- a kernel of another language than the file's changes the code view
+      -- (the IPython rules apply to Python only): tell the servers
+      if Notebook.language_label(nb) ~= was then
+        pcall(function() require("jupynvim.lsp").refresh(nb.buf) end)
+      end
     end
-    -- Tell the LSP about the kernel's interpreter so import resolution
-    -- matches what `pip list` in that env reports. Local-only, since the LSP
-    -- runs on the user's machine and can't introspect a remote python.
-    -- Phase 6 (remote LSP relay) will be the right path for remote.
-    local function sync_python(py)
-      nb.kernel_python_path = py
-      -- Defensive: don't try to run a python path that isn't here
-      if vim.fn.executable(py) ~= 1 then return end
-      local sp = vim.fn.system({ py, "-c", "import sys; print('\\n'.join(p for p in sys.path if p))" })
-      local extra = {}
-      if vim.v.shell_error == 0 then
-        for line in sp:gmatch("[^\r\n]+") do
-          if line:find("site%-packages") or line:find("dist%-packages") then
-            table.insert(extra, line)
-          end
+    nb._kernel_up = ask
+    -- what a recovery asks for again to restart this kernel
+    nb._kernel_req = { name = kernel_name }
+    if outcome == "newest" then
+      nb.kernel_id = res.kernel_id
+      if type(res.argv) == "table" then
+        nb.kernel_spec = { name = res.kernel_name, language = res.language, argv = res.argv }
+      end
+    end
+    flush_spec_waiters(nb)
+    local seen = res.kernel_id and M._ready_seen[res.kernel_id]
+    if seen and outcome == "newest" then
+      M._ready_seen[res.kernel_id] = nil
+      M._kernel_became_ready(nb, seen)
+    end
+    -- What follows is news for the user and the language server. An error in
+    -- it is logged and goes no further: the kernel is up, and the caller (a
+    -- recovery that holds the kernel calls of a restored session until this
+    -- reply is done) must hear that.
+    local done_ok, done_err = pcall(function()
+      if not opts.quiet then
+        vim.notify("jupynvim: kernel '" .. (res.kernel_name or "?") .. "' started" .. replaced_note(res), vim.log.levels.INFO)
+      end
+      -- Gate on the kernel that actually started. After a picker switch it is
+      -- not the language the notebook was opened with, and older backends that
+      -- do not report it get a guess from the kernel name.
+      local lang = (type(res.language) == "string" and res.language ~= "") and res.language:lower()
+        or ((res.kernel_name or ""):lower():find("python") and "python")
+        or nb_lang
+      local rcl = cl or M._live_client(nb)
+      -- Auto-inject inline plotting for python kernels (silent, no output). The
+      -- runs that waited for this start go to the kernel after it, once the
+      -- backend took it: the first of them may be the one that imports
+      -- matplotlib, which reads the setup when it is imported.
+      local function send_waiting()
+        if outcome == "newest" and Notebook.get(buf) == nb and nb._start_seq == seq then
+          M._flush_pending_runs(nb)
         end
       end
-      nb.kernel_extra_paths = extra
-      vim.schedule(function() M._sync_lsp_python_path(buf, py, extra) end)
-    end
-    if not nb.alias and lang == "python" then
-      -- argv[1] is the interpreter: ["/path/to/python", "-m", "ipykernel_launcher", ...]
-      if type(res.argv) == "table" and res.argv[1] then
-        sync_python(res.argv[1])
+      if lang == "python" and rcl then
+        -- call_now: a recovery holds the kernel calls of a restored session
+        -- until its kernel is up, and this one must go ahead of them
+        local send = rcl.call_now or rcl.call
+        send(rcl, "execute_silent", { session_id = nb.session_id, code = M._INLINE_PLOTS }, send_waiting)
       else
-        -- a backend too old to report argv
-        cl:call("list_kernels", {}, function(_, kernels)
-          for _, k in ipairs(kernels or {}) do
-            if k.name == res.kernel_name and k.argv and k.argv[1] then
-              sync_python(k.argv[1])
-              return
-            end
-          end
-        end)
+        send_waiting()
       end
+      -- Tell the LSP about the kernel's interpreter so import resolution
+      -- matches what `pip list` in that env reports (sync_kernel_python).
+      -- Phase 6 (remote LSP relay) will be the right path for remote.
+      local function sync_python(py) sync_kernel_python(nb, py) end
+      if not nb.alias and lang == "python" then
+        -- argv[1] is the interpreter: ["/path/to/python", "-m", "ipykernel_launcher", ...]
+        if type(res.argv) == "table" and res.argv[1] then
+          sync_python(res.argv[1])
+        elseif rcl then
+          -- a backend too old to report argv
+          rcl:call("list_kernels", {}, function(_, kernels)
+            for _, k in ipairs(kernels or {}) do
+              if k.name == res.kernel_name and k.argv and k.argv[1] then
+                sync_python(k.argv[1])
+                return
+              end
+            end
+          end)
+        end
+      end
+      -- the other servers of the notebook (Julia, R) learn the kernel's environment
+      pcall(function() require("jupynvim.lsp").on_kernel(nb.buf, nb, res) end)
+      Render.refresh(nb, vim.fn.bufwinid(buf))
+    end)
+    if not done_ok then
+      Log.error("start_kernel: after the kernel started: " .. tostring(done_err))
     end
-    Render.refresh(nb, vim.fn.bufwinid(buf))
-  end)
+    answer(nil, res)
+  end
+  if opts.carried then
+    local live = M._live_client(nb)
+    nb._start_waiter, nb._start_client = on_result, live
+    M._carried[nb.session_id] = { nb = nb, waiter = on_result, client = live }
+    return
+  end
+  if opts.now then
+    cl:call_now("start_kernel", params, on_result)
+  elseif kernel_name == nil then
+    -- the backend's start_kernel replaces a running kernel: a plain start that
+    -- waits behind a hold is asked again as the hold releases it (D51)
+    cl:call_checked("start_kernel", params, on_result, function()
+      if nb.kernel_started ~= true or Notebook.get(nb.buf) ~= nb then return false end
+      -- a stop made before this start that is not out yet goes ahead of it and
+      -- stops that kernel: the start is then the one that gives a kernel
+      for stop_ask in pairs(nb._stops_out or {}) do
+        if stop_ask < ask then return false end
+      end
+      return true
+    end)
+  else
+    cl:call("start_kernel", params, on_result)
+  end
 end
 
--- Stop and interrupt show the backend's error, as restart does: an
--- interrupt that never reached the kernel must not look like one that did.
 function M.stop_kernel(buf)
   local nb = Notebook.get(buf)
   if not nb then return end
   nb.kernel_started = false
+  -- A recovery restarts the kernel the notebook had, and this kernel is being
+  -- stopped: what the restore reads must say so (a stop made before its
+  -- answer, or while its kernel starts, holds).
+  nb.had_kernel = nil
+  nb.kernel_ready, nb.kernel_id = nil, nil
   M._release_pending(nb, true)
   local epoch = nb.epoch
-  M._nb_client(nb):call("stop_kernel", { session_id = nb.session_id }, function(err)
+  local ask = kernel_ask(nb)
+  -- the stops not answered yet, by their number: a plain start held behind one
+  -- is asked, as it goes out, whether this stop comes before it (M.start_kernel)
+  nb._stops_out = nb._stops_out or {}
+  nb._stops_out[ask] = true
+  -- the last stop's number: a plain start made after it never joins a start
+  -- made before it (M.start_kernel)
+  nb._stop_ask = ask
+  local cl = M._nb_client(nb)
+  cl:call("stop_kernel", { session_id = nb.session_id }, function(err)
+    nb._stops_out[ask] = nil
     nb:retired(epoch)
-    if err then vim.notify("stop: " .. tostring(err), vim.log.levels.ERROR) end
+    if err then
+      M._call_failed(nb.alias, "stop", err, cl, { line = "stop: " .. tostring(err) })
+      return
+    end
+    -- The kernel is stopped, unless a start made after this stop has been
+    -- answered already: a stop held behind a restart's kernel start is
+    -- answered after that start's answer set the flag, and a stop and a later
+    -- start are answered in either order.
+    if (nb._kernel_up or 0) < ask then nb.kernel_started = false end
   end)
 end
 
@@ -2808,6 +4846,9 @@ end
 -- (Notebook:retire), and the caller ends that with nb:retired(nb.epoch) in
 -- its request's callback.
 function M._release_pending(nb, retire)
+  -- the runs that wait for a start are released with the rest: the cells'
+  -- queued marks go below, and the entries never run
+  nb._pending_runs = nil
   local changed
   if retire then changed = nb:retire() else changed = nb:release_pending() end
   if changed then Render.refresh(nb, vim.fn.bufwinid(nb.buf)) end
@@ -2820,13 +4861,34 @@ end
 -- over the open notebooks, and only those that changed are redrawn.
 -- Compared with the client itself, not with the one registered, because the
 -- replacement is already registered when the old one's exit arrives.
+-- Returns the notebooks bound to the client, gathered in the same walk: the
+-- exit handler hands them to M._backend_exited, so one exit walks the open
+-- notebooks once.
 function M._release_client_cells(client)
+  -- A start an open carried tells its end by a notice that will not come.
+  -- It ends as a start whose reply the exit dropped does: after the exit is
+  -- handled, so a recovery that detached the notebook meanwhile takes the
+  -- start over (the notebook still counts as starting when it is detached).
+  -- A notebook closed meanwhile has its start end the same way.
+  for sid, c in pairs(M._carried) do
+    if c.client == client then
+      M._carried[sid] = nil
+      if c.nb._start_waiter == c.waiter then c.nb._start_waiter, c.nb._start_client = nil, nil end
+      vim.schedule(function()
+        local ok, err = pcall(c.waiter, "backend exited")
+        if not ok then Log.warn("ending a carried start: " .. tostring(err)) end
+      end)
+    end
+  end
+  local bound = {}
   for _, nb in pairs(Notebook.all()) do
     if nb.exec_clients and nb.exec_clients[client] then
       nb.exec_clients[client] = nil
       M._release_pending(nb)
     end
+    if M._bound_to(nb, client) then bound[#bound + 1] = nb end
   end
+  return bound
 end
 
 -- The backend tells when a kernel it did not stop exits by itself (it
@@ -2846,6 +4908,7 @@ function M._handle_kernel_event(p, from)
       if nb.alias then own = M.clients[nb.alias] else own = M.client end
       if from and own ~= from then return end
       nb.kernel_started = false
+      nb.kernel_ready, nb.kernel_id = nil, nil
       M._release_pending(nb)
       vim.notify("jupynvim: the kernel died; :JupynvimRestart starts a new one", vim.log.levels.WARN)
       return
@@ -2853,11 +4916,64 @@ function M._handle_kernel_event(p, from)
   end
 end
 
-function M.interrupt_kernel(buf)
+-- An interrupt made while the notebook's kernel calls are held (its backend is
+-- being replaced, or the restored session's kernel is starting) takes back the
+-- runs made before it that have not gone to the backend and is not sent: a
+-- sent one is written in the same turn as those runs and reaches the kernel
+-- before the cell starts, which ignores an interrupt while it is idle, so the
+-- cell would run to its end. A run made after it runs. Every sender of an
+-- "execute" (M.run_cell and run_chain, which M.run_all, M.run_above and
+-- M.run_below use) reads the count and does not queue a run made before it.
+-- `opts.on_done(err, reply)` is called once on every path ("no such notebook",
+-- the backend's error, or the reply; nil and nil for one that is not sent,
+-- from the main loop).
+function M.interrupt_kernel(buf, opts)
+  local on_done = type(opts) == "table" and type(opts.on_done) == "function" and opts.on_done or nil
   local nb = Notebook.get(buf)
-  if not nb then return end
-  M._nb_client(nb):call("interrupt_kernel", { session_id = nb.session_id }, function(err)
-    if err then vim.notify("interrupt: " .. tostring(err), vim.log.levels.ERROR) end
+  if not nb then
+    if on_done then call_done(on_done, "no such notebook") end
+    return
+  end
+  -- The runs that wait in the editor for a start in flight (the open's own
+  -- start, a restart: queue_run) are taken back as the held ones are below:
+  -- none of them runs, their cells show what they showed before. While the
+  -- start is in flight no run has reached a kernel, so a run whose source is
+  -- still being answered, and a chain, are taken back too (the count run_cell
+  -- and run_chain read). Once the start succeeded, the entry being sent has
+  -- reached the kernel and the interrupt below is for it; the entries behind
+  -- it are taken back.
+  if nb.kernel_starting and not nb.kernel_started then nb._interrupts = (nb._interrupts or 0) + 1 end
+  local waiting = M._take_back_pending_runs(nb)
+  if waiting > 0 then Log.info(("interrupt_kernel: %d run(s) that waited for the kernel's start taken back"):format(waiting)) end
+  local cl = M._nb_client(nb)
+  local d = nb.detached
+  if (d and not d.blocked) or cl:held_kernel(nb.session_id) then
+    nb._interrupts = (nb._interrupts or 0) + 1
+    local n = cl:take_back(nb.session_id, "execute", RPC.TAKEN_BACK)
+    Log.info(("interrupt_kernel: the kernel calls are held; not sent, %d held run(s) taken back"):format(n))
+    if on_done then vim.schedule(function() call_done(on_done, nil, nil) end) end
+    return
+  end
+  cl:call("interrupt_kernel", { session_id = nb.session_id }, function(err, res)
+    if err then M._call_failed(nb.alias, "interrupt", err, cl, { line = "interrupt: " .. tostring(err) }) end
+    if on_done then call_done(on_done, err and tostring(err) or nil, res) end
+  end)
+end
+
+-- What the user is told when the backend's clear_outputs / clear_cell_output
+-- fails. The rebuild hint is for a backend that does not know the method; any
+-- other error (a blocked notebook's line, a refused restore, a session the
+-- backend lost) follows M._call_failed, at WARN.
+local function clear_failed(nb, cl, method, err)
+  vim.schedule(function()
+    local msg = tostring(err)
+    if msg:find("unknown method", 1, true) then
+      M._say_own(("jupynvim: backend doesn't support %s yet; rebuild with `cargo build --release`"):format(method),
+        vim.log.levels.WARN)
+    else
+      M._call_failed(nb.alias, method, msg, cl, {
+        line = "jupynvim: " .. method .. ": " .. msg, level = vim.log.levels.WARN })
+    end
   end)
 end
 
@@ -2897,14 +5013,9 @@ function M.clear_outputs(buf)
   -- AFTER the repopulate: _populate_buffer resets modified, and without this
   -- :w / :wqa would skip the buffer and the clear would not reach disk.
   vim.bo[buf].modified = true
-  M._nb_client(nb):call("clear_outputs", { session_id = nb.session_id }, function(err)
-    if err then
-      vim.schedule(function()
-        vim.notify(
-          "jupynvim: backend doesn't support clear_outputs yet; rebuild with `cargo build --release`",
-          vim.log.levels.WARN)
-      end)
-    end
+  local cl = M._nb_client(nb)
+  cl:call("clear_outputs", { session_id = nb.session_id }, function(err)
+    if err then clear_failed(nb, cl, "clear_outputs", err) end
   end)
 end
 
@@ -2934,29 +5045,133 @@ function M.clear_cell_output(buf)
   M._populate_buffer(nb, { edit = true, clear = true })
   Render.refresh(nb, vim.fn.bufwinid(buf))
   vim.bo[buf].modified = true   -- after the repopulate, which resets it
-  M._nb_client(nb):call("clear_cell_output",
+  local cl = M._nb_client(nb)
+  cl:call("clear_cell_output",
     { session_id = nb.session_id, cell_id = cell.id }, function(err)
-    if err then
-      vim.schedule(function()
-        vim.notify(
-          "jupynvim: backend doesn't support clear_cell_output yet; rebuild with `cargo build --release`",
-          vim.log.levels.WARN)
-      end)
-    end
+    if err then clear_failed(nb, cl, "clear_cell_output", err) end
   end)
 end
 
-function M.restart_kernel(buf)
+-- `opts.on_done(err, reply)` is called once on every path ("no such notebook",
+-- an error when the reply was dropped for a notebook detached or closed
+-- meanwhile, the backend's error, or the reply).
+function M.restart_kernel(buf, opts)
+  local on_done = type(opts) == "table" and type(opts.on_done) == "function" and opts.on_done or nil
   local nb = Notebook.get(buf)
-  if not nb then return end
+  if not nb then
+    if on_done then call_done(on_done, "no such notebook") end
+    return
+  end
+  -- before anything is set: a remote backend that has to be respawned can
+  -- raise here, and no start would end the one marked in flight below
+  local cl = M._nb_client(nb)
+  local gen = nb._recover_gen
   -- the backend stops the old kernel before starting the new one, so the
   -- pending executions are gone whether or not the start succeeds
   M._release_pending(nb, true)
   local epoch = nb.epoch
-  M._nb_client(nb):call("restart_kernel", { session_id = nb.session_id }, function(err, res)
+  -- a restart is a kernel start too: a start still in flight is older now.
+  -- The kernel the notebook had is stopped, and runs asked for until the new
+  -- one is up wait for it.
+  local seq = M._begin_start(nb)
+  local was_started = nb.kernel_started
+  nb.kernel_ready, nb.kernel_id = nil, nil
+  nb.kernel_started = false
+  nb.kernel_starting = true
+  cl:call("restart_kernel", { session_id = nb.session_id }, function(err, res)
+    -- the stop part was answered either way
     nb:retired(epoch)
-    if err then vim.notify("restart: " .. tostring(err), vim.log.levels.ERROR); return end
-    vim.notify("jupynvim: kernel restarted", vim.log.levels.INFO)
+    -- Detached after the call went out: the recovery restarts that kernel and
+    -- tells the user.
+    if nb._recover_gen ~= gen then
+      Log.info("restart_kernel: dropped the reply for a notebook detached meanwhile")
+      if on_done then call_done(on_done, tostring(err or "detached")) end
+      return
+    end
+    -- The notebook was closed or reopened while the kernel restarted; nothing
+    -- is left to report.
+    if Notebook.get(nb.buf) ~= nb then
+      Log.info("restart_kernel: dropped the reply for a notebook that was closed")
+      if on_done then call_done(on_done, tostring(err or "closed")) end
+      return
+    end
+    local outcome = M._start_outcome(nb, seq)
+    if outcome == "gone" or (err and outcome == "older") then
+      if on_done then call_done(on_done, err and tostring(err) or nil, err == nil and res or nil) end
+      return
+    end
+    M._start_told(nb, seq)
+    -- the start this restart replaced set it and is not told any more
+    if outcome == "newest" then nb.kernel_starting = nil end
+    if err then
+      -- The old kernel was stopped and no new one started: the notebook has
+      -- none, so the start key starts one, and a run tells why there is none.
+      -- A line of the editor's own is no restart that failed: nothing was
+      -- tried, and the kernel the notebook had is as it was.
+      if own_line(err) then
+        nb.kernel_started = was_started
+        M._call_failed(nb.alias, "restart", err, cl, { line = "restart: " .. tostring(err) })
+      else
+        M._start_failed(nb, err, { prefix = "restart", default = true, client = cl })
+      end
+      if outcome == "newest" then
+        flush_spec_waiters(nb)
+        M._fail_pending_runs(nb)
+      end
+      api_tell("_on_notebook_failed", nb.buf, tostring(err), "restart")
+      if on_done then call_done(on_done, tostring(err)) end
+      return
+    end
+    -- The backend answers after the new kernel is up, whatever stopped the old
+    -- one (a stop, a death): the notebook has a kernel again, and no error of
+    -- an earlier start is left to be quoted by a later "kernel not started".
+    -- With the flag still false after a death or a stop, the start key on the
+    -- running kernel would start a second one that replaces it and loses its
+    -- variables, and a recovery would not start the kernel again.
+    nb.kernel_started = true
+    nb.kernel_error = nil
+    if type(res) == "table" and type(res.language) == "string" and res.language ~= "" then
+      local was = Notebook.language_label(nb)
+      nb.kernel_language = res.language
+      -- a kernel of another language than the file's changes the code view
+      -- (the IPython rules apply to Python only): tell the servers
+      if Notebook.language_label(nb) ~= was then
+        pcall(function() require("jupynvim.lsp").refresh(nb.buf) end)
+      end
+    end
+    if outcome == "newest" then
+      -- the new kernel: its id, and its readiness when that came first
+      if type(res) == "table" then
+        nb.kernel_id = res.kernel_id
+        if type(res.argv) == "table" then
+          nb.kernel_spec = { name = res.kernel_name, language = res.language, argv = res.argv }
+        end
+        local seen = res.kernel_id and M._ready_seen[res.kernel_id]
+        if seen then
+          M._ready_seen[res.kernel_id] = nil
+          M._kernel_became_ready(nb, seen)
+        end
+      end
+      -- whoever waited for the spec of the kernel in flight goes on
+      flush_spec_waiters(nb)
+    end
+    -- the language servers of the notebook learn the kernel that came up: a
+    -- Python server its interpreter, a Julia or R server its environment
+    pcall(function()
+      if type(res) == "table" and not nb.alias and tostring(res.language or ""):lower() == "python"
+         and type(res.argv) == "table" and type(res.argv[1]) == "string" then
+        sync_kernel_python(nb, res.argv[1])
+      end
+      require("jupynvim.lsp").on_kernel(nb.buf, nb, res)
+    end)
+    local replaced = replaced_note(res)
+    if replaced == "" then
+      vim.notify("jupynvim: kernel restarted", vim.log.levels.INFO)
+    else
+      vim.notify("jupynvim: kernel '" .. tostring(res.kernel_name) .. "' restarted" .. replaced, vim.log.levels.INFO)
+    end
+    if outcome == "newest" then M._flush_pending_runs(nb) end
+    if on_done then call_done(on_done, nil, res) end
   end)
 end
 
@@ -3024,14 +5239,43 @@ function M.kernel_picker(buf)
   local cl = M._nb_client(nb)
   local dir = nb and nb.path and vim.fn.fnamemodify(nb.path, ":h") or nil
   cl:call("list_kernels", { dir = dir }, function(err, kernels)
-    if err then vim.notify("list_kernels: " .. err, vim.log.levels.ERROR); return end
+    if err then
+      M._call_failed(nb and nb.alias, "list_kernels", err, cl, { line = "list_kernels: " .. tostring(err) })
+      return
+    end
     vim.ui.select(kernels, {
       prompt = "Select kernel:",
-      format_item = function(k) return k.display_name .. "  (" .. k.name .. ")" end,
+      format_item = function(k)
+        local label = k.display_name .. "  (" .. k.name .. ")"
+        -- an interpreter that cannot be found: said where it is picked
+        if type(k.broken) == "table" then
+          label = label .. "  [broken: " .. tostring(k.broken.path) .. " is " .. tostring(k.broken.reason) .. "]"
+        end
+        return label
+      end,
     }, function(choice)
       if not choice then return end
+      -- A kernel that cannot start is refused with the line its start would
+      -- fail with; the kernel that runs is left alone.
+      if type(choice.broken) == "table" then
+        vim.notify(M._start_error_line("kernel '" .. choice.name .. "' cannot start: " .. broken_why(choice.broken)),
+          vim.log.levels.WARN)
+        return
+      end
+      -- The picked kernel's start is in flight from here: the stop comes
+      -- first and the start 200 ms later, and a run asked for in between
+      -- waits for it (a start in flight before the pick is older now). The
+      -- start keeps the number taken here.
+      local pnb = Notebook.get(buf)
+      local seq
+      if pnb then
+        -- the notebook's own buffer: the picker may have been asked for 0
+        buf = pnb.buf
+        seq = M._begin_start(pnb)
+        pnb.kernel_starting = true
+      end
       M.stop_kernel(buf)
-      vim.defer_fn(function() M.start_kernel(buf, choice.name) end, 200)
+      vim.defer_fn(function() M._start_marked(buf, choice.name, seq) end, 200)
     end)
   end)
 end
@@ -3109,7 +5353,7 @@ function M.click_link(buf)
 end
 
 -- Save the current cell's image (markdown embedded or code-cell output)
--- to a file. Format inferred from image/png vs image/jpeg vs image/gif.
+-- to a file. The type is the one the image shows as (Image.first_image).
 function M.save_image(buf, path)
   local nb = Notebook.get(buf)
   if not nb then return end
@@ -3120,34 +5364,25 @@ function M.save_image(buf, path)
   local cell = nb:get_cell(cell_id)
   if not cell then return end
 
-  -- Every image in the cell, each as { b64, mime, label }. A code cell can
-  -- hold several (two plt.show() calls), so more than one asks which.
+  -- Every image in the cell, each as { src, enc, mime, label }. A code cell
+  -- can hold several (two plt.show() calls), so more than one asks which.
   local found = {}
   if cell.cell_type == "markdown" then
     for _, im in ipairs(require("jupynvim.notebook.embedded").list_images(cell.id) or {}) do
-      found[#found + 1] = { b64 = im.b64, mime = im.mime or "image/png",
+      -- a data URI is base64 text, whatever its type
+      found[#found + 1] = { src = im.b64, enc = im.enc or "base64", mime = im.mime or "image/png",
                             label = ("image %d%s"):format(im.idx, im.alt ~= "" and (": " .. im.alt) or "") }
     end
   end
   if #found == 0 then
-    -- A fixed preference, raster first. pairs() order varies between runs, so
-    -- an output carrying both png and svg sometimes picked the svg, which is
-    -- XML rather than base64, and the decode failed.
+    -- One fixed preference (Image.MIMES), never pairs() order: an output
+    -- carrying both png and svg once picked either, run to run. An output's
+    -- value is the image's bytes, or an svg's XML, and is written as it is.
     for _, o in ipairs(cell.outputs or {}) do
       local d = (o.output_type == "execute_result" or o.output_type == "display_data") and o.data or nil
-      if d then
-        for _, k in ipairs({ "image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml" }) do
-          if d[k] ~= nil then
-            local v = type(d[k]) == "table" and table.concat(d[k], "") or d[k]
-            if k ~= "image/svg+xml" then v = Image.clean_b64(v) end
-            if v and v ~= "" then
-              -- an output's svg is the XML itself; a data URI's is base64
-              found[#found + 1] = { b64 = v, mime = k, text = k == "image/svg+xml",
-                                    label = ("output image %d (%s)"):format(#found + 1, k) }
-            end
-            break
-          end
-        end
+      local k, v = Image.first_image(d)
+      if k then
+        found[#found + 1] = { src = v, mime = k, label = ("output image %d (%s)"):format(#found + 1, k), buf = buf }
       end
     end
   end
@@ -3168,9 +5403,9 @@ function M.save_image(buf, path)
 end
 
 function M._write_image(cell, img, path)
-  local b64, mime = img.b64, img.mime
+  local mime = img.mime
   local ext = ({ ["image/png"] = "png", ["image/jpeg"] = "jpg", ["image/gif"] = "gif",
-           ["image/svg+xml"] = "svg", ["image/webp"] = "webp" })[mime] or "png"
+           ["image/svg+xml"] = "svg", ["image/webp"] = "webp", ["image/bmp"] = "bmp" })[mime] or "png"
 
   if not path or path == "" then
     local default = string.format("./jupynvim_%s.%s", cell.id:sub(1, 8), ext)
@@ -3179,9 +5414,21 @@ function M._write_image(cell, img, path)
   end
   path = vim.fn.fnamemodify(path, ":p")
 
-  local raw_ok, raw = true, b64
-  if not img.text then raw_ok, raw = pcall(vim.base64.decode, b64) end
-  if not raw_ok or not raw then
+  -- an image the open sent as its box (a stand-in) whose bytes have not come
+  -- yet: they are fetched from the notebook's backend first, and written as
+  -- they come
+  if Image.is_lazy(img.src) then
+    require("jupynvim.notebook.image_fetch").get(img.buf, img.src, function(bytes, why)
+      if not bytes then
+        vim.notify("jupynvim: failed to read the image from the backend: " .. tostring(why), vim.log.levels.ERROR)
+        return
+      end
+      M._write_image(cell, { src = bytes, mime = mime }, path)
+    end)
+    return
+  end
+  local raw = Image.bytes_of(img.src, img.enc)
+  if not raw then
     vim.notify("jupynvim: failed to decode image", vim.log.levels.ERROR)
     return
   end
@@ -3220,7 +5467,7 @@ function M._sync_keep_clean(nb, ids)
   if clean then
     nb.saved_hash = text_hash()
     vim.bo[buf].modified = false
-  else
+  elseif not vim.bo[buf].modified then
     vim.bo[buf].modified = true
   end
   -- a region this made shows its marker line until the render conceals it
@@ -3341,7 +5588,7 @@ function M.jump_image(buf, delta)
     if cell._output_hidden then return false end
     for _, o in ipairs(cell.outputs or {}) do
       local d = (o.output_type == "execute_result" or o.output_type == "display_data") and o.data or nil
-      if d and (d["image/png"] or d["image/jpeg"] or d["image/gif"]) then return true end
+      if d and Image.first_image(d) then return true end
     end
     return false
   end
@@ -3408,18 +5655,89 @@ local function uri_windows(buf)
   return wins
 end
 
+-- The library that builds output rows became usable: the rows are the same as the Lua
+-- builder made, but now they have colors. Every notebook draws again (the text is the
+-- same, so nothing is written), and the dim colors follow the canvas the palette derived.
+function M._on_outtext_ready()
+  for _, nb in pairs(Notebook.all()) do
+    if vim.api.nvim_buf_is_valid(nb.buf) then Render.refresh(nb, vim.fn.bufwinid(nb.buf)) end
+  end
+  pcall(function()
+    require("jupynvim.palette").when_ready(function()
+      pcall(require("jupynvim.notebook.ansi").redefine)
+    end)
+  end)
+end
+
+-- Docs of output records arrived (once per main loop tick): the spans a doc holds are
+-- read when the decoration provider draws a row, so the windows that show a notebook
+-- draw again, in the notebook's next frame. No text changes.
+function M._on_outtext_doc()
+  for _, nb in pairs(Notebook.all()) do
+    if vim.api.nvim_buf_is_valid(nb.buf) then Frame.request(nb, { repaint = true }) end
+  end
+end
+
+-- Hands the open of a notebook that a read started on to `fn`, so that it runs before Neovim
+-- paints again. No frame then shows what the read leaves in the buffer (its blank rows, an
+-- empty buffer, the empty buffer of a jupynvim:// URI), and a notebook read again goes from
+-- its old frames to its new ones. SafeState comes once the reading command is done and just
+-- before the main loop paints and waits for a key. It is nested, so FileType and the other
+-- events of the open fire as they do in a scheduled function. A read inside an event
+-- callback (a timer, a scheduled function, a request from another process) reaches no
+-- SafeState before the loop runs what is queued, so the same function is scheduled too:
+-- whichever comes first runs it, once.
+local function after_read(fn)
+  local done, id = false, nil
+  local function run()
+    if done then return end
+    done = true
+    if id then pcall(vim.api.nvim_del_autocmd, id) end
+    fn()
+  end
+  id = vim.api.nvim_create_autocmd("SafeState", {
+    once = true, nested = true,
+    callback = function() run() end,
+  })
+  vim.schedule(run)
+end
+
 function M.setup(opts)
+  -- First, so the guard is watching before anything else here runs hot Lua:
+  -- a process whose LuaJIT cannot allocate machine code is turned to the
+  -- interpreter (lua/jupynvim/startup/jitguard.lua).
+  require("jupynvim.startup.jitguard").install()
   M.config = deep_merge(M.config, opts or {})
   Notebook.max_output_lines = M.config.max_output_lines or 0
   Log.set_level(M.config.log_level)
   Render.setup_highlights()
+  -- ANSI colors in outputs: the decoration provider, and the two things the output
+  -- builder tells us (the library became usable; docs arrived). Neither loads the library.
+  require("jupynvim.notebook.ansi").setup()
+  OT.on_ready(M._on_outtext_ready)
+  OT.on_doc(M._on_outtext_doc)
+  Notice.setup_highlights()
   require("jupynvim.palette").setup(M.config.palette)
   -- A `:colorscheme` runs `hi clear`, wiping our groups (and the
   -- JupynvimOutputText -> Normal link). Re-establish them on every
   -- colorscheme change so output text never falls back to a stale color.
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = vim.api.nvim_create_augroup("jupynvim_colors", { clear = true }),
-    callback = function() pcall(Render.setup_highlights) end,
+    callback = function()
+      pcall(Render.setup_highlights)
+      pcall(Notice.setup_highlights)
+    end,
+  })
+  -- The window the cursor entered last, for a notebook's place (its BufEnter
+  -- autocmd in M._attach_autocmds): nvim_win_set_buf and nvim_win_call make
+  -- another window current for a moment, as a picker's preview does, and
+  -- nvim_win_set_buf fires the buffer's BufEnter there, but neither fires
+  -- WinEnter. The first window gets no WinEnter, and a load on demand can run
+  -- this with the cursor in any window: the current one counts as entered.
+  M._entered_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = vim.api.nvim_create_augroup("jupynvim_entered_win", { clear = true }),
+    callback = function() M._entered_win = vim.api.nvim_get_current_win() end,
   })
   -- Keep indent-guide plugins (snacks.indent etc.) off notebook buffers. This
   -- catches buffers already open when the plugin (re)loads and re-asserts on
@@ -3441,7 +5759,14 @@ function M.setup(opts)
   end
   require("jupynvim.notebook.diag").setup()
   require("jupynvim.lsp").setup()
-  Image.set_size({ rows = M.config.image_rows, cols = M.config.image_cols })
+  -- SVGs whose HTML the built-in renderer does not draw go to the web
+  -- engine, drawn as a browser draws an image. Registering starts nothing:
+  -- the engine starts on the first SVG that needs it.
+  if Image.set_svg_renderer then
+    Image.set_svg_renderer(function(svg, w, h, cb)
+      return require("jupynvim.web").render_svg(svg, w, h, cb)
+    end)
+  end
 
   -- Inside tmux, image_renderer = "kitty" (direct placement) places at the
   -- TTY's cursor coordinates and is never auto-cleaned, which surfaces as
@@ -3534,22 +5859,40 @@ function M.setup(opts)
       -- reset. Drop them now, before BufEnter queues one; M.open attaches a
       -- fresh set.
       if force then pcall(vim.api.nvim_del_augroup_by_name, "Jupynvim_" .. b) end
+      -- The buffer no longer holds the notebook: until the read ends, nothing
+      -- takes the model from it or draws over it.
+      if prev then prev.reloading = true end
       -- Pre-populate the buffer with the on-disk file's line count of empty
-      -- placeholder lines BEFORE scheduling M.open. Plugins that grep the
+      -- placeholder lines BEFORE handing M.open on. Plugins that grep the
       -- raw .ipynb json and then call nvim_win_set_cursor on a matched line
       -- (snacks.nvim picker, telescope grep_string, etc.) fire immediately
-      -- after BufReadCmd. Without placeholders the buffer is empty and the
-      -- cursor set fails with "Cursor position outside buffer". M.open then
-      -- overwrites with rendered cells.
-      local f = io.open(abs, "r")
-      if f then
-        local count = 0
-        for _ in f:lines() do count = count + 1 end
-        f:close()
+      -- after BufReadCmd, inside the reading command and so before the open
+      -- below runs. Without placeholders the buffer is empty and the cursor
+      -- set fails with "Cursor position outside buffer". M.open then
+      -- overwrites with rendered cells. The lines are counted in C, with no
+      -- Lua string of the file (a notebook of plots is megabytes of base64).
+      do
+        local count = require("jupynvim.notebook.linecount").count(abs) or 0
         if count > 0 then
           local lines = {}
           for _ = 1, count do lines[#lines + 1] = "" end
+          -- cell command mode locks the buffer, and :e! keeps the lock; the
+          -- open or the put back that ends the read sets it again
+          vim.bo[args.buf].modifiable = true
+          -- The frames of a notebook read again (:e!) must not stay on these
+          -- blank rows: the screen would show them, in the stretch before the
+          -- open fills the buffer, as a frame of boxes and image rows with no text.
+          if prev then
+            for _, ns in ipairs({ prev.border_ns, prev.output_ns, prev.image_ns }) do
+              pcall(vim.api.nvim_buf_clear_namespace, args.buf, ns, 0, -1)
+            end
+          end
+          -- not an undo step: the open drops the history it finds, and a
+          -- step left here would count in the tree the open reports
+          local prev = vim.bo[args.buf].undolevels
+          vim.bo[args.buf].undolevels = -1
           pcall(vim.api.nvim_buf_set_lines, args.buf, 0, -1, false, lines)
+          vim.bo[args.buf].undolevels = prev
         end
       end
       -- Until M.open succeeds this buffer holds placeholder lines, and after
@@ -3571,7 +5914,13 @@ function M.setup(opts)
       -- a relative path as one under its home. M.open finds this very buffer
       -- by abs.
       local own = prev ~= nil and vim.fn.bufexists(prev.path) == 1 and vim.fn.bufadd(prev.path) == b
-      vim.schedule(function() M.open(own and prev.path or abs, { force = force, alias = alias }) end)
+      after_read(function()
+        local ok, res = pcall(M.open, own and prev.path or abs, { force = force, alias = alias })
+        -- a remote open still waiting for its answer puts the notebook back
+        -- itself when it ends with no notebook
+        if prev and Notebook.get(b) == prev and not M._open_replacing(prev) then M._put_back(prev) end
+        if not ok then error(res, 0) end
+      end)
     end,
   })
   vim.api.nvim_create_autocmd("BufNewFile", {
@@ -3590,7 +5939,7 @@ function M.setup(opts)
         return
       end
       -- by abs, as the BufReadCmd above: the directory can change first
-      vim.schedule(function() M.open(abs) end)
+      after_read(function() M.open(abs) end)
     end,
   })
 
@@ -3611,6 +5960,45 @@ function M.setup(opts)
         vim.notify("jupynvim: invalid URI " .. args.file, vim.log.levels.ERROR)
         return
       end
+      -- Notebook: hand off to the notebook open flow. The notebook flow
+      -- creates its own buffer (named with the remote path), so the empty
+      -- URI buffer we just created is wiped once it has opened; otherwise
+      -- we get an orphan "jupynvim://..." buffer alongside the notebook.
+      -- The open reaches the backend itself and never waits for it: this
+      -- handler starts none (the placeholder is on screen first).
+      if path:sub(-6) == ".ipynb" then
+        local uri_buf = args.buf
+        after_read(function()
+          -- Opened in the window that shows the URI, before the URI buffer
+          -- goes: deleting a shown buffer closes its window (a :vsplit of
+          -- the URI), and the notebook then took the place of what the
+          -- window it was split from showed. The notebook takes the URI
+          -- buffer's place there, which makes that buffer the window's
+          -- alternate file; the one before it is put back, so <C-^> goes
+          -- back to it.
+          local win = uri_windows(uri_buf)[1]
+          local alt = -1
+          if win then
+            pcall(vim.api.nvim_set_current_win, win)
+            alt = vim.fn.bufnr("#")
+          end
+          local oko, erro = pcall(function()
+            M._activate_remote(alias)
+            M.open(path, { alias = alias })
+          end)
+          if win and vim.api.nvim_win_is_valid(win) and alt > 0 and alt ~= uri_buf
+              and vim.api.nvim_buf_is_valid(alt) and vim.api.nvim_win_get_buf(win) ~= uri_buf then
+            vim.api.nvim_win_call(win, function()
+              if vim.fn.bufnr("#") == uri_buf then vim.fn.setreg("#", alt) end
+            end)
+          end
+          if vim.api.nvim_buf_is_valid(uri_buf) then
+            pcall(vim.api.nvim_buf_delete, uri_buf, { force = true })
+          end
+          if not oko then error(erro, 0) end
+        end)
+        return
+      end
       local ok, client = pcall(M.client_for, alias)
       if not ok then
         vim.notify("jupynvim: " .. tostring(client), vim.log.levels.ERROR)
@@ -3627,43 +6015,6 @@ function M.setup(opts)
             pcall(vim.api.nvim_buf_delete, uri_buf, { force = true })
           end
           M.remote_browse(alias, dir)
-        end)
-        return
-      end
-      -- Notebook: hand off to the notebook open flow. The notebook flow
-      -- creates its own buffer (named with the remote path), so the empty
-      -- URI buffer we just created is wiped once it has opened; otherwise
-      -- we get an orphan "jupynvim://..." buffer alongside the notebook.
-      if path:sub(-6) == ".ipynb" then
-        local uri_buf = args.buf
-        vim.schedule(function()
-          -- Opened in the window that shows the URI, before the URI buffer
-          -- goes: deleting a shown buffer closes its window (a :vsplit of
-          -- the URI), and the notebook then took the place of what the
-          -- window it was split from showed. The notebook takes the URI
-          -- buffer's place there, which makes that buffer the window's
-          -- alternate file; the one before it is put back, so <C-^> goes
-          -- back to it.
-          local win = uri_windows(uri_buf)[1]
-          local alt = -1
-          if win then
-            pcall(vim.api.nvim_set_current_win, win)
-            alt = vim.fn.bufnr("#")
-          end
-          local oko, erro = pcall(function()
-            M.use_remote(alias)
-            M.open(path, { alias = alias })
-          end)
-          if win and vim.api.nvim_win_is_valid(win) and alt > 0 and alt ~= uri_buf
-              and vim.api.nvim_buf_is_valid(alt) and vim.api.nvim_win_get_buf(win) ~= uri_buf then
-            vim.api.nvim_win_call(win, function()
-              if vim.fn.bufnr("#") == uri_buf then vim.fn.setreg("#", alt) end
-            end)
-          end
-          if vim.api.nvim_buf_is_valid(uri_buf) then
-            pcall(vim.api.nvim_buf_delete, uri_buf, { force = true })
-          end
-          if not oko then error(erro, 0) end
         end)
         return
       end
@@ -3745,7 +6096,7 @@ function M.setup(opts)
           end)
           return
         else
-          vim.notify("jupynvim: fs_read failed: " .. tostring(err), vim.log.levels.ERROR)
+          M._call_failed(alias, "fs_read", err, client)
           return
         end
       else
@@ -3793,30 +6144,11 @@ function M.setup(opts)
     end,
   })
 
+  -- A Vimscript command for the same reason as the notebook's (M._bufwrite).
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     group = group,
     pattern = "jupynvim://*",
-    callback = function(args)
-      local alias = vim.b[args.buf].jupynvim_alias
-      local path = vim.b[args.buf].jupynvim_remote_path
-      if not alias or not path then
-        vim.notify("jupynvim: buffer missing remote metadata", vim.log.levels.ERROR)
-        return
-      end
-      local client = M.client_for(alias)
-      local lines = vim.api.nvim_buf_get_lines(args.buf, 0, -1, false)
-      local content = table.concat(lines, "\n") .. "\n"
-      local b64 = vim.base64.encode(content)
-      local err, _ = client:call_sync("fs_write",
-        { path = path, content_b64 = b64 }, 30000)
-      if err then
-        vim.notify("jupynvim: fs_write failed: " .. tostring(err), vim.log.levels.ERROR)
-        return
-      end
-      vim.bo[args.buf].modified = false
-      vim.notify(string.format("written %d lines to %s:%s", #lines, alias, path),
-                 vim.log.levels.INFO)
-    end,
+    command = "if !v:lua.require'jupynvim'._bufwrite(expand('<abuf>') + 0, 'remote') | call interrupt() | endif",
   })
 
   -- Guard: Neovim 0.11's vim.lsp auto-enable may try to attach the user's
@@ -3827,11 +6159,13 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("LspAttach", {
     group = group,
     callback = function(args)
-      local name = vim.api.nvim_buf_get_name(args.buf)
+      -- (the buffer's own name: a notebook of a remote goes by its address while its save events run, and a
+      -- language server that attaches then is a notebook's, not a jupynvim:// file's)
+      local name = M._file_name(args.buf)
       if not name:match("^jupynvim://") then return end
       local client = vim.lsp.get_client_by_id(args.data.client_id)
       if client and not client.name:match("^jupynvim:") then
-        pcall(vim.lsp.buf_detach_client, args.buf, args.data.client_id)
+        require("jupynvim.lsp").detach(args.buf, args.data.client_id)
       end
     end,
   })
@@ -3861,6 +6195,36 @@ function M.setup(opts)
 
   -- The :Jupynvim* commands are registered from their own module.
   require("jupynvim.backend.commands").install(M, Image)
+
+  -- :JupynvimWeb status | stop | install: the offscreen web engine's state
+  -- in one line, stop its helper now (the next render starts a new one), or
+  -- fetch the pinned headless Chrome in the background (for a machine where
+  -- no system engine runs; its SHA-256 is checked before it is unpacked).
+  -- It loads jupynvim.web only when run.
+  local web_subs = { "status", "stop", "install" }
+  vim.api.nvim_create_user_command("JupynvimWeb", function(o)
+    local sub = o.fargs[1] or "status"
+    local web = require("jupynvim.web")
+    if sub == "status" then
+      vim.api.nvim_echo({ { web.status_line() } }, true, {})
+    elseif sub == "stop" then
+      -- the state first: it loads nothing, and tells whether a helper ran
+      local before = web.state()
+      local ran = type(before.pid) == "number" or before.state == "running" or before.state == "starting"
+      local stopped = web.stop()
+      vim.api.nvim_echo({ { (stopped and ran) and "jupynvim web: stopped" or "jupynvim web: not running" } }, true, {})
+    elseif sub == "install" then
+      web.install_chrome()
+    else
+      vim.notify("jupynvim: :JupynvimWeb status, stop or install", vim.log.levels.WARN)
+    end
+  end, {
+    nargs = "?",
+    complete = function(lead)
+      return vim.tbl_filter(function(s) return s:sub(1, #lead) == lead end, web_subs)
+    end,
+    desc = "jupynvim: the web engine's state (status), stop its helper (stop), or fetch headless Chrome (install)",
+  })
 end
 
 return M

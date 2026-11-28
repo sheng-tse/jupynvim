@@ -710,9 +710,11 @@ function Commands.install(M, Image)
       return ""
     end
   end, vim.api.nvim_create_namespace("jupynvim_write_chain"))
+  -- (A notebook or a jupynvim:// file fires BufWritePost itself, inside its write (M._bufwrite), which
+  -- interrupts when it ends: the event of that write interrupts nothing.)
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = chain,
-    command = "if get(g:, 'jupynvim_interrupt_at', 0) == expand('<abuf>') + 0 | let g:jupynvim_interrupt_at = 0 | call interrupt() | endif",
+    command = "if get(g:, 'jupynvim_interrupt_at', 0) == expand('<abuf>') + 0 && !v:lua.require'jupynvim'._firing_save_events(expand('<abuf>') + 0) | let g:jupynvim_interrupt_at = 0 | call interrupt() | endif",
   })
 
   -- Diagnostic: print the current state of the notebook buffer.

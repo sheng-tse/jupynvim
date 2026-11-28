@@ -1,466 +1,574 @@
--- LSP notebook protocol (notebookDocument/*) implementation.
+-- The LSP notebook protocol (notebookDocument/*) for a server that supports
+-- it (ty, ruff, any server whose notebookDocumentSync names the notebook).
 --
--- For LSP servers that advertise `notebookDocumentSync` (Astral's `ty`,
--- and any future notebook-aware server), we send notebookDocument/didOpen,
--- didChange, and didClose. The server receives proper cell structure
--- instead of choking on our rendered-cell textDocument view.
+-- The server is told the notebook the way VS Code tells it, built from the
+-- code view's layout (lsp/codeview.lua) and nothing else:
 --
--- Why this layer exists:
---   ty (and similar) hooks the `.ipynb` extension. When Neovim auto-sends
---   `textDocument/didOpen` for an `.ipynb` URI, ty registers the buffer
---   as a Text document, then any salsa query that resolves it tries
---   `Notebook::from_source_code(buffer_text)` because is_notebook returns
---   true for the .ipynb extension. That parses the buffer as JSON and
---   fails, emitting "Failed to read notebook ... isn't valid JSON".
+--   * the notebook is the buffer's own file URI (vim.uri_from_bufnr), and the
+--     server is never sent a textDocument/* message about it (the bridge,
+--     lsp/bridge.lua, turns the buffer's didOpen, didChange, didSave and
+--     didClose into the messages below, and answers a request about the
+--     buffer's URI itself);
+--   * a cell is a document of its own, vscode-notebook-cell:<notebook URI
+--     without its scheme>#<percent-encoded cell id>, `~<index>` after the id
+--     of a cell that repeats one (a copied notebook has them);
+--   * only the code cells the selector names are sent, in document order,
+--     with their exact source (markdown and raw cells never, nor an output
+--     row, nor a separator);
+--   * a change of the set of cells (a cell added, deleted, moved, its type
+--     changed) is one array change that replaces the whole list, with didOpen
+--     for the cell documents that came and didClose for those that went; a
+--     change of text sends the cell's full text at its version + 1;
+--   * the notebook's version moves by one with every message that changes it.
 --
--- Two design decisions follow from ty's source (see ty_server/src/system.rs
--- and the e2e tests in ty_server/tests/e2e/notebook.rs):
+-- What the server sends back is a cell's, so it is mapped onto the buffer:
+-- push diagnostics by the layout at the time they arrive, kept per cell and
+-- handed to Neovim as one list for the buffer's URI; a pull Neovim makes for
+-- the buffer becomes one pull per sent cell (the cell's previousResultId,
+-- `unchanged` reusing the cell's last items) answered as one.
 --
---   1. NOT use `file://` for the notebook URI. ty's DocumentKey::from_url
---      routes file:// to a path that any unrelated salsa query can resolve
---      back to disk; if the disk read fails, the same error surfaces
---      independently of our didOpen. Use `jupynvim:/` (virtual) so ty's
---      Opaque path is taken; no disk fallback.
+-- A client's diagnostics of a notebook come by one of the two, never both:
+-- a server may push a cell's diagnostics although the client told it it can
+-- pull, and answer the pull as well (ruff and ty do, for a notebook), and
+-- Neovim keeps the two in separate namespaces, so each would show twice.
+-- Once the server has pushed a diagnostic for a cell, the client is a push
+-- client for every notebook: a pull of it is answered with no items without
+-- asking the server, and what an earlier pull answer gave Neovim is taken
+-- back in the same step that hands it the pushed list. A server that only
+-- answers pulls (and at most publishes an empty list) keeps the pull.
 --
---   2. Detach the auto-attached LSP client from the buffer at the Neovim
---      level (vim.lsp.buf_detach_client). This suppresses the auto
---      textDocument/{didOpen,didChange,didClose} cascade that triggers
---      ty's text-Document-with-.ipynb-extension trap. We still hold the
---      client object to send notebookDocument/* messages directly via
---      client:notify(); diagnostics come back via the standard
---      publishDiagnostics handler which we override per-buffer to map
---      cell URIs back to buffer lines.
---
--- Cell URI scheme follows VSCode convention: vscode-notebook-cell:/<path>#<id>.
--- Cell ids in nbformat are stable across opens, so URIs survive reopens.
+-- State of one (client, buffer), made by the bridge (BR._new_state) and kept
+-- in the client's bridge table `jnv` (`jnv.bufs[buf]`):
+--   st.nbsync   the server's notebookDocumentSync
+--   st.version  the notebook's version on the server
+--   st.lang     the language the cell documents were opened with
+--   st.sent     the cell documents the server holds, in order:
+--               { uri, text, version }
+--   st.by_uri   the same by cell URI
+--   st.diag     cell URI -> the diagnostics the server last published for it
+--   st.pulls    cell URI -> { rid, items } of its last pull answer
+--   st.closed   the notebook is closed on the server (the state stays until
+--               Neovim's own didClose arrives, so that message is dropped, or
+--               a new open replaces it)
+--   st.detached Neovim detached the client from the buffer and the notebook is
+--               still open on the server: a read of the notebook may end in
+--               the client put back (nothing is sent), or in a close (the
+--               bridge's finish_detach, or M.close); Neovim's didClose is
+--               dropped meanwhile (st.close_dropped: the state ends with the
+--               close, as that message would have ended it)
+--   jnv.cells   cell URI -> the state it belongs to
+--   jnv.cell_push   the server has pushed a diagnostic for a cell: the
+--               client's notebooks take their diagnostics from its pushes
+--   jnv.take_back   what Neovim was given from pulls is still to be taken
+--               back (done with the next delivery of a pushed list)
+--   jnv.pull_shown  buffer -> identifier -> the context of the last answer
+--               to a pull of Neovim's own (its handler) for that buffer, kept
+--               until the client becomes a push client, so that it can be
+--               taken back (by buffer: a reopened notebook gets a new state)
 
 local M = {}
 
--- Per-buffer state.
--- {
---   notebook_uri = "jupynvim:/path/to/notebook.ipynb",
---   notebook_version = N,
---   notebook_cells = { { kind, document } },             -- LSP NotebookCell[]
---   cell_text_documents = { { uri, languageId, version, text } },
---   cell_uri_to_id = { [cell_uri] = cell_id },           -- for diagnostic mapping
---   client_ids = { ... },                                -- clients we registered with
--- }
-local state = {}
+local api = vim.api
+local CV = require("jupynvim.lsp.codeview")
+local Notebook = require("jupynvim.notebook")
 
-local function notebook_uri_for(path)
-  if not path or path == "" then return nil end
-  -- Strip drive letter on windows? Path is absolute; just prefix the scheme.
-  return "jupynvim:" .. path
+local NOTEBOOK_TYPE = "jupyter-notebook"
+local CELL_SCHEME = "vscode-notebook-cell:"
+local KIND_CODE = 2
+local PULL = "textDocument/diagnostic"
+local REQUEST_CANCELLED, SERVER_CANCELLED = -32800, -32802
+
+-- ── which notebooks and cells a server names ────────────────────────────────
+
+local function path_of(buf)
+  local name = api.nvim_buf_get_name(buf)
+  return name ~= "" and vim.fn.fnamemodify(name, ":p") or ""
 end
 
-local function cell_uri(notebook_uri, cell_id)
-  -- vscode-notebook-cell scheme matches what ty's tests assume; the path
-  -- portion mirrors the notebook path (decorative; ty just uses it as a
-  -- unique key) and the fragment carries the cell id for stable identity.
-  local path = notebook_uri:gsub("^[^:]+:", "")
-  return "vscode-notebook-cell:" .. path .. "#" .. cell_id
-end
-
-local function cell_kind(cell)
-  -- LSP NotebookCellKind: 1 = Markup, 2 = Code.
-  if cell.cell_type == "code" then return 2 end
-  return 1
-end
-
-local function cell_language(cell, default_lang)
-  if cell.cell_type == "markdown" then return "markdown" end
-  if cell.cell_type == "raw" then return "plaintext" end
-  return default_lang or "python"
-end
-
-local function cells_to_protocol(notebook_uri, cells, default_lang)
-  local notebook_cells = {}
-  local cell_text_documents = {}
-  local uri_to_id = {}
-  for _, c in ipairs(cells) do
-    local uri = cell_uri(notebook_uri, c.id)
-    uri_to_id[uri] = c.id
-    table.insert(notebook_cells, { kind = cell_kind(c), document = uri })
-    table.insert(cell_text_documents, {
-      uri = uri,
-      languageId = cell_language(c, default_lang),
-      version = 1,
-      text = c.source or "",
-    })
+-- Does a glob (a string, or a RelativePattern) match the notebook's path?
+local function glob_matches(pattern, buf)
+  local path = path_of(buf)
+  local glob, base = pattern, nil
+  if type(pattern) == "table" then
+    glob = pattern.pattern
+    local b = pattern.baseUri
+    if type(b) == "table" then b = b.uri end
+    if type(b) == "string" then base = b:find("^%a[%w+.-]*:") and vim.uri_to_fname(b) or b end
   end
-  return notebook_cells, cell_text_documents, uri_to_id
+  if type(glob) ~= "string" then return false end
+  if base then
+    if path:sub(1, #base) ~= base then return false end
+    path = path:sub(#base + 1):gsub("^/", "")
+  end
+  local ok, lpeg = pcall(vim.glob.to_lpeg, glob)
+  return ok and lpeg ~= nil and lpeg:match(path) ~= nil
 end
 
-local function supports_notebook(client)
-  return client and client.server_capabilities
-    and client.server_capabilities.notebookDocumentSync ~= nil
+-- Does `filter` (a notebook type string or a NotebookDocumentFilter) name the
+-- notebook of `buf`? Notebooks here are jupyter notebooks on a file.
+local function filter_names(filter, buf)
+  if filter == nil then return true end
+  if type(filter) == "string" then return filter == "*" or filter == NOTEBOOK_TYPE end
+  if type(filter) ~= "table" then return false end
+  if filter.notebookType ~= nil and filter.notebookType ~= NOTEBOOK_TYPE then return false end
+  if filter.scheme ~= nil and filter.scheme ~= "file" then return false end
+  if filter.pattern ~= nil and not glob_matches(filter.pattern, buf) then return false end
+  return true
 end
 
--- Map a cell URI + cell-relative line back to a buffer line (1-based).
--- Used by publishDiagnostics override so ty's per-cell diagnostics land
--- on the right buffer rows.
-local function buf_line_for_cell(buf, target_cell_uri, cell_line)
-  local s = state[buf]
-  if not s then return nil end
-  local cell_id = s.cell_uri_to_id[target_cell_uri]
-  if not cell_id then return nil end
-  local Notebook = require("jupynvim.notebook")
-  local nb = Notebook.get(buf)
-  if not nb then return nil end
-  local _, ranges = nb:to_lines()
-  for _, r in ipairs(ranges) do
-    if r.id == cell_id then
-      return r.start + cell_line + 1
+-- Do the `cells` of a selector entry name `lang`? Absent: every cell.
+local function cells_name(cells, lang)
+  if cells == nil then return true end
+  if type(cells) ~= "table" then return false end
+  for _, c in ipairs(cells) do
+    if type(c) == "table" and type(c.language) == "string" and c.language:lower() == lang then return true end
+  end
+  return false
+end
+
+local function language_of(nb)
+  return (Notebook.language_label(nb) or "Python"):lower()
+end
+
+-- Does the notebookDocumentSync `sync` of a server name notebook `buf` whose
+-- cells are in `lang` (default: the notebook's own)?
+function M.matches(sync, buf, lang)
+  if type(sync) ~= "table" or type(sync.notebookSelector) ~= "table" then return false end
+  if not lang then
+    local nb = Notebook.get(buf)
+    if not nb then return false end
+    lang = language_of(nb)
+  end
+  for _, entry in ipairs(sync.notebookSelector) do
+    if type(entry) == "table" and filter_names(entry.notebook, buf) and cells_name(entry.cells, lang) then
+      return true
     end
   end
-  return nil
+  return false
 end
 
--- Wrap a client's notify so textDocument/* notifications targeting any of
--- the listed buffer URIs are silently dropped. The client keeps receiving
--- notebookDocument/* messages we send via the same notify, which sidesteps
--- ty's "auto-textDocument-with-.ipynb-extension trap" without detaching
--- the buffer. Detaching would leave Neovim's change tracking with stale
--- state for the (buf, client) pair, causing nil errors on later edits.
-local _wrapped_notify = {}
-local function install_notify_wrapper(client_id, suppressed_uri)
-  if _wrapped_notify[client_id] then
-    table.insert(_wrapped_notify[client_id], suppressed_uri)
-    return
+-- ── the cells ───────────────────────────────────────────────────────────────
+
+-- The URIs of the cells of layout `lay` of the notebook at `uri`: uris[i] of
+-- layout cell i, by_uri the layout cell of a URI. A cell id repeated in the
+-- notebook gets `~<index>` (the first keeps its id). Cached on the layout.
+function M.cell_uris(lay, uri)
+  local c = rawget(lay, "_nbp")
+  if c and c.uri == uri then return c end
+  local prefix = CELL_SCHEME .. uri:gsub("^[^:]+:", "") .. "#"
+  local uris, by_uri, seen = {}, {}, {}
+  for i, cell in ipairs(lay.cells) do
+    local id = cell.id
+    if type(id) ~= "string" or id == "" then id = "cell" .. i end
+    local frag = vim.uri_encode(id)
+    if seen[frag] then
+      frag = frag .. "~" .. i
+      while seen[frag] do frag = frag .. "~" .. i end
+    end
+    seen[frag] = true
+    uris[i] = prefix .. frag
+    by_uri[uris[i]] = cell
   end
-  local client = vim.lsp.get_client_by_id(client_id)
-  if not client then return end
-  local suppressed = { suppressed_uri }
-  _wrapped_notify[client_id] = suppressed
-  local original_notify = client.notify
-  client.notify = function(self, method, params)
-    if type(method) == "string" and method:sub(1, 13) == "textDocument/" then
-      local uri = params and params.textDocument and params.textDocument.uri
-      if uri then
-        for _, s in ipairs(suppressed) do
-          if uri == s then return true end
+  c = { uri = uri, uris = uris, by_uri = by_uri }
+  rawset(lay, "_nbp", c)
+  return c
+end
+
+-- The cell documents the server must hold for `buf` now, in order:
+-- { uri, text } of every code cell the selector names.
+local function wanted(st, buf, lay)
+  local out = {}
+  if not M.matches(st.nbsync, buf, lay.lang) then return out end
+  local idx = M.cell_uris(lay, st.uri)
+  local n = 0
+  for i, cell in ipairs(lay.cells) do
+    if cell.type == "code" then
+      n = n + 1
+      out[n] = { uri = idx.uris[i], text = table.concat(CV.cell_lines(buf, cell) or {}, "\n") }
+    end
+  end
+  return out
+end
+
+local function cell_docs_of(st)
+  local docs = {}
+  for i, e in ipairs(st.sent) do docs[i] = { uri = e.uri } end
+  return docs
+end
+
+-- ── diagnostics: cell rows to buffer rows ───────────────────────────────────
+
+-- A position of a cell's document on the buffer: the cell starts at row
+-- `base` and has `n` rows. A row past the cell's last is its last (end of
+-- file diagnostics), whole row for an end.
+local function map_range(r, base, n)
+  local s, e = r.start, r["end"]
+  local sl, sc, el, ec = s.line, s.character, e.line, e.character
+  if sl < 0 then sl, sc = 0, 0 end
+  if sl >= n then sl, sc = n - 1, 0 end
+  if el < sl then el, ec = sl, sc end
+  if el >= n then el, ec = n - 1, 2147483647 end
+  return { start = { line = base + sl, character = sc }, ["end"] = { line = base + el, character = ec } }
+end
+
+local function map_related(related, idx, st)
+  local out = {}
+  for i, ri in ipairs(related) do
+    local loc = type(ri) == "table" and ri.location
+    local cell = type(loc) == "table" and idx.by_uri[loc.uri]
+    if cell and type(loc.range) == "table" and loc.range.start and loc.range["end"] then
+      ri = vim.tbl_extend("force", {}, ri)
+      ri.location = { uri = st.uri, range = map_range(loc.range, cell.start, cell.stop - cell.start) }
+    end
+    out[i] = ri
+  end
+  return out
+end
+
+-- The diagnostics of every sent cell on the buffer's rows by the layout now.
+local function merged(st, buf)
+  local out = {}
+  local lay = CV.layout(buf)
+  if not lay then return out, "" end
+  local idx = M.cell_uris(lay, st.uri)
+  local n, sig = 0, {}
+  for _, e in ipairs(st.sent) do
+    local items = st.diag[e.uri]
+    local cell = items and #items > 0 and idx.by_uri[e.uri]
+    if cell then
+      sig[#sig + 1] = e.uri .. "@" .. cell.start .. "/" .. cell.stop
+      local rows = cell.stop - cell.start
+      for _, d in ipairs(items) do
+        local r = d.range
+        if type(r) == "table" and r.start and r["end"] then
+          local nd = vim.tbl_extend("force", {}, d)
+          nd.range = map_range(r, cell.start, rows)
+          if type(d.relatedInformation) == "table" then nd.relatedInformation = map_related(d.relatedInformation, idx, st) end
+          n = n + 1
+          out[n] = nd
         end
       end
     end
-    return original_notify(self, method, params)
   end
-  -- Wrap request the same way. Cursor moves and many other events trigger
-  -- textDocument/* requests (hover, documentHighlight, codeAction, etc.).
-  -- Letting these reach the server with an unknown URI gives -32602
-  -- "Document is not open in the session" on every move.
-  local original_request = client.request
-  client.request = function(self, method, params, handler, bufnr)
-    if type(method) == "string" and method:sub(1, 13) == "textDocument/" then
-      local uri = params and params.textDocument and params.textDocument.uri
-      if uri then
-        for _, s in ipairs(suppressed) do
-          if uri == s then
-            -- Find the buffer for this URI so handlers that assert on
-            -- ctx.bufnr (e.g. vim/lsp/semantic_tokens.lua) don't crash.
-            local target_buf
-            for b, _ in pairs(state) do
-              if vim.api.nvim_buf_is_valid(b) and vim.uri_from_bufnr(b) == uri then
-                target_buf = b
-                break
-              end
+  return out, table.concat(sig, "\n")
+end
+
+-- Hand Neovim the merged list for the buffer.
+local function deliver(client, jnv, buf, st)
+  if not (api.nvim_buf_is_valid(buf) and api.nvim_buf_is_loaded(buf)) or not jnv.deliver then return end
+  local list, sig = merged(st, buf)
+  st.pub_sig = sig
+  jnv.deliver(client, st.uri, list)
+end
+
+-- What Neovim's own pulls of the client's notebooks gave it is taken back:
+-- its pull handler is given an answer with no items for each of them (the
+-- way Neovim clears what a pull put there), so that only the pushed list is
+-- left.
+local function take_back(client, jnv)
+  local shown = jnv.pull_shown
+  jnv.take_back, jnv.pull_shown = nil, nil
+  local h = (client.handlers or {})[PULL] or vim.lsp.handlers[PULL]
+  if not (shown and h) then return end
+  for buf, by_id in pairs(shown) do
+    if api.nvim_buf_is_loaded(buf) then
+      local uri = vim.uri_from_bufnr(buf)
+      for _, ctx in pairs(by_id) do
+        -- only while the buffer still has the URI it was pulled by (Neovim
+        -- would make a buffer for a URI no buffer has); one Neovim no longer
+        -- pulls for (detached) has nothing to take back
+        if ctx.params.textDocument.uri == uri then
+          pcall(h, nil, { kind = "full", items = {} }, ctx)
+        end
+      end
+    end
+  end
+end
+
+-- A cell's push diagnostics (a textDocument/publishDiagnostics whose URI is a
+-- cell's): kept, and the buffer's list handed on (once for a burst of them).
+-- The first push that carries a diagnostic makes the client a push client
+-- (jnv.cell_push). Returns true when the URI was a cell's (a gone cell's own
+-- empty publish included: it is dropped, so Neovim never makes a buffer of a
+-- cell URI).
+function M.on_publish(client, jnv, result)
+  local st = jnv.cells[result.uri]
+  if not st then return result.uri:sub(1, #CELL_SCHEME) == CELL_SCHEME end
+  st.diag[result.uri] = result.diagnostics
+  if not jnv.cell_push and #result.diagnostics > 0 then
+    jnv.cell_push, jnv.take_back = true, true
+  end
+  -- a server publishes every cell of a notebook at its open: the list is
+  -- handed to Neovim once for all the publishes that arrive together
+  if not st.closed and not st.deliver_pending then
+    st.deliver_pending = true
+    vim.schedule(function()
+      st.deliver_pending = nil
+      -- what pulls gave is taken back in the same step the pushed list is
+      -- handed on, so the two never show at once
+      if jnv.take_back then take_back(client, jnv) end
+      if st.closed or jnv.bufs[st.buf] ~= st then return end
+      deliver(client, jnv, st.buf, st)
+    end)
+  end
+  return true
+end
+
+-- Where the sent cells that have diagnostics are now: the second value of `merged`, without the list.
+local function placed_sig(st, buf)
+  local lay = CV.layout(buf)
+  if not lay then return "" end
+  local idx = M.cell_uris(lay, st.uri)
+  local sig = {}
+  for _, e in ipairs(st.sent) do
+    local items = st.diag[e.uri]
+    local cell = items and #items > 0 and idx.by_uri[e.uri]
+    if cell then sig[#sig + 1] = e.uri .. "@" .. cell.start .. "/" .. cell.stop end
+  end
+  return table.concat(sig, "\n")
+end
+
+-- Does the server of `st` have a diagnostic for a cell?
+function M.has_diagnostics(st)
+  for _, items in pairs(st.diag) do
+    if items[1] ~= nil then return true end
+  end
+  return false
+end
+
+-- The buffer's rows moved (a cell above grew, a cell moved) with no publish:
+-- the list is handed on again when a cell's rows are not where it was. The
+-- bridge calls it after every change of the buffer while a cell has a
+-- diagnostic (BR's watcher), so the list follows every frame of a cell that
+-- prints.
+function M.remap(client, jnv, buf, st)
+  if st.closed or next(st.diag) == nil then return end
+  if placed_sig(st, buf) ~= st.pub_sig then deliver(client, jnv, buf, st) end
+end
+
+-- ── open, change, save, close ───────────────────────────────────────────────
+
+-- Open the notebook of `buf` on the server (`client`; `jnv` is its bridge
+-- table, `st` the state of the buffer): notebookDocument/didOpen.
+function M.open(client, jnv, buf, st)
+  local lay = CV.layout(buf)
+  if not lay then return end
+  st.closed, st.closing = nil, nil
+  st.lang = lay.lang
+  st.diag, st.pulls = {}, {}
+  local want = wanted(st, buf, lay)
+  st.version = (st.version or 0) + 1
+  local cells, docs, sent, by = {}, {}, {}, {}
+  for i, w in ipairs(want) do
+    cells[i] = { kind = KIND_CODE, document = w.uri }
+    docs[i] = { uri = w.uri, languageId = lay.lang, version = 1, text = w.text }
+    local e = { uri = w.uri, text = w.text, version = 1 }
+    sent[i], by[w.uri] = e, e
+    jnv.cells[w.uri] = st
+  end
+  st.sent, st.by_uri = sent, by
+  jnv.send(client, "notebookDocument/didOpen", {
+    notebookDocument = { uri = st.uri, notebookType = NOTEBOOK_TYPE, version = st.version, cells = cells },
+    cellTextDocuments = docs,
+  })
+end
+
+-- Close the notebook on the server: notebookDocument/didClose with its cell
+-- documents. The cells' diagnostics are taken back from Neovim.
+function M.close(client, jnv, buf, st)
+  if st.closed then return end
+  st.closed, st.closing = true, true
+  local had_diag = next(st.diag) ~= nil
+  local docs = cell_docs_of(st)
+  for _, e in ipairs(st.sent) do jnv.cells[e.uri] = nil end
+  st.sent, st.by_uri, st.diag, st.pulls = {}, {}, {}, {}
+  jnv.send(client, "notebookDocument/didClose", { notebookDocument = { uri = st.uri }, cellTextDocuments = docs })
+  st.closing = nil
+  if had_diag then pcall(deliver, client, jnv, buf, st) end
+end
+
+-- Bring the server's cells in step with the buffer's: nothing when the sent
+-- cells have not changed (a markdown edit, an output row), else one
+-- notebookDocument/didChange. Returns true when a message was sent.
+function M.sync(client, jnv, buf, st)
+  if st.closed or st.closing then return false end
+  local lay = CV.layout(buf)
+  if not lay then return false end
+  if lay.lang ~= st.lang then
+    -- another language (the kernel's): the cell documents are opened afresh
+    M.close(client, jnv, buf, st)
+    M.open(client, jnv, buf, st)
+    return true
+  end
+  local want = wanted(st, buf, lay)
+  local old, by = st.sent, st.by_uri
+  local same = #old == #want
+  if same then
+    for i = 1, #want do
+      if old[i].uri ~= want[i].uri then same = false; break end
+    end
+  end
+  local new_sent, new_by, changes, opened = {}, {}, {}, {}
+  for i, w in ipairs(want) do
+    local o = by[w.uri]
+    local e
+    if o then
+      if o.text ~= w.text then
+        e = { uri = w.uri, text = w.text, version = o.version + 1 }
+        changes[#changes + 1] = { document = { uri = w.uri, version = e.version }, changes = { { text = w.text } } }
+      else
+        e = o
+      end
+    else
+      e = { uri = w.uri, text = w.text, version = 1 }
+      opened[#opened + 1] = { uri = w.uri, languageId = st.lang, version = 1, text = w.text }
+    end
+    new_sent[i], new_by[w.uri] = e, e
+  end
+  local closed = {}
+  for _, o in ipairs(old) do
+    if not new_by[o.uri] then closed[#closed + 1] = { uri = o.uri } end
+  end
+  local structural = not same or #opened > 0 or #closed > 0
+  if not structural and #changes == 0 then return false end
+  local cells = {}
+  if structural then
+    local arr = {}
+    for i, e in ipairs(new_sent) do arr[i] = { kind = KIND_CODE, document = e.uri } end
+    cells.structure = {
+      array = { start = 0, deleteCount = #old, cells = arr },
+      didOpen = #opened > 0 and opened or nil,
+      didClose = #closed > 0 and closed or nil,
+    }
+  end
+  if #changes > 0 then cells.textContent = changes end
+  -- the state first: sending can flush another change of Neovim's, which
+  -- must find what this message says
+  st.sent, st.by_uri = new_sent, new_by
+  st.version = st.version + 1
+  local dropped_diag = false
+  for _, c in ipairs(closed) do
+    jnv.cells[c.uri] = nil
+    if st.diag[c.uri] ~= nil then dropped_diag = true end
+    st.diag[c.uri], st.pulls[c.uri] = nil, nil
+  end
+  for _, o in ipairs(opened) do jnv.cells[o.uri] = st end
+  jnv.send(client, "notebookDocument/didChange", {
+    notebookDocument = { uri = st.uri, version = st.version },
+    change = { cells = cells },
+  })
+  if dropped_diag then deliver(client, jnv, buf, st) end
+  return true
+end
+
+-- notebookDocument/didSave, when the server asks for it.
+function M.save(client, jnv, st)
+  if st.closed or type(st.nbsync) ~= "table" or st.nbsync.save ~= true then return end
+  jnv.send(client, "notebookDocument/didSave", { notebookDocument = { uri = st.uri } })
+end
+
+-- ── pull diagnostics ────────────────────────────────────────────────────────
+
+-- Neovim's textDocument/diagnostic for the buffer, as one pull per sent
+-- cell. `orig` is the client's own request function; `handler` is Neovim's.
+-- Answers {kind = "full", items = <every cell's, on buffer rows>}. A cell
+-- that errors counts as none (logged once per client); a cancelled pull
+-- (Neovim made a newer one) is dropped, a server's own cancel is handed on
+-- as the error, so Neovim retriggers as it does for a document. A push
+-- client's pull (jnv.cell_push, also one that became so while the pull was
+-- out) is answered with no items: the pushes carry them.
+function M.pull(client, jnv, orig, buf, st, params, handler, bufnr)
+  local inner = handler or client.handlers[PULL] or vim.lsp.handlers[PULL]
+  local ctx = { method = PULL, client_id = client.id, bufnr = buf, params = params }
+  local list = {}
+  if not jnv.cell_push then
+    for i, e in ipairs(st.sent) do list[i] = e end
+  end
+  local results, pending = {}, #list
+  local finished, cancelled, server_cancel = false, false, nil
+  local function finish()
+    if finished then return end
+    finished = true
+    if cancelled or not inner then return end
+    if jnv.cell_push then return inner(nil, { kind = "full", items = {} }, ctx) end
+    if server_cancel then return inner(server_cancel, nil, ctx) end
+    if not handler then
+      -- Neovim's own pull: what it is given now may have to be taken back
+      local shown = jnv.pull_shown or {}
+      jnv.pull_shown = shown
+      shown[buf] = shown[buf] or {}
+      shown[buf][tostring(params.identifier)] = ctx
+    end
+    local out = {}
+    local lay = api.nvim_buf_is_valid(buf) and CV.layout(buf)
+    if lay then
+      local idx = M.cell_uris(lay, st.uri)
+      for _, e in ipairs(list) do
+        local items, cell = results[e.uri], idx.by_uri[e.uri]
+        if items and cell and st.by_uri[e.uri] then
+          local rows = cell.stop - cell.start
+          for _, d in ipairs(items) do
+            local r = d.range
+            if type(r) == "table" and r.start and r["end"] then
+              local nd = vim.tbl_extend("force", {}, d)
+              nd.range = map_range(r, cell.start, rows)
+              if type(d.relatedInformation) == "table" then nd.relatedInformation = map_related(d.relatedInformation, idx, st) end
+              out[#out + 1] = nd
             end
-            if handler then
-              vim.schedule(function()
-                handler(nil, nil, {
-                  client_id = self.id,
-                  method = method,
-                  bufnr = target_buf or vim.api.nvim_get_current_buf(),
-                  params = params,
-                }, nil)
-              end)
-            end
-            return true, 0
           end
         end
       end
     end
-    return original_request(self, method, params, handler, bufnr)
+    return inner(nil, { kind = "full", items = out }, ctx)
   end
-end
-
--- Override publishDiagnostics for a client so cell-URI diagnostics map
--- to buffer lines. Keep one wrapped version per client so we don't
--- double-wrap on multiple LspAttach events.
-local _wrapped_handlers = {}
-local function install_diagnostic_handler(client_id)
-  if _wrapped_handlers[client_id] then return end
-  _wrapped_handlers[client_id] = true
-  local client = vim.lsp.get_client_by_id(client_id)
-  if not client then return end
-  local original = client.handlers and client.handlers["textDocument/publishDiagnostics"]
-                  or vim.lsp.handlers["textDocument/publishDiagnostics"]
-  client.handlers = client.handlers or {}
-  -- Accumulator of mapped diagnostics per (buf, client_id, cell_uri) so each
-  -- cell's publish doesn't overwrite the previous one when we re-issue
-  -- against the buffer URI. Without this, the last cell publish (often n=0)
-  -- wipes diagnostics from earlier cells.
-  -- Layout: _accum[buf][client_id][cell_uri] = { diag, diag, ... }
-  client.handlers["textDocument/publishDiagnostics"] = function(err, result, ctx, config)
-    if not result or not result.uri then
-      return original and original(err, result, ctx, config)
-    end
-    -- Find which buffer holds a notebook with this cell URI.
-    local target_buf, target_state
-    for buf, s in pairs(state) do
-      if s.cell_uri_to_id[result.uri] then
-        target_buf = buf
-        target_state = s
-        break
+  if pending == 0 then
+    vim.schedule(finish)
+    return true, 0
+  end
+  local first_id
+  for _, e in ipairs(list) do
+    local prev = st.pulls[e.uri]
+    local uri = e.uri
+    local done = false
+    local function got(err, result)
+      if done then return end
+      done = true
+      if err then
+        if err.code == REQUEST_CANCELLED then
+          cancelled = true
+        elseif err.code == SERVER_CANCELLED then
+          server_cancel = server_cancel or err
+        else
+          st.pulls[uri] = nil
+          if not jnv.pull_error_logged then
+            jnv.pull_error_logged = true
+            pcall(function()
+              require("jupynvim.log").warn("lsp: " .. PULL .. " of a notebook cell failed for "
+                .. tostring(client.name) .. " (counted as no diagnostics): " .. tostring(err.message or err.code))
+            end)
+          end
+        end
+      elseif type(result) == "table" then
+        if result.kind == "unchanged" then
+          if prev then
+            results[uri] = prev.items
+            if result.resultId ~= nil and st.pulls[uri] == prev then prev.rid = result.resultId end
+          end
+        else
+          local items = type(result.items) == "table" and result.items or {}
+          results[uri] = items
+          if st.by_uri[uri] then st.pulls[uri] = { rid = result.resultId, items = items } end
+        end
       end
+      pending = pending - 1
+      if pending == 0 then finish() end
     end
-    if not target_buf then
-      -- Not one of our cell URIs; pass through unchanged.
-      return original and original(err, result, ctx, config)
-    end
-    -- Re-write each diagnostic's range to the buffer's line numbering.
-    -- Resolve the cell's start line ONCE per publish. This used to call
-    -- buf_line_for_cell (a full nb:to_lines) twice per diagnostic, so a
-    -- notebook with hundreds of diagnostics rebuilt the whole document
-    -- hundreds of times and froze the editor for seconds.
-    local cell_start = buf_line_for_cell(target_buf, result.uri, 0)
-    local mapped = {}
-    for _, d in ipairs(result.diagnostics or {}) do
-      local start_line = cell_start and (cell_start + d.range.start.line)
-      local end_line = cell_start and (cell_start + d.range["end"].line)
-      if start_line and end_line then
-        local copy = vim.deepcopy(d)
-        copy.range.start.line = start_line - 1
-        copy.range["end"].line = end_line - 1
-        table.insert(mapped, copy)
-      end
-    end
-    -- Update the accumulator for this cell and re-issue the FULL list
-    -- across all cells so we don't overwrite previous publishes.
-    target_state.diag_accum = target_state.diag_accum or {}
-    target_state.diag_accum[ctx.client_id] = target_state.diag_accum[ctx.client_id] or {}
-    target_state.diag_accum[ctx.client_id][result.uri] = mapped
-    local merged = {}
-    for _, cell_diags in pairs(target_state.diag_accum[ctx.client_id]) do
-      for _, d in ipairs(cell_diags) do table.insert(merged, d) end
-    end
-    local rewritten = {
-      uri = vim.uri_from_bufnr(target_buf),
-      diagnostics = merged,
-      version = result.version,
-    }
-    return original and original(err, rewritten, ctx, config)
+    local p = { textDocument = { uri = uri }, identifier = params.identifier,
+                previousResultId = prev and prev.rid or nil }
+    local ok, id = orig(client, PULL, p, got, bufnr)
+    if not ok then got(nil, nil) else first_id = first_id or id end
   end
-end
-
--- Public: called from init.lua's LspAttach autocmd. If `client` advertises
--- notebookDocumentSync, detach from the buffer (suppressing the auto
--- textDocument cascade) and send notebookDocument/didOpen.
-function M.on_attach(buf, nb, client)
-  if not supports_notebook(client) then return end
-  if not vim.api.nvim_buf_is_valid(buf) then return end
-  local nb_path = nb and nb.path
-  if not nb_path then return end
-
-  local notebook_uri = notebook_uri_for(nb_path)
-  local default_lang = nb and nb.notebook_meta
-    and nb.notebook_meta.language or "python"
-
-  local s = state[buf]
-  if not s then
-    local notebook_cells, cell_text_documents, uri_to_id = cells_to_protocol(
-      notebook_uri, nb.cells, default_lang)
-    s = {
-      notebook_uri = notebook_uri,
-      notebook_version = 1,
-      notebook_cells = notebook_cells,
-      cell_text_documents = cell_text_documents,
-      cell_uri_to_id = uri_to_id,
-      client_ids = {},
-    }
-    state[buf] = s
-  end
-
-  -- Only send didOpen + register the diagnostic handler once per (buf, client).
-  for _, cid in ipairs(s.client_ids) do
-    if cid == client.id then
-      -- Re-attach without re-init: just make sure the suppression is still
-      -- in place (idempotent install).
-      install_notify_wrapper(client.id, vim.uri_from_bufnr(buf))
-      return
-    end
-  end
-  table.insert(s.client_ids, client.id)
-
-  install_diagnostic_handler(client.id)
-
-  -- Send textDocument/didClose now (before wrapping notify) so the server
-  -- forgets the textDocument view it briefly held during the auto-attach.
-  -- This retracts the failed-JSON-parse diagnostic.
-  local file_uri = vim.uri_from_bufnr(buf)
-  pcall(function()
-    client:notify("textDocument/didClose", {
-      textDocument = { uri = file_uri },
-    })
-  end)
-
-  -- Now wrap notify to silently drop future textDocument/* messages
-  -- targeting this URI. Without this, Neovim's change tracker auto-sends
-  -- textDocument/didChange on every edit, which the server rejects with
-  -- -32602 because the textDocument is closed. notebookDocument/* messages
-  -- still flow through; the server stays "attached" at the Neovim level
-  -- which keeps change-tracking state intact (avoids buf_detach nil errors).
-  install_notify_wrapper(client.id, file_uri)
-
-  client:notify("notebookDocument/didOpen", {
-    notebookDocument = {
-      uri = s.notebook_uri,
-      notebookType = "jupyter-notebook",
-      version = s.notebook_version,
-      cells = s.notebook_cells,
-    },
-    cellTextDocuments = s.cell_text_documents,
-  })
-  -- NOTE: ty uses push diagnostics (publishDiagnostics) for notebooks/cells
-  -- per its source comment in crates/ty_server/src/server/api/diagnostics.rs.
-  -- Sending textDocument/diagnostic for a cell URI panics ty's handler
-  -- (LspDiagnostics::NotebookDocument hits expect_text_document → panic!).
-  -- So we don't pull for cells. ty's push path comes through our overridden
-  -- publishDiagnostics handler the same way basedpyright's does.
-end
-
--- Public: called from init.lua's TextChanged autocmd. Diffs cells against
--- last-known state and sends notebookDocument/didChange to registered
--- clients. Per-cell full sync (changes = { text = full_cell_text }).
-function M.on_text_change(buf, nb)
-  local s = state[buf]
-  if not s or #s.client_ids == 0 then return end
-
-  local notebook_uri = s.notebook_uri
-  local default_lang = nb and nb.notebook_meta
-    and nb.notebook_meta.language or "python"
-  local new_notebook_cells, new_cell_text_documents, new_uri_to_id = cells_to_protocol(
-    notebook_uri, nb.cells, default_lang)
-
-  -- Index old/new by URI for diff computation.
-  local old_by_uri = {}
-  for i, c in ipairs(s.cell_text_documents) do
-    old_by_uri[c.uri] = { idx = i, text = c.text, version = c.version }
-  end
-  local new_by_uri = {}
-  for i, c in ipairs(new_cell_text_documents) do
-    new_by_uri[c.uri] = { idx = i, text = c.text, languageId = c.languageId }
-  end
-
-  -- Structural changes: which cell URIs were added or removed.
-  local added = {}
-  local removed = {}
-  for uri, _ in pairs(new_by_uri) do
-    if not old_by_uri[uri] then table.insert(added, uri) end
-  end
-  for uri, _ in pairs(old_by_uri) do
-    if not new_by_uri[uri] then table.insert(removed, uri) end
-  end
-
-  -- Content changes: same URI, different text. Bump per-cell version.
-  local content_changes = {}
-  for uri, new_c in pairs(new_by_uri) do
-    local old_c = old_by_uri[uri]
-    if old_c and old_c.text ~= new_c.text then
-      local new_version = (old_c.version or 1) + 1
-      new_cell_text_documents[new_c.idx].version = new_version
-      table.insert(content_changes, {
-        document = { uri = uri, version = new_version },
-        changes = { { text = new_c.text } },
-      })
-    elseif old_c then
-      new_cell_text_documents[new_c.idx].version = old_c.version or 1
-    end
-  end
-
-  local structural = #added > 0 or #removed > 0
-  if #content_changes == 0 and not structural then return end
-
-  s.notebook_version = s.notebook_version + 1
-
-  local change_event = {}
-  if structural then
-    -- Send a single ArrayChange that replaces the whole cell list. Simpler
-    -- than tracking individual moves; ty handles this.
-    local opened_docs = {}
-    for _, uri in ipairs(added) do
-      local idx = new_by_uri[uri].idx
-      table.insert(opened_docs, new_cell_text_documents[idx])
-    end
-    local closed_docs = {}
-    for _, uri in ipairs(removed) do
-      table.insert(closed_docs, { uri = uri })
-    end
-    change_event.cells = {
-      structure = {
-        array = {
-          start = 0,
-          deleteCount = #s.notebook_cells,
-          cells = new_notebook_cells,
-        },
-        didOpen = opened_docs,
-        didClose = closed_docs,
-      },
-    }
-  end
-  if #content_changes > 0 then
-    change_event.cells = change_event.cells or {}
-    change_event.cells.textContent = content_changes
-  end
-
-  for _, cid in ipairs(s.client_ids) do
-    local client = vim.lsp.get_client_by_id(cid)
-    if client then
-      client:notify("notebookDocument/didChange", {
-        notebookDocument = { uri = s.notebook_uri, version = s.notebook_version },
-        change = change_event,
-      })
-    end
-  end
-
-  s.notebook_cells = new_notebook_cells
-  s.cell_text_documents = new_cell_text_documents
-  s.cell_uri_to_id = new_uri_to_id
-end
-
--- Public: called from init.lua's BufWipeout. Sends notebookDocument/didClose
--- and clears state.
-function M.on_close(buf)
-  local s = state[buf]
-  if not s then return end
-  local cell_doc_ids = {}
-  for _, c in ipairs(s.cell_text_documents) do
-    table.insert(cell_doc_ids, { uri = c.uri })
-  end
-  for _, cid in ipairs(s.client_ids) do
-    local client = vim.lsp.get_client_by_id(cid)
-    if client then
-      client:notify("notebookDocument/didClose", {
-        notebookDocument = { uri = s.notebook_uri },
-        cellTextDocuments = cell_doc_ids,
-      })
-    end
-  end
-  state[buf] = nil
-end
-
--- Public: get the cell URI for a given buffer line (1-based). Used by
--- request-translation paths (hover, completion) to redirect to the cell.
-function M.cell_pos_for_buf_line(buf, nb, lnum, col)
-  local s = state[buf]
-  if not s then return nil end
-  local _, ranges = nb:to_lines()
-  for _, r in ipairs(ranges) do
-    if (lnum - 1) >= r.start and (lnum - 1) < r.stop then
-      local cell_line = (lnum - 1) - r.start
-      return cell_uri(s.notebook_uri, r.id), cell_line, col
-    end
-  end
-  return nil
+  return true, first_id or 0
 end
 
 return M

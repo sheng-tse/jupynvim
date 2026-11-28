@@ -52,16 +52,41 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
 - Markdown cells render with their own highlight overlay. Embedded
   `data:image/...;base64,...` URIs get rewritten to short placeholders so the
   buffer stays small while images still display.
-- LSP that works on `.ipynb`. basedpyright, pyright, pylsp, or ruff attach
-  with the kernel's interpreter so `numpy`, `matplotlib`, and project deps
-  resolve. Diagnostics are scoped to code-cell line ranges so markdown text
-  doesn't drown you in fake errors.
-- LSP notebook protocol for notebook-aware servers (Astral's `ty`, future
-  ones). jupynvim sends `notebookDocument/didOpen` and `didChange` with
-  proper cell URIs so servers that advertise `notebookDocumentSync` analyze
-  cells correctly instead of choking on the rendered cell view as if it
-  were JSON. Per-cell diagnostics map back to buffer rows and accumulate
-  across cells.
+- LSP that works on `.ipynb` for pyright, basedpyright, pylsp, ruff, ty,
+  Julia's LanguageServer.jl and R's languageserver. A name imported or
+  defined in an earlier cell is known in every later cell, and diagnostics,
+  hover, completion, go to definition, references and rename work across
+  cells and land on the right rows. Markdown text and outputs never reach a
+  server, so they cause no fake errors, and magics and shell lines are
+  blanked for the servers that cannot parse them.
+- The kernel's environment reaches every server, the way VS Code does: the
+  interpreter and its packages for the Python servers, the kernel's project,
+  its workspace folders and `JULIA_LOAD_PATH` for Julia, and the kernel's
+  library paths for R. A server starts in the notebook's own project, not in
+  the folder Neovim was started in, and follows the kernel when it changes.
+- LSP notebook protocol for notebook-aware servers (Astral's `ty`, ruff, and
+  any server that advertises `notebookDocumentSync`). jupynvim sends
+  `notebookDocument/didOpen` and `didChange` with one document per code cell,
+  and every position in a request and an answer moves between the cell and
+  the buffer row. What a server says about a notebook from another file (a
+  rename started in a `.py` module, references found there) lands on the
+  notebook's rows too.
+- Rename and code actions from a language server work in cell command mode as
+  they do in edit mode, and a server enabled after a notebook opened still
+  attaches to it, with no polling, once per notebook. An edit changes the code
+  rows only: Markdown cells, separators and outputs keep their text, and an
+  edit that would change them is not applied (one warning).
+- `:w` runs the save events a file write runs, so format on save works as in
+  any buffer: a `BufWritePre` that calls `vim.lsp.buf.format()`, LazyVim's
+  autoformat, conform.nvim, and formatter.nvim, neoformat and ALE set up as
+  their READMEs say. A save hook or a formatter changes the code cells only,
+  and each formatted result lands in its own cell or is not applied (one
+  warning), so Markdown cells and outputs are never reformatted. A remote
+  notebook's save makes no folder on this machine.
+- While a cell runs, hover and completion come at the language server's own
+  speed (the kernel's answer joins once it is idle), and a server without
+  notebook support is told the code only when the code changes, so a cell that
+  streams output costs it nothing.
 - Kernel-driven completion and hover for any language. A virtual LSP proxies
   the running kernel's `complete_request` and `inspect_request`, so names
   defined in earlier cells show up in completion and `K` brings up the
@@ -260,11 +285,12 @@ Julia, `r_language_server` for R) are optional and live in your normal
 nvim-lspconfig / mason setup. Install them through `:Mason` like any other
 language server. Julia and R additionally need the underlying language
 package installed in their own runtimes, since mason only ships the
-wrappers:
+wrappers. What each server needs and what jupynvim passes it is in
+[docs/language-servers.md](docs/language-servers.md).
 
-```julia
-# Julia, inside the project's environment
-using Pkg; Pkg.add("LanguageServer")
+```bash
+# Julia: LanguageServer.jl where nvim-lspconfig's julials reads it
+julia --project=~/.julia/environments/nvim-lspconfig -e 'using Pkg; Pkg.add("LanguageServer")'
 ```
 
 ```r
@@ -1009,10 +1035,9 @@ When you open a notebook, jupynvim reads the file via the backend
 `buftype=acwrite` so `:w` routes through our `BufWriteCmd`, auto-starts the
 kernel from the notebook's `kernelspec.name`, and manually attaches LSP.
 Neovim's built-in `vim.lsp.enable` callback bails on non-empty `buftype`,
-so jupynvim replicates the FileType callback's logic without that guard,
-then injects the kernel's `pythonPath` and `analysis.extraPaths` (harvested
-from `python -c "import sys"`) so import resolution matches the env you'll
-actually run.
+so jupynvim replicates the FileType callback's logic without that guard
+and hands each server the kernel's environment, so import resolution
+matches the env you'll actually run ([docs/language-servers.md](docs/language-servers.md)).
 
 ## Commands
 
@@ -1121,6 +1146,7 @@ A recipe of under thirty lines of config binds send-line, send-selection and sen
 
 - [docs/api.md](docs/api.md): the kernel API, its version, options, events and outputs.
 - [docs/scripts.md](docs/scripts.md): the recipe, with how to aim it at one notebook, a kernel of its own, Julia, R and a remote buffer.
+- [docs/language-servers.md](docs/language-servers.md): how a notebook reaches each of the seven language servers, the root, the kernel's environment, edits in command mode, remote notebooks and troubleshooting.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the backend's wire protocol, generated from its source, for a client that is not Lua.
 
 ## Configuration
@@ -1229,11 +1255,11 @@ require("jupynvim").setup({
   -- kernelspecs.
   auto_venv = true,
 
-  -- LSP servers to skip on jupynvim buffers. Useful for servers that
-  -- misbehave on `.ipynb` URIs without advertising notebook capability.
-  -- Notebook-aware servers (anything with notebookDocumentSync) are
-  -- handled correctly via the LSP notebook protocol and don't need to be
-  -- listed here.
+  -- LSP servers to skip on jupynvim buffers, by the name of their config.
+  -- Every server your configuration names for the notebook's language
+  -- attaches, each shown the notebook in the form it understands, so list
+  -- one here only when you do not want it on notebooks (it still attaches
+  -- to your source files).
   lsp_blocklist = {},
 
   -- Restore animated (smooth) scrolling inside notebook buffers. Off by
@@ -1582,25 +1608,35 @@ it the escape codes are removed and the text is plain.
 
 ## How the LSP integration works
 
-Two non-obvious tricks make basedpyright behave on `.ipynb`.
+No language server ever sees a notebook buffer's own rows, which hold cell
+source next to separators, outputs and Markdown. Each server is told the
+notebook in the form it understands. A server without notebook support gets
+a code view: a document with the buffer's rows, in which everything that is
+not the source of a code cell is blank, and the IPython lines a parser
+cannot read (`%magic`, `!shell`, `obj?`) are blank, so a sentence in a
+Markdown cell cannot become a syntax error and every row a server reports is
+a buffer row. A server whose `notebookDocumentSync` names the notebook
+(Astral's `ty`, ruff) gets the LSP notebook protocol with one document per
+code cell, in document order; its positions and answers move between the
+cell and the buffer row. Whatever a server says, in a request about the
+notebook or about another file, is placed on the notebook's rows, and what
+cannot be placed exactly is left out. Julia's and R's servers read only
+`.jl` and `.R` names, so each is shown the code view as `<notebook>.ipynb.jl`
+or `<notebook>.ipynb.R` next to the notebook, and nothing it says carries
+that name back.
 
-The first is a cleaned-text view to the LSP. The Python parser sees the
-buffer as one file, so phrases like *with both side bars intact* in a
-markdown cell get parsed as a `with` statement and the parse error
-propagates into the next code cell's diagnostics. jupynvim patches
-`vim.lsp._buf_get_full_text` to return the buffer with non-code lines
-blanked out (line numbers preserved so diagnostics still map back). It
-also forces `flags.allow_incremental_sync = false` so every `didChange`
-re-routes through the patched function. The LSP only ever sees code.
-
-The second is a kernel-aware `pythonPath`. basedpyright probes the
-filesystem under `<pythonPath>/../lib/site-packages` rather than executing
-the interpreter, so Homebrew Python breaks `import numpy` because its
-site-packages live in `/opt/homebrew/lib/python3.x/site-packages` rather
-than under the binary's prefix. jupynvim runs the kernel's interpreter
-once at startup, harvests every `site-packages` and `dist-packages` dir
-from `sys.path`, and injects them as `analysis.extraPaths` before
-`vim.lsp.start`.
+A server starts in the notebook's own project, with the kernel's
+environment: the interpreter for the Python servers, the project and
+`JULIA_LOAD_PATH` for Julia, the library paths for R. It attaches at the
+open or as soon as it is enabled, and edits it makes (rename, code actions)
+apply in cell command mode and change code rows only: a whole-text result (a
+formatter's, conform's, a language server's formatting) is written back to
+each cell by anchors it carries, or not applied at all with one warning, never
+placed by a guess. `:w` fires `BufWritePre` and `BufWritePost` as a file write
+does, with the hooks of your setup limited to the code rows. A notebook has one
+client per server. [docs/language-servers.md](docs/language-servers.md)
+has the details, the table of the seven servers, how each is installed and
+set up, and what to check when one does not behave.
 
 Treesitter is also restricted to code-cell byte ranges via
 `set_included_regions`. Same problem space, different fix point.
@@ -1609,20 +1645,6 @@ Kernel completion and hover come from a second, virtual LSP. A
 Lua-defined `vim.lsp.start` config forwards `textDocument/completion` and
 `textDocument/hover` to the running kernel over msgpack-RPC, so standard
 LSP clients see kernel matches and docstrings as plain LSP results.
-
-Notebook-aware servers (Astral's `ty`, future ones) get a different
-treatment. Those servers expect the LSP notebook protocol
-(`notebookDocument/didOpen` with cell array, `notebookDocument/didChange`
-with cell-array diffs) and assume any `.ipynb` URI's buffer text is the
-file's JSON content. Sending them our rendered cell view via the regular
-`textDocument/didOpen` makes them try to JSON-parse the rendered text,
-which fails. jupynvim detects the `notebookDocumentSync` capability,
-suppresses `textDocument/*` for the notebook URI on those clients, and
-sends `notebookDocument/*` with stable cell URIs of the form
-`vscode-notebook-cell:/<path>#<cell_id>`. Diagnostics come back keyed by
-cell URI; an overridden `textDocument/publishDiagnostics` handler maps
-them to buffer rows and accumulates across cells so each server's
-findings coexist correctly.
 
 ## Architecture
 
@@ -1874,9 +1896,14 @@ size, not its picture. Nothing in the editor clicks a button or moves a slider
 yet, so a widget's callback runs only when the kernel changes the widget.
 Images inside an Output widget show above the widget's text, not in place.
 
-Remote LSP is partial. Kernel-driven completion and hover work over SSH, but
-running a full editor language server on the remote and relaying it is still
-in progress; editor-side LSP features are most complete on local notebooks.
+Remote LSP is partial. Kernel-driven completion and hover work over SSH, and
+a remote notebook gets the language servers you run locally, with its root
+found on the remote, but no kernel environment is passed to them (the kernel's
+files are on the remote). Its save events name it by its address
+(`jupynvim://<alias><path>`), so a hook that makes the folder of a file on save
+makes nothing on this machine. Running a full editor language server on the
+remote and relaying it is still in progress for notebooks;
+editor-side LSP features are most complete on local notebooks.
 
 Past about a thousand distinct 24-bit colors in a session, further colors in
 outputs are drawn with the nearest of 512.

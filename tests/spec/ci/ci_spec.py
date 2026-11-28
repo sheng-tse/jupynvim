@@ -515,32 +515,37 @@ def e3(src):
 
 
 # Every tool a test the suite runs asks for (see ASK_DIRECT, ASK_LUA and ASK_LOOP below), and
-# where CI gets it: TOOLS is the tools env of tests/ci/provision.sh (node and ImageMagick: they
-# stay out of the kernel env, whose PATH entry must not bring a second fontconfig),
+# where CI gets it: TOOLS is the tools env of tests/ci/provision.sh (node: it stays out of the
+# kernel env, whose PATH entry must not bring a second fontconfig),
 # LINUX_PACKAGES its system packages (LINUX_PACKAGE_OF names the package of each: macOS has its
 # own copies of those tools), environment.yml the kernel env, provision.sh the pinned Neovim,
 # "the runner" what a GitHub-hosted runner has before the workflow starts. A name asked for
 # that has no row fails E5 and says where to add it; the rows that name a source are checked
-# against it. chafa is not provided: the two checks of tests/spec/outputs/image_b64_spec.lua that want it
-# print a lower case skip, which tests/ci/check_log.py does not read.
+# against it.
 SUITE_TOOLS = {
-    "magick": "TOOLS", "node": "TOOLS",
+    "node": "TOOLS",
     "ssh": "LINUX_PACKAGES", "ssh-keygen": "LINUX_PACKAGES", "sshd": "LINUX_PACKAGES",
     "python3": "environment.yml", "nvim": "provision.sh",
     "cargo": "the runner", "chflags": "the runner",
     "cc": "the runner", "cp": "the runner", "curl": "the runner", "dash": "the runner",
     "mktemp": "the runner", "perl": "the runner", "ps": "the runner", "sha256sum": "the runner",
     "shasum": "the runner", "sleep": "the runner", "tr": "the runner",
-    "convert": "not needed, magick is on the PATH",
-    "chafa": "not provided, two checks of tests/spec/outputs/image_b64_spec.lua print a lower case skip",
     "conda": "not needed, JUPYNVIM_TEST_KERNEL_PYTHON is set",
+    "julia": "not provided, only tests/lib/lsp/provision.sh asks for it and no suite run calls that script; a real-server check skips a server the environment lacks",
+    "R": "not provided, only tests/lib/lsp/provision.sh asks for it and no suite run calls that script; a real-server check skips a server the environment lacks",
+    "Rscript": "not provided, only the real-plugin cases of tests/spec/lsp/save_plugins_spec.lua ask for it (they run with JUPYNVIM_TEST_LSP_ENV, which no CI run sets) and the R case skips when Rscript or styler is missing",
 }
 LINUX_PACKAGE_OF = {"ssh": "openssh-client", "ssh-keygen": "openssh-client", "sshd": "openssh-server"}
 # The kernel env makes tmux (tests/ci/environment.yml pins it). The key is built from an upper case
 # word, since the isolation audit reads the exact word as a program a Python test runs.
 SUITE_TOOLS["TMUX".lower()] = "environment.yml"
-TOOLS_PACKAGE = {"node": "nodejs", "magick": "imagemagick"}
-TOOLS_LINE = re.compile(r'^TOOLS="nodejs=[0-9]+\.[0-9]+\.[0-9]+ imagemagick=7\.[0-9]+\.[0-9]+_[0-9]+"$', re.M)
+# The tools the sections spec (git) and the isolation spec (lsof) ask for: git is on every runner (the container image
+# installs it too), lsof is a Linux package (macOS has /usr/sbin/lsof).
+SUITE_TOOLS["git"] = "the runner"
+SUITE_TOOLS["lsof"] = "LINUX_PACKAGES"
+LINUX_PACKAGE_OF["lsof"] = "lsof"
+TOOLS_PACKAGE = {"node": "nodejs"}
+TOOLS_LINE = re.compile(r'^TOOLS="nodejs=[0-9]+\.[0-9]+\.[0-9]+"$', re.M)
 
 
 def dependency_names(src):
@@ -553,10 +558,10 @@ def dependency_names(src):
     return names
 
 
-@check("E4", "environment.yml names none of nodejs, imagemagick, fontconfig (the tools env has them)")
+@check("E4", "environment.yml names none of nodejs, fontconfig (the tools env has node)")
 def e4(src):
     names = dependency_names(src)
-    for name in ("nodejs", "imagemagick", "fontconfig"):
+    for name in ("nodejs", "fontconfig"):
         need(name not in names, "environment.yml names %s: it belongs in TOOLS in tests/ci/provision.sh, "
              "off the kernel env's PATH entry, whose fontconfig would answer fc-match for the tests" % name)
 
@@ -576,13 +581,20 @@ ASK_LUA = re.compile(r"executable\([\"']([A-Za-z0-9_.-]+)[\"']\)")
 ASK_LOOP = re.compile(r"for (\w+) in ([^;\n]+); do\n\s*(?:command -v|type -P) \"\$\1\"")
 
 
-def tree_tests():
-    """Relative paths of the files under tests/."""
+# tests/.tmp is the gitignored cache the suite fills (the pinned LazyVim home of the fast-open
+# tests, with the plugins' own sources): no test of ours, as the isolation audit prunes it too
+PRUNE_TESTS = {"tests/.tmp"}
+
+
+def tree_tests(root=REPO):
+    """Relative paths of the files under tests/, tests/.tmp left out."""
     out = []
-    for d, dirs, files in os.walk(os.path.join(REPO, "tests")):
-        dirs[:] = sorted(x for x in dirs if x not in ("node_modules", "__pycache__", "target", ".git"))
+    for d, dirs, files in os.walk(os.path.join(root, "tests")):
+        rel_d = os.path.relpath(d, root).replace(os.sep, "/")
+        dirs[:] = sorted(x for x in dirs if x not in ("node_modules", "__pycache__", "target", ".git")
+                         and rel_d + "/" + x not in PRUNE_TESTS)
         for f in sorted(files):
-            out.append(os.path.relpath(os.path.join(d, f), REPO).replace(os.sep, "/"))
+            out.append(os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/"))
     return out
 
 
@@ -673,6 +685,22 @@ def outside_suite_in_layout(src, outside):
             need(os.path.isfile(os.path.join(REPO, entry)), "OUTSIDE_SUITE names %s, which is no file of the tree" % entry)
 
 
+@check("E5b", "the gitignored cache under tests/.tmp (the LazyVim home and its plugins' sources) is no test E5 reads")
+def e5b(src):
+    d = os.path.realpath(tempfile.mkdtemp(prefix="ci-spec-prune-"))
+    try:
+        os.makedirs(os.path.join(d, "tests", "spec", "x"))
+        os.makedirs(os.path.join(d, "tests", ".tmp", "lazyvim", "h", "lsp"))
+        for rel, text in (("tests/spec/x/a_spec.lua", "-- ours\n"),
+                          ("tests/.tmp/lazyvim/h/lsp/roslyn_ls.lua", 'vim.fn.executable("Microsoft.CodeAnalysis.LanguageServer")\n')):
+            with open(os.path.join(d, rel), "w") as f:
+                f.write(text)
+        got = tree_tests(d)
+        need(got == ["tests/spec/x/a_spec.lua"], "tests/.tmp is read as tests: %r" % (got,))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 @check("E6", "a test under tests/container/<area>/ asks for docker and E5 leaves it out; OUTSIDE_SUITE names only "
              "folders and files the layout has")
 def e6(src):
@@ -685,7 +713,7 @@ def e6(src):
 SHA = r"[0-9a-f]{64}"
 PLATFORMS = ("Linux-x86_64", "Linux-aarch64", "Darwin-arm64")
 LINUX_PACKAGES = ["fontconfig", "fonts-dejavu-core", "fonts-noto-cjk", "fonts-noto-color-emoji",
-                  "openssh-client", "openssh-server"]
+                  "openssh-client", "openssh-server", "lsof"]
 
 
 @check("P1", "provision.sh pins every download for the three platforms")
@@ -708,7 +736,7 @@ def p1(src):
         need(re.search(r"\bcurl\s+-f", l), "a curl whose flags do not start with -f: %r" % (l.strip(),))
 
 
-@check("P2", "provision.sh installs the font packages and openssh on Linux and nothing else")
+@check("P2", "provision.sh installs the font packages and openssh, and lsof, on Linux and nothing else")
 def p2(src):
     m = re.search(r'^LINUX_PACKAGES="([^"]*)"$', src(PROVISION), re.M)
     need(m, "no LINUX_PACKAGES line")
@@ -723,10 +751,10 @@ def p3(src):
     need(b > a, "run_suite.sh does not call tests/ci/check_log.py after the suite")
 
 
-@check("P4", "provision.sh pins the tools env and links only node and magick; run_suite.sh puts them before the kernel env")
+@check("P4", "provision.sh pins the tools env and links only node; run_suite.sh puts it before the kernel env")
 def p4(src):
     t = src(PROVISION)
-    need(TOOLS_LINE.search(t), "no TOOLS=\"nodejs=X.Y.Z imagemagick=7.Y.Z_N\" line in " + PROVISION)
+    need(TOOLS_LINE.search(t), "no TOOLS=\"nodejs=X.Y.Z\" line in " + PROVISION)
     create = re.search(r'^\s*MAMBA_ROOT_PREFIX="\$C/mamba" "\$C/micromamba" create (.*) -p "\$C/tools" (.*)\$TOOLS$', t, re.M)
     need(create, "no micromamba create of \"$C/tools\" from $TOOLS")
     need("-c conda-forge --override-channels" in create.group(1) + " " + create.group(2),
@@ -734,14 +762,14 @@ def p4(src):
     links = re.findall(r'^\s*ln -s (.*) "\$C/tools-bin/"$', t, re.M)
     need(len(links) == 1, "%d ln -s lines into tools-bin, not 1" % len(links))
     lns = re.findall(r"^\s*ln\b.*$", t, re.M)
-    need(len(lns) == 1, "%d ln lines in %s, not the one that links node and magick: %r" % (len(lns), PROVISION, lns))
-    need(sorted(links[0].split()) == ["../tools/bin/magick", "../tools/bin/node"],
-         "tools-bin gets %r, not exactly node and magick" % (links[0],))
+    need(len(lns) == 1, "%d ln lines in %s, not the one that links node: %r" % (len(lns), PROVISION, lns))
+    need(sorted(links[0].split()) == ["../tools/bin/node"],
+         "tools-bin gets %r, not exactly node" % (links[0],))
     path = re.search(r'^export PATH="([^"]*)"$', src(RUN_SUITE), re.M)
     need(path, "no export PATH line in " + RUN_SUITE)
     parts = path.group(1).split(":")
     for part in parts:
-        need("/tools/bin" not in part, "the PATH of run_suite.sh has %s: only tools-bin, with node and magick alone, "
+        need("/tools/bin" not in part, "the PATH of run_suite.sh has %s: only tools-bin, with node alone, "
              "may reach it, or the tools env's own commands (fc-match among them) would answer" % part)
     for want in ("$C/tools-bin", "$C/env/bin"):
         need(want in parts, "the PATH of run_suite.sh lacks " + want)
@@ -1908,7 +1936,7 @@ SHARED = []
 
 
 def shared_tools():
-    """The stub commands, the fake python, nvim, node and magick, and container.sh's stub docker
+    """The stub commands, the fake python, nvim and node, and container.sh's stub docker
     and python3, and three gits that do not do their job (one fails at once, one only runs
     --version, one is slow to list), written once per spec run:
     each fresh executable costs its first start, which is slow on macOS."""
@@ -1917,13 +1945,10 @@ def shared_tools():
         atexit.register(shutil.rmtree, d, True)
         for name, text in STUBS.items():
             put(os.path.join(d, "stubs", name), text)
-        put(os.path.join(d, "fakes", "python"), '#!/bin/sh\nexit "${STUB_PY:-0}"\n')
+        # (make_gif.py, the GIF check, answers STUB_GIF; the import check STUB_PY)
+        put(os.path.join(d, "fakes", "python"), '#!/bin/sh\ncase "$*" in *make_gif.py*) exit "${STUB_GIF:-0}" ;; esac\nexit "${STUB_PY:-0}"\n')
         put(os.path.join(d, "fakes", "nvim"), '#!/bin/sh\necho "NVIM v0.12.6"\n')
         put(os.path.join(d, "fakes", "node"), '#!/bin/sh\necho v26.10.0\nexit "${STUB_NODE:-0}"\n')
-        put(os.path.join(d, "fakes", "magick"),
-            '#!/bin/sh\nif [ "$1" = -version ]; then\n  if [ "${STUB_MAGICK:-7}" = 6 ]; then echo "Version: ImageMagick 6.9.12-98 Q16 x86_64"\n'
-            '  else echo "Version: ImageMagick 7.1.2-31 Q16-HDRI aarch64"; fi\nfi\n'
-            'case "$*" in *gradient:*) exit "${STUB_GIF:-0}" ;; esac\nexit 0\n')
         put(os.path.join(d, "box", "docker"), BOX_DOCKER)
         put(os.path.join(d, "nogit", "git"), "#!/bin/sh\necho 'fatal: the stub git does not run' >&2\nexit 1\n")
         put(os.path.join(d, "badgit", "git"),
@@ -1937,7 +1962,7 @@ def shared_tools():
     return SHARED[0]
 
 
-def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, magick=7, gif_rc=0):
+def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc=0):
     """Run the real tests/ci/provision.sh with stubbed uname, curl, dpkg, sudo and cargo
     on a fake cache dir; `ready` is the stamp to leave there (None: no stamp), written
     with one newline after it, so more newlines in it can show whether it was written again."""
@@ -1952,7 +1977,7 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, magick
         os.makedirs(logs)
         os.makedirs(os.path.join(r.cache, "tools", "bin"))
         for fake, where in (("python", ("env", "bin")), ("nvim", ("nvim", "bin")),
-                            ("node", ("tools-bin",)), ("magick", ("tools-bin",))):
+                            ("node", ("tools-bin",))):
             os.makedirs(os.path.join(r.cache, *where), exist_ok=True)
             os.symlink(os.path.join(tools, "fakes", fake), os.path.join(r.cache, *where, fake))
         put(os.path.join(r.cache, "env", "conda-meta", "tmux-3.5a-0.json"), "{}\n", 0o644)
@@ -1965,7 +1990,7 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, magick
         put(os.path.join(tree, ENVIRONMENT), src(ENVIRONMENT), 0o644)
         env = {"PATH": stubs + ":/usr/bin:/bin", "HOME": os.path.join(tmp, "home"), "JNV_CI_CACHE": r.cache,
                "STUB_LOG": logs, "STUB_DPKG": str(dpkg), "STUB_PY": str(python_rc), "STUB_NODE": str(node_rc),
-               "STUB_MAGICK": str(magick), "STUB_GIF": str(gif_rc), "LC_ALL": "C"}
+               "STUB_GIF": str(gif_rc), "LC_ALL": "C"}
         if arch:
             env["STUB_ARCH"] = arch
         p = subprocess.run([bash, os.path.join(tree, PROVISION)], env=env, capture_output=True, text=True, timeout=60)
@@ -1995,7 +2020,7 @@ def v1(src):
     r = provision(src, ready=stamp(src) + "\n")
     need(r.rc == 0, "rc %d, stderr %r" % (r.rc, r.err))
     need("kernel env reused" in r.out, "no 'kernel env reused' in %r" % (r.out,))
-    for line in ("provision: node v26.10.0", "provision: Version: ImageMagick 7.1.2"):
+    for line in ("provision: node v26.10.0",):
         need(line in r.out, "no %r line in %r" % (line, r.out))
     need(r.curl == [], "curl was called: %r" % (r.curl,))
     need(r.sudo == [], "sudo was called: %r" % (r.sudo,))
@@ -2041,26 +2066,17 @@ def v5(src):
     need(r.curl == [], "curl was called")
 
 
-@check("V6", "provision.sh writes the ready stamp once, after the python, nvim, tmux, node, magick and GIF checks")
+@check("V6", "provision.sh writes the ready stamp once, after the python, nvim, tmux, node and GIF checks")
 def v6(src):
     t = src(PROVISION)
     writes = [m.start() for m in re.finditer(r">>?\s*\"\$C/ready\"", t)]
     need(len(writes) == 1, "%d writes of the ready stamp" % len(writes))
     for what in ('"$C/env/bin/python" -c', '"$C/nvim/bin/nvim" --version', "conda-meta/tmux-3.5a",
-                 '"$C/tools-bin/node" --version', '"$C/tools-bin/magick" -version',
-                 '"$C/tools-bin/magick" -size 8x8 gradient:'):
+                 '"$C/tools-bin/node" --version',
+                 '"$C/env/bin/python" -I "$ROOT/tests/lib/outputs/make_gif.py" "$C/probe.gif"'):
         at = t.find(what)
         need(at >= 0, "no check " + what)
         need(at < writes[0], "the ready stamp is written before the check " + what)
-
-
-@check("V7", "provision.sh: an ImageMagick that is not 7 fails the step and leaves the stamp alone")
-def v7(src):
-    r = provision(src, ready=stamp(src) + "\n", magick=6)
-    need(r.rc == 1, "rc %d, not 1" % (r.rc,))
-    need("no ImageMagick 7" in r.err, "stderr is %r" % (r.err,))
-    need(r.curl == [], "curl was called")
-    need(r.ready_raw == stamp(src) + "\n\n", "the stamp was written again: %r" % (r.ready_raw,))
 
 
 @check("V8", "provision.sh: a node that fails fails the step and leaves the stamp alone")
@@ -2071,10 +2087,11 @@ def v8(src):
     need(r.ready_raw == stamp(src) + "\n\n", "the stamp was written again: %r" % (r.ready_raw,))
 
 
-@check("V9", "provision.sh: an ImageMagick that cannot write a GIF fails the step and leaves the stamp alone")
+@check("V9", "provision.sh: a kernel env whose make_gif.py cannot write a GIF fails the step and leaves the stamp alone")
 def v9(src):
     r = provision(src, ready=stamp(src) + "\n", gif_rc=1)
     need(r.rc == 1, "rc %d, not 1" % (r.rc,))
+    need("cannot write a GIF" in r.err, "stderr is %r" % (r.err,))
     need(r.curl == [], "curl was called")
     need(r.ready_raw == stamp(src) + "\n\n", "the stamp was written again: %r" % (r.ready_raw,))
 
@@ -2099,7 +2116,7 @@ def v10(src):
         need(rc == 0, "a green suite: rc %d, not 0: %s" % (rc, out[-300:]))
         rc, out, _ = run("exit 1\n")
         need(rc != 0, "a suite that exits 1: rc 0, the step is green: %s" % (out[-300:],))
-        skip = "SKIP stream_order_screen: no magick"
+        skip = "SKIP stream_order_screen: no tmux"
         rc, out, log = run("echo '%s' >&2\nexit 0\n" % skip)
         need(skip in log, "the suite's stderr is not in suite.log: %r" % (log[-300:],))
         need(rc != 0, "a SKIP line on stderr: rc 0, the step is green: %s" % (out[-300:],))
@@ -2174,13 +2191,13 @@ MUTATIONS = (
     ("M39", "the .gitignore files alone keep the top-level dot entries", "D5", TREE_FILES, "      .*) continue ;;\n", ""),
     ("M40", "ALRM, what a perl alarm cap sends, not trapped", "D11", CONTAINER, "trap 'bye 142' ALRM\n", ""),
     ("M41", "the list read at newlines, not at NUL", "D12", TREE_FILES, "while IFS= read -r -d '' p; do", "while IFS= read -r p; do"),
-    # The tools env: node and ImageMagick, and the guard that every tool a test asks for is provided.
+    # The tools env: node, and the guard that every tool a test asks for is provided.
     ("M42", "tools-bin after env/bin on the suite's PATH", "P4", RUN_SUITE,
      'export PATH="$C/nvim/bin:$C/tools-bin:$C/env/bin:$PATH"', 'export PATH="$C/nvim/bin:$C/env/bin:$C/tools-bin:$PATH"'),
-    ("M43", "imagemagick added to the kernel env", "E4", ENVIRONMENT, "  - fribidi=1.0.17\n", "  - fribidi=1.0.17\n  - imagemagick=7.1.2_31\n"),
+    ("M43", "fontconfig added to the kernel env", "E4", ENVIRONMENT, "  - fribidi=1.0.17\n", "  - fribidi=1.0.17\n  - fontconfig=2.15.0\n"),
     ("M44", "a test run asks for a tool CI does not provide", "E5", RUN_SUITE, "set -u\n", "set -u\ncommand -v frobnicate >/dev/null\n"),
-    ("M45", "nodejs unpinned in TOOLS", "P4", PROVISION, 'TOOLS="nodejs=26.10.0 imagemagick=7.1.2_31"', 'TOOLS="nodejs imagemagick=7.1.2_31"'),
-    ("M46", "imagemagick out of TOOLS", "E5", PROVISION, 'TOOLS="nodejs=26.10.0 imagemagick=7.1.2_31"', 'TOOLS="nodejs=26.10.0"'),
+    ("M45", "nodejs unpinned in TOOLS", "P4", PROVISION, 'TOOLS="nodejs=26.10.0"', 'TOOLS="nodejs"'),
+    ("M46", "nodejs out of TOOLS", "E5", PROVISION, 'TOOLS="nodejs=26.10.0"', 'TOOLS=""'),
     # Real ssh on CI, the wider drift guard, and the T7 minors.
     ("M47", "openssh-server out of LINUX_PACKAGES", ("P2", "E5"), PROVISION,
      "fonts-noto-color-emoji openssh-client openssh-server", "fonts-noto-color-emoji openssh-client"),
@@ -2192,11 +2209,12 @@ MUTATIONS = (
     ("M51", "the tools env's own bin on the suite's PATH", "P4", RUN_SUITE,
      'export PATH="$C/nvim/bin:$C/tools-bin:$C/env/bin:$PATH"', 'export PATH="$C/nvim/bin:$C/tools/bin:$C/tools-bin:$C/env/bin:$PATH"'),
     ("M52", "a second command linked into tools-bin", "P4", PROVISION,
-     '  ln -s ../tools/bin/node ../tools/bin/magick "$C/tools-bin/"\n',
-     '  ln -s ../tools/bin/node ../tools/bin/magick "$C/tools-bin/"\n  ln -sf ../tools/bin/convert "$C/tools-bin/"\n'),
+     '  ln -s ../tools/bin/node "$C/tools-bin/"\n',
+     '  ln -s ../tools/bin/node "$C/tools-bin/"\n  ln -sf ../tools/bin/fc-match "$C/tools-bin/"\n'),
     ("M53", "--override-channels out of the tools create", "P4", PROVISION, " --override-channels $TOOLS", " $TOOLS"),
     ("M54", "the GIF probe line removed", "V6", PROVISION,
-     "\"$C/tools-bin/magick\" -size 8x8 gradient:'#1e3050-#402060' -delay 8 -loop 0 \"$C/probe.gif\"\n", ""),
+     '"$C/env/bin/python" -I "$ROOT/tests/lib/outputs/make_gif.py" "$C/probe.gif" 8 8 2 8 \\\n'
+     '  || { echo "provision: tests/lib/outputs/make_gif.py cannot write a GIF with the kernel env" >&2; exit 1; }\n', ""),
     ("M55", "timeout-minutes: 120", "W4", WORKFLOW, "timeout-minutes: 180", "timeout-minutes: 120"),
     ("M56", "the first arm64 run's cap back to 9000", "W4", SHOWCASE,
      'run_container "$ARM" "$OUT/arm-1" 10800 ', 'run_container "$ARM" "$OUT/arm-1" 9000 '),

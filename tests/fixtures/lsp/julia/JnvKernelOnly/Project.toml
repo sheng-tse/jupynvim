@@ -1,0 +1,4 @@
+name = "JnvKernelOnly"
+uuid = "6f1c3b0e-8c1d-4c2a-9a55-2d6b0e7a4f13"
+authors = ["jupynvim tests"]
+version = "0.1.0"

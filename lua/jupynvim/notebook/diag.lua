@@ -9,31 +9,16 @@
 local M = {}
 
 local function filter_for_buf(bufnr, diagnostics)
-  local ok, Notebook = pcall(require, "jupynvim.notebook")
+  local ok, CV = pcall(require, "jupynvim.lsp.codeview")
   if not ok then return diagnostics end
-  local nb = Notebook.get(bufnr)
-  if not nb then return diagnostics end
-
-  -- Build a sorted list of {start_0, stop_0} half-open ranges for code cells.
-  local _, ranges = nb:to_lines()
-  local code_ranges = {}
-  for _, r in ipairs(ranges) do
-    if r.type == "code" then
-      table.insert(code_ranges, { r.start, r.stop })
-    end
-  end
-  if #code_ranges == 0 then return {} end
-
-  local function in_code(lnum)
-    for _, cr in ipairs(code_ranges) do
-      if lnum >= cr[1] and lnum < cr[2] then return true end
-    end
-    return false
-  end
-
+  -- The rows that are source of a code cell: the layout is the one the text
+  -- sync uses, built once per change of the buffer (never one per show).
+  local layout = CV.layout(bufnr)
+  if not layout then return diagnostics end
+  local is_code = layout.is_code
   local out = {}
   for _, d in ipairs(diagnostics) do
-    if in_code(d.lnum) then table.insert(out, d) end
+    if is_code[d.lnum] then table.insert(out, d) end
   end
   return out
 end

@@ -330,19 +330,20 @@ Result: A map with `msg_id` (string, the id of the execute request).
 
 #### `complete`
 
-Asks the kernel for completions at a cursor position. Errors: `kernel not started`, and `complete_request timed out` after 2 seconds.
+Asks the kernel for completions at a cursor position. With `if_idle`, answers `{status: "busy"}` at once while a run is in flight on the kernel, asking it nothing: the kernel reads its shell socket only between runs, so a request made during a run waits for the run. Errors: `kernel not started`, and `complete_request timed out` after 2 seconds.
 
 | param | type | required | meaning |
 |---|---|---|---|
 | `session_id` | string | yes | The session: the `session_id` that `open` or `kernel_open` returned. |
 | `code` | string | yes | The text before and after the cursor. |
 | `cursor_pos` | integer | yes | The cursor's offset in `code`, in characters (the Jupyter `cursor_pos`). |
+| `if_idle` | boolean | no | Answer `{status: "busy"}` at once, without a request to the kernel, while a run is in flight on it (a run the backend gave the kernel whose idle status and reply have not both come). Default false: the request is made whatever the kernel is doing. |
 
-Result: The kernel's `complete_reply`: a map with `status`, `matches` (array of strings), `cursor_start`, `cursor_end` and `metadata`.
+Result: The kernel's `complete_reply`: a map with `status`, `matches` (array of strings), `cursor_start`, `cursor_end` and `metadata`; or, with `if_idle` while a run is in flight, a map with `status` "busy" alone.
 
 #### `inspect`
 
-Asks the kernel for the documentation of the object at a cursor position. Errors: `kernel not started`, and `inspect_request timed out` after 2 seconds.
+Asks the kernel for the documentation of the object at a cursor position. With `if_idle`, answers `{status: "busy"}` at once while a run is in flight on the kernel, asking it nothing: the kernel reads its shell socket only between runs, so a request made during a run waits for the run. Errors: `kernel not started`, and `inspect_request timed out` after 2 seconds.
 
 | param | type | required | meaning |
 |---|---|---|---|
@@ -350,8 +351,9 @@ Asks the kernel for the documentation of the object at a cursor position. Errors
 | `code` | string | yes | The text before and after the cursor. |
 | `cursor_pos` | integer | yes | The cursor's offset in `code`, in characters (the Jupyter `cursor_pos`). |
 | `detail_level` | integer | no | 0 (the default) for a short answer, 1 for the full one. |
+| `if_idle` | boolean | no | Answer `{status: "busy"}` at once, without a request to the kernel, while a run is in flight on it (a run the backend gave the kernel whose idle status and reply have not both come). Default false: the request is made whatever the kernel is doing. |
 
-Result: The kernel's `inspect_reply`: a map with `status`, `found` (boolean), `data` (map of MIME type to text) and `metadata`.
+Result: The kernel's `inspect_reply`: a map with `status`, `found` (boolean), `data` (map of MIME type to text) and `metadata`; or, with `if_idle` while a run is in flight, a map with `status` "busy" alone.
 
 ### Widgets
 

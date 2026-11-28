@@ -999,6 +999,13 @@ impl Server {
         })
     }
 
+    // `complete` and `inspect` take `if_idle`: while a run is in flight on the
+    // kernel (`Kernel::running`, the run gate of kernel/gate.rs) they answer
+    // `{status: "busy"}` at once and write nothing to the kernel. ipykernel
+    // reads its shell socket only between runs, so a request written during a
+    // run waits for it (and piles up in the kernel's queue); an editor's hover
+    // or completion would rather have no answer than that one. Without
+    // `if_idle` (the API) the request is written as it always was.
     pub(super) async fn complete(&self, p: Json) -> Result<Json> {
         let sid = p.get("session_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("session_id"))?;
         let code = p.get("code").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("code"))?;
@@ -1009,6 +1016,9 @@ impl Server {
         let session = self.sessions.get(sid).ok_or_else(|| anyhow!("no session"))?.clone();
         let guard = session.kernel.read().await;
         let kernel = guard.as_ref().ok_or_else(|| anyhow!("kernel not started"))?;
+        if if_idle(&p) && kernel.running() {
+            return Ok(json!({ "status": "busy" }));
+        }
         let reply = kernel.complete(code, cursor_pos).await?;
         Ok(reply)
     }
@@ -1024,9 +1034,17 @@ impl Server {
         let session = self.sessions.get(sid).ok_or_else(|| anyhow!("no session"))?.clone();
         let guard = session.kernel.read().await;
         let kernel = guard.as_ref().ok_or_else(|| anyhow!("kernel not started"))?;
+        if if_idle(&p) && kernel.running() {
+            return Ok(json!({ "status": "busy" }));
+        }
         let reply = kernel.inspect(code, cursor_pos, detail_level).await?;
         Ok(reply)
     }
+}
+
+/// The `if_idle` param of `complete` and `inspect`: true only for the boolean true.
+fn if_idle(p: &Json) -> bool {
+    p.get("if_idle").and_then(|v| v.as_bool()) == Some(true)
 }
 
 #[cfg(test)]
@@ -2261,5 +2279,125 @@ mod tests {
             assert_eq!(got.as_deref(), Ok(want), "metadata {meta}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- complete and inspect with `if_idle` (T23, F21) -------------------
+    //
+    // ipykernel reads its shell socket only between runs, so a complete or
+    // inspect request written while a run is in flight waits for the run
+    // (and piles up in the kernel's queue). A caller that passes `if_idle`
+    // (the editor's hover and completion) gets `{status: "busy"}` at once
+    // while the session's run gate has a run, and nothing is written to the
+    // kernel. A caller that does not (the API) keeps the old contract.
+
+    /// A session of `pump_fixture` whose kernel slot holds a stub kernel; what
+    /// is written to the kernel's shell channel arrives on the receiver.
+    fn kernel_rig(label: &str) -> (Arc<Server>, Arc<Session>, tokio::sync::mpsc::UnboundedReceiver<zeromq::ZmqMessage>, PathBuf, crate::kernel::connfile::BackendDir) {
+        let (server, session, _out) = pump_fixture();
+        let root = std::env::temp_dir().join(format!("jvtest-ifidle-{}-{label}", std::process::id()));
+        crate::kernel::connfile::remove_tree(&root);
+        crate::kernel::connfile::mkdir_private(&root).unwrap();
+        let backend = crate::kernel::connfile::BackendDir::create(&root, label).unwrap();
+        let kdir = backend.new_kernel_dir().unwrap();
+        let (kernel, shell) = Kernel::stub_with_shell("ks", kdir);
+        *session.kernel.try_write().expect("the slot is free") = Some(kernel);
+        (server, session, shell, root, backend)
+    }
+
+    /// The msg_types of the frames on the shell channel so far.
+    fn shell_types(shell: &mut tokio::sync::mpsc::UnboundedReceiver<zeromq::ZmqMessage>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(m) = shell.try_recv() {
+            let text = m.into_vec().iter().map(|f| String::from_utf8_lossy(f).into_owned()).collect::<Vec<_>>().join("|");
+            let kind = ["execute_request", "complete_request", "inspect_request"].iter().find(|k| text.contains(**k));
+            out.push(kind.map(|k| k.to_string()).unwrap_or_else(|| "other".to_string()));
+        }
+        out
+    }
+
+    fn ask(server: &Arc<Server>, method: &str, extra: Json) -> tokio::task::JoinHandle<Result<Json>> {
+        let mut p = json!({ "session_id": "s", "code": "pri", "cursor_pos": 3 });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let server = server.clone();
+        let method = method.to_string();
+        tokio::spawn(async move {
+            if method == "complete" { server.complete(p).await } else { server.inspect(p).await }
+        })
+    }
+
+    async fn start_run(session: &Arc<Session>, id: &str) {
+        session.kernel.read().await.as_ref().unwrap().execute_with_id("import time", id.to_string()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn if_idle_answers_busy_at_once_and_writes_nothing_while_a_run_is_in_flight() {
+        for method in ["complete", "inspect"] {
+            let (server, session, mut shell, root, backend) = kernel_rig(&format!("busy-{method}"));
+            start_run(&session, "run-1").await;
+            assert_eq!(shell_types(&mut shell), vec!["execute_request"], "the run is written");
+            assert!(session.kernel.read().await.as_ref().unwrap().running(), "the run is in flight");
+            let t0 = std::time::Instant::now();
+            let got = tokio::time::timeout(Duration::from_millis(50), ask(&server, method, json!({ "if_idle": true })))
+                .await
+                .unwrap_or_else(|_| panic!("{method} with if_idle waited for the kernel during a run"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, json!({ "status": "busy" }), "{method}");
+            assert!(t0.elapsed() < Duration::from_millis(50), "{method} answered in {:?}", t0.elapsed());
+            assert!(shell_types(&mut shell).is_empty(), "{method} with if_idle wrote a request to the kernel during a run");
+            backend.remove();
+            crate::kernel::connfile::remove_tree(&root);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_if_idle_the_request_is_written_during_a_run_as_before() {
+        for method in ["complete", "inspect"] {
+            for extra in [json!({}), json!({ "if_idle": false }), json!({ "if_idle": "yes" })] {
+                let (server, session, mut shell, root, backend) = kernel_rig(&format!("api-{method}"));
+                start_run(&session, "run-1").await;
+                assert_eq!(shell_types(&mut shell), vec!["execute_request"]);
+                let call = ask(&server, method, extra.clone());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(shell_types(&mut shell), vec![format!("{method}_request")], "{method} with {extra}: the request is written");
+                call.abort();
+                backend.remove();
+                crate::kernel::connfile::remove_tree(&root);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_run_in_flight_if_idle_writes_the_request() {
+        for method in ["complete", "inspect"] {
+            let (server, session, mut shell, root, backend) = kernel_rig(&format!("idle-{method}"));
+            assert!(!session.kernel.read().await.as_ref().unwrap().running());
+            let call = ask(&server, method, json!({ "if_idle": true }));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(shell_types(&mut shell), vec![format!("{method}_request")], "{method}: the kernel is asked");
+            call.abort();
+            // a run that began and ended is no run in flight: the kernel is asked again
+            start_run(&session, "run-1").await;
+            assert_eq!(shell_types(&mut shell), vec!["execute_request"]);
+            session.kernel.read().await.as_ref().unwrap().end_run("run-1");
+            assert!(!session.kernel.read().await.as_ref().unwrap().running(), "both ends came");
+            let call = ask(&server, method, json!({ "if_idle": true }));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(shell_types(&mut shell), vec![format!("{method}_request")], "{method}: asked after the run ended");
+            call.abort();
+            backend.remove();
+            crate::kernel::connfile::remove_tree(&root);
+        }
+    }
+
+    #[tokio::test]
+    async fn if_idle_with_no_kernel_is_the_error_it_was() {
+        for method in ["complete", "inspect"] {
+            let (server, _session, _out) = pump_fixture();
+            let err = ask(&server, method, json!({ "if_idle": true })).await.unwrap().unwrap_err();
+            assert_eq!(err.to_string(), "kernel not started", "{method}");
+        }
     }
 }
