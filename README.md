@@ -633,6 +633,10 @@ character, or is empty, gets
 nothing is uploaded for either. A `core_path` that is a directory on the
 remote is refused there, and nothing is moved into it.
 
+Opening a remote notebook never freezes the editor. Its buffer is on screen at
+once with one line saying what is being opened, the notebook fills it when the
+remote answers, and `<C-c>` in that buffer stops the open.
+
 Once connected:
 
 - **Files.** Remote paths use the `jupynvim://<alias>/<path>` URI scheme.

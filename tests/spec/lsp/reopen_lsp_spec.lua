@@ -303,13 +303,33 @@ do
     source = "x = 1", execution_count = vim.NIL, outputs = {} } }, nbformat = 4, nbformat_minor = 5,
     metadata = { kernelspec = { display_name = "N", language = "python", name = "jn-no-such-kernel" } } }))
   f:close()
-  -- The plugin starts a kernel 50 ms after open. For a kernel name that does
-  -- not exist it falls back to python3 by language, and that start reports
-  -- its interpreter, which can land inside edit()'s wait. This check is about
-  -- what the open itself found, so the start of this one open is held back.
+  -- The open starts the notebook's kernel (its start_kernel param). For a
+  -- kernel name that does not exist the backend falls back to python3 by
+  -- language, and that start names its interpreter, which is what the
+  -- language server is given. This check is about an open with no kernel
+  -- at all, so the open of this one notebook carries no start, and the start
+  -- the editor then asks for by itself ends at once with no kernel. A start
+  -- the open did not carry is in flight from the open's return (a run asked
+  -- for before it is sent waits for it, and so does the language server's
+  -- interpreter), so the held start ends the way a start that failed does:
+  -- nothing is in flight and whoever waited for its interpreter goes on.
   local start_kernel, held = J.start_kernel, 0
-  J.start_kernel = function() held = held + 1 end
+  J.start_kernel = function(b)
+    held = held + 1
+    local hnb = NB.get(b)
+    if hnb then
+      hnb.kernel_starting = nil
+      J._flush_spec_waiters(hnb)
+    end
+  end
+  local Client = getmetatable(J._ensure_client())
+  local call_blocking = Client.call_blocking
+  Client.call_blocking = function(self, method, params, ...)
+    if method == "open" and type(params) == "table" then params.start_kernel = nil end
+    return call_blocking(self, method, params, ...)
+  end
   local ok, res = pcall(edit, p)
+  Client.call_blocking = call_blocking
   J.start_kernel = start_kernel
   if not ok then error(res, 0) end
   buf = res

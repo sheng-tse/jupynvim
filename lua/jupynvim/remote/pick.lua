@@ -115,7 +115,7 @@ function M.open_in_editor(file, pos)
     -- and the force-into-target logic below would clobber the rendered notebook
     -- with that empty buffer / drop the terminal.
     local J = require("jupynvim")
-    J.use_remote(nb_alias)
+    J._activate_remote(nb_alias)
     J.open(nb_path, { alias = nb_alias })
   else
     vim.cmd("edit " .. vim.fn.fnameescape(file))

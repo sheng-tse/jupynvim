@@ -104,6 +104,8 @@ ALLOW = [
     ("tests/lib/vkitty/README.md", "the package's own guide"),
     ("tests/lib/vkitty/requirements.txt", "pip reads it"),
     ("tests/lib/vkitty/python.sh", "run_all.sh sources it by this path"),
+    ("tests/fixtures/lazyvim/*",
+     "a Neovim config dir copied whole into a config home: init.lua, lazy-lock.json and lazyvim.json are read at its root"),
     ("tests/lib/mathgrammar/*",
      "its modules load each other by relative URL and its README records their sha256"),
     ("lua/jupynvim/init.lua", 'require("jupynvim")'),
@@ -1055,6 +1057,7 @@ tests/audit/layout_audit.py tests/e2e/a_e2e.lua tests/e2e/driver.py
 tests/spec/cells/a_spec.lua tests/spec/suite/b_spec.py tests/spec/suite/c_spec.sh
 tests/screen/cells/a_screen.sh tests/screen/cells/frame_layout.sh
 tests/fixtures/styler/a.json tests/lib/suite/env.sh tests/ci/check.sh
+tests/fixtures/lazyvim/init.lua tests/fixtures/lazyvim/lua/config/a.lua
 tests/container/web/run.sh
 tests/lib/vkitty/__init__.py tests/lib/vkitty/README.md tests/lib/vkitty/requirements.txt
 tests/lib/vkitty/python.sh tests/lib/vkitty/fonts/a.ttf

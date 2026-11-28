@@ -131,6 +131,27 @@ function M._ansi(h)
   end
 end
 
+-- LuaJIT's machine code (lua/jupynvim/startup/jitguard.lua): whether the
+-- guard is watching and whether it turned the JIT off. One line, from what the
+-- guard knows now; it asks LuaJIT nothing.
+function M._jit(h)
+  h.start("jupynvim: LuaJIT")
+  local okg, G = pcall(require, "jupynvim.startup.jitguard")
+  if not okg then
+    h.warn("LuaJIT machine code: the guard failed to load: " .. tostring(G))
+    return
+  end
+  local st = G.state()
+  if st.tripped then
+    h.warn("LuaJIT machine code: could not be allocated, JIT off since " .. os.date("%Y-%m-%d %H:%M:%S", st.tripped),
+      { "Restart Neovim: the limit belongs to the process; Neovim 0.12 and later do not have it" })
+  elseif st.installed then
+    h.ok("LuaJIT machine code: ok")
+  else
+    h.info("LuaJIT machine code: not watched (this Neovim has no LuaJIT trace events, or jupynvim.setup() has not run)")
+  end
+end
+
 function M.check()
   local h = vim.health
   local J = require("jupynvim")
@@ -162,7 +183,7 @@ function M.check()
       "Or set core_path in setup() to a binary you built",
     })
   else
-    local have, err = J._binary_version(bin)
+    local have, err = J._binary_version(bin, true)
     if not have then
       h.error(bin .. " does not run here" .. (err and err ~= "" and (": " .. err) or ""), { fix })
     elseif want and have ~= want then
@@ -176,6 +197,7 @@ function M.check()
   M._library(h, J, Install)
   M._palette(h)
   M._ansi(h)
+  M._jit(h)
 
   h.start("jupynvim: installing the prebuilt")
   local tag = want and ("v" .. want)

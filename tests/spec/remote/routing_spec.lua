@@ -100,13 +100,29 @@ RPC.spawn = function(o)
   local side = table.concat(o.cmd, " "):match("JNV_SIDE=(%w+)") or "local"
   spawned[side] = (spawned[side] or 0) + 1
   c.side = side
-  local call, call_sync = c.call, c.call_sync
+  local call, call_sync, call_blocking = c.call, c.call_sync, c.call_blocking
   local skip = false   -- the call call_sync makes, already recorded as sync
+  local in_blocking = false   -- a call_blocking that fell back to call_sync, recorded once
   c.call = function(self, method, params, cb)
     if skip then
       skip = false
     else
       calls[#calls + 1] = { side = side, method = method, params = params or {}, sync = false }
+      -- a request sent without a wait: DURING runs just before it is written,
+      -- as far into the open as anything can be
+      local d = DURING[method]
+      if d and d.side == side and not in_blocking then
+        DURING[method] = nil
+        d.fn()
+      end
+      -- a backend from before fs_stat said the path it stat'ed
+      if STAT_WITHOUT_PATH and method == "fs_stat" and cb then
+        local inner = cb
+        cb = function(err, res)
+          if type(res) == "table" then res.path = nil end
+          return inner(err, res)
+        end
+      end
     end
     local inj = INJECT[method]
     if inj and inj.side == side and inj.n > 0 then
@@ -128,15 +144,34 @@ RPC.spawn = function(o)
     end
     return call_checked(self, method, params, cb, check)
   end
-  c.call_sync = function(self, method, params, timeout)
+  c.call_sync = function(self, method, params, timeout, ...)
+    if not in_blocking then
+      calls[#calls + 1] = { side = side, method = method, params = params or {}, sync = true }
+      local d = DURING[method]
+      if d and d.side == side then
+        DURING[method] = nil
+        d.fn()
+      end
+    end
+    skip = true
+    local err, res = call_sync(self, method, params, timeout, ...)
+    if STAT_WITHOUT_PATH and method == "fs_stat" and type(res) == "table" then res.path = nil end
+    return err, res
+  end
+  -- a request waited for without the event loop (a local open): recorded as
+  -- the other waited requests are, DURING included. The editor cannot run
+  -- anything inside such a wait, so DURING runs just before it, which is as
+  -- far into it as anything can be.
+  c.call_blocking = function(self, method, params, timeout, ...)
     calls[#calls + 1] = { side = side, method = method, params = params or {}, sync = true }
     local d = DURING[method]
     if d and d.side == side then
       DURING[method] = nil
       d.fn()
     end
-    skip = true
-    local err, res = call_sync(self, method, params, timeout)
+    in_blocking = true
+    local err, res = call_blocking(self, method, params, timeout, ...)
+    in_blocking = false
     if STAT_WITHOUT_PATH and method == "fs_stat" and type(res) == "table" then res.path = nil end
     return err, res
   end
@@ -259,6 +294,23 @@ local function only(side, method, sid, from)
   local there = got(other, method, from, { session_id = sid })
   return here > 0 and there == 0, ("%s got %d, %s got %d"):format(side, here, other, there)
 end
+-- the open of notebook `nb` to `side` carried its kernel start (a start_kernel
+-- param), the other side was never asked to open that path, and neither side
+-- got a start_kernel request for its session: the open started the kernel
+local function started_by(side, nb)
+  local other = side == "local" and "remote" or "local"
+  local mine, theirs = 0, 0
+  for _, c in ipairs(calls) do
+    if c.method == "open" and tostring(c.params.path) == nb.path then
+      if c.side == side and type(c.params.start_kernel) == "table" then mine = mine + 1 end
+      if c.side == other then theirs = theirs + 1 end
+    end
+  end
+  local asked = got(side, "start_kernel", 0, { session_id = nb.session_id })
+    + got(other, "start_kernel", 0, { session_id = nb.session_id })
+  return mine >= 1 and theirs == 0 and asked == 0,
+    ("%s opens that carried the start %d, opens by %s %d, start_kernel requests %d"):format(side, mine, other, theirs, asked)
+end
 -- graphics requests (other than kitty_attach) `side` got since `from`
 local function kitty_calls(side, from)
   local n = 0
@@ -283,6 +335,40 @@ local function nb_ending(tail)
   for b, nb in pairs(NB.all()) do
     if nb.path:sub(-#tail) == tail then return b, nb end
   end
+end
+-- A remote open answers later: until then its buffer shows a placeholder
+-- (tests/spec/remote/remote_async_open_spec.lua judges that). These sections
+-- judge what a finished open gives, so this waits for the opens it started to
+-- end and gives what an open gave when it waited itself: the notebook's
+-- buffer, nil when it was refused or failed. A path relative to a home not
+-- yet known is opened under another buffer than the one J.open returns (a
+-- scratch one stands in until the name is known), so the notebook is looked
+-- for by its name. A local open is finished when J.open returns.
+local function open_nb(path, opts)
+  local before = {}
+  for k in pairs(J._opening) do before[k] = true end
+  local b = J.open(path, opts)
+  local function pending()
+    for k in pairs(J._opening) do if not before[k] then return true end end
+    if next(J._unnamed_opens) ~= nil then return true end
+    return b ~= nil and vim.api.nvim_buf_is_valid(b) and vim.b[b].jupynvim_opening == true
+  end
+  wait(40000, function() return not pending() end)
+  if b == nil then return nil end   -- refused where it was asked
+  if vim.api.nvim_buf_is_valid(b) then return b end
+  -- the scratch placeholder it returned is gone: the notebook, if one came
+  local tail = tostring(path):gsub("^~", "")
+  return (nb_ending(tail))
+end
+-- every open that was started has ended (a notebook shown, or a failure said)
+local function opens_done(ms)
+  wait(ms or 20000, function()
+    if next(J._opening) ~= nil or next(J._unnamed_opens) ~= nil then return false end
+    for _, bb in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_valid(bb) and vim.b[bb].jupynvim_opening then return false end
+    end
+    return true
+  end)
 end
 local function focus(buf, idx)
   vim.api.nvim_set_current_buf(buf)
@@ -415,7 +501,7 @@ end)
 section("a remote notebook opened first, the way the explorer opens it", function()
   local m, tty0 = mark(), Image._tty_n or 0
   J.use_remote("stub")
-  bufR = J.open(R, { alias = "stub" })
+  bufR = open_nb(R, { alias = "stub" })
   local nb = bufR and NB.get(bufR)
   chk("the remote notebook opens with its cells", nb ~= nil and #nb.cells == 3, nb and #nb.cells)
   chk("it knows its backend", nb ~= nil and nb.alias == "stub", nb and tostring(nb.alias))
@@ -474,8 +560,8 @@ end)
 section("each notebook runs on its own kernel", function()
   chk("the remote kernel starts", kernel_ready(bufR))
   chk("the local kernel starts", kernel_ready(bufL))
-  chk("the remote kernel was started by the remote backend", only("remote", "start_kernel", NB.get(bufR).session_id, 0))
-  chk("the local kernel was started by the local backend", only("local", "start_kernel", NB.get(bufL).session_id, 0))
+  chk("the remote kernel was started by the remote backend", started_by("remote", NB.get(bufR)))
+  chk("the local kernel was started by the local backend", started_by("local", NB.get(bufL)))
   local m = mark()
   local outL = run(bufL, 1, "side=")
   chk("a local cell runs on the local kernel", outL:find("side=local", 1, true) ~= nil, outL)
@@ -657,7 +743,7 @@ section("a run of several cells stops at the first refusal and shows it", functi
       cells = { code("r1", "x = 1"), code("r2", "y = 2"), code("r3", "z = 3") } }))
     f:close()
   end
-  local b = J.open(P, { alias = "stub" })
+  local b = open_nb(P, { alias = "stub" })
   local nb = b and NB.get(b)
   chk("a remote notebook of three code cells opens", nb ~= nil and #nb.cells == 3, nb and #nb.cells)
   if not nb then return end
@@ -705,9 +791,29 @@ section("a run of several cells stops at the first refusal and shows it", functi
           and count(m, "execute", { session_id = sid }) == 1,
         ("%d shown, %d executes"):format(shown(n0, "kernel not started", vim.log.levels.ERROR),
           count(m, "execute", { session_id = sid })))
-    -- a kernel still starting (<leader>nR right after the open): the calm
-    -- notice asks for the run that was refused again, not a single cell's
+    -- a kernel still starting (<leader>nR right after the open): the runs
+    -- wait for it, sent to no backend and refused by none
     nb.kernel_starting = true
+    for _, r in ipairs({ { "run all", J.run_all, 1 }, { "run above", J.run_above, 3 },
+                         { "run below", J.run_below, 1 },
+                         { "run cell", function(bb) J.run_cell(bb, { advance = false }) end, 1 } }) do
+      focus(b, r[3])
+      local mk = mark()
+      n0 = #notes
+      r[2](b)
+      wait(5000, function() return nb._pending_runs ~= nil and #nb._pending_runs >= 1 end)
+      vim.wait(300)
+      chk(r[1] .. " while the kernel is still starting waits for it, sent and said to nobody",
+          nb._pending_runs ~= nil and #nb._pending_runs == 1 and count(mk, "execute", { session_id = sid }) == 0
+            and shown(n0, "kernel is still starting", vim.log.levels.WARN) == 0
+            and shown(n0, "kernel not started", vim.log.levels.ERROR) == 0,
+          table.concat(vim.list_slice(notes, n0 + 1), " | "):sub(1, 240))
+      J._release_pending(nb)
+    end
+    -- a refusal that comes while a start is in flight (the kernel of an
+    -- earlier start is up, so the run is sent): the calm notice asks for the
+    -- run that was refused again, not a single cell's
+    nb.kernel_started = true
     for _, r in ipairs({ { "run all", J.run_all, 1, 'Run all again once "kernel started" appears' },
                          { "run above", J.run_above, 3, 'Run the cells above again once "kernel started" appears' },
                          { "run below", J.run_below, 1,
@@ -724,7 +830,7 @@ section("a run of several cells stops at the first refusal and shows it", functi
             and shown(n0, r[4], vim.log.levels.WARN) == 1,
           table.concat(vim.list_slice(notes, n0 + 1), " | "):sub(1, 240))
     end
-    nb.kernel_starting = nil
+    nb.kernel_starting, nb.kernel_started = nil, false
     -- a cell's content set (a paste, an undo of a delete) on a refused session
     n0 = #notes
     nb.session_id = bogus
@@ -758,7 +864,7 @@ section("run above, run below and run all send the cells they name, in order", f
                 cell("code", "c4", "c = 3") } }))
     f:close()
   end
-  local b = J.open(P, { alias = "stub" })
+  local b = open_nb(P, { alias = "stub" })
   local nb = b and NB.get(b)
   chk("a remote notebook of three code cells and a markdown cell opens", nb ~= nil and #nb.cells == 4,
       nb and #nb.cells)
@@ -793,7 +899,7 @@ end)
 section("deleting a notebook's last cell shows a refused insert of the empty one", function()
   local P = RHOME .. "/lastcell-" .. TAG .. ".ipynb"
   write_text(P, "only cell")
-  local b = J.open(P, { alias = "stub" })
+  local b = open_nb(P, { alias = "stub" })
   local nb = b and NB.get(b)
   chk("a remote notebook of one cell opens", nb ~= nil and #nb.cells == 1, nb and #nb.cells)
   if not nb then return end
@@ -933,14 +1039,14 @@ end)
 section("a name already open from another backend is refused", function()
   local nb = NB.get(bufL)
   local sid, m = nb.session_id, mark()
-  local r = J.open(L, { alias = "stub" })
+  local r = open_nb(L, { alias = "stub" })
   chk("opening a local notebook's path from the remote is refused", r == nil and noted("already open locally"),
       tostring(r))
   chk("the local notebook stays as it was", NB.get(bufL) == nb and nb.session_id == sid and nb.alias == nil)
   chk("and the remote is never asked", got("remote", "open", m) == 0)
   local sp = spawned["local"] + spawned.remote
   m = mark()
-  local again = J.open(L)
+  local again = open_nb(L)
   local sent = 0
   for i = m + 1, #calls do
     if calls[i].method:sub(1, 6) ~= "kitty_" then sent = sent + 1 end
@@ -951,7 +1057,7 @@ section("a name already open from another backend is refused", function()
   -- from a remote that is not running: refused before anything starts
   local n0 = count_noted("already open locally")
   m = mark()
-  local r2 = J.open(L, { alias = "stub2" })
+  local r2 = open_nb(L, { alias = "stub2" })
   local sent2 = 0
   for i = m + 1, #calls do
     if calls[i].method:sub(1, 6) ~= "kitty_" then sent2 = sent2 + 1 end
@@ -964,7 +1070,7 @@ section("a name already open from another backend is refused", function()
   -- one path open from one remote is refused from another
   local nbR = NB.get(bufR)
   local sidR = nbR.session_id
-  local r3 = J.open(R, { alias = "stub2" })
+  local r3 = open_nb(R, { alias = "stub2" })
   chk("a notebook open from one remote is refused from another",
       r3 == nil and noted("already open from stub. Close it with :bwipeout before opening it from stub2"),
       tostring(r3))
@@ -972,7 +1078,7 @@ section("a name already open from another backend is refused", function()
       NB.get(bufR) == nbR and nbR.session_id == sidR and nbR.alias == "stub" and (spawned.remote2 or 0) == 0)
   -- and a remote notebook's path opened locally
   m = mark()
-  local r4 = J.open(R)
+  local r4 = open_nb(R)
   chk("opening a remote notebook's path locally is refused",
       r4 == nil and noted("already open from stub. Close it with :bwipeout before opening it locally"), tostring(r4))
   chk("the remote notebook stays as it was, the local backend never asked",
@@ -1035,7 +1141,7 @@ section("a remote notebook is one notebook however its path is spelled", functio
         and vim.fn.resolve(vim.api.nvim_buf_get_name(bA)) == vim.fn.resolve(RHOME .. "/" .. A),
       nbA and (nbA.path .. ", buffer " .. vim.api.nvim_buf_get_name(bA)))
   local sidA = nbA and nbA.session_id
-  local bA2 = J.open(RHOME .. "/" .. A, { alias = "stub" })
+  local bA2 = open_nb(RHOME .. "/" .. A, { alias = "stub" })
   chk("then opened by the explorer's absolute path, it is the same notebook",
       nbA ~= nil and bA2 == bA and count_nbs(A) == 1 and NB.get(bA).session_id == sidA,
       ("buffer %s, %d notebooks"):format(tostring(bA2), count_nbs(A)))
@@ -1045,7 +1151,7 @@ section("a remote notebook is one notebook however its path is spelled", functio
   local B = "spellB-" .. TAG .. ".ipynb"
   write_nb(RHOME .. "/" .. B, PNG_R)
   m = mark()
-  local bB = J.open(RHOME .. "/" .. B, { alias = "stub" })
+  local bB = open_nb(RHOME .. "/" .. B, { alias = "stub" })
   forget_home("stub")
   vim.cmd("JupynvimOpenRemote stub:~/" .. B)
   vim.wait(200)
@@ -1061,7 +1167,7 @@ section("a remote notebook is one notebook however its path is spelled", functio
   -- (the remote makes a new one), and the name function is checked directly
   -- below.
   local N = "spellN-" .. TAG .. ".ipynb"
-  local bN = J.open(RHOME .. "/" .. N, { alias = "stub" })
+  local bN = open_nb(RHOME .. "/" .. N, { alias = "stub" })
   chk("a new notebook opens on the remote by its absolute path", bN ~= nil and count_nbs(N) == 1, tostring(bN))
   if bN then kernel_ready(bN, 20000) end
   for _, c in ipairs({ { "stub:" .. N, "a name relative to the home" }, { "stub:./" .. N, "a ./ name" },
@@ -1075,7 +1181,7 @@ section("a remote notebook is one notebook however its path is spelled", functio
           vim.api.nvim_get_current_buf(), tostring(bN)))
   end
   m = mark()
-  local bS = J.open(RHOME .. "//./" .. N, { alias = "stub" })
+  local bS = open_nb(RHOME .. "//./" .. N, { alias = "stub" })
   chk("and so is an absolute path with a // and a ./ in it", bN ~= nil and bS == bN and count_nbs(N) == 1
       and opens(m, N) == 0, ("buffer %s, %d notebooks, %d opens"):format(tostring(bS), count_nbs(N), opens(m, N)))
   -- the name function itself (a tree without it fails this check and still
@@ -1191,17 +1297,26 @@ section("a backend that cannot say its home still opens a notebook once", functi
       ("%s, home %s"):format(tostring(nbC and nbC.path), tostring(known_home("stub"))))
   if nbC then kernel_ready(bC, 20000) end
 
-  local bD = J.open(RHOME .. "/" .. D, { alias = "stub" })
+  local bD = open_nb(RHOME .. "/" .. D, { alias = "stub" })
   if bD then kernel_ready(bD, 20000) end
   forget_home("stub")
   m = mark()
   vim.cmd("JupynvimOpenRemote stub:~/" .. D)
-  vim.wait(300)
-  local n_open = 0
+  opens_done()
+  local n_open, carried_home_relative = 0, 0
   for i = m + 1, #calls do
     local c = calls[i]
-    if c.side == "remote" and c.method == "open" and tostring(c.params.path):sub(-#D) == D then n_open = n_open + 1 end
+    if c.side == "remote" and c.method == "open" and tostring(c.params.path):sub(-#D) == D then
+      n_open = n_open + 1
+      -- the open by a name still relative to the remote's home carries no
+      -- start: the backend's rename of it may close that session
+      if tostring(c.params.path):find("^/?~") and c.params.start_kernel ~= nil then
+        carried_home_relative = carried_home_relative + 1
+      end
+    end
   end
+  chk("an open by ~/name carries no kernel start (its session may be closed by the rename)",
+      carried_home_relative == 0, carried_home_relative .. " carried")
   chk("opened by the absolute path first, then by ~/name: the same notebook, shown",
       bD ~= nil and count_nbs(D) == 1 and vim.api.nvim_get_current_buf() == bD,
       ("%d notebooks, current buffer %d, wanted %s"):format(count_nbs(D), vim.api.nvim_get_current_buf(), tostring(bD)))
@@ -1221,7 +1336,7 @@ section(":edit of a path after :bdelete brings the remote notebook back and says
   -- said :bdelete frees the path.
   local P = LDIR .. "/bdwipe-" .. TAG .. ".ipynb"
   write_nb(P, PNG_R)
-  local b = J.open(P, { alias = "stub" })
+  local b = open_nb(P, { alias = "stub" })
   local nb0 = b and NB.get(b)
   chk("a remote notebook opens under a path this machine has too", nb0 ~= nil and nb0.alias == "stub",
       nb0 and tostring(nb0.alias))
@@ -1279,13 +1394,13 @@ section("a remote notebook closed with :bdelete reopens from the remote's side w
   local name = "bdre-" .. TAG .. ".ipynb"
   local P = RHOME .. "/" .. name
   write_nb(P, PNG_R)
-  local b = J.open(P, { alias = "stub" })
+  local b = open_nb(P, { alias = "stub" })
   local nb0 = b and NB.get(b)
   chk("a remote notebook opens the way the explorer opens it", nb0 ~= nil and nb0.alias == "stub",
       nb0 and tostring(nb0.alias))
   if not nb0 then return end
   local routes = {
-    { "the explorer's open", function() J.open(P, { alias = "stub" }) end },
+    { "the explorer's open", function() open_nb(P, { alias = "stub" }) end },
     { ":JupynvimOpenRemote by the absolute path", function() vim.cmd("JupynvimOpenRemote stub:" .. P) end },
     { ":JupynvimOpenRemote by ~/name", function() vim.cmd("JupynvimOpenRemote stub:~/" .. name) end },
     { "a jupynvim:// URI", function() vim.cmd("edit " .. vim.fn.fnameescape("jupynvim://stub" .. P)) end },
@@ -1331,7 +1446,7 @@ section(":edit after :bdelete of a remote notebook whose path this machine lacks
   vim.fn.mkdir(dir, "p")
   local P = dir .. "/G.ipynb"
   write_nb(P, PNG_R)
-  local b = J.open(P, { alias = "stub" })
+  local b = open_nb(P, { alias = "stub" })
   local nb0 = b and NB.get(b)
   chk("a remote notebook opens", nb0 ~= nil and nb0.alias == "stub", nb0 and tostring(nb0.alias))
   if not nb0 then return end
@@ -1427,7 +1542,7 @@ section("a home lookup that fails is asked again; one that times out ends the op
   forget_home("stub")
   INJECT.fs_stat = { side = "remote", err = "timeout", n = 1 }
   local m, n0 = mark(), #notes
-  local okt, r3 = pcall(J.open, "~/" .. N3, { alias = "stub" })
+  local okt, r3 = pcall(open_nb, "~/" .. N3, { alias = "stub" })
   local _, nb3 = nb_ending("/" .. N3)
   chk("an open whose home lookup timed out sends no open and says it timed out",
       okt and r3 == nil and nb3 == nil and got("remote", "open", m) == 0 and since(n0, "jupynvim open failed: timeout") == 1,
@@ -1435,7 +1550,7 @@ section("a home lookup that fails is asked again; one that times out ends the op
         since(n0, "jupynvim open failed: timeout")))
   INJECT.fs_stat = nil
   m = mark()
-  local b3 = J.open("~/" .. N3, { alias = "stub" })
+  local b3 = open_nb("~/" .. N3, { alias = "stub" })
   local nb3b = b3 and NB.get(b3)
   chk("and the next open asks again and names the notebook by its absolute path",
       nb3b ~= nil and nb3b.path == RHOME .. "/" .. N3 and got("remote", "fs_stat", m, { path = "/~" }) == 1,
@@ -1484,12 +1599,20 @@ section(":JupynvimConnect and :JupynvimUseJob ask the new backend its home again
   -- control-socket check answers "alive" and the explorer stays shut.
   J.config.remote.homestub = { host = "homestub.invalid",
     transport_cmd = { "env", "JNV_SIDE=homestub", "HOME=" .. RHOME, "PYTHONUSERBASE=" .. USERBASE, CORE } }
-  local sys, browse, active = vim.fn.system, J.remote_browse, J._active_alias
-  ---@diagnostic disable-next-line: duplicate-set-field
-  vim.fn.system = function(cmd, ...)
-    if type(cmd) == "table" and cmd[1] == "ssh" and cmd[2] == "-O" and cmd[3] == "check" then return sys({ "true" }) end
-    return sys(cmd, ...)
+  local browse, active = J.remote_browse, J._active_alias
+  -- ssh's control-socket check answers "alive": an ssh that does nothing and
+  -- succeeds, first on PATH (the check is a process of its own now, so a
+  -- stand-in for vim.fn.system no longer reaches it)
+  local path0 = vim.env.PATH
+  local fakebin = tmp .. "/homestub-bin"
+  vim.fn.mkdir(fakebin, "p")
+  do
+    local f = assert(io.open(fakebin .. "/ssh", "w"))
+    f:write("#!/bin/sh\nexit 0\n")
+    f:close()
+    vim.uv.fs_chmod(fakebin .. "/ssh", tonumber("755", 8))
   end
+  vim.env.PATH = fakebin .. ":" .. path0
   J.remote_browse = function() end
   local ok, err = pcall(function()
     for _, c in ipairs({ { ":JupynvimConnect", function() J.connect("homestub") end },
@@ -1510,7 +1633,8 @@ section(":JupynvimConnect and :JupynvimUseJob ask the new backend its home again
     end
   end)
   STAT_WITHOUT_PATH = false
-  vim.fn.system, J.remote_browse = sys, browse
+  vim.env.PATH = path0
+  J.remote_browse = browse
   pcall(J._set_active_alias, active)
   local cl = J.clients.homestub
   if cl then pcall(function() cl:stop() end) end
@@ -1705,13 +1829,13 @@ section("a remote path that a local notebook's name ends with opens on the remot
   vim.fn.mkdir(vim.fn.fnamemodify(LS, ":h"), "p")
   write_nb(RS, PNG_R)
   write_nb(LS, PNG_L)
-  local bl = J.open(LS)
+  local bl = open_nb(LS)
   local nbl = bl and NB.get(bl)
   chk("a local notebook opens under a directory named like a remote path", nbl ~= nil and nbl.alias == nil,
       nbl and tostring(nbl.alias))
   if not nbl then return end
   local name, m = vim.api.nvim_buf_get_name(bl), mark()
-  local br = J.open(RS, { alias = "stub" })
+  local br = open_nb(RS, { alias = "stub" })
   local nbr = br and NB.get(br)
   chk("a remote notebook whose path a local notebook's name ends with opens on its remote",
       nbr ~= nil and nbr.alias == "stub" and got("remote", "open", m, { path = RS }) == 1,
@@ -1745,11 +1869,11 @@ section("a notebook whose name reads as a file pattern keeps its own buffer", fu
       write_text(PAT, "PAT-TEXT")
       local bp, bq
       if order == "plain first" then
-        bp = J.open(PLAIN)
-        bq = J.open(PAT)
+        bp = open_nb(PLAIN)
+        bq = open_nb(PAT)
       else
-        bq = J.open(PAT)
-        bp = J.open(PLAIN)
+        bq = open_nb(PAT)
+        bp = open_nb(PLAIN)
       end
       local nbp, nbq = bp and NB.get(bp), bq and NB.get(bq)
       local both_open = nbp ~= nil and nbq ~= nil and bp ~= bq and nbp.path == PLAIN and nbq.path == PAT
@@ -1759,11 +1883,11 @@ section("a notebook whose name reads as a file pattern keeps its own buffer", fu
         kernel_ready(bp, 20000)
         kernel_ready(bq, 20000)
         local sidp, sidq, m = nbp.session_id, nbq.session_id, mark()
-        local again = J.open(PAT)
+        local again = open_nb(PAT)
         chk("opening it again focuses its own buffer, not one its name matches as a pattern",
             again == bq and vim.api.nvim_get_current_buf() == bq,
             ("%s: got %s, wanted %s"):format(label, tostring(again), tostring(bq)))
-        local plain_again = J.open(PLAIN)
+        local plain_again = open_nb(PLAIN)
         chk("and the other notebook opens again on its own buffer",
             plain_again == bp and vim.api.nvim_get_current_buf() == bp, ("%s: %s"):format(label, tostring(plain_again)))
         chk("neither open sent a request, the notebooks left as they were",
@@ -1798,7 +1922,7 @@ section("a notebook whose name reads as a file pattern keeps its own buffer", fu
           kernel_ready(bq, 20000)
           local sid2, m2 = NB.get(bq).session_id, mark()
           vim.cmd("bdelete " .. bq)
-          local back = J.open(PAT)
+          local back = open_nb(PAT)
           wait(15000, function() local x = NB.get(bq); return x ~= nil and x.session_id ~= sid2 end)
           local nk, npl = NB.get(bq), NB.get(bp)
           chk("closed with :bdelete, it opens again in its own buffer",
@@ -1817,14 +1941,14 @@ section("a notebook whose name reads as a file pattern keeps its own buffer", fu
 end)
 
 section(":bdelete hands a notebook to another backend", function()
-  local b = J.open(B)
+  local b = open_nb(B)
   local nb0 = b and NB.get(b)
   chk("B opens locally", nb0 ~= nil and nb0.alias == nil, nb0 and tostring(nb0.alias))
   if not (nb0 and nb0.alias == nil) then return end
   kernel_ready(b, 20000)
   local sid0, m = nb0.session_id, mark()
   vim.cmd("bdelete " .. b)
-  local b2 = J.open(B, { alias = "stub" })
+  local b2 = open_nb(B, { alias = "stub" })
   local nb = b2 and NB.get(b2)
   chk("closed with :bdelete, a local notebook reopens from a remote",
       nb ~= nil and nb.alias == "stub" and got("remote", "open", m, { path = B }) == 1 and got("local", "open", m) == 0,
@@ -1847,7 +1971,7 @@ section(":bdelete hands a notebook to another backend", function()
   kernel_ready(b, 20000)
   local sid2, m3 = nb2.session_id, mark()
   vim.cmd("bdelete " .. b)
-  local b3 = J.open(B)
+  local b3 = open_nb(B)
   local nb3 = b3 and NB.get(b3)
   chk("closed with :bdelete again, it reopens locally",
       nb3 ~= nil and nb3.alias == nil and got("local", "open", m3, { path = B }) == 1 and got("remote", "open", m3) == 0,
@@ -1867,7 +1991,7 @@ section("a remote notebook read again after :bdelete and a :cd keeps its own pat
   vim.fn.mkdir(PROJ .. "/sub", "p")
   local E = PROJ .. "/sub/E.ipynb"
   write_nb(E, PNG_R)
-  local b = J.open(E, { alias = "stub" })
+  local b = open_nb(E, { alias = "stub" })
   local nb0 = b and NB.get(b)
   chk("a remote notebook opens under a directory this machine has too", nb0 ~= nil and nb0.alias == "stub",
       nb0 and tostring(nb0.alias))
@@ -1916,7 +2040,7 @@ section("a notebook whose buffer was renamed is read again as its new name", fun
   for _, how in ipairs({ "file", "saveas" }) do
     local A, Bn = D .. "/" .. how .. "A.ipynb", D .. "/" .. how .. "B.ipynb"
     write_text(A, "A-TEXT")
-    local b = J.open(A)
+    local b = open_nb(A)
     local nb0 = b and NB.get(b)
     chk("a local notebook opens before it is renamed", nb0 ~= nil and nb0.alias == nil and nb0.path == A,
         how .. ": " .. tostring(b))
@@ -1987,7 +2111,7 @@ section("a remote notebook renamed to a relative name is read again as that name
     -- one /~/<rel>)
     local function ours(path) return path == A or path:sub(-#rel - 1) == "/" .. rel end
     write_text(A, "A-TEXT")
-    local b = J.open(A, { alias = "stub" })
+    local b = open_nb(A, { alias = "stub" })
     local nb0 = b and NB.get(b)
     chk("a remote notebook opens before it is renamed", nb0 ~= nil and nb0.alias == "stub" and nb0.path == A,
         how .. ": " .. tostring(b))
@@ -2123,7 +2247,7 @@ section("a notebook read by a relative name opens that file when a hook changes 
   -- a notebook renamed with :file to a relative name, then :e!
   local A, Bn = D .. "/hookA.ipynb", D .. "/sub/hookR.ipynb"
   write_text(A, "A-TEXT")
-  local ba = J.open(A)
+  local ba = open_nb(A)
   local nb0 = ba and NB.get(ba)
   chk("a local notebook opens before it is renamed and read again", nb0 ~= nil and nb0.path == A, tostring(ba))
   if nb0 then
@@ -2480,7 +2604,7 @@ section("a remote path in another user's home (~user/name) is refused and opens 
         asked(m), table.concat(strays, " ")) or tostring(err):sub(1, 120))
 
   n0, m = #notes, mark()
-  local okm, ret = pcall(J.open, USER .. "/shared/" .. NBNAME, { alias = "stub" })
+  local okm, ret = pcall(open_nb, USER .. "/shared/" .. NBNAME, { alias = "stub" })
   vim.wait(200)
   msgs, strays = said(n0, "absolute path"), stray_buffers()
   chk("opening a ~user/name notebook with an alias is refused with the absolute path as the way out, opening nothing",
@@ -2608,7 +2732,7 @@ end)
 section("a remote that is slow to start still opens", function()
   J.use_remote("slowstub")
   local t0 = vim.uv.hrtime()
-  bufR3 = J.open(R3, { alias = "slowstub" })
+  bufR3 = open_nb(R3, { alias = "slowstub" })
   local secs = (vim.uv.hrtime() - t0) / 1e9
   local nb = bufR3 and NB.get(bufR3)
   chk("it opens although its backend took over five seconds", nb ~= nil and #nb.cells == 3 and secs > 5,
@@ -2618,7 +2742,7 @@ section("a remote that is slow to start still opens", function()
 end)
 
 section("a remote save waits as long as a remote open", function()
-  local b = J.open(R4, { alias = "slowsave" })
+  local b = open_nb(R4, { alias = "slowsave" })
   local nb = b and NB.get(b)
   chk("a notebook opens through the slow link", nb ~= nil and nb.alias == "slowsave", nb and tostring(nb.alias))
   if not nb then return end
@@ -2669,8 +2793,9 @@ section("a ~/ open inside the wait of an open by the absolute path leaves one se
       inner_ran = true
       pcall(vim.cmd, "JupynvimOpenRemote slowsave:~/" .. name)
     end, 300)
-    local b = J.open(P, { alias = "slowsave" })
-    vim.wait(500)
+    local b = open_nb(P, { alias = "slowsave" })
+    -- the ~/ open's own answers come after the held one
+    opens_done()
     local nb = b and NB.get(b)
     local n = 0
     for _, x in pairs(NB.all()) do if x.path == P then n = n + 1 end end
@@ -2718,27 +2843,30 @@ section("an open from another backend inside the wait of an open of the same pat
   local ok, err = pcall(function()
     J.client_for("stub")
     for _, v in ipairs({
-      { "by its absolute path", function() return J.open(P, { alias = "stub" }) end, 0 },
+      -- refused where it is asked, so nothing is returned
+      { "by its absolute path", function() return J.open(P, { alias = "stub" }) end, 0, true },
+      -- the home is not known and this backend cannot say it: the name is
+      -- learned from the open's reply, which comes once the local open is
+      -- done (nothing queued runs inside its wait), and is refused then
       { "by ~/name, from a backend that cannot say its home", function()
           STAT_WITHOUT_PATH = true
           forget_home("stub")
-          local r = J.open("~/" .. name, { alias = "stub" })
-          STAT_WITHOUT_PATH = false
-          return r
-        end, 1 },
+          return J.open("~/" .. name, { alias = "stub" })
+        end, 1, false },
     }) do
       local m, n0 = mark(), #notes
       local ran, inner = false, nil
       -- the remote open runs while the local open of P waits on its reply
       DURING.open = { side = "local", fn = function() ran = true; inner = v[2]() end }
-      local b = J.open(P)
+      local b = open_nb(P)
       DURING.open = nil
+      opens_done()
       STAT_WITHOUT_PATH = false
       local nb = b and NB.get(b)
       local n = 0
       for _, x in pairs(NB.all()) do if x.path == P then n = n + 1 end end
       chk(v[1] .. ": the local open builds the one notebook (precondition)",
-          ran and inner == nil and nb ~= nil and nb.alias == nil and n == 1,
+          ran and (inner == nil) == v[4] and nb ~= nil and nb.alias == nil and n == 1,
           ("inner ran %s and gave %s, %d notebooks"):format(tostring(ran), tostring(inner), n))
       local k = 0
       for i = n0 + 1, #notes do
@@ -2760,7 +2888,7 @@ section("an open from another backend inside the wait of an open of the same pat
       ran = true
       pcall(vim.cmd, "edit " .. vim.fn.fnameescape(P))
     end }
-    local b = J.open(P, { alias = "stub" })
+    local b = open_nb(P, { alias = "stub" })
     DURING.open = nil
     vim.wait(300)
     local nb = b and NB.get(b)
@@ -2984,7 +3112,7 @@ section("a local notebook opened while no local backend runs", function()
     asked = got("local", "kitty_clear_visible", m) + got("remote", "kitty_clear_visible", m)
   end
   local sp = spawned["local"]
-  local ok, b = pcall(J.open, L)
+  local ok, b = pcall(open_nb, L)
   Image.clear_visible_placements = orig
   chk("still clears the visible placements", ok and b ~= nil and (wrote or asked > 0),
       ("written here %s, sent to a backend %d"):format(tostring(wrote), asked))

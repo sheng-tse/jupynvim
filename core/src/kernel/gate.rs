@@ -38,6 +38,8 @@ use anyhow::{anyhow, Result};
 use tokio::sync::mpsc;
 use zeromq::ZmqMessage;
 
+use super::stall::ShellWatch;
+
 /// How long a run whose idle status or reply came is waited for the other
 /// one before the next run is written anyway.
 pub(crate) const LOST_END: Duration = Duration::from_secs(1);
@@ -171,14 +173,20 @@ pub(crate) struct ShellGate {
     /// still held is not written yet). The kernel's pipe readers attribute
     /// raw stdout and stderr lines to it.
     active_msg_id: Arc<parking_lot::Mutex<Option<String>>>,
+    /// The kernel's stall watch (stall.rs): told of an execute_request when
+    /// it is written, the time it reaches the kernel. One still held is not
+    /// watched: counted from the time it was given, it would be nudged for
+    /// at once after a long run.
+    watch: Arc<ShellWatch>,
 }
 
 impl ShellGate {
     pub(crate) fn new(
         shell_tx: mpsc::UnboundedSender<ZmqMessage>,
         active_msg_id: Arc<parking_lot::Mutex<Option<String>>>,
+        watch: Arc<ShellWatch>,
     ) -> Arc<Self> {
-        Arc::new(Self { order: parking_lot::Mutex::new(Order::new()), shell_tx, active_msg_id })
+        Arc::new(Self { order: parking_lot::Mutex::new(Order::new()), shell_tx, active_msg_id, watch })
     }
 
     /// An execute_request is given: written now when the kernel has no run,
@@ -246,8 +254,9 @@ impl ShellGate {
     /// Hands a request to the shell socket's owner. A run that is not silent
     /// is the one the kernel's raw stdout and stderr (what a `!cmd` writes
     /// to the process's own fds) belong to from now on: the one the kernel
-    /// runs, never one still waiting.
+    /// runs, never one still waiting. The stall watch counts it from now.
     fn write(&self, (msg_id, silent, frames): (String, bool, ZmqMessage)) -> Result<()> {
+        self.watch.sent(&msg_id);
         if !silent {
             *self.active_msg_id.lock() = Some(msg_id);
         }
@@ -421,11 +430,20 @@ mod tests {
         invariant(&o);
     }
 
-    /// A gate with its shell channel: what is written to the socket arrives on `rx`.
-    fn gate() -> (Arc<ShellGate>, mpsc::UnboundedReceiver<ZmqMessage>, Arc<parking_lot::Mutex<Option<String>>>) {
+    type Active = Arc<parking_lot::Mutex<Option<String>>>;
+
+    /// A gate with its shell channel and its stall watch: what is written to
+    /// the socket arrives on `rx`.
+    fn watched_gate() -> (Arc<ShellGate>, mpsc::UnboundedReceiver<ZmqMessage>, Active, Arc<ShellWatch>) {
         let (tx, rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let active = Arc::new(parking_lot::Mutex::new(None));
-        (ShellGate::new(tx, active.clone()), rx, active)
+        let watch = Arc::new(ShellWatch::with_after(Duration::from_secs(60)));
+        (ShellGate::new(tx, active.clone(), watch.clone()), rx, active, watch)
+    }
+
+    fn gate() -> (Arc<ShellGate>, mpsc::UnboundedReceiver<ZmqMessage>, Active) {
+        let (gate, rx, active, _) = watched_gate();
+        (gate, rx, active)
     }
 
     fn frame(text: &'static str) -> ZmqMessage {
@@ -455,6 +473,29 @@ mod tests {
         gate.on_idle(&id(2));
         assert_eq!(text(rx.try_recv().unwrap()), "three");
         assert_eq!(active.lock().as_deref(), Some("run-3"), "the run written last is the active one");
+    }
+
+    #[tokio::test]
+    async fn the_stall_watch_sees_a_run_when_it_is_written_never_while_it_is_held() {
+        use crate::kernel::stall::Step as WatchStep;
+        let (gate, mut rx, _, watch) = watched_gate();
+        gate.execute(id(1), false, frame("one")).unwrap();
+        assert_eq!(text(rx.try_recv().unwrap()), "one");
+        assert_ne!(watch.poll(), WatchStep::Nothing, "a run written to the kernel is watched");
+        gate.execute(id(2), false, frame("two")).unwrap();
+        assert!(rx.try_recv().is_err(), "the second run waits");
+        // the kernel has read run 1 and runs it: run 2 has not reached it
+        assert!(!watch.alive(Some(&id(1)), Some("busy")));
+        assert_eq!(watch.poll(), WatchStep::Nothing, "a run held in the gate is not watched");
+        assert!(!watch.alive(Some(&id(1)), Some("idle")));
+        assert_eq!(watch.poll(), WatchStep::Nothing, "nor once the kernel is idle again");
+        gate.on_idle(&id(1));
+        gate.on_reply(&id(1));
+        assert_eq!(text(rx.try_recv().unwrap()), "two", "both ends of run 1 are in");
+        match watch.poll() {
+            WatchStep::Wait(left) => assert!(left > Duration::from_secs(59), "counted from its write: {left:?} left"),
+            other => panic!("the run written is watched from its write: {other:?}"),
+        }
     }
 
     #[tokio::test]

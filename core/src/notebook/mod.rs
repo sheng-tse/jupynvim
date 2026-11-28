@@ -198,23 +198,51 @@ impl Notebook {
             .map(|s| s.to_string())
     }
 
-    /// Best guess at the notebook's language. Tries kernelspec.language first,
-    /// then falls back to language_info.name. Used to find a fallback kernel
-    /// when the exact name from kernelspec.name isn't installed.
+    /// The notebook's language, read the way the editor reads it for the
+    /// buffer's filetype (`language_filetype` in lua/jupynvim/init.lua), so
+    /// a decision made here for a notebook matches the one the editor makes
+    /// for it: kernelspec.language first, then language_info.name, each
+    /// trimmed and in lower case. Every spelling of Python (`python3`,
+    /// `Python 3`, `ipython`) is `python`; a name that means no language yet
+    /// (`plaintext`, which VS Code saves before a kernel is picked, `text`,
+    /// or empty) is passed over. None: no language at all, which the editor
+    /// takes for Python. Used for the project env a start takes (Python
+    /// only) and to find a kernel of the same language when the one named by
+    /// kernelspec.name is not installed.
     pub fn kernel_language(&self) -> Option<String> {
-        self.metadata
-            .get("kernelspec")
-            .and_then(|k| k.get("language"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                self.metadata
-                    .get("language_info")
-                    .and_then(|k| k.get("name"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
+        let field = |obj: &str, key: &str| {
+            self.metadata
+                .get(obj)
+                .and_then(|o| o.get(key))
+                .and_then(|v| v.as_str())
+                .and_then(language_name)
+        };
+        field("kernelspec", "language").or_else(|| field("language_info", "name"))
     }
+}
+
+/// The whitespace Lua's `%s` matches, which the editor's reading trims.
+fn lua_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// One language field as the editor reads it (`norm` in
+/// `language_filetype`): trimmed and in lower case, `python` for every
+/// spelling of Python (`i?python`, then optional space, then digits and
+/// dots), None for a name that means no language.
+fn language_name(raw: &str) -> Option<String> {
+    let v = raw.trim_matches(lua_space).to_ascii_lowercase();
+    if matches!(v.as_str(), "" | "plaintext" | "text") {
+        return None;
+    }
+    let rest = v.strip_prefix('i').unwrap_or(&v);
+    if let Some(version) = rest.strip_prefix("python") {
+        let version = version.trim_start_matches(lua_space);
+        if version.chars().all(|c| c == '.' || c.is_ascii_digit()) {
+            return Some("python".to_string());
+        }
+    }
+    Some(v)
 }
 
 impl Cell {
@@ -622,6 +650,48 @@ mod tests {
         // and a second round-trip is stable
         let js2 = Notebook::from_json(&js).unwrap().to_json_pretty().unwrap();
         assert!(js2.contains("shell.execute_reply"));
+    }
+
+    fn with_metadata(metadata: Value) -> Notebook {
+        let mut nb = Notebook::empty();
+        nb.metadata = metadata;
+        nb
+    }
+
+    /// The notebook's language is read the way the editor reads it for the
+    /// buffer's filetype (language_filetype in lua/jupynvim/init.lua): every
+    /// spelling of Python is python, and a name that means no language yet
+    /// (VS Code saves plaintext before a kernel is picked) is passed over
+    /// for language_info, then for none at all.
+    #[test]
+    fn kernel_language_reads_the_language_as_the_editor_does() {
+        let cases: &[(Value, Option<&str>)] = &[
+            (json!({ "kernelspec": { "language": "python" } }), Some("python")),
+            (json!({ "kernelspec": { "language": "python3" } }), Some("python")),
+            (json!({ "kernelspec": { "language": "Python 3" } }), Some("python")),
+            (json!({ "kernelspec": { "language": "Python3.11" } }), Some("python")),
+            (json!({ "kernelspec": { "language": " python\t" } }), Some("python")),
+            (json!({ "language_info": { "name": "ipython" } }), Some("python")),
+            (json!({ "language_info": { "name": "IPython3" } }), Some("python")),
+            (json!({ "kernelspec": { "language": "" }, "language_info": { "name": "python" } }), Some("python")),
+            (json!({ "kernelspec": { "language": "" }, "language_info": { "name": "julia" } }), Some("julia")),
+            (json!({ "kernelspec": { "language": "plaintext" }, "language_info": { "name": "R" } }), Some("r")),
+            (json!({ "kernelspec": { "language": 3 }, "language_info": { "name": "python3" } }), Some("python")),
+            (json!({ "language_info": { "name": "plaintext" } }), None),
+            (json!({ "language_info": { "name": "text" } }), None),
+            (json!({ "kernelspec": { "language": " " }, "language_info": { "name": "Plaintext" } }), None),
+            (json!({}), None),
+            (json!({ "kernelspec": { "language": "Julia" } }), Some("julia")),
+            (json!({ "kernelspec": { "language": "R" } }), Some("r")),
+            (json!({ "kernelspec": { "language": "julia" }, "language_info": { "name": "python" } }), Some("julia")),
+            (json!({ "kernelspec": { "language": "pythonic" } }), Some("pythonic")),
+            (json!({ "kernelspec": { "language": "cpython" } }), Some("cpython")),
+            (json!({ "kernelspec": { "language": "python3.x" } }), Some("python3.x")),
+        ];
+        for (meta, want) in cases {
+            let got = with_metadata(meta.clone()).kernel_language();
+            assert_eq!(got.as_deref(), *want, "metadata {meta}");
+        }
     }
 
     fn is_fresh(id: &str) -> bool {

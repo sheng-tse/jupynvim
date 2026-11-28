@@ -11,7 +11,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 const PROTOCOL_VERSION: &str = "5.4";
-const DELIMITER: &[u8] = b"<IDS|MSG>";
+pub(crate) const DELIMITER: &[u8] = b"<IDS|MSG>";
 
 type HmacSha256 = Hmac<Sha256>;
 

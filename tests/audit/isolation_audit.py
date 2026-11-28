@@ -205,6 +205,9 @@ R8_EXEMPT = {"tests/lib/suite/test_env.sh"}
 R9_EXEMPT = {"tests/lib/suite/test_env.sh", "tests/run_concurrent.sh"}
 R3_EXEMPT = {"tests/" + LIB_TMUX}
 PRUNE = {".git", "__pycache__", "node_modules", "target"}
+# git-ignored scratch the tests make in the repo: the pinned LazyVim fixture is
+# installed under tests/.tmp, with the plugins' own sources, which are not ours
+PRUNE_PATHS = {"tests/.tmp"}
 
 HINTS = {
     "R0": "the file could not be read as code, so R3, R4 and R8 could not check it",
@@ -1320,7 +1323,8 @@ class Audit:
             return [] if top == SELF_REL else [top]
         out = []
         for d, dirs, files in os.walk(root):
-            dirs[:] = sorted(x for x in dirs if x not in PRUNE)
+            here = os.path.relpath(d, self.repo).replace(os.sep, "/")
+            dirs[:] = sorted(x for x in dirs if x not in PRUNE and f"{here}/{x}" not in PRUNE_PATHS)
             for name in files:
                 if exts and not name.endswith(exts):
                     continue

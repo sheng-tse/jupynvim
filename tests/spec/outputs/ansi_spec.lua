@@ -1596,7 +1596,9 @@ do
     pcall(J.open, TMPD .. "/nothing.ipynb")
     local stopped = warmed
     -- an open that goes ahead warms the library, before it asks the backend for anything
-    local stub = { call_sync = function() return "no backend in this spec" end }
+    -- a local open waits for its answer with call_blocking (a remote one with call_sync): both refuse
+    local refuse = function() return "no backend in this spec" end
+    local stub = { call_sync = refuse, call_blocking = refuse }
     J._ensure_client = function() return stub end
     local open_ok, open_err = pcall(J.open, TMPD .. "/nothing.ipynb")
     vim.notify, J._ensure_client, OT.warm = real_notify, real_ensure, real_warm

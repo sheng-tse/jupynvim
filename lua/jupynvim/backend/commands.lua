@@ -183,14 +183,16 @@ function Commands.install(M, Image)
     end
     local alias = spec.label
     if not (M.config.remote or {})[alias] then alias = M._adhoc_profile(spec.host) end
-    local ok, err = pcall(M.use_remote, alias)
-    if not ok then
-      vim.notify("jupynvim: " .. tostring(err), vim.log.levels.ERROR)
-      return
-    end
     if path:sub(-6) == ".ipynb" then
+      -- a notebook opens without waiting for its backend: the open starts it
+      M._activate_remote(alias)
       M.open(path, { alias = alias })
     else
+      local ok, err = pcall(M.use_remote, alias)
+      if not ok then
+        vim.notify("jupynvim: " .. tostring(err), vim.log.levels.ERROR)
+        return
+      end
       local nerr
       path, nerr = M._remote_name(alias, path)
       if nerr == "timeout" then

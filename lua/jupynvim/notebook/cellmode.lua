@@ -269,7 +269,7 @@ local function with_modifiable(buf, fn)
 end
 M.with_modifiable = with_modifiable
 
-function M.enter_command(buf)
+function M.enter_command(buf, opts)
   buf = buf or vim.api.nvim_get_current_buf()
   state[buf] = state[buf] or { pos = {} }
   local win = vim.fn.bufwinid(buf)
@@ -298,7 +298,8 @@ function M.enter_command(buf)
   -- mode, so it must not be highlighted. Restored on edit (see enter_edit).
   if win ~= -1 then pcall(function() vim.wo[win].cursorline = false end) end
   refresh_render(buf)
-  vim.cmd("redraw")
+  -- opts.redraw == false: the caller paints when its frames exist (the open)
+  if not (opts and opts.redraw == false) then vim.cmd("redraw") end
 end
 
 -- Show the virtual lines above buffer line 1 (the first cell's top border) in
@@ -1375,8 +1376,9 @@ function M.attach(buf, api)
 
   -- the first cell's top border is a virt line ABOVE buffer line 1: the first
   -- render, which draws it, takes a view on line 1 to it (render.lua,
-  -- follow_fill), so the open shows it with no reveal of its own
-  M.enter_command(buf)
+  -- follow_fill), so the open shows it with no reveal of its own. The open
+  -- renders the notebook and paints it once its frames exist.
+  M.enter_command(buf, { redraw = false })
 end
 
 function M.setup_hl()

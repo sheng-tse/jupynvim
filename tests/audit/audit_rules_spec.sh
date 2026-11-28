@@ -11,6 +11,8 @@
 #       (b"..", rb"..", f"..") or as string pieces joined with + in JavaScript
 #   R5  the local notes dir named in a file under core/native
 #   R4  a shell test in a kind folder of runnable tests off the per-run env
+#   tests/.tmp  the scratch dir of the tests, where the pinned LazyVim fixture
+#       holds the plugins' own files: the audit reads nothing under it
 #   R7  a helper under tests/lib/ that no runnable test (shell,
 #       Python or Lua) names on a code line (a name in a comment, or inside a
 #       longer name, is not one); a runnable test that
@@ -297,6 +299,22 @@ add_line "$d/tests/run_all.sh" 'python3 -I "$ROOT/tests/audit/isolation_audit.py
 OUT="$(python3 -I "$d/tests/audit/isolation_audit.py" 2>&1)"
 RC=$?
 check "with no argument the audit reads the tree two folders above it"
+
+# 16. tests/.tmp is the tests' scratch dir (the pinned LazyVim fixture is installed there, with
+# the plugins' own sources), so the audit reads nothing under it
+d="$(mk_tree)" || tree_failed
+mkdir -p "$d/tests/.tmp/lazyvim/h/data" "$d/tests/lib/sub/tmpish"
+printf 'const p = "%s/x";\n' "$t" > "$d/tests/.tmp/lazyvim/h/data/plugin.mjs"
+printf 'local p = "%s/x"\n' "$t" > "$d/tests/.tmp/lazyvim/h/data/plugin.lua"
+run_audit "$d"
+check "nothing under tests/.tmp is read"
+# the same files in another folder named .tmp are read: only the tests' own scratch dir is skipped
+d="$(mk_tree)" || tree_failed
+mkdir -p "$d/tests/lib/sub/.tmp"
+printf 'const p = "%s/x";\n' "$t" > "$d/tests/lib/sub/.tmp/plugin.mjs"
+add_line "$d/tests/spec/x/x_spec.sh" 'node "$ROOT/tests/lib/sub/.tmp/plugin.mjs"'
+run_audit "$d"
+check "a .tmp folder elsewhere is read" "R1-fixed-tmp tests/lib/sub/.tmp/plugin.mjs"
 
 if [ "$fails" = 0 ]; then
   echo "ALL AUDIT RULES CHECKS PASSED"

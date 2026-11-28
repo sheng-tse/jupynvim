@@ -14,12 +14,16 @@
 // its own process exits.
 
 pub(crate) mod connfile;
+mod gate;
 pub(crate) mod guard;
+#[cfg(test)]
+mod hostclock;
 pub(crate) mod kernelspec;
 pub(crate) mod protocol;
+pub(crate) mod shell_gate;
 mod stall;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -29,7 +33,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -45,15 +49,28 @@ use crate::kernel::stall::ShellWatch;
 /// How long a start may take while the kernel's process runs (a first-run
 /// Julia precompile takes minutes); a process that exits ends it at once.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The msg_id of the ready probe's kernel_info_request starts with this.
+/// The kernel's iopub tells a busy and an idle for that request too; they
+/// are no run, so they are not the kernel's state for the frontend
+/// (`is_ready_probe`, the event pump's state note): a script's handle reads
+/// `busy` only while a run executes.
+const READY_PROBE_PREFIX: &str = "jnv-ready-";
+
+/// Whether `msg_id` is the ready probe's kernel_info_request.
+pub(crate) fn is_ready_probe(msg_id: &str) -> bool {
+    msg_id.starts_with(READY_PROBE_PREFIX)
+}
 /// How often a starting kernel is looked at. The connection file a kernel
 /// writes its ports back to is read every POLL all along (a read costs
 /// almost nothing, and a slow start is not made slower). Reserved ports
 /// are probed every POLL for the first POLL_FAST_FOR after the spawn (a
-/// kernel that starts fast is seen at once), then every POLL_SLOW (one that
-/// takes minutes, such as a first-run Julia precompile, is not probed
-/// hundreds of times a second all along).
+/// kernel that starts fast is seen at once; Julia and R take several
+/// seconds to open their ports, and are still seen within a few ms of it),
+/// then every POLL_SLOW (one that takes minutes, such as a first-run Julia
+/// precompile, is not probed hundreds of times a second all along).
 const POLL: Duration = Duration::from_millis(5);
-const POLL_FAST_FOR: Duration = Duration::from_secs(1);
+const POLL_FAST_FOR: Duration = Duration::from_secs(10);
 const POLL_SLOW: Duration = Duration::from_millis(50);
 /// What a start of a kernel taken for ipykernel waits for: the kernel
 /// writing back the ports it bound (pause, late).
@@ -378,6 +395,40 @@ fn kernel_command(spec: &KernelSpec, argv: &[String], cwd: Option<&Path>) -> Com
     cmd
 }
 
+/// What a spawn that failed says to the user. A kernel whose interpreter is
+/// not there (NotFound, or PermissionDenied for one that cannot be executed)
+/// gets the one line that names the kernel and the path (the check is made
+/// again here: the file may have gone after the check that found it, or the
+/// check may have been skipped); any other error is the error it is, an
+/// `io::Error`, for the caller to say what was run.
+fn spawn_error(spec: &KernelSpec, e: &std::io::Error) -> anyhow::Error {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    if matches!(e.kind(), NotFound | PermissionDenied) {
+        if let Some(b) = kernelspec::interpreter_problem(spec) {
+            return kernelspec::start_error(&spec.name, &b);
+        }
+    }
+    anyhow::Error::new(std::io::Error::new(e.kind(), e.to_string()))
+}
+
+/// Spawns the kernel's process (`cmd`, made by `kernel_command` from `argv`).
+/// A failure that names a broken interpreter is one line (`spawn_error`); any
+/// other keeps what was run, and the full context is also logged at warn.
+fn spawn_kernel(spec: &KernelSpec, argv: &[String], cwd: Option<&Path>, mut cmd: Command) -> Result<Child> {
+    cmd.spawn().map_err(|e| {
+        let context = format!(
+            "spawning {:?} (cwd={:?}, argv0_exists={}, env_keys={:?})",
+            argv,
+            cwd,
+            Path::new(&argv[0]).exists(),
+            spec.env.keys().collect::<Vec<_>>()
+        );
+        tracing::warn!("{context}: {e}");
+        let err = spawn_error(spec, &e);
+        if err.is::<std::io::Error>() { err.context(context) } else { err }
+    })
+}
+
 /// Why a start stopped after the spawn.
 enum Stop {
     /// the kernel's process exited (not reaped yet: abort reaps it)
@@ -580,18 +631,18 @@ pub struct Kernel {
     session: String,
     /// its process group, the dir of its start, its exit
     process: KernelProc,
-    /// Outgoing-frame channel for shell socket (the socket-owning task drains this)
+    /// Outgoing-frame channel for shell socket (the socket-owning task drains
+    /// this). Only what never waits goes through it directly (`shell_request`,
+    /// `kernel_info`, comm messages); an execute_request goes through `gate`.
     shell_tx: mpsc::UnboundedSender<ZmqMessage>,
+    /// Gives the kernel one run at a time (gate.rs): an execute_request is
+    /// written once the run before it is over.
+    gate: Arc<gate::ShellGate>,
     /// Outgoing-frame channel for control socket
     control_tx: mpsc::UnboundedSender<ZmqMessage>,
     iopub_handle: tokio::task::JoinHandle<()>,
     /// Take this once with `take_events()` and drive it from a single consumer task.
     events: Mutex<Option<mpsc::UnboundedReceiver<KernelEvent>>>,
-    /// The most recent execute_request msg_id. Used to attribute raw stdout/
-    /// stderr from the kernel process (e.g., IPython `!cmd` shell output that
-    /// IPython didn't capture via sys.stdout) to a cell. Updated on every
-    /// execute_request send.
-    active_msg_id: Arc<parking_lot::Mutex<Option<String>>>,
     /// Outstanding shell requests awaiting their reply, keyed by msg_id.
     /// `complete` and `inspect` register a oneshot here BEFORE sending so the
     /// socket owner can deliver the matching reply directly. execute_request
@@ -600,6 +651,8 @@ pub struct Kernel {
     /// What was sent on the shell channel and what the kernel showed of life,
     /// so a kernel that stops reading its shell socket is nudged (stall.rs).
     watch: Arc<ShellWatch>,
+    /// When its process was spawned (the start of ready_probe's clock).
+    t_spawn: Instant,
 }
 
 impl Kernel {
@@ -694,24 +747,12 @@ impl Kernel {
             }
             None => None,
         };
-        let mut cmd = kernel_command(spec, &argv, resolved_cwd.as_deref());
+        let cmd = kernel_command(spec, &argv, resolved_cwd.as_deref());
 
         // 5. The spawn; from now on the kernel's group is registered with
         // the guard.
         drop(held);
-        let argv0_exists = Path::new(&argv[0]).exists();
-        let child = cmd
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "spawning {:?} (cwd={:?}, argv0_exists={}, env_keys={:?})",
-                    argv,
-                    resolved_cwd,
-                    argv0_exists,
-                    spec.env.keys().collect::<Vec<_>>()
-                )
-            })
-            .map_err(Other)?;
+        let child = spawn_kernel(spec, &argv, resolved_cwd.as_deref(), cmd).map_err(Other)?;
         let Some(pid) = child.id() else {
             return Err(Other(anyhow!("kernel '{name}' was gone right after its spawn")));
         };
@@ -726,6 +767,9 @@ impl Kernel {
         // block it); until the start is over, the end of its stderr is kept
         // for an error message.
         let (tx, rx) = mpsc::unbounded_channel::<KernelEvent>();
+        // The execute_request the kernel runs, written by the gate: IPython's
+        // `!cmd` shell output that IPython did not capture via sys.stdout
+        // (the kernel's own fd 1 and 2) is attributed to that cell.
         let active_msg_id: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
         let tail: StartTail = Arc::new(parking_lot::Mutex::new(Some(String::new())));
         // IPython's `!cmd` shell magic writes to the kernel's fd 1 directly
@@ -754,15 +798,35 @@ impl Kernel {
         let key_for_nudges = key.clone();
         let flow = Arc::new(IopubFlow::new());
         let sw = Arc::new(ShellWatch::new());
-        let iopub_handle = tokio::spawn(iopub_loop(iopub, key.clone(), tx.clone(), flow.clone(), sw.clone()));
+        // The gate sits in front of the shell channel. A run is over when the
+        // iopub task has read its idle status and the shell socket's owner
+        // its reply (the two ends of the kernel's answer). The owner holds the
+        // gate weakly: the gate holds the owner's sender, and a strong
+        // reference would keep the owner and its socket alive after the kernel
+        // (the strong holders are the Kernel and the iopub task, which is
+        // aborted at kill and at drop). The gate tells the stall watch of an
+        // execute_request when it writes it, not when it is given: one held
+        // behind a long run has not reached the kernel yet.
+        let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        let gate = gate::ShellGate::new(shell_tx.clone(), active_msg_id.clone(), sw.clone());
+        let iopub_handle =
+            tokio::spawn(iopub_loop(iopub, key.clone(), tx.clone(), flow.clone(), sw.clone(), gate.clone()));
         // One owner per shell and control socket: a select on its outgoing
         // channel and the socket's recv.
-        let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let (control_tx, control_rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let pending: Arc<DashMap<String, oneshot::Sender<Value>>> = Arc::new(DashMap::new());
-        tokio::spawn(socket_owner(shell, shell_rx, key.clone(), tx.clone(), "shell", Some(pending.clone())));
+        tokio::spawn(socket_owner(
+            shell,
+            shell_rx,
+            key.clone(),
+            tx.clone(),
+            "shell",
+            Some(pending.clone()),
+            Some(Arc::downgrade(&gate)),
+            Some(shell_gate::PATIENCE),
+        ));
         let tx_exit_marker = tx.clone();
-        tokio::spawn(socket_owner(control, control_rx, key, tx, "control", None));
+        tokio::spawn(socket_owner(control, control_rx, key, tx, "control", None, None, None));
 
         // 11. A task owns the kernel's process from now on, and another puts
         // the exit marker on the event channel once all that the kernel wrote
@@ -782,12 +846,13 @@ impl Kernel {
             session,
             process: KernelProc { pgid, exited, dir: kdir, killed, stopped },
             shell_tx,
+            gate,
             control_tx,
             iopub_handle,
             events: Mutex::new(Some(rx)),
             pending,
-            active_msg_id,
             watch: sw,
+            t_spawn,
         })
     }
 
@@ -801,6 +866,8 @@ impl Kernel {
         let (shell_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
         let (control_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
         let (_, exited) = watch::channel(false);
+        let sw = Arc::new(ShellWatch::new());
+        let gate = gate::ShellGate::new(shell_tx.clone(), Arc::new(parking_lot::Mutex::new(None)), sw.clone());
         Kernel {
             spec: KernelSpec {
                 name: "stub".into(),
@@ -811,19 +878,39 @@ impl Kernel {
                 interrupt_mode: None,
                 env: Default::default(),
                 metadata: Value::Null,
+                broken: None,
             },
             conn: ConnectionInfo::new("stub", [0; 5]),
             session: session.to_string(),
             // no group (pgid 0 is never signalled) and nothing to wait for
             process: KernelProc { pgid: 0, exited, dir, killed: Arc::new(AtomicBool::new(true)), stopped: watch::channel(false).0 },
             shell_tx,
+            gate,
             control_tx,
             iopub_handle: tokio::spawn(async {}),
             events: Mutex::new(None),
-            active_msg_id: Arc::new(parking_lot::Mutex::new(None)),
             pending: Arc::new(DashMap::new()),
-            watch: Arc::new(ShellWatch::new()),
+            watch: sw,
+            t_spawn: Instant::now(),
         }
+    }
+
+    /// A future that resolves when the kernel is idle, with the time since
+    /// its spawn: a signed kernel_info_request goes out when the future is
+    /// first polled and the future ends with its reply. It ends with an
+    /// error when the kernel's process exits first, or after START_TIMEOUT.
+    /// It owns what it needs (clones of the shell channel, the pending map,
+    /// the key, the session id and the exit watch), so it outlives the
+    /// borrow of the kernel and can run in a task of its own.
+    pub fn ready_probe(&self) -> impl Future<Output = Result<Duration>> + Send + 'static {
+        probe_ready(
+            self.shell_tx.clone(),
+            self.pending.clone(),
+            self.conn.key.as_bytes().to_vec(),
+            self.session.clone(),
+            self.process.exited.clone(),
+            self.t_spawn,
+        )
     }
 
     /// Move the events receiver out. Returns None if already taken.
@@ -832,13 +919,13 @@ impl Kernel {
     }
 
     /// Send `execute_request`. Returns the msg_id that's already known BEFORE
-    /// the bytes hit the wire — so callers can register routing tables before
+    /// the bytes hit the wire, so callers can register routing tables before
     /// iopub events start coming back.
     pub async fn execute(&self, code: &str) -> Result<String> {
         self.execute_with_id(code, Uuid::new_v4().to_string()).await
     }
 
-    /// Same as `execute`, but the msg_id is provided externally — handy for
+    /// Same as `execute`, but the msg_id is provided externally, handy for
     /// pre-registering msg_id → cell_id BEFORE the request goes out, avoiding
     /// the race where iopub events arrive before the routing map is updated.
     pub async fn execute_with_id(&self, code: &str, msg_id: String) -> Result<String> {
@@ -848,7 +935,9 @@ impl Kernel {
     /// `execute_with_id` with explicit silent and store_history flags.
     /// silent=true tells the kernel not to broadcast iopub results AND
     /// not to increment the execution counter. store_history=false also
-    /// keeps the run out of Out[N] cache.
+    /// keeps the run out of Out[N] cache. The request is written to the
+    /// kernel once the kernel's run before it is over (gate.rs); this returns
+    /// when it is given to the gate, not when it is written.
     pub async fn execute_with_id_opts(
         &self,
         code: &str,
@@ -862,16 +951,14 @@ impl Kernel {
             protocol::execute_request(code, silent, store_history),
         );
         msg.header.msg_id = msg_id.clone();
-        // Mark this as the active execute so drain_pipe can attribute raw
-        // stdout/stderr lines (from !cmd) to the right cell.
-        if !silent {
-            *self.active_msg_id.lock() = Some(msg_id.clone());
-        }
         let key = self.conn.key.as_bytes();
         let frames = msg.to_frames(key)?;
         let zmsg = frames_to_zmq(frames);
-        self.watch.sent(&msg_id);
-        self.shell_tx.send(zmsg).map_err(|_| anyhow!("shell channel closed"))?;
+        // The kernel gets one run at a time: the gate writes this request
+        // now or once the run before it is over, and when it does, marks it
+        // as the active execute (for drain_pipe's raw stdout/stderr lines)
+        // and tells the stall watch it went out.
+        self.gate.execute(msg_id.clone(), silent, zmsg)?;
         Ok(msg_id)
     }
 
@@ -1007,6 +1094,46 @@ impl Drop for Kernel {
     }
 }
 
+/// Sends a signed kernel_info_request through `shell_tx` and waits for its
+/// reply (delivered by the shell's socket owner through `pending`), the
+/// kernel's exit (`exited`) or START_TIMEOUT, whichever comes first. Ok is
+/// the time since `t_spawn`; on an error the pending entry is removed.
+async fn probe_ready(
+    shell_tx: mpsc::UnboundedSender<ZmqMessage>,
+    pending: Arc<DashMap<String, oneshot::Sender<Value>>>,
+    key: Vec<u8>,
+    session: String,
+    mut exited: watch::Receiver<bool>,
+    t_spawn: Instant,
+) -> Result<Duration> {
+    let mut msg = Message::new("kernel_info_request", session, protocol::kernel_info_request());
+    msg.header.msg_id = format!("{READY_PROBE_PREFIX}{}", Uuid::new_v4());
+    let id = msg.header.msg_id.clone();
+    let frames = msg.to_frames(&key)?;
+    let (tx, rx) = oneshot::channel();
+    pending.insert(id.clone(), tx);
+    if shell_tx.send(frames_to_zmq(frames)).is_err() {
+        pending.remove(&id);
+        return Err(anyhow!("shell channel closed"));
+    }
+    let out = tokio::select! {
+        reply = rx => match reply {
+            Ok(_) => Ok(t_spawn.elapsed()),
+            Err(_) => Err(anyhow!("the kernel_info reply was dropped")),
+        },
+        // Ok(_) and Err(_) both mean the exit watch ended: the exit was
+        // reported, or the task that reports it is gone.
+        _ = exited.wait_for(|e| *e) => Err(anyhow!("the kernel exited before it was idle")),
+        _ = tokio::time::sleep(START_TIMEOUT) => {
+            Err(anyhow!("the kernel was not idle within {} s", START_TIMEOUT.as_secs()))
+        }
+    };
+    if out.is_err() {
+        pending.remove(&id);
+    }
+    out
+}
+
 fn five(v: Vec<u16>) -> Result<[u16; 5]> {
     v.try_into().map_err(|v: Vec<u16>| anyhow!("expected 5 ports, got {}", v.len()))
 }
@@ -1067,6 +1194,8 @@ async fn bring_up(
             // 8. Its own ports, bound before they were written: a failed
             // connect is a failed start.
             let (shell, control, iopub) = connect_all(child, deadline, &conn, name).await?;
+            #[cfg(test)]
+            tests::CONNECTED_AT.with(|c| c.set(Some(Instant::now())));
             Ok((conn, shell, control, iopub))
         }
         PortMode::Reserved => {
@@ -1081,7 +1210,11 @@ async fn bring_up(
             let (shell, control, iopub) = loop {
                 wait_open(child, deadline, t_spawn, &conn, name).await?;
                 match connect_all(child, deadline, &conn, name).await {
-                    Ok(sockets) => break sockets,
+                    Ok(sockets) => {
+                        #[cfg(test)]
+                        tests::CONNECTED_AT.with(|c| c.set(Some(Instant::now())));
+                        break sockets;
+                    }
                     Err(Stop::Failed(e)) => {
                         if misses == 0 {
                             tracing::info!("kernel start: {e:#}; trying again while the kernel runs");
@@ -1151,7 +1284,10 @@ async fn wait_open(
     let mut open = [false; 3];
     loop {
         #[cfg(test)]
-        tests::PROBE_ROUNDS.with(|n| n.set(n.get() + 1));
+        {
+            tests::PROBE_ROUNDS.with(|n| n.set(n.get() + 1));
+            tests::PROBE_TIMES.with(|t| t.borrow_mut().push(t_spawn.elapsed()));
+        }
         let probe = async {
             for (i, p) in ports.iter().enumerate() {
                 if !open[i] {
@@ -1167,7 +1303,11 @@ async fn wait_open(
             During::Exited => return Err(Stop::Exited),
             During::Late => return Err(late(name, "open its ports")),
         }
-        pause(child, deadline, poll_step(t_spawn.elapsed()), name, "open its ports").await?;
+        let since = t_spawn.elapsed();
+        let step = poll_step(since);
+        #[cfg(test)]
+        tests::PROBE_PAUSES.with(|p| p.borrow_mut().push((since, step)));
+        pause(child, deadline, step, name, "open its ports").await?;
     }
 }
 
@@ -1305,17 +1445,39 @@ async fn socket_owner(
     tx: mpsc::UnboundedSender<KernelEvent>,
     label: &'static str,
     pending: Option<Arc<DashMap<String, oneshot::Sender<Value>>>>,
+    run_gate: Option<Weak<gate::ShellGate>>,
+    gate_patience: Option<Duration>,
 ) {
+    // The shell socket sends through the request gate (shell_gate.rs): a
+    // message goes out only while no reply is owed for the request before it,
+    // and a reply that does not come in `gate_patience` is given up. Control
+    // has none: its requests (interrupt, shutdown) must go out at once. The
+    // run gate (gate.rs, `run_gate`) sits above it: it writes a run to this
+    // socket's channel only once the run before it is over.
+    let mut gate = gate_patience.map(shell_gate::RequestGate::new);
     loop {
+        // when the request in flight has been waited for long enough
+        let expiry = async {
+            match gate.as_ref().and_then(|g| g.deadline()) {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased; // prefer sends so outgoing isn't starved by recv
             out = out_rx.recv() => {
                 match out {
-                    Some(zmsg) => {
-                        if let Err(e) = sock.send(zmsg).await {
-                            tracing::warn!("{label} send: {e}");
+                    Some(zmsg) => match gate.as_mut() {
+                        Some(g) => {
+                            g.push(zmsg);
+                            send_ready(&mut sock, g, label).await;
                         }
-                    }
+                        None => {
+                            if let Err(e) = sock.send(zmsg).await {
+                                tracing::warn!("{label} send: {e}");
+                            }
+                        }
+                    },
                     None => {
                         tracing::info!("{label} outgoing channel closed; owner exit");
                         return;
@@ -1333,6 +1495,13 @@ async fn socket_owner(
                                     .get("msg_id")
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string());
+                                // The reply the gate waits for lets the next
+                                // message go.
+                                if let (Some(g), Some(pid)) = (gate.as_mut(), parent.as_deref()) {
+                                    if g.on_reply(pid) {
+                                        send_ready(&mut sock, g, label).await;
+                                    }
+                                }
                                 // If a caller is awaiting this msg_id (complete_request,
                                 // inspect_request, etc.), deliver the content directly
                                 // via the oneshot and skip the events-channel path.
@@ -1353,6 +1522,17 @@ async fn socket_owner(
                                     .get("execution_count")
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(0);
+                                // An execute_reply is one end of a run's answer, its
+                                // idle status the other: the gate writes the next run
+                                // when both are in (or one second after one of them
+                                // when the other never comes).
+                                if reply.header.msg_type == "execute_reply" {
+                                    if let (Some(run_gate), Some(pid)) =
+                                        (run_gate.as_ref().and_then(Weak::upgrade), parent.as_deref())
+                                    {
+                                        run_gate.on_reply(pid);
+                                    }
+                                }
                                 if reply.header.msg_type == "kernel_info_reply" {
                                     let _ = tx.send(KernelEvent::KernelInfo {
                                         parent_msg_id: parent,
@@ -1374,6 +1554,31 @@ async fn socket_owner(
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
+            }
+            _ = expiry => {
+                if let Some(g) = gate.as_mut() {
+                    if let Some(req) = g.give_up() {
+                        tracing::warn!(
+                            "{label}: no reply to {} {} within {:?}; the messages behind it go out",
+                            req.msg_type, req.msg_id, gate_patience.unwrap_or_default()
+                        );
+                    }
+                    send_ready(&mut sock, g, label).await;
+                }
+            }
+        }
+    }
+}
+
+/// Sends what the gate lets out: every message up to and including the next
+/// request, which then owes its reply.
+async fn send_ready(sock: &mut DealerSocket, gate: &mut shell_gate::RequestGate, label: &str) {
+    while let Some((zmsg, owed)) = gate.pop_ready() {
+        if let Err(e) = sock.send(zmsg).await {
+            tracing::warn!("{label} send: {e}");
+            // no reply will come for a request that was not sent
+            if let Some(id) = owed {
+                gate.send_failed(&id);
             }
         }
     }
@@ -1538,6 +1743,7 @@ async fn iopub_loop(
     tx: mpsc::UnboundedSender<KernelEvent>,
     flow: Arc<IopubFlow>,
     watch: Arc<ShellWatch>,
+    gate: Arc<gate::ShellGate>,
 ) {
     loop {
         match sock.recv().await {
@@ -1554,6 +1760,13 @@ async fn iopub_loop(
                         if watch.alive(parent, state) {
                             true
                         } else {
+                            // The idle status is one end of a run's answer: the next run
+                            // may go to the kernel before this status is passed on.
+                            if state == Some("idle") {
+                                if let Some(parent) = parent.filter(|p| !p.is_empty()) {
+                                    gate.on_idle(parent);
+                                }
+                            }
                             match iopub_to_event(&msg) {
                                 Some(ev) => tx.send(ev).is_ok(),
                                 None => {
@@ -2045,6 +2258,7 @@ mod tests {
             interrupt_mode: None,
             env: HashMap::new(),
             metadata,
+            broken: None,
         }
     }
 
@@ -2407,12 +2621,24 @@ mod tests {
         /// connection file, each time.
         pub(super) static WRITE_BACK_READS: std::cell::RefCell<Vec<Duration>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// When, since the spawn, each probe round of wait_open on this
+        /// thread began.
+        pub(super) static PROBE_TIMES: std::cell::RefCell<Vec<Duration>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// The pause wait_open on this thread asked for after each probe
+        /// round, with the time since the spawn it was asked at.
+        pub(super) static PROBE_PAUSES: std::cell::RefCell<Vec<(Duration, Duration)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// When bring_up on this thread had the sockets connected (set right
+        /// after connect_all returned Ok).
+        pub(super) static CONNECTED_AT: std::cell::Cell<Option<Instant>> =
+            const { std::cell::Cell::new(None) };
     }
 
     // K14 (B3): the connection file a kernel writes its ports back to is read
     // every 5 ms also after the first second (only the reserved-port probe
-    // backs off, K10): the loop never asks for a longer pause, and it reads
-    // the file far more often after 1.1 s than a 50 ms step could
+    // backs off, after 10 s, K10): the loop never asks for a longer pause,
+    // and it reads the file far more often after 1.1 s than a 50 ms step could
     #[tokio::test]
     async fn k14_the_write_back_is_read_every_5_ms_all_along() {
         let (root, backend, kdir) = kernel_dir("k14");
@@ -2593,39 +2819,332 @@ mod tests {
     }
 
     // K9: a starting kernel's reserved ports are probed every 5 ms in its
-    // first second and every 50 ms after that
+    // first 10 s and every 50 ms after that
     #[test]
     fn k9_poll_step() {
-        assert_eq!((POLL, POLL_FAST_FOR, POLL_SLOW), (Duration::from_millis(5), Duration::from_secs(1), Duration::from_millis(50)));
+        assert_eq!(
+            (POLL, POLL_FAST_FOR, POLL_SLOW),
+            (Duration::from_millis(5), Duration::from_secs(10), Duration::from_millis(50))
+        );
         assert_eq!(poll_step(Duration::ZERO), POLL);
-        assert_eq!(poll_step(Duration::from_millis(999)), POLL);
-        assert_eq!(poll_step(Duration::from_secs(1)), POLL_SLOW);
+        assert_eq!(poll_step(Duration::from_secs(1)), POLL);
+        assert_eq!(poll_step(Duration::from_millis(9_999)), POLL);
+        assert_eq!(poll_step(Duration::from_secs(10)), POLL_SLOW);
         assert_eq!(poll_step(START_TIMEOUT), POLL_SLOW);
     }
 
-    // K10: the ports of a kernel given reserved ports are probed far less
-    // often once its start has run for a second (a start can take minutes)
+    // K10: the ports of a kernel given reserved ports are probed every 5 ms
+    // for the first 10 s of its start (Julia and R take several seconds to
+    // open theirs, and are seen within a few ms of it), and far less often
+    // after that (a start can take minutes). The pauses the loop asks for
+    // are checked as they are (no host changes them); the rounds it made
+    // in the first 10 s are judged by the rule of hostclock.rs: 1000 rounds
+    // in all pass whatever the host did; fewer are judged by the 100 ms
+    // stretches the host left alone (the median of them holds at least 10
+    // rounds, 5 ms apart gives about 18; the 50 ms step gave 2), and a host
+    // that left too few of them leaves the run undecided.
     #[tokio::test]
-    async fn k10_wait_open_probes_less_often_after_the_first_second() {
+    async fn k10_wait_open_probes_every_5_ms_for_10_s_then_far_less_often() {
         // three ports nothing listens on
         let closed: Vec<u16> = (0..3)
             .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port())
             .collect();
         let conn = ConnectionInfo::new("k", [closed[0], closed[1], 0, closed[2], 0]);
-        let argv: Vec<String> = ["/bin/sh", "-c", "exec sleep 2.2"].map(String::from).to_vec();
+        let argv: Vec<String> = ["/bin/sh", "-c", "exec sleep 11"].map(String::from).to_vec();
+        let clock = hostclock::HostClock::start();
         let mut child = Leader::new(kernel_command(&test_spec(&[], Value::Null), &argv, None).spawn().unwrap());
         let t_spawn = Instant::now();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         PROBE_ROUNDS.with(|n| n.set(0));
+        PROBE_TIMES.with(|t| t.borrow_mut().clear());
+        PROBE_PAUSES.with(|p| p.borrow_mut().clear());
         let r = wait_open(&mut child, deadline, t_spawn, &conn, "k").await;
-        let rounds = PROBE_ROUNDS.with(|n| n.get());
         let took = t_spawn.elapsed();
-        println!("k10: {rounds} probe rounds in {took:?}");
+        let times = PROBE_TIMES.with(|t| t.borrow().clone());
+        let pauses = PROBE_PAUSES.with(|p| p.borrow().clone());
+        let ten = Duration::from_secs(10);
+        let before = times.iter().filter(|t| **t < ten).count();
+        let late: Vec<Duration> = times.iter().copied().filter(|t| *t >= ten).collect();
+        let gap = late.windows(2).map(|w| w[1] - w[0]).min();
+        println!("k10: {} probe rounds in {took:?}, {before} before 10 s, {} after (their shortest gap {gap:?})", times.len(), late.len());
         assert!(matches!(r, Err(Stop::Exited)), "wait_open did not end with the kernel's exit");
-        assert!(took >= Duration::from_secs(2), "the kernel exited after {took:?}, before the test's 2.2 s");
-        // about 200 rounds in the first second and 24 in the 1.2 s after it;
-        // about 440 at 5 ms all along
-        assert!((20..=300).contains(&rounds), "{rounds} probe rounds in {took:?}");
+        assert!(took >= Duration::from_secs(11), "the kernel exited after {took:?}, before the test's 11 s");
+        assert_eq!(times.len(), PROBE_ROUNDS.with(|n| n.get()));
+        // what the loop asked for, which no host changes (so this part
+        // always decides): 5 ms after every round of the first 10 s, 50 ms
+        // after every round of the time after it
+        assert!(!pauses.is_empty(), "wait_open asked for no pause");
+        for (since, asked) in &pauses {
+            let want = if *since < ten { Duration::from_millis(5) } else { Duration::from_millis(50) };
+            assert_eq!(*asked, want, "the pause asked for at {since:?} after the spawn");
+        }
+        // the first 10 s in 100 ms stretches: the rounds each held, and
+        // whether the host left it alone
+        let width = Duration::from_millis(100);
+        let stretches: Vec<(usize, bool)> = (0..100u32)
+            .map(|i| {
+                let (a, b) = (width * i, width * (i + 1));
+                let n = times.iter().filter(|t| **t >= a && **t < b).count();
+                (n, clock.clean_between(t_spawn + a, t_spawn + b))
+            })
+            .collect();
+        let clean: Vec<usize> = stretches.iter().filter(|(_, c)| *c).map(|(n, _)| *n).collect();
+        // 5 ms apart gives about 1900 rounds in the 10 s (the 50 ms step of
+        // before gave 200 in the first second and 18 in the 9 s after it)
+        hostclock::conclude(
+            "k10",
+            hostclock::counts_verdict(&stretches, before, 1000, 10),
+            &format!("{before} probe rounds in the first 10 s, {} of 100 stretches clean, their rounds {clean:?}", clean.len()),
+        );
+        // about 20 in the last second, 50 ms apart (a stall of the host
+        // that second can cut them short); the pause before the first of
+        // them was asked for at less than 10 s, so the gaps that count are
+        // the ones between rounds after 10 s, which no host can shorten
+        if clock.clean_between(t_spawn + ten, t_spawn + took) {
+            assert!(late.len() >= 5, "only {} probe rounds after 10 s in {took:?}", late.len());
+        }
+        let gap = gap.expect("two probe rounds after 10 s");
+        assert!(gap >= Duration::from_millis(45), "two probe rounds after 10 s were only {gap:?} apart");
+    }
+
+    /// Fresh ports nothing holds (five distinct ones).
+    fn free_ports() -> [u16; 5] {
+        let held: Vec<std::net::TcpListener> =
+            (0..5).map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).collect();
+        let ports: Vec<u16> = held.iter().map(|l| l.local_addr().unwrap().port()).collect();
+        five(ports).unwrap()
+    }
+
+    /// Answers every signed kernel_info_request on `shell` the way a kernel
+    /// does: a kernel_info_reply to the sender, with the request's header as
+    /// its parent.
+    async fn answer_kernel_info(mut shell: zeromq::RouterSocket, key: Vec<u8>) {
+        loop {
+            let Ok(z) = shell.recv().await else { return };
+            let Ok(req) = Message::from_frames(zmq_to_frames(z), &key) else { continue };
+            if req.header.msg_type != "kernel_info_request" {
+                continue;
+            }
+            let mut reply = Message::new("kernel_info_reply", req.header.session.clone(), json!({ "status": "ok" }));
+            reply.identities = req.identities.clone();
+            reply.parent_header = serde_json::to_value(&req.header).unwrap();
+            let _ = shell.send(frames_to_zmq(reply.to_frames(&key).unwrap())).await;
+        }
+    }
+
+    /// A fake kernel that opens the ports of `conn` after `delay` (shell and
+    /// control: ROUTER, iopub: PUB), then answers kernel_info_requests on
+    /// shell. `bound` is the instant all three were bound.
+    fn fake_kernel_on(
+        conn: ConnectionInfo,
+        delay: Duration,
+        bound: Arc<parking_lot::Mutex<Option<Instant>>>,
+    ) -> JoinHandle<()> {
+        use zeromq::{PubSocket, RouterSocket};
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let (mut shell, mut control, mut iopub) = (RouterSocket::new(), RouterSocket::new(), PubSocket::new());
+            shell.bind(&conn.endpoint(conn.shell_port)).await.unwrap();
+            control.bind(&conn.endpoint(conn.control_port)).await.unwrap();
+            iopub.bind(&conn.endpoint(conn.iopub_port)).await.unwrap();
+            *bound.lock() = Some(Instant::now());
+            answer_kernel_info(shell, conn.key.as_bytes().to_vec()).await;
+            drop((control, iopub));
+        })
+    }
+
+    // K17 (FO-04): the sockets of a kernel given reserved ports connect
+    // within 10 ms of its ports opening, whether they open after 50 ms,
+    // 400 ms or 1.5 s (the probe is every 5 ms all along, K10). Up to three
+    // tries each; the first within 10 ms passes, and a try is judged by the
+    // rule of hostclock.rs (a clean try beyond 10 ms fails, only busy ones
+    // leave it undecided).
+    #[tokio::test]
+    async fn k17_reserved_sockets_connect_within_10_ms_of_the_ports_opening() {
+        for delay_ms in [50u64, 400, 1500] {
+            let label = format!("k17-{delay_ms}");
+            hostclock::timed(&label, Duration::from_millis(10), async || {
+                let (root, backend, kdir) = kernel_dir(&label);
+                let argv: Vec<String> = ["/bin/sh", "-c", "exec sleep 30"].map(String::from).to_vec();
+                let mut child = Leader::new(kernel_command(&test_spec(&[], Value::Null), &argv, None).spawn().unwrap());
+                let pgid = child.child.id().unwrap() as i32;
+                let conn = ConnectionInfo::new("k", free_ports());
+                let bound = Arc::new(parking_lot::Mutex::new(None));
+                let fake = fake_kernel_on(conn.clone(), Duration::from_millis(delay_ms), bound.clone());
+                let t_spawn = Instant::now();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                CONNECTED_AT.with(|c| c.set(None));
+                let up = bring_up(&mut child, "k", &kdir, conn, PortMode::Reserved, t_spawn, deadline, "s").await;
+                let connected = CONNECTED_AT.with(|c| c.get());
+                let opened = *bound.lock();
+                fake.abort();
+                let failure = match &up {
+                    Ok(_) => None,
+                    Err(Stop::Failed(e)) => Some(format!("{e:#}")),
+                    Err(Stop::Exited) => Some("the kernel's exit".to_string()),
+                };
+                drop(up);
+                let tail: StartTail = Arc::new(parking_lot::Mutex::new(None));
+                let _ = abort(child, pgid, &kdir, None, &tail, "k", Stop::Exited).await;
+                backend.remove();
+                crate::kernel::connfile::remove_tree(&root);
+                assert!(failure.is_none(), "the start failed: {failure:?}");
+                let opened = opened.expect("the fake kernel never opened its ports");
+                let connected = connected.unwrap();
+                (connected.duration_since(opened), opened, connected)
+            })
+            .await;
+        }
+    }
+
+    // K18 (FO-04): the sockets of a kernel that binds its own ports connect
+    // within 10 ms of it writing them back to its connection file (tries and
+    // verdict as in K17)
+    #[tokio::test]
+    async fn k18_written_back_ports_connect_within_10_ms() {
+        use zeromq::{PubSocket, RouterSocket};
+        for delay_ms in [50u64, 400] {
+            let label = format!("k18-{delay_ms}");
+            hostclock::timed(&label, Duration::from_millis(10), async || {
+                let (root, backend, kdir) = kernel_dir(&label);
+                let argv: Vec<String> = ["/bin/sh", "-c", "exec sleep 30"].map(String::from).to_vec();
+                let mut child = Leader::new(kernel_command(&test_spec(&[], Value::Null), &argv, None).spawn().unwrap());
+                let pgid = child.child.id().unwrap() as i32;
+                // the file as the backend wrote it: every port 0
+                let conn = ConnectionInfo::new("k", [0; 5]);
+                kdir.write_connection(&conn).unwrap();
+                let written = Arc::new(parking_lot::Mutex::new(None));
+                let fake = {
+                    let (conn, kdir, written) = (conn.clone(), kdir.clone(), written.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let (mut shell, mut control, mut iopub) = (RouterSocket::new(), RouterSocket::new(), PubSocket::new());
+                        let port = |e: zeromq::Endpoint| match e {
+                            zeromq::Endpoint::Tcp(_, p) => p,
+                            other => panic!("not a tcp endpoint: {other:?}"),
+                        };
+                        let sp = port(shell.bind("tcp://127.0.0.1:0").await.unwrap());
+                        let cp = port(control.bind("tcp://127.0.0.1:0").await.unwrap());
+                        let ip = port(iopub.bind("tcp://127.0.0.1:0").await.unwrap());
+                        // it never gets the ports of stdin and hb (nothing here uses them)
+                        let real = conn.with_ports([sp, ip, 1, cp, 2]);
+                        std::fs::write(kdir.conn_path(), serde_json::to_vec(&real).unwrap()).unwrap();
+                        *written.lock() = Some(Instant::now());
+                        std::future::pending::<()>().await;
+                        drop((shell, control, iopub));
+                    })
+                };
+                let t_spawn = Instant::now();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                CONNECTED_AT.with(|c| c.set(None));
+                let up = bring_up(&mut child, "k", &kdir, conn, PortMode::KernelBinds, t_spawn, deadline, "s").await;
+                let connected = CONNECTED_AT.with(|c| c.get());
+                let wrote = *written.lock();
+                fake.abort();
+                let failure = match &up {
+                    Ok(_) => None,
+                    Err(Stop::Failed(e)) => Some(format!("{e:#}")),
+                    Err(Stop::Exited) => Some("the kernel's exit".to_string()),
+                };
+                drop(up);
+                let tail: StartTail = Arc::new(parking_lot::Mutex::new(None));
+                let _ = abort(child, pgid, &kdir, None, &tail, "k", Stop::Exited).await;
+                backend.remove();
+                crate::kernel::connfile::remove_tree(&root);
+                assert!(failure.is_none(), "the start failed: {failure:?}");
+                let wrote = wrote.expect("the fake kernel never wrote its ports");
+                let connected = connected.unwrap();
+                (connected.duration_since(wrote), wrote, connected)
+            })
+            .await;
+        }
+    }
+
+    // K19: the ready probe ends with the kernel's reply (the time since the
+    // spawn), with the kernel's exit at once, and when the shell channel is
+    // closed; a probe that ends without a reply leaves nothing in `pending`
+    #[tokio::test]
+    async fn k19_the_ready_probe_resolves_when_the_kernel_answers() {
+        let key = b"k19-key-0123456789".to_vec();
+        let pending: Arc<DashMap<String, oneshot::Sender<Value>>> = Arc::new(DashMap::new());
+        let (shell_tx, mut shell_rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        // the socket owner of a kernel that answers after 300 ms
+        let fake = {
+            let (pending, key) = (pending.clone(), key.clone());
+            tokio::spawn(async move {
+                while let Some(z) = shell_rx.recv().await {
+                    let req = Message::from_frames(zmq_to_frames(z), &key).expect("a signed request");
+                    assert_eq!(req.header.msg_type, "kernel_info_request");
+                    let (pending, id) = (pending.clone(), req.header.msg_id.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if let Some((_, tx)) = pending.remove(&id) {
+                            let _ = tx.send(json!({ "status": "ok" }));
+                        }
+                    });
+                }
+            })
+        };
+
+        // How late each of the three ends may come after the time its own
+        // delay set (100 ms; tries and verdict as in K17, see hostclock.rs).
+        let late = Duration::from_millis(100);
+        let t_spawn = Instant::now();
+
+        // the reply: at 300 ms (never sooner), and soon after it
+        hostclock::timed("k19 the reply", late, async || {
+            let (_tx_exit, exited) = watch::channel(false);
+            let t = Instant::now();
+            let got = probe_ready(shell_tx.clone(), pending.clone(), key.clone(), "s".into(), exited, t_spawn).await;
+            let end = Instant::now();
+            let took = got.expect("the probe did not resolve with the kernel's reply");
+            assert!(
+                took >= Duration::from_millis(300),
+                "the probe resolved {took:?} after the spawn, the answer came after 300 ms"
+            );
+            assert!(pending.is_empty(), "the answered probe left its entry in pending");
+            (end.duration_since(t).saturating_sub(Duration::from_millis(300)), t, end)
+        })
+        .await;
+
+        // the exit before the probe: an error at once
+        hostclock::timed("k19 the exit before the probe", late, async || {
+            let (tx_exit, exited) = watch::channel(false);
+            tx_exit.send_replace(true);
+            let t = Instant::now();
+            let got = probe_ready(shell_tx.clone(), pending.clone(), key.clone(), "s".into(), exited, t_spawn).await;
+            let end = Instant::now();
+            assert!(got.is_err(), "a probe of a kernel that exited resolved");
+            assert!(pending.is_empty(), "the probe of an exited kernel left its entry in pending");
+            (end.duration_since(t), t, end)
+        })
+        .await;
+
+        // the exit while the probe waits (at 100 ms, never sooner)
+        hostclock::timed("k19 the exit while the probe waits", late, async || {
+            let (tx_exit, exited) = watch::channel(false);
+            let t = Instant::now();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                tx_exit.send_replace(true);
+            });
+            let got = probe_ready(shell_tx.clone(), pending.clone(), key.clone(), "s".into(), exited, t_spawn).await;
+            let end = Instant::now();
+            assert!(got.is_err(), "a probe resolved although the kernel exited");
+            let took = end.duration_since(t);
+            assert!(took >= Duration::from_millis(100), "the probe saw an exit after {took:?}, it came at 100 ms");
+            assert!(pending.is_empty());
+            (took - Duration::from_millis(100), t, end)
+        })
+        .await;
+
+        // the shell channel gone
+        fake.abort();
+        let _ = fake.await;
+        let (_tx_exit3, exited3) = watch::channel(false);
+        let got = probe_ready(shell_tx, pending.clone(), key, "s".into(), exited3, t_spawn).await;
+        assert!(got.is_err(), "a probe resolved with no shell channel");
+        assert!(pending.is_empty());
     }
 
     // K11: a kernel's stderr is kept only while it starts: once the start is
@@ -2806,5 +3325,215 @@ mod tests {
         assert!(killed.load(Ordering::Acquire), "the group was not marked as stopped");
         assert!(!*stopped_tx.borrow(), "a kernel that exited by itself was taken for one we stopped");
         assert!(after >= EXIT_IOPUB_QUIET, "the marker came {after:?} after the exit, before the iopub had been quiet for {EXIT_IOPUB_QUIET:?}");
+    }
+
+    // K20: a spawn that fails because the interpreter is not there says which
+    // kernel and which path in one line, also when the file went away after
+    // the check that found it
+    #[tokio::test]
+    async fn k20_a_spawn_that_fails_on_a_missing_interpreter_says_so_in_one_line() {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::PermissionsExt;
+        let mut spec = test_spec(&["/nonexistent/jnv-k20/bin/python", "-m", "ipykernel_launcher", "-f", "{connection_file}"], Value::Null);
+        spec.name = "python3".into();
+        let one_line = "kernel 'python3' cannot start: /nonexistent/jnv-k20/bin/python is missing";
+
+        // the mapping itself: NotFound and PermissionDenied of an argv[0] that is not there
+        assert_eq!(spawn_error(&spec, &Error::from(ErrorKind::NotFound)).to_string(), one_line);
+        assert_eq!(spawn_error(&spec, &Error::from(ErrorKind::PermissionDenied)).to_string(), one_line);
+        // any other kind of error is the error it is
+        let other = spawn_error(&spec, &Error::from(ErrorKind::OutOfMemory));
+        assert!(other.is::<Error>() && !other.to_string().contains("cannot start"), "{other:#}");
+
+        // an argv[0] that is there and a NotFound from the spawn (the shebang's interpreter, the
+        // directory): not the one line, since the interpreter is not what is missing
+        let root = std::env::temp_dir().join(format!("jvtest-k20-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let here = root.join("python");
+        std::fs::write(&here, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&here, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spec.argv[0] = here.to_string_lossy().into_owned();
+        let kept = spawn_error(&spec, &Error::from(ErrorKind::NotFound));
+        assert!(kept.is::<Error>() && !kept.to_string().contains("cannot start"), "{kept:#}");
+
+        // a file removed between the check and the spawn: the real spawn error is mapped
+        assert_eq!(kernelspec::interpreter_problem(&spec), None, "the check finds it");
+        std::fs::remove_file(&here).unwrap();
+        let argv: Vec<String> = spec.argv.iter().map(|a| a.replace("{connection_file}", "/x")).collect();
+        let want = format!("kernel 'python3' cannot start: {} is missing", here.display());
+        let err = spawn_kernel(&spec, &argv, None, kernel_command(&spec, &argv, None)).unwrap_err();
+        assert_eq!(err.to_string(), want, "the spawn of a file that was removed");
+        assert_eq!(format!("{err:#}"), want, "one line, no spawn context");
+        // a spawn that fails for another reason keeps what was run: the interpreter is there and the
+        // directory the kernel is to run in is not
+        std::fs::write(&here, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&here, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nowhere = root.join("no-such-dir");
+        let err = spawn_kernel(&spec, &argv, Some(&nowhere), kernel_command(&spec, &argv, Some(&nowhere))).unwrap_err();
+        assert!(format!("{err:#}").contains("spawning") && !format!("{err:#}").contains("cannot start"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    // The shell gate, through a real socket (gate.rs has the rules). A fake
+    // kernel is the ROUTER end of a shell socket; the DEALER end is run by
+    // socket_owner as a start runs it.
+    struct ShellPair {
+        router: zeromq::RouterSocket,
+        out_tx: mpsc::UnboundedSender<ZmqMessage>,
+        events: mpsc::UnboundedReceiver<KernelEvent>,
+        pending: Arc<DashMap<String, oneshot::Sender<Value>>>,
+    }
+
+    async fn shell_pair(patience: Option<Duration>) -> ShellPair {
+        use zeromq::RouterSocket;
+        // a port the system picks as it binds: no other test can take it first
+        let mut router = RouterSocket::new();
+        let ep = router.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+        let mut dealer = DealerSocket::new();
+        dealer.connect(&ep).await.unwrap();
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        let (ev_tx, events) = mpsc::unbounded_channel::<KernelEvent>();
+        let pending = Arc::new(DashMap::new());
+        tokio::spawn(socket_owner(dealer, out_rx, KEY.to_vec(), ev_tx, "shell", Some(pending.clone()), None, patience));
+        ShellPair { router, out_tx, events, pending }
+    }
+
+    fn execute_msg(code: &str) -> (ZmqMessage, String) {
+        let m = Message::new("execute_request", "s", protocol::execute_request(code, false, true));
+        let id = m.header.msg_id.clone();
+        (frames_to_zmq(m.to_frames(KEY).unwrap()), id)
+    }
+
+    async fn kernel_gets(router: &mut zeromq::RouterSocket, within: Duration) -> Option<Message> {
+        let z = tokio::time::timeout(within, router.recv()).await.ok()?.ok()?;
+        Message::from_frames(zmq_to_frames(z), KEY).ok()
+    }
+
+    async fn kernel_replies(router: &mut zeromq::RouterSocket, req: &Message) {
+        let mut reply = Message::new("execute_reply", "kernel-session", json!({ "status": "ok", "execution_count": 1 }));
+        reply.identities = req.identities.clone();
+        reply.parent_header = serde_json::to_value(&req.header).unwrap();
+        router.send(frames_to_zmq(reply.to_frames(KEY).unwrap())).await.unwrap();
+    }
+
+    // K21 (G1-138): a request is sent only after the reply to the one before
+    // it. A kernel that reads its shell socket the way ipykernel 7 does can
+    // lose the wakeup of a request that arrives while it sends a reply, and
+    // then does not answer until something else wakes it; so a second
+    // execute_request that is sent before the first one's reply comes is the
+    // lost second execute. The fake kernel takes the first request, waits to
+    // see whether anything else reaches it before it replies, replies, and
+    // takes the second. Without the gate the second arrives at once.
+    #[tokio::test]
+    async fn k21_a_request_is_sent_only_after_the_reply_to_the_one_before() {
+        let mut p = shell_pair(Some(shell_gate::PATIENCE)).await;
+        let (a, a_id) = execute_msg("print('a')");
+        let (b, b_id) = execute_msg("print('b')");
+        p.out_tx.send(a).unwrap();
+        p.out_tx.send(b).unwrap();
+
+        let first = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the first request arrives");
+        assert_eq!(first.header.msg_id, a_id, "requests arrive in the order they were sent");
+        let early = kernel_gets(&mut p.router, Duration::from_millis(600)).await;
+        assert!(
+            early.is_none(),
+            "the second request reached the kernel while the reply to the first was still owed: {:?}",
+            early.map(|m| m.header.msg_id)
+        );
+        kernel_replies(&mut p.router, &first).await;
+        let second = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the second request arrives after the reply");
+        assert_eq!(second.header.msg_id, b_id);
+        kernel_replies(&mut p.router, &second).await;
+
+        // both replies reach the event channel, in order
+        let mut parents = Vec::new();
+        while parents.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(10), p.events.recv()).await {
+                Ok(Some(KernelEvent::ExecuteReply { parent_msg_id, .. })) => parents.push(parent_msg_id.unwrap_or_default()),
+                Ok(Some(_)) => {}
+                other => panic!("no execute_reply event: {other:?}"),
+            }
+        }
+        assert_eq!(parents, vec![a_id, b_id]);
+    }
+
+    // K22: the same socket when the kernel does not answer: the second
+    // request goes out after the patience, not never.
+    #[tokio::test]
+    async fn k22_a_request_goes_out_when_the_reply_before_it_does_not_come() {
+        let mut p = shell_pair(Some(Duration::from_millis(300))).await;
+        let (a, a_id) = execute_msg("while True: pass");
+        let (b, b_id) = execute_msg("print('b')");
+        p.out_tx.send(a).unwrap();
+        p.out_tx.send(b).unwrap();
+        let first = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the first request arrives");
+        assert_eq!(first.header.msg_id, a_id);
+        let t = Instant::now();
+        let second = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the second request arrives although no reply came");
+        assert_eq!(second.header.msg_id, b_id);
+        assert!(t.elapsed() >= Duration::from_millis(250), "it waited for the patience first: {:?}", t.elapsed());
+    }
+
+    // K23: messages that get no reply (comm traffic) are not held by a request
+    // in flight, so a cell that waits for a widget event gets it; one sent
+    // after a request that is held waits behind it, in order.
+    #[tokio::test]
+    async fn k23_comm_messages_are_not_held_by_a_request_in_flight() {
+        let mut p = shell_pair(Some(shell_gate::PATIENCE)).await;
+        let comm = |id: &str| {
+            let m = comm_message("s", "comm_msg", json!({ "comm_id": "c", "data": {} }), json!({}), Vec::new(), id.to_string());
+            frames_to_zmq(m.to_frames(KEY).unwrap())
+        };
+        let (a, _) = execute_msg("print('a')");
+        p.out_tx.send(a).unwrap();
+        let first = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the request arrives");
+        assert_eq!(first.header.msg_type, "execute_request");
+        p.out_tx.send(comm("m1")).unwrap();
+        let m1 = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("a comm message reaches the kernel while the request is in flight");
+        assert_eq!(m1.header.msg_id, "m1");
+
+        // a request that waits, and a comm message sent after it
+        let (b, b_id) = execute_msg("print('b')");
+        p.out_tx.send(b).unwrap();
+        p.out_tx.send(comm("m2")).unwrap();
+        assert!(
+            kernel_gets(&mut p.router, Duration::from_millis(600)).await.is_none(),
+            "the second request, or the comm message sent after it, reached the kernel while the first reply was owed"
+        );
+        kernel_replies(&mut p.router, &first).await;
+        let second = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the second request after the reply");
+        assert_eq!(second.header.msg_id, b_id);
+        let m2 = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("m2 after it");
+        assert_eq!(m2.header.msg_id, "m2");
+    }
+    // K24: a request whose reply a caller awaits (complete, inspect, the ready
+    // probe) goes through the gate as an execute does: its reply reaches the
+    // caller's oneshot, and it releases the request behind it.
+    #[tokio::test]
+    async fn k24_a_reply_a_caller_awaits_releases_the_request_behind_it() {
+        let mut p = shell_pair(Some(shell_gate::PATIENCE)).await;
+        let c = Message::new("complete_request", "s", json!({ "code": "pri", "cursor_pos": 3 }));
+        let c_id = c.header.msg_id.clone();
+        let (tx, rx) = oneshot::channel();
+        p.pending.insert(c_id.clone(), tx);
+        let (b, b_id) = execute_msg("print('b')");
+        p.out_tx.send(frames_to_zmq(c.to_frames(KEY).unwrap())).unwrap();
+        p.out_tx.send(b).unwrap();
+
+        let first = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the complete_request arrives");
+        assert_eq!(first.header.msg_type, "complete_request");
+        assert!(
+            kernel_gets(&mut p.router, Duration::from_millis(600)).await.is_none(),
+            "the execute_request reached the kernel while the complete_reply was owed"
+        );
+        let mut reply = Message::new("complete_reply", "kernel-session", json!({ "status": "ok", "matches": ["print"] }));
+        reply.identities = first.identities.clone();
+        reply.parent_header = serde_json::to_value(&first.header).unwrap();
+        p.router.send(frames_to_zmq(reply.to_frames(KEY).unwrap())).await.unwrap();
+
+        let content = tokio::time::timeout(Duration::from_secs(10), rx).await.expect("the reply is delivered").unwrap();
+        assert_eq!(content["matches"], json!(["print"]), "the awaiting caller gets the reply's content");
+        let second = kernel_gets(&mut p.router, Duration::from_secs(10)).await.expect("the execute_request follows the reply");
+        assert_eq!(second.header.msg_id, b_id);
     }
 }

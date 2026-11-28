@@ -59,7 +59,6 @@ J.config.remote.probehost = {
 local ssh_cmds = {}
 local probe_cmds = {}   -- the staleness probes specifically
 local orig_system = vim.system
-local orig_fn_system = vim.fn.system
 local uploaded = 0
 
 ---@diagnostic disable-next-line: duplicate-set-field
@@ -67,7 +66,8 @@ vim.system = function(cmd, opts, on_exit)
   local joined = table.concat(cmd, " ")
   local out = ""
   -- The local hash (install.lua sha256_of), told apart by argv's first word:
-  -- the upload's remote script names shasum too.
+  -- the upload's remote script names shasum too. It runs through the same
+  -- helper as the ssh calls (backend/async.lua), so it can go without a wait.
   if cmd[1] == "shasum" then
     _G.__shasums = (_G.__shasums or 0) + 1
     -- stand-in hash: the file's own bytes, so "v1" and "v2" differ
@@ -108,17 +108,6 @@ vim.system = function(cmd, opts, on_exit)
   local res = { stdout = out, code = 0, stderr = "" }
   if on_exit then on_exit(res) end
   return { wait = function() return res end }
-end
-
----@diagnostic disable-next-line: duplicate-set-field
-vim.fn.system = function(cmd)
-  local joined = type(cmd) == "table" and table.concat(cmd, " ") or tostring(cmd)
-  -- vim.v.shell_error is READ-ONLY, so it cannot be set directly. Run a
-  -- real trivial command through the original to make it 0, which is what
-  -- master_alive actually checks.
-  orig_fn_system({ "true" })
-  if joined:match("%-O check") then return "Master running" end
-  return ""
 end
 
 -- ensure_remote_binary is a local inside Connect.install; drive it the way
@@ -449,7 +438,6 @@ end
 
 -- ---- restore -----------------------------------------------------------
 vim.system = orig_system
-vim.fn.system = orig_fn_system
 vim.fn.stdpath = orig_stdpath
 RPC.spawn = orig_spawn
 vim.fn.delete(tmp, "rf")

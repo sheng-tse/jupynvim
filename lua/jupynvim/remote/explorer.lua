@@ -334,7 +334,8 @@ local function open_node(state, node)
   end
   vim.api.nvim_set_current_win(target)
   if node.name:sub(-6) == ".ipynb" then
-    J.use_remote(state.alias)
+    -- the open starts the backend itself, and never waits for it
+    J._activate_remote(state.alias)
     J.open(node.path, { alias = state.alias })
   else
     local uri = "jupynvim://" .. state.alias .. node.path
