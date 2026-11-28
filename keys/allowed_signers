@@ -7,3 +7,4 @@
 # The key that signs releases goes on a line with no option: some
 # ssh-keygen versions (OpenSSH 8.4, for one) skip a line that has one.
 # A retired key may stay, with a valid-before="YYYYMMDD" option.
+jupynvim-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDIRERcSF3hR3UEgx/nH7qLM8s3bcwt9RbeEpXMsOW8E
