@@ -14,7 +14,7 @@ import os
 # relay/gfx_fifo, relay/replay_cli and relay/vt_answers_per_hop; under diacritic_shift:
 # relay/replay_cli; under keep_temp: relay/hop_auto, relay/shm_unlinked,
 # relay/tap_frame_chunks_live, relay/tap_rules and relay/temp_unlinked. The faults group of
-# tests/vkitty_spec.py runs each list and asserts that every case in it fails.
+# tests/spec/vkitty/vkitty_spec.py runs each list and asserts that every case in it fails.
 FAULTS = {
     # the tokenizer stops recognizing DCS tmux; wrapped bodies stay DCS tokens, so no body is
     # forwarded, limited, timed out or refused. Every case that exercises the tmux hop fails under

@@ -8,8 +8,8 @@ beside this tools folder). Each subset is fontTools.subset over UNICODES with ev
 feature and the hinting kept. The same run writes SOURCE.txt (the source and subset sha256,
 the ranges, the fontTools version and the command) and OFL.txt (the SIL Open Font License 1.1
 with the copyright line of the font's name table, ID 0). The output is deterministic: a second
-run writes the same bytes. render/fonts_sha in tests/vkitty_spec.py checks the subset sha256
-values in SOURCE.txt.
+run writes the same bytes. render/fonts_sha in tests/spec/vkitty/vkitty_spec.py checks the subset
+sha256 values in SOURCE.txt.
 
 Exit status: 0 when every file was written, 2 on a usage error or a missing source font.
 """

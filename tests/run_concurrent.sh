@@ -8,7 +8,7 @@
 # costs no disk space where the file system can share blocks), so cargo
 # starts warm. Every copy starts at the same moment, in a process group of
 # its own (as a suite started on its own is), and makes its own run
-# (tests/lib/test_env.sh), so a green result shows that suites running side
+# (tests/lib/suite/test_env.sh), so a green result shows that suites running side
 # by side never see or touch each other's files, tmux servers, kernels or
 # processes. Two runs of one tree at once are not supported: lua_e2e changes
 # the time stamp of its tree's cross-build artifact and cargo locks its
@@ -66,12 +66,36 @@ remove_base() {
 # copy_tree SRC DST: the source tree without the build dir core/target,
 # without __pycache__ and node_modules anywhere, and without the top-level
 # examples playground and hidden dirs other than .github (version control
-# and local tool state, not part of the source).
+# and local tool state, not part of the source). Where SRC is a git work
+# tree, only what git lists there, the layout audit's own list (git_files
+# of tests/audit/layout_audit.py): a file the person hides through
+# .git/info/exclude or an excludes file stays out too. The copy has no
+# .git, so its layout audit reads its .gitignore files alone. With no list
+# (no .git, no git, git failing) the copy is the rest of the source tree.
 copy_tree() {
-  python3 -I -c '
-import os, shutil, sys
+  python3 -I -B -c '
+import os, shutil, sys, unicodedata
 src, dst = sys.argv[1], sys.argv[2]
 core = os.path.join(src, "core")
+
+def listed():
+    # every file git lists and each folder above one, in NFC (macOS may hand
+    # a name back decomposed); None with no list
+    sys.path.insert(0, os.path.join(src, "tests", "audit"))
+    try:
+        import layout_audit
+        files = layout_audit.git_files(src)
+    except Exception:
+        return None
+    if files is None:
+        return None
+    keep = set()
+    for rel in files:
+        parts = unicodedata.normalize("NFC", rel).split("/")
+        keep.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return keep
+
+keep = listed()
 
 def skip(d, names):
     out = {n for n in names if n in ("__pycache__", "node_modules")}
@@ -80,6 +104,10 @@ def skip(d, names):
                 or (n.startswith(".") and n != ".github" and os.path.isdir(os.path.join(d, n)))}
     elif d == core and "target" in names:
         out.add("target")
+    if keep is not None:
+        rel = os.path.relpath(d, src).replace(os.sep, "/")
+        head = "" if rel == "." else rel + "/"
+        out |= {n for n in names if unicodedata.normalize("NFC", head + n) not in keep}
     return out
 
 shutil.copytree(src, dst, symlinks=True, ignore=skip)

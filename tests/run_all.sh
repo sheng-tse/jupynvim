@@ -8,6 +8,7 @@
 #      top-level examples/ playground and the build output stay ignored)
 #      + audit_rules_spec.sh (the audit's rules for the node helpers under
 #      tests/ and the native library's Rust files, on made-up trees)
+#      + layout_audit.py (nothing loose outside the allowlist; tests/README.md)
 #   1. cargo test (Rust unit tests), then cargo build --release
 #      + the fake libraries the native tests load (cargo build --release --examples)
 #      + mathgrammar_spec.sh (the library's math grammar against its reference
@@ -78,7 +79,7 @@
 #      request goes to the notebook's own backend)
 #      + stream_writer_spec.lua (Kitty graphics written through nvim_ui_send,
 #      nothing sent for a gif out of view or a render that changed nothing)
-#      + lib/escape_scan.py --self-test (the scanner of cut escape sequences
+#      + lib/stream/escape_scan.py --self-test (the scanner of cut escape sequences
 #      the stream screen tests use, on streams with known answers)
 #      + stream_palette_spec.lua (the palette's background question behind
 #      gif frames in flight: their status answers are not taken for its own)
@@ -124,7 +125,7 @@
 #      start-up, a late setup() that moves nothing, a 'background' set right
 #      after VimEnter or inside a long vim.wait that stays, a terminal chain
 #      that answers the DSR before the OSC 11 question
-#      (tests/lib/reorder_pty.py), the canvas learned again when
+#      (tests/lib/palette/reorder_pty.py), the canvas learned again when
 #      'background' changes, with Neovim's handler alive and gone, the
 #      messages of the start-up and their hit-enter prompt still drawn, no
 #      screen drawn before a dashboard, and the question asked while Neovim
@@ -172,9 +173,9 @@
 #      test's cleanup had to stop one) and no leftover connection files
 #      (nothing in the run's kernel runtime dirs, $TMPDIR/jupynvim-<uid>
 #      among them, no old location $TMPDIR/jupynvim: every place is named
-#      in tests/lib/connfiles_left.py)
+#      in tests/lib/suite/connfiles_left.py)
 #
-# Every run is isolated (tests/lib/test_env.sh): its own run dir in the
+# Every run is isolated (tests/lib/suite/test_env.sh): its own run dir in the
 # caller's temp dir for TMPDIR, the XDG, Jupyter and IPython dirs and the
 # logs, its own python3 kernelspec and a private tmux server per screen test,
 # so two runs at once never share a path or a process. The user's own state
@@ -195,7 +196,7 @@ ROOT="$(pwd)"
 # Every run gets its own dirs (TMPDIR, XDG, Jupyter, IPython, logs), its own
 # python3 kernelspec and private tmux servers; the exit hook it installs
 # stops what is left of the run and removes the run dir.
-source "$ROOT/tests/lib/test_env.sh"
+source "$ROOT/tests/lib/suite/test_env.sh"
 
 PASS=0
 FAIL=0
@@ -276,12 +277,15 @@ set -u
 # ── 0. Isolation audit ──────────────────────────────────
 echo
 echo "── 0/6 isolation audit (static) ─"
-python3 -I "$ROOT/tests/isolation_audit.py" "$ROOT"
+python3 -I "$ROOT/tests/audit/isolation_audit.py" "$ROOT"
 section "isolation audit" "$?"
-bash "$ROOT/tests/gitignore_spec.sh"
+bash "$ROOT/tests/audit/gitignore_spec.sh"
 section "gitignore spec" "$?"
-bash "$ROOT/tests/audit_rules_spec.sh"
+bash "$ROOT/tests/audit/audit_rules_spec.sh"
 section "audit rules spec" "$?"
+# the layout: every file in the folder for its kind and area (tests/README.md)
+python3 -I "$ROOT/tests/audit/layout_audit.py" "$ROOT"
+section "layout audit" "$?"
 
 # ── 1. Rust ─────────────────────────────────────────────
 # The exit status is taken inside the subshell: outside it, PIPESTATUS only
@@ -304,7 +308,7 @@ section "cargo build" "$?"
 # The math grammar against its reference (node): the committed golden files
 # are regenerated and compared, and a fresh random corpus is held to the same.
 # Before the conda activation: it runs cargo, which must not see a conda env.
-bash "$ROOT/tests/mathgrammar_spec.sh"
+bash "$ROOT/tests/spec/markdown/mathgrammar_spec.sh"
 section "math grammar spec" "$?"
 
 # Now the conda env, for the Python deps.
@@ -315,15 +319,15 @@ set -u
 # ── 2. Backend integration + isolation spec ─────────────
 echo
 echo "── 2/6 backend integration (Python ↔ Rust binary) + connection files + isolation spec ─"
-python tests/backend_integration.py
+python tests/e2e/backend_integration.py
 section "backend integration" "$?"
-python tests/widget_protocol.py
+python tests/e2e/widget_protocol.py
 section "widget protocol" "$?"
-python tests/connfiles_spec.py
+python tests/e2e/connfiles_spec.py
 section "connection files" "$?"
-bash "$ROOT/tests/isolation_spec.sh"
+bash "$ROOT/tests/spec/suite/isolation_spec.sh"
 section "isolation spec" "$?"
-bash "$ROOT/tests/spec_out_spec.sh"
+bash "$ROOT/tests/spec/suite/spec_out_spec.sh"
 section "spec_out spec" "$?"
 
 # ── 3. Lua e2e ──────────────────────────────────────────
@@ -331,7 +335,7 @@ echo
 echo "── 3/6 lua e2e (headless nvim) ─"
 STATUS_FILE="$(mktemp "$TMPDIR/jupynvim_lua_status.XXXXXX")"
 JUPYNVIM_TEST_STATUS_FILE="$STATUS_FILE" \
-  nv --headless -u NONE -c "luafile $ROOT/tests/lua_e2e.lua" -c 'qa!' 2>&1
+  nv --headless -u NONE -c "luafile $ROOT/tests/e2e/lua_e2e.lua" -c 'qa!' 2>&1
 LUA_RC=$?
 if [ -f "$STATUS_FILE" ]; then
   status=$(head -n1 "$STATUS_FILE")
@@ -348,19 +352,19 @@ fi
 # ── 4. Cell-UI + markdown + remote-hl specs ─────────────
 echo
 echo "── 4/6 cell-ui + markdown + remote-hl specs (headless nvim) ─"
-ui_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/cellui_spec.lua" -c 'qa!' 2>&1)
+ui_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/spec/cells/cellui_spec.lua" -c 'qa!' 2>&1)
 echo "$ui_out" | grep -q "ALL CELL-UI CHECKS PASSED"; rc=$?
 spec_out cellui_spec "$rc" "$ui_out"
 section "cell-ui spec" "$rc"
-md_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/markdown_spec.lua" -c 'qa!' 2>&1)
+md_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/spec/markdown/markdown_spec.lua" -c 'qa!' 2>&1)
 echo "$md_out" | grep -q "ALL MARKDOWN CHECKS PASSED"; rc=$?
 spec_out markdown_spec "$rc" "$md_out"
 section "markdown spec" "$rc"
-co_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/cellops_spec.lua" -c 'qa!' 2>&1)
+co_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/spec/cells/cellops_spec.lua" -c 'qa!' 2>&1)
 echo "$co_out" | grep -q "ALL CELL-OPS CHECKS PASSED"; rc=$?
 spec_out cellops_spec "$rc" "$co_out"
 section "cell-ops spec" "$rc"
-hl_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/remote_hl_spec.lua" -c 'qa!' 2>&1)
+hl_out=$(nv --headless -u NONE -c "luafile $ROOT/tests/spec/remote/remote_hl_spec.lua" -c 'qa!' 2>&1)
 echo "$hl_out" | grep -q "ALL REMOTE-HL CHECKS PASSED"; rc=$?
 spec_out remote_hl_spec "$rc" "$hl_out"
 section "remote-hl spec" "$rc"
@@ -368,22 +372,22 @@ section "remote-hl spec" "$rc"
 # fails, so the exit code is the verdict. The trailing `cquit 3` only runs when
 # the spec never reached its own exit: a Lua error aborts the chunk, and with a
 # plain `qa!` there that crash used to count as a pass.
-for spec in remote_pick_open_spec remote_open_layout_spec dispatch_keys_spec deploy_probe_spec \
-            backend_startup_spec \
-            keymap_override_spec image_b64_spec reopen_lsp_spec edit_nav_spec \
-            multi_image_spec install_spec output_cache_spec stale_output_e2e output_view_spec \
-            html_table_spec \
-            config_comment_spec pixi_env_spec release_version_spec \
-            native_spec widget_spec widget_e2e palette_spec routing_spec \
-            stream_writer_spec stream_palette_spec; do
+for spec in spec/remote/remote_pick_open_spec spec/remote/remote_open_layout_spec spec/cells/dispatch_keys_spec spec/remote/deploy_probe_spec \
+            spec/backend/backend_startup_spec \
+            spec/cells/keymap_override_spec spec/outputs/image_b64_spec spec/lsp/reopen_lsp_spec spec/cells/edit_nav_spec \
+            spec/outputs/multi_image_spec spec/install/install_spec spec/outputs/output_cache_spec e2e/stale_output_e2e spec/outputs/output_view_spec \
+            spec/outputs/html_table_spec \
+            spec/outputs/config_comment_spec spec/backend/pixi_env_spec spec/install/release_version_spec \
+            spec/native/native_spec spec/widgets/widget_spec e2e/widget_e2e spec/palette/palette_spec spec/remote/routing_spec \
+            spec/stream/stream_writer_spec spec/stream/stream_palette_spec; do
   out=$(nv --headless -u NONE -c "luafile $ROOT/tests/$spec.lua" -c 'cquit 3' 2>&1)
   rc=$?
-  spec_out "$spec" "$rc" "$out"
-  section "$spec" "$rc"
+  spec_out "${spec##*/}" "$rc" "$out"
+  section "${spec##*/}" "$rc"
 done
 # the cut-sequence scanner the stream screen tests rely on, on streams with
 # known answers
-python3 -I "$ROOT/tests/lib/escape_scan.py" --self-test
+python3 -I "$ROOT/tests/lib/stream/escape_scan.py" --self-test
 section "escape scanner" "$?"
 
 # The headless Kitty graphics harness (tests/lib/vkitty): its own python,
@@ -393,7 +397,7 @@ section "escape scanner" "$?"
 # the screen test below about 55 s.
 source "$ROOT/tests/lib/vkitty/python.sh"
 if VK_PY="$(jnv_vkitty_python)"; then
-  vk_out=$("$VK_PY" -I "$ROOT/tests/vkitty_spec.py" 2>&1); vk_rc=$?
+  vk_out=$("$VK_PY" -I "$ROOT/tests/spec/vkitty/vkitty_spec.py" 2>&1); vk_rc=$?
   echo "$vk_out" | grep -E '^(FAIL|ok perf(clock)?/|[0-9]+ timed cases undecided)'
   echo "$vk_out" | tail -1
   section "vkitty spec" "$vk_rc"
@@ -404,59 +408,59 @@ fi
 # ── 5. Frame-layout (real rendered screen via tmux) ─────
 echo
 echo "── 5/6 frame-layout (tmux rendered screen) ─"
-bash "$ROOT/tests/frame_layout.sh"
+bash "$ROOT/tests/screen/cells/frame_layout.sh"
 section "frame layout" "$?"
-bash "$ROOT/tests/remote_hl_screen.sh"
+bash "$ROOT/tests/screen/remote/remote_hl_screen.sh"
 section "remote-hl screen" "$?"
-bash "$ROOT/tests/edit_nav_screen.sh"
+bash "$ROOT/tests/screen/cells/edit_nav_screen.sh"
 section "edit-nav screen" "$?"
-bash "$ROOT/tests/boundary_screen.sh"
+bash "$ROOT/tests/screen/cells/boundary_screen.sh"
 section "boundary screen" "$?"
-bash "$ROOT/tests/undo_screen.sh"
+bash "$ROOT/tests/screen/cells/undo_screen.sh"
 section "undo screen" "$?"
-bash "$ROOT/tests/output_view_screen.sh"
+bash "$ROOT/tests/screen/outputs/output_view_screen.sh"
 section "output-view screen" "$?"
-bash "$ROOT/tests/styler_screen.sh"
+bash "$ROOT/tests/screen/outputs/styler_screen.sh"
 section "styler screen" "$?"
-bash "$ROOT/tests/queued_screen.sh"
+bash "$ROOT/tests/screen/cells/queued_screen.sh"
 section "queued screen" "$?"
-bash "$ROOT/tests/native_screen.sh"
+bash "$ROOT/tests/screen/native/native_screen.sh"
 section "native screen" "$?"
-bash "$ROOT/tests/widget_screen.sh"
+bash "$ROOT/tests/screen/widgets/widget_screen.sh"
 section "widget screen" "$?"
-bash "$ROOT/tests/connfiles_screen.sh"
+bash "$ROOT/tests/screen/backend/connfiles_screen.sh"
 section "connection-files screen" "$?"
-bash "$ROOT/tests/palette_screen.sh"
+bash "$ROOT/tests/screen/palette/palette_screen.sh"
 section "palette screen" "$?"
-bash "$ROOT/tests/palette_terminal_screen.sh"
+bash "$ROOT/tests/screen/palette/palette_terminal_screen.sh"
 section "palette terminal screen" "$?"
-bash "$ROOT/tests/vkitty_screen.sh"
+bash "$ROOT/tests/screen/vkitty/vkitty_screen.sh"
 section "vkitty screen" "$?"
-bash "$ROOT/tests/routing_screen.sh"
+bash "$ROOT/tests/screen/remote/routing_screen.sh"
 section "routing screen" "$?"
-bash "$ROOT/tests/stream_order_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_order_screen.sh"
 section "stream-order screen" "$?"
-bash "$ROOT/tests/stream_backlog_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_backlog_screen.sh"
 section "stream-backlog screen" "$?"
-bash "$ROOT/tests/stream_suspend_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_suspend_screen.sh"
 section "stream-suspend screen" "$?"
-bash "$ROOT/tests/stream_stop_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_stop_screen.sh"
 section "stream-stop screen" "$?"
-bash "$ROOT/tests/stream_fair_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_fair_screen.sh"
 section "stream-fair screen" "$?"
-bash "$ROOT/tests/stream_detach_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_detach_screen.sh"
 section "stream-detach screen" "$?"
-bash "$ROOT/tests/stream_nomark_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_nomark_screen.sh"
 section "stream-nomark screen" "$?"
-bash "$ROOT/tests/stream_inject_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_inject_screen.sh"
 section "stream-inject screen" "$?"
-bash "$ROOT/tests/stream_edge_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_edge_screen.sh"
 section "stream-edge screen" "$?"
-bash "$ROOT/tests/stream_measure_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_measure_screen.sh"
 section "stream-measure screen" "$?"
-bash "$ROOT/tests/stream_remote_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_remote_screen.sh"
 section "stream-remote screen" "$?"
-bash "$ROOT/tests/stream_palette_screen.sh"
+bash "$ROOT/tests/screen/stream/stream_palette_screen.sh"
 section "stream-palette screen" "$?"
 
 # ── 6. Run hygiene ──────────────────────────────────────
@@ -468,7 +472,7 @@ section "stream-palette screen" "$?"
 # alone. It also checks that no connection files are left: nothing in the
 # run's kernel runtime dirs ($XDG_RUNTIME_DIR/jupynvim, the Jupyter runtime
 # dirs, $JUPYNVIM_RUNTIME_DIR/jupynvim, $TMPDIR/jupynvim-<uid> and the other
-# per-user names; the full list is in tests/lib/connfiles_left.py) and no
+# per-user names; the full list is in tests/lib/suite/connfiles_left.py) and no
 # old location $TMPDIR/jupynvim.
 echo
 echo "── 6/6 run hygiene ─"
@@ -476,8 +480,8 @@ leak=0
 if [ -s "$JNV_RUN_ROOT/leaks" ]; then
   echo "processes a test left running (its cleanup stopped them):"; cat "$JNV_RUN_ROOT/leaks"; leak=1
 fi
-python3 -I "$ROOT/tests/lib/run_procs.py" scan --grace 15 --kill || leak=1
-python3 -I "$ROOT/tests/lib/connfiles_left.py" || leak=1
+python3 -I "$ROOT/tests/lib/suite/run_procs.py" scan --grace 15 --kill || leak=1
+python3 -I "$ROOT/tests/lib/suite/connfiles_left.py" || leak=1
 section "no leftover processes" "$leak"
 
 # ── Summary ─────────────────────────────────────────────
@@ -487,6 +491,6 @@ echo "  RESULTS: $PASS passed, $FAIL failed"
 for s in "${SECTIONS[@]}"; do echo "    $s"; done
 echo "==================================================="
 
-# The exit hook from tests/lib/test_env.sh keeps this status and removes the
+# The exit hook from tests/lib/suite/test_env.sh keeps this status and removes the
 # run dir.
 exit $FAIL

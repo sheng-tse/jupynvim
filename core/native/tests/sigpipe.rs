@@ -8,7 +8,7 @@ use std::ffi::c_char;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
-use jupynvim::abi::*;
+use jupynvim::runtime::abi::*;
 use jupynvim::*;
 
 #[test]

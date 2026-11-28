@@ -54,7 +54,7 @@ M.FLAG_COPY = 256
 M.MAX_WORKERS = 64
 
 -- The declarations between the markers of core/native/include/jupynvim.h,
--- verbatim (tests/native_spec.lua compares them).
+-- verbatim (tests/spec/native/native_spec.lua compares them).
 M._CDEF = [[
 typedef struct jnv_ctx jnv_ctx;
 typedef struct jnv_buf { const uint8_t *ptr; size_t len; } jnv_buf;

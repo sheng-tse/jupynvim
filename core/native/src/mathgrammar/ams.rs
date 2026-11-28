@@ -1236,7 +1236,7 @@ mod tests {
 
     /// Deviation D11: what the text before a take-out ends with, and whether a blank stands in a take-out's place.
     /// Every value was printed by the oracle's own `tailOf` and `takeOut` on the same input
-    /// (`tests/mathgrammar/gen_cases.mjs`).
+    /// (`tests/lib/mathgrammar/gen_cases.mjs`).
     #[test]
     fn a_take_out_never_joins_what_it_stood_between() {
         let tails: &[(&str, Tail)] = &[
@@ -1353,7 +1353,7 @@ mod tests {
 
     /// Deviation D9: the numbering reads a body as the engines see it. Every value was printed by the oracle's own
     /// helper on the same input (`splitRowsAsSeen`, `endSeen`, `emptyAsSeen`, `firstSeen`, `removeSeenLabels` and the
-    /// label and skip-word steps of `rowsAsSeen` in `tests/mathgrammar/gen_cases.mjs`).
+    /// label and skip-word steps of `rowsAsSeen` in `tests/lib/mathgrammar/gen_cases.mjs`).
     #[test]
     fn rows_split_where_the_engines_see_a_break() {
         // nothing in a comment counts: a row break, a brace, an environment; an escaped % is no comment
@@ -1934,7 +1934,7 @@ mod tests {
     /// Deviation D6: every numbered environment in its own starred form for MathJax (but `flalign` unstarred, which
     /// MathJax draws with a `\tag`), the reference's forms (`align*` for `eqnarray`, `gather*` for `multline`,
     /// `flalign*`) for KaTeX and in `prepare_tex`. The texts are
-    /// `node tests/mathgrammar/gen_cases.mjs json --doc`'s `prepared`, `katex` and `mathjax` for the same
+    /// `node tests/lib/mathgrammar/gen_cases.mjs json --doc`'s `prepared`, `katex` and `mathjax` for the same
     /// source (`$$..$$` displays and `$..$` inlines); each row follows its `\\` directly (deviation D10).
     #[test]
     fn each_engine_gets_its_starred_forms() {

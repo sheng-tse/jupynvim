@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::Server;
 use crate::kernel::Kernel;
-use crate::kernelspec;
+use crate::kernel::kernelspec;
 use crate::widgets::Effect;
 
 /// The kernelspec for an interpreter handed over as `python_path`. Nothing is

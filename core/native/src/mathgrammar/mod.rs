@@ -326,7 +326,7 @@
 //!    drew KaTeX's own `\R`). Here [`KATEX_ONLY`] is the 246 control words that
 //!    KaTeX 0.16.21 predefines and LaTeX with amsmath and amssymb does not
 //!    define (8 of them are among the reference's ten), generated from KaTeX
-//!    and LaTeX by `tests/mathgrammar/gen_katex_only.mjs`; the text is lexed
+//!    and LaTeX by `tests/lib/mathgrammar/gen_katex_only.mjs`; the text is lexed
 //!    as KaTeX lexes it, so only a control word outside a comment and outside
 //!    `\verb` text counts, and the blanks between the parts of a definition
 //!    are KaTeX's (the reference's `\s` also skipped a no-break space, which
@@ -402,10 +402,10 @@
 //!
 //! The conformance checks compare the two on the named cases, the fixtures
 //! and fresh random corpora on every run of the suite (the golden files in
-//! `tests/mathgrammar/golden/`, which `core/native/tests/math_grammar.rs`
-//! reads, and the reference itself in `tests/mathgrammar_spec.sh`;
-//! `tests/mathgrammar/README.md` describes both). D5 to D11 are part of what
-//! they compare: the KaTeX text against `tests/mathgrammar/katex_rule.mjs`,
+//! `tests/lib/mathgrammar/golden/`, which `core/native/tests/math_grammar.rs`
+//! reads, and the reference itself in `tests/spec/markdown/mathgrammar_spec.sh`;
+//! `tests/lib/mathgrammar/README.md` describes both). D5 to D11 are part of what
+//! they compare: the KaTeX text against `tests/lib/mathgrammar/katex_rule.mjs`,
 //! the prepared TeX against the reference's own code with its reading of a
 //! label's tag changed for D8, the numbering of a `multline` for D7, its
 //! reading of rows, labels, tags and skip words for D9, its join of the

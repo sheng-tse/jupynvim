@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for the real-notebook screen tests of tests/vkitty_screen.sh.
+"""Checks for the real-notebook screen tests of tests/screen/vkitty/vkitty_screen.sh.
 
     checks.py grid   REC MARK CAP [--cursor X,Y]
     checks.py cuts   REC
@@ -27,14 +27,14 @@ cuts     prints one line, cuts=N splices=M tmux_drops=D body_other=B warnings=W,
                        outer terminal, outside its own grid
            warnings    the emulator's warnings (a count only)
          Always exit 0; the test asserts the values.
-case3    the rule of the plot_full screen case (tests/vkitty_screen.sh case 3), from the counts
-         `cuts` printed. Prints one line, fail=yes|no grid=run|skip tiles=run|skip. --writer yes
-         (the tree has one in-order writer): fail=yes when any of CUTS, SPLICES, DROPS or BODY is
-         not 0, and the grid and tile checks run. --writer no (a second writer may land inside the
-         editor's output): fail=no; the grid check is skipped when BODY is above 0 (foreign tokens
-         came out of passthrough bodies, drawn by the outer terminal outside tmux's grid); the tile
-         check is skipped when CUTS + DROPS + BODY + WARNS is above 0 (splices alone never skip:
-         behind tmux the character survives).
+case3    the rule of the plot_full screen case (tests/screen/vkitty/vkitty_screen.sh case 3), from
+         the counts `cuts` printed. Prints one line, fail=yes|no grid=run|skip tiles=run|skip.
+         --writer yes (the tree has one in-order writer): fail=yes when any of CUTS, SPLICES, DROPS
+         or BODY is not 0, and the grid and tile checks run. --writer no (a second writer may land
+         inside the editor's output): fail=no; the grid check is skipped when BODY is above 0
+         (foreign tokens came out of passthrough bodies, drawn by the outer terminal outside tmux's
+         grid); the tile check is skipped when CUTS + DROPS + BODY + WARNS is above 0 (splices alone
+         never skip: behind tmux the character survives).
 toprow   prints the row index (the diacritic that names the image row) of the first placeholder
          cell on the top screen row that carries one, or -1 when there is none.
 tiles    the emulator's render against the picture, one placeholder run at a time: the run's cells

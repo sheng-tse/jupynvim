@@ -1,7 +1,7 @@
-//! Reader of the golden case files written by `tests/mathgrammar/gen_cases.mjs`.
+//! Reader of the golden case files written by `tests/lib/mathgrammar/gen_cases.mjs`.
 //!
 //! The format (UTF-8; every length is a decimal byte count and each payload
-//! is followed by one `\n`) is described in `tests/mathgrammar/README.md`.
+//! is followed by one `\n`) is described in `tests/lib/mathgrammar/README.md`.
 //! The reader needs no JSON crate and no node: the files are committed.
 
 #![allow(dead_code)]
@@ -31,7 +31,7 @@ pub struct CaseMath {
     pub raw: String,
     /// `prepareTex` over the document's maths.
     pub prepared: String,
-    /// `katexNewcommand` (`tests/mathgrammar/katex_rule.mjs`, deviation D5) of `prepared`, one set of
+    /// `katexNewcommand` (`tests/lib/mathgrammar/katex_rule.mjs`, deviation D5) of `prepared`, one set of
     /// defined names per document.
     pub katex: String,
     /// The MathJax text: `prepareTex` with MathJax's starred forms of a numbered `eqnarray` and
@@ -273,9 +273,9 @@ pub fn esc(s: &str) -> String {
     out
 }
 
-/// `tests/mathgrammar/golden/<name>` of the repository.
+/// `tests/lib/mathgrammar/golden/<name>` of the repository.
 pub fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/mathgrammar/golden")
+        .join("../../tests/lib/mathgrammar/golden")
         .join(name)
 }

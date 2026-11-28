@@ -9,8 +9,8 @@ no Chrome at test time, and it is fast enough to run on every screen test.
 
 The pieces are used by:
 
-- `tests/vkitty_spec.py`: the synthetic spec. No tmux and no nvim, only byte streams the spec builds.
-- `tests/vkitty_screen.sh`: the same model against a real tmux 3.5a (a battery of VT streams) and
+- `tests/spec/vkitty/vkitty_spec.py`: the synthetic spec. No tmux and no nvim, only byte streams the spec builds.
+- `tests/screen/vkitty/vkitty_screen.sh`: the same model against a real tmux 3.5a (a battery of VT streams) and
   against a real notebook session (nvim, the backend, tmux), recorded by the relay.
 - `tests/run_all.sh`: runs both as two sections.
 
@@ -39,12 +39,12 @@ container with those packages (aarch64, 3.12), 390 cases. `python.sh` defines
 
 ```
 PY="$(jnv_vkitty_python)"            # after: source tests/lib/vkitty/python.sh
-"$PY" -I tests/vkitty_spec.py                       # every group
-"$PY" -I tests/vkitty_spec.py --only tokens,vt      # some groups, or group/case names
-"$PY" -I tests/vkitty_spec.py --list
-bash tests/vkitty_screen.sh                         # all screen cases (1 battery, 2 to 4 notebook,
+"$PY" -I tests/spec/vkitty/vkitty_spec.py                       # every group
+"$PY" -I tests/spec/vkitty/vkitty_spec.py --only tokens,vt      # some groups, or group/case names
+"$PY" -I tests/spec/vkitty/vkitty_spec.py --list
+bash tests/screen/vkitty/vkitty_screen.sh                         # all screen cases (1 battery, 2 to 4 notebook,
                                                     # 5 snapshot cursor, 6 writer rule)
-bash tests/vkitty_screen.sh 1                       # the battery only
+bash tests/screen/vkitty/vkitty_screen.sh 1                       # the battery only
 ```
 
 Every program of the harness runs under `python -I` and sets `sys.dont_write_bytecode` itself
@@ -441,7 +441,7 @@ An image is sampled bilinearly in linear light, because Ghostty's image textures
 
 ## The tmux differential test
 
-`battery.py` has named byte streams. For each one `tests/vkitty_screen.sh` runs a tmux 3.5a pane
+`battery.py` has named byte streams. For each one `tests/screen/vkitty/vkitty_screen.sh` runs a tmux 3.5a pane
 (80 x 24, raw mode), writes the stream, and compares the pane's `capture-pane` dump and cursor
 with the model: text, width, every style key, cursor. Every stream starts from a clear screen and
 ends with a cursor move to a known cell. A case that tmux and Ghostty draw differently is left out of
@@ -503,8 +503,8 @@ machine decides every limit.
 | Relay throughput, 20 MB of APC data | 1 s with `--respond none`, 2 s with `--respond ghostty` |
 | Render 160 x 50 at 2x with two images | 300 ms warm, 1 s cold |
 | One 624 x 528 image composite | 30 ms |
-| `tests/vkitty_spec.py` | 45 s of case time (measured 41 to 45 s at load averages of 6 to 30; 25 s before the relay and `g140` cases of the last rounds) |
-| `tests/vkitty_screen.sh` | 120 s (measured 50 s at load 10) |
+| `tests/spec/vkitty/vkitty_spec.py` | 45 s of case time (measured 41 to 45 s at load averages of 6 to 30; 25 s before the relay and `g140` cases of the last rounds) |
+| `tests/screen/vkitty/vkitty_screen.sh` | 120 s (measured 50 s at load 10) |
 
 ## Regenerating data
 

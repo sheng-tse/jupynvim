@@ -21,7 +21,7 @@ local M = {}
 
 -- The 297 row/column diacritics defined by the Kitty protocol, in protocol order
 -- (the same list as Ghostty 1.3.1 src/terminal/kitty/graphics_unicode.zig;
--- tests/vkitty_spec.py place/diacritics_match_lua and tests/lua_e2e.lua check it).
+-- tests/spec/vkitty/vkitty_spec.py place/diacritics_match_lua and tests/e2e/lua_e2e.lua check it).
 local DIACRITICS = {
   0x0305,0x030D,0x030E,0x0310,0x0312,0x033D,0x033E,0x033F,0x0346,0x034A,
   0x034B,0x034C,0x0350,0x0351,0x0352,0x0357,0x035B,0x0363,0x0364,0x0365,

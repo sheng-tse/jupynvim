@@ -8,7 +8,7 @@ Shared inputs for the markdown work (the math grammar, the markdown file view, t
 - `gauss.md`, `gauss.ipynb`: a short sample with one display math and one inline math, as a file and as a notebook with one markdown cell.
 - `math_battery_cases.json`: 82 one-line math cases as `[name, source]` pairs, each probing one rule of the math grammar (what opens and closes inline math, escaped dollars, the delimiters, environments, code that is never scanned).
 
-The math grammar tests read these files in place: `tests/mathgrammar/golden/fixtures.cases` and `battery.cases` are generated from them (see `tests/mathgrammar/README.md`), and `core/native/tests/math_grammar_perf.rs` times the grammar on `md-fixture.md`. A test of the markdown work reads this folder and does not copy the files.
+The math grammar tests read these files in place: `tests/lib/mathgrammar/golden/fixtures.cases` and `battery.cases` are generated from them (see `tests/lib/mathgrammar/README.md`), and `core/native/tests/math_grammar_perf.rs` times the grammar on `md-fixture.md`. A test of the markdown work reads this folder and does not copy the files.
 
 The files are copies of the reference inputs and must stay byte for byte identical. A change needs the golden files regenerated and the lines below updated:
 

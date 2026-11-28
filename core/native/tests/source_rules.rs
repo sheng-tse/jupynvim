@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jupynvim::abi::C_CONSTANTS;
+use jupynvim::runtime::abi::C_CONSTANTS;
 
 const BEGIN: &str = "/* JNV-CDEF-BEGIN */";
 const END: &str = "/* JNV-CDEF-END */";
@@ -202,7 +202,7 @@ fn once(hay: &str, needle: &str, what: &str) -> usize {
 /// are checked here, in the text.
 #[test]
 fn the_pools_seqcst_pair_keeps_its_order_and_strength() {
-    let src = read("src/pool.rs");
+    let src = read("src/runtime/pool.rs");
 
     let submit = fn_source(&src, "pub unsafe fn submit(");
     let push = once(&submit, "sh.inbox.compare_exchange_weak(head, node, Ordering::SeqCst", "submit's push");

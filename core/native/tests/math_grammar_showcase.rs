@@ -3,11 +3,11 @@
 //! `MK-16` (code, HTML and leftover dollars never read as math, and AMS numbering, in the fixture sections
 //! that mix markdown and math and in documents of its own) and `MD-18` (TeX that reaches MathJax
 //! unchanged). Every row runs its own comparison against the reference grammar's output, which the
-//! committed golden case files hold (`tests/mathgrammar/golden/`), and prints `showcase <ID> ok` when it
+//! committed golden case files hold (`tests/lib/mathgrammar/golden/`), and prints `showcase <ID> ok` when it
 //! passes. No row needs a reference image: they are conformance and text comparisons.
 //!
 //! Every expected literal below was printed by the reference
-//! (`node tests/mathgrammar/gen_cases.mjs json [--doc] < source`), never written from reasoning about the
+//! (`node tests/lib/mathgrammar/gen_cases.mjs json [--doc] < source`), never written from reasoning about the
 //! grammar. A row whose comparison spans two tests (`MG-04`, `MG-15`) prints its line when both have passed.
 //! A test prints its lines together after a line feed, so each starts a line even when libtest has just
 //! written `test <name> ... ` (one test thread): `grep -c '^showcase .* ok$'` counts the rows that passed.

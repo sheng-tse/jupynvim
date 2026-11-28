@@ -14,7 +14,7 @@ use std::process::exit;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
-use jupynvim::abi::*;
+use jupynvim::runtime::abi::*;
 use jupynvim::*;
 
 /// fd 2 redirected to a pipe; holds the saved fd 2 and the pipe's read end.

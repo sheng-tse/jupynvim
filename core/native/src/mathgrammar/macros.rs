@@ -31,7 +31,7 @@
 //!   argument of another command, such as `\text{..}`, or a macro body) that
 //!   `%` was read as a comment already. The rule reads every address the
 //!   first way: telling the two apart takes the argument count of every
-//!   command, and it is a known gap (`tests/mathgrammar/README.md`, which has
+//!   command, and it is a known gap (`tests/lib/mathgrammar/README.md`, which has
 //!   a second one: an address read after a word KaTeX takes as one token, in
 //!   `\let\lk\url` or a body without braces). The rule follows a KaTeX
 //!   error only inside this scan, where KaTeX's reading of the argument fails
@@ -2545,7 +2545,7 @@ mod tests {
 
     /// The parts of a definition and the address of `\url`, `\href` and
     /// `\includegraphics` are read as KaTeX's lexer reads them, on the TeX
-    /// itself (the rows are the output of `tests/mathgrammar/katex_rule.mjs`):
+    /// itself (the rows are the output of `tests/lib/mathgrammar/katex_rule.mjs`):
     /// a braced name is exactly one token, a `\verb` token where the name
     /// should be claims nothing, and a `%` in an address starts no comment.
     /// Each row is one document, its maths typeset in order with one set of

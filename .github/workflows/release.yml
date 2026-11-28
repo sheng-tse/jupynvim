@@ -151,11 +151,11 @@ jobs:
           out="dist/libjupynvim-${{ matrix.target }}.${{ matrix.ext }}"
           cp "core/target/${{ matrix.target }}/release/libjupynvim.${{ matrix.ext }}" "$out"
           glibc="${{ matrix.glibc }}"
-          python3 tests/lib/native_artifact.py "$out" --target ${{ matrix.target }} ${glibc:+--max-glibc $glibc}
+          python3 tests/lib/native/native_artifact.py "$out" --target ${{ matrix.target }} ${glibc:+--max-glibc $glibc}
           cflags=""; ldl=""; run=""
           if [ "${{ matrix.arch }}" = x86_64 ]; then cflags="-arch x86_64"; run="arch -x86_64"; fi
           if [ "$(uname -s)" = Linux ]; then ldl="-ldl"; fi
-          cc -std=gnu99 -Wall -Wextra -Werror $cflags -I core/native/include tests/native/abi_check.c -o "$RUNNER_TEMP/abi_check" $ldl
+          cc -std=gnu99 -Wall -Wextra -Werror $cflags -I core/native/include tests/lib/native/abi_check.c -o "$RUNNER_TEMP/abi_check" $ldl
           # The installer wants the library to report the plugin's version,
           # the first version line of core/Cargo.toml.
           version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' core/Cargo.toml | head -n 1)

@@ -31,8 +31,8 @@ relay is gone) it exits 3 with no report and no error line. An exception sends o
 exits 1. The worker ignores SIGINT and SIGHUP and runs in a session of its own, so a terminal's
 signals do not reach it; the relay stops it by its pid only.
 
-Not meant to be run by hand: tests/vkitty_spec.py drives it (relay/live_protocol) and the relay
-starts it.
+Not meant to be run by hand: tests/spec/vkitty/vkitty_spec.py drives it (relay/live_protocol) and
+the relay starts it.
 """
 import sys
 

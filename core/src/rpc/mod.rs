@@ -95,7 +95,7 @@ impl Server {
     pub async fn run_stdio(self: Arc<Self>) -> Result<()> {
         // Remove what earlier backends that did not exit cleanly left in the
         // runtime dirs, off the RPC path (never awaited).
-        crate::connfile::spawn_sweep_at_start();
+        crate::kernel::connfile::spawn_sweep_at_start();
 
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Mp>();
         *self.out_tx.lock().await = Some(out_tx.clone());
@@ -198,7 +198,7 @@ impl Server {
         // deterministic; Child::kill_on_drop during runtime teardown is not.
         self.shutdown_kernels().await;
         // Then this backend's runtime dir (its kernels' dirs are in it).
-        crate::connfile::shutdown();
+        crate::kernel::connfile::shutdown();
         Ok(())
     }
 

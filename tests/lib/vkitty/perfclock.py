@@ -1,4 +1,4 @@
-"""The clock of the timed cases of tests/vkitty_spec.py (not an entry point).
+"""The clock of the timed cases of tests/spec/vkitty/vkitty_spec.py (not an entry point).
 
 A timing limit is only as good as the measurement it is compared with, and a shared machine slows
 a measurement without any change to the code: the process waits for a CPU, or runs on the slow

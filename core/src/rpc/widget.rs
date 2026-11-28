@@ -196,7 +196,7 @@ mod tests {
 
     use super::super::Server;
     use crate::kernel::{CommSender, KernelEvent};
-    use crate::protocol::Message;
+    use crate::kernel::protocol::Message;
     use crate::session::Session;
     use crate::widgets::{Effect, TARGET, VIEW_MIME};
 

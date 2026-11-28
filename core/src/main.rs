@@ -10,13 +10,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-mod connfile;
-mod guard;
 mod kernel;
-mod kernelspec;
 mod kitty;
 mod notebook;
-mod protocol;
 mod rpc;
 mod session;
 mod widgets;
@@ -32,7 +28,7 @@ fn main() -> Result<()> {
     }
     // The kernel guard process (guard.rs): no runtime, no logging setup.
     if args.get(1).is_some_and(|a| a == "--guard") {
-        return guard::run(&args[2..]);
+        return kernel::guard::run(&args[2..]);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

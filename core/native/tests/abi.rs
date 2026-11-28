@@ -10,7 +10,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use jupynvim::abi::*;
+use jupynvim::runtime::abi::*;
 use jupynvim::*;
 
 #[path = "support/minijson.rs"]

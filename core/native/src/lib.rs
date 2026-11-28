@@ -11,20 +11,16 @@
 //! caller: a panic is caught and becomes a status with its message.
 //!
 //! The exports below are the header's functions, one each, in header order.
-//! Each body runs inside [`panic::guard`] and answers a safe default (NULL,
+//! Each body runs inside [`runtime::panic::guard`] and answers a safe default (NULL,
 //! 0, -1 or `JNV_PANIC`) should anything inside panic. A NULL context is
 //! accepted everywhere: `jnv_wake_fd` -1, `jnv_workers` 0, `jnv_close` does
 //! nothing, `jnv_call`, `jnv_submit` and `jnv_cancel` `JNV_EINVAL`,
 //! `jnv_poll` 0. A context pointer after `jnv_close` is freed memory and is
 //! never passed again.
 
-pub mod abi;
-pub mod jobs;
 pub mod mathgrammar;
 pub mod palette;
-pub mod panic;
-pub mod pool;
-pub mod wake;
+pub mod runtime;
 
 use std::ffi::c_char;
 use std::os::fd::{IntoRawFd, OwnedFd};
@@ -32,10 +28,10 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
-use abi::{JnvBuf, JnvDone, CANCELLED, EINVAL, EKIND, ERR, OK, PANIC, SIZEOF_BUF, SIZEOF_DONE};
-use jobs::{JobCx, JobErr};
-use panic::guard;
-use pool::{lock, Pool};
+use runtime::abi::{JnvBuf, JnvDone, CANCELLED, EINVAL, EKIND, ERR, OK, PANIC, SIZEOF_BUF, SIZEOF_DONE};
+use runtime::jobs::{JobCx, JobErr};
+use runtime::panic::guard;
+use runtime::pool::{lock, Pool};
 
 /// `jnv_ctx`: a worker pool, and the wake socket's read end until the
 /// caller takes it with `jnv_wake_fd` (closed with the context otherwise).
@@ -51,7 +47,7 @@ static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 /// `(major << 16) | minor`: ABI 1.1.
 #[no_mangle]
 pub extern "C" fn jnv_abi_version() -> u32 {
-    guard(|| (abi::ABI_MAJOR << 16) | abi::ABI_MINOR).unwrap_or(0)
+    guard(|| (runtime::abi::ABI_MAJOR << 16) | runtime::abi::ABI_MINOR).unwrap_or(0)
 }
 
 /// The library's version (the plugin's), a static NUL-terminated string.
@@ -75,13 +71,13 @@ pub extern "C" fn jnv_sizeof(which: u32) -> usize {
 /// 1 when this library runs `kind`, else 0.
 #[no_mangle]
 pub extern "C" fn jnv_kind_supported(kind: u32) -> i32 {
-    guard(|| jobs::supported(kind) as i32).unwrap_or(0)
+    guard(|| runtime::jobs::supported(kind) as i32).unwrap_or(0)
 }
 
 /// Buffers handed out and not yet freed, process wide.
 #[no_mangle]
 pub extern "C" fn jnv_live_buffers() -> u64 {
-    guard(abi::live).unwrap_or(0)
+    guard(runtime::abi::live).unwrap_or(0)
 }
 
 /// Free a buffer the library returned. NULL does nothing.
@@ -91,7 +87,7 @@ pub extern "C" fn jnv_live_buffers() -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn jnv_buf_free(buf: *mut JnvBuf) {
     // SAFETY: the caller's contract above.
-    let _ = guard(|| unsafe { abi::buf_free(buf) });
+    let _ = guard(|| unsafe { runtime::abi::buf_free(buf) });
 }
 
 /// Open a context with `workers` worker threads (0: automatic, 1 to 64
@@ -117,7 +113,7 @@ pub unsafe extern "C" fn jnv_open(workers: u32, err: *mut *mut JnvBuf) -> *mut J
         Ok(Err(msg)) | Err(msg) => {
             if !err.is_null() {
                 // SAFETY: as above.
-                unsafe { *err = abi::error_buf(&msg) };
+                unsafe { *err = runtime::abi::error_buf(&msg) };
             }
             null_mut()
         }
@@ -194,7 +190,7 @@ pub unsafe extern "C" fn jnv_call(
         Err(msg) => {
             if !out.is_null() {
                 // SAFETY: valid for a write (the caller's contract).
-                unsafe { *out = abi::error_buf(&msg) };
+                unsafe { *out = runtime::abi::error_buf(&msg) };
             }
             PANIC
         }
@@ -213,13 +209,13 @@ unsafe fn call(ctx: *mut JnvCtx, kind: u32, data: *const c_char, len: usize, out
     let put = |bytes: Vec<u8>| {
         if !out.is_null() {
             // SAFETY: as above.
-            unsafe { *out = abi::buf_from_vec(bytes) };
+            unsafe { *out = runtime::abi::buf_from_vec(bytes) };
         }
     };
     if ctx.is_null() || (data.is_null() && len > 0) {
         return EINVAL;
     }
-    if !jobs::supported(kind) {
+    if !runtime::jobs::supported(kind) {
         put(format!("unsupported job kind {kind}").into_bytes());
         return EKIND;
     }
@@ -230,7 +226,7 @@ unsafe fn call(ctx: *mut JnvCtx, kind: u32, data: *const c_char, len: usize, out
         unsafe { std::slice::from_raw_parts(data as *const u8, len) }
     };
     let cancel = AtomicBool::new(false);
-    match jobs::run(kind, input, &JobCx { cancel: &cancel }) {
+    match runtime::jobs::run(kind, input, &JobCx { cancel: &cancel }) {
         Ok(Some(v)) => {
             put(v);
             OK
@@ -320,7 +316,7 @@ pub unsafe extern "C" fn jnv_poll(ctx: *mut JnvCtx, out: *mut JnvDone, cap: usiz
         let done = c.pool.poll(cap);
         let n = done.len();
         for (i, d) in done.into_iter().enumerate() {
-            let result = d.result.map(abi::buf_from_vec).unwrap_or(null_mut());
+            let result = d.result.map(runtime::abi::buf_from_vec).unwrap_or(null_mut());
             // SAFETY: i < n <= cap, and out is valid for cap writes.
             unsafe { out.add(i).write(JnvDone { job: d.job, kind: d.kind, status: d.status, result }) };
         }
