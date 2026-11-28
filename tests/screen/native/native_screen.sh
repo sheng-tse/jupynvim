@@ -3,7 +3,9 @@
 # files it ships as.
 #
 #   N1  the artifact checker (tests/lib/native/native_artifact.py): its self-test,
-#       then the library cargo built for this host
+#       then the library cargo built for this host, and the web engine's
+#       helper (jupynvim-web) as the executable the release ships: its
+#       dependencies and at most 8 MiB
 #   N2  tests/lib/native/abi_check.c loads the library the way LuaJIT does and
 #       checks its C ABI; control: it fails on a fake with the wrong ABI
 #   N3  typed text shows at once while a 1.5 s job runs on a worker thread;
@@ -155,6 +157,10 @@ holds "N1 native_artifact.py --self-test passes (rc $rc)" '[ "$rc" -eq 0 ]'
 out="$(python3 -I "$ROOT/tests/lib/native/native_artifact.py" "$LIB" --host 2>&1)"; rc=$?
 printf '%s\n' "$out"
 holds "N1 native_artifact.py passes the library built for this host (rc $rc)" \
+  '[ "$rc" -eq 0 ] && printf "%s\n" "$out" | grep -qx "ALL ARTIFACT CHECKS PASSED"'
+out="$(python3 -I "$ROOT/tests/lib/native/native_artifact.py" "$ROOT/core/target/release/jupynvim-web" --exe --host --max-size 8 2>&1)"; rc=$?
+printf '%s\n' "$out"
+holds "N1 native_artifact.py passes the web engine helper built for this host (--exe, at most 8 MiB) (rc $rc)" \
   '[ "$rc" -eq 0 ] && printf "%s\n" "$out" | grep -qx "ALL ARTIFACT CHECKS PASSED"'
 
 # ── N2 the C ABI, loaded as LuaJIT loads it ─────────────

@@ -1,0 +1,18 @@
+<!doctype html>
+<!--jnv-fake {"w":200,"h":100,"color":"#1a1b26","echo":true}-->
+<html><head><meta charset="utf-8"><title>spin live</title>
+<style>html,body{margin:0;padding:0}#wrap{width:200px;height:100px;background:#1a1b26}</style>
+</head><body><div id="wrap"></div>
+<script>
+function spin(ms, done) {
+  var end = performance.now() + ms, ch = new MessageChannel();
+  ch.port1.onmessage = function () {
+    var stop = Math.min(end, performance.now() + 20);
+    while (performance.now() < stop) {}
+    if (performance.now() < end) { ch.port2.postMessage(0); } else { ch.port1.close(); done(); }
+  };
+  ch.port2.postMessage(0);
+}
+jupynvim.onmessage = function (v) { if (v && v.spin) { spin(v.spin, function () {}); } };
+</script>
+</body></html>

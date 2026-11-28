@@ -1,0 +1,14 @@
+<!doctype html>
+<!--jnv-fake {"w":1600,"h":400,"color":"#000000"}-->
+<html><head><meta charset="utf-8"><title>steps</title>
+<style>
+html,body{margin:0;padding:0}
+/* A layer under everything that is slow to raster: a blurred gradient
+   covering the whole viewport, so the engine's frames lag its page. */
+#bg{position:fixed;left:-48px;top:-48px;right:-48px;bottom:-48px;
+  background:repeating-linear-gradient(37deg,#f7768e 0,#9ece6a 7px,#7aa2f7 13px,#e0af68 19px,#bb9af7 29px),
+             repeating-radial-gradient(circle at 30% 40%,#1a1b26 0,#414868 11px,#24283b 23px);
+  background-blend-mode:difference;filter:blur(24px)}
+#b{position:absolute;left:0;top:0;width:200px;height:120px;background:#000000}
+</style>
+</head><body><div id="bg"></div><div id="b"></div></body></html>

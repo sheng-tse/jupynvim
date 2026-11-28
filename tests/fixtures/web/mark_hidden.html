@@ -1,0 +1,15 @@
+<!doctype html>
+<!--jnv-fake {"w":1600,"h":400,"color":"#000000"}-->
+<html><head><meta charset="utf-8"><title>steps, sentinel hidden</title>
+<style>
+html,body{margin:0;padding:0}
+#bg{position:fixed;left:-48px;top:-48px;right:-48px;bottom:-48px;
+  background:repeating-linear-gradient(37deg,#f7768e 0,#9ece6a 7px,#7aa2f7 13px,#e0af68 19px,#bb9af7 29px),
+             repeating-radial-gradient(circle at 30% 40%,#1a1b26 0,#414868 11px,#24283b 23px);
+  background-blend-mode:difference;filter:blur(24px)}
+#b{position:absolute;left:0;top:0;width:200px;height:120px;background:#000000}
+</style>
+<!-- A page whose own CSS hides anything placed in the top layer or after
+     its body: an engine that marks its frames there cannot see its mark. -->
+<style>[popover]{display:none !important} html > :not(head):not(body){display:none !important}</style>
+</head><body><div id="bg"></div><div id="b"></div></body></html>

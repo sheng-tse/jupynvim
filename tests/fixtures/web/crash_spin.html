@@ -1,0 +1,27 @@
+<!doctype html>
+<!--jnv-fake {"w":100,"h":40,"ready_ms":300,"color":"#9ece6a"}-->
+<html><head><meta charset="utf-8"><title>crash spin</title>
+<style>html,body{margin:0;padding:0}#late{width:100px;height:40px;background:#9ece6a}</style>
+</head><body>
+<script>
+function spin(ms, done) {
+  var end = performance.now() + ms, ch = new MessageChannel();
+  ch.port1.onmessage = function () {
+    var stop = Math.min(end, performance.now() + 20);
+    while (performance.now() < stop) {}
+    if (performance.now() < end) { ch.port2.postMessage(0); } else { ch.port1.close(); done(); }
+  };
+  ch.port2.postMessage(0);
+}
+jupynvim.ready(new Promise(function (resolve) {
+  addEventListener('load', function () {
+    spin(4000, function () {
+      var d = document.createElement('div');
+      d.id = 'late';
+      document.body.appendChild(d);
+      resolve();
+    });
+  });
+}));
+</script>
+</body></html>

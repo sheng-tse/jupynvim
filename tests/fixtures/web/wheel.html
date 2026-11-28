@@ -1,0 +1,107 @@
+<!doctype html>
+<!--jnv-fake {"w":200,"h":200,"color":"#24283b"}-->
+<html><head><meta charset="utf-8"><title>wheel</title>
+<style>
+html,body{margin:0;padding:0}
+#s{width:200px;height:100px;overflow:auto;background:#24283b}
+#t{width:4000px;height:4000px}
+#f{display:block;width:200px;height:100px;border:0;margin:0;padding:0}
+</style>
+<script>
+// Each document (this one and its frame) records every trusted wheel on
+// its scroller #s, once the scroll it makes has settled, as [deltaX,
+// deltaY, deltaMode, wheelDeltaY, scrollLeft, scrollTop]: settled is the
+// first animation frame whose offsets differ from the last record's and
+// equal the ones of the frame before (or of the event), or 1 s after the
+// event. jnvWheels() is the list; jnvWheelWait(n) resolves to it once it
+// holds n records (or after 3 s). The frame's are frames[0].jnvWheels.
+// jnvWheelSum() is the [deltaX, deltaY] sum of every trusted wheel at its
+// dispatch (an engine may join wheels sent in a burst into one event, whose
+// deltas are then theirs together); jnvSettled() resolves to the scroller's
+// [scrollLeft, scrollTop] once they stayed the same for 30 animation frames
+// (or after 3 s).
+function jnvRecord(w) {
+  var s = w.document.getElementById('s'), L = [], waiting = [], last = [0, 0], sum = [0, 0];
+  function wake() {
+    var ws = waiting;
+    waiting = [];
+    ws.forEach(function (f) { f(); });
+  }
+  s.addEventListener('wheel', function (e) {
+    if (!e.isTrusted) {
+      return;
+    }
+    sum[0] += e.deltaX;
+    sum[1] += e.deltaY;
+    var r = [e.deltaX, e.deltaY, e.deltaMode, e.wheelDeltaY];
+    var t0 = w.performance.now(), prev = [s.scrollLeft, s.scrollTop];
+    function step() {
+      var now = [s.scrollLeft, s.scrollTop];
+      var moved = now[0] !== last[0] || now[1] !== last[1];
+      var still = now[0] === prev[0] && now[1] === prev[1];
+      if ((moved && still) || w.performance.now() - t0 > 1000) {
+        last = now;
+        L.push(r.concat(now));
+        wake();
+        return;
+      }
+      prev = now;
+      w.requestAnimationFrame(step);
+    }
+    w.requestAnimationFrame(step);
+  }, { passive: true });
+  w.jnvWheels = function () { return L; };
+  w.jnvWheelSum = function () { return sum; };
+  w.jnvSettled = function () {
+    return new w.Promise(function (resolve) {
+      var t0 = w.performance.now(), prev = null, same = 0;
+      function step() {
+        var now = [s.scrollLeft, s.scrollTop];
+        same = prev && now[0] === prev[0] && now[1] === prev[1] ? same + 1 : 0;
+        prev = now;
+        if (same >= 30 || w.performance.now() - t0 > 3000) {
+          resolve(now);
+        } else {
+          w.requestAnimationFrame(step);
+        }
+      }
+      w.requestAnimationFrame(step);
+    });
+  };
+  w.jnvWheelWait = function (n) {
+    return new w.Promise(function (resolve) {
+      var t = w.setTimeout(function () { resolve(L); }, 3000);
+      function check() {
+        if (L.length >= n) {
+          w.clearTimeout(t);
+          resolve(L);
+        } else {
+          waiting.push(check);
+        }
+      }
+      check();
+    });
+  };
+}
+</script>
+</head><body><div id="s"><div id="t"></div></div><iframe id="f" srcdoc="<!doctype html><html><head><style>html,body{margin:0;padding:0}#s{width:200px;height:100px;overflow:auto;background:#1a1b26}#t{width:4000px;height:4000px}</style></head><body><div id='s'><div id='t'></div></div><script>parent.jnvRecord(window);</script></body></html>"></iframe>
+<script>
+jnvRecord(window);
+// Resolves once the frame records too.
+window.jnvFrameReady = function () {
+  return new Promise(function (resolve) {
+    (function check() {
+      var f = null;
+      try {
+        f = frames[0] && frames[0].jnvWheels ? frames[0] : null;
+      } catch (e) {}
+      if (f) {
+        resolve(true);
+      } else {
+        setTimeout(check, 10);
+      }
+    })();
+  });
+};
+</script>
+</body></html>

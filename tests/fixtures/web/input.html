@@ -1,0 +1,27 @@
+<!doctype html>
+<!--jnv-fake {"w":300,"h":180,"color":"#24283b"}-->
+<html><head><meta charset="utf-8"><title>input</title>
+<style>
+html,body{margin:0;padding:0}
+#i{display:block;box-sizing:border-box;width:200px;height:30px;margin:0;border:0;padding:0 4px;font:16px Helvetica, Arial, sans-serif}
+#s{width:300px;height:150px;overflow:auto;background:#24283b}
+#t{height:3000px}
+</style>
+</head><body><input id="i"><div id="s"><div id="t"></div></div>
+<script>
+var L = [];
+['mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'input', 'wheel'].forEach(function (t) {
+  document.addEventListener(t, function (e) {
+    L.push({ t: t, trusted: e.isTrusted, x: e.clientX, y: e.clientY, key: e.key, code: e.code });
+  }, true);
+});
+window.jnvLog = function () {
+  return {
+    log: L,
+    value: document.getElementById('i').value,
+    focus: document.activeElement ? document.activeElement.id : null,
+    scroll: document.getElementById('s').scrollTop
+  };
+};
+</script>
+</body></html>

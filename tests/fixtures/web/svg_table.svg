@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">
+<!-- A table and an image in a foreignObject: HTML the built-in SVG renderer does not lay out. -->
+<foreignObject x="0" y="0" width="200" height="100">
+<table xmlns="http://www.w3.org/1999/xhtml" style="border-collapse:collapse;border-spacing:0;margin:0;padding:0">
+<tr>
+<td style="width:100px;height:50px;padding:0;vertical-align:top;background:#ff0000"></td>
+<td style="width:100px;height:50px;padding:0;vertical-align:top;background:#00ff00"></td>
+</tr>
+<tr>
+<td style="width:100px;height:50px;padding:0;vertical-align:top;background:#0000ff"></td>
+<td style="width:100px;height:50px;padding:0;vertical-align:top;background:#ffff00"><img style="display:block" width="20" height="20" alt="" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAAGklEQVR42mP4z/CfbMQwqnlU86jmUc0DqxkAQckdDqxbOjUAAAAASUVORK5CYII="/></td>
+</tr>
+</table>
+</foreignObject>
+</svg>

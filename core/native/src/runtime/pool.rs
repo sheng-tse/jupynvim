@@ -143,6 +143,12 @@ pub(crate) struct Shared {
     /// Set by close under `q`; a submit that sees it is refused.
     closed: AtomicBool,
     done: Mutex<VecDeque<Done>>,
+    /// Completions `poll` has handed out so far. Changed only under
+    /// `done`, so a post reads its place from it there.
+    taken: AtomicU64,
+    /// Completions handed out before the latest `poll` began (see
+    /// [`PoolHandle::handled`]).
+    handled: AtomicU64,
     wake: Wake,
     next: AtomicU64,
     /// Condvar notifies a submit made (tests and diagnostics).
@@ -283,6 +289,8 @@ impl Pool {
             waking: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             done: Mutex::new(VecDeque::new()),
+            taken: AtomicU64::new(0),
+            handled: AtomicU64::new(0),
             wake,
             next: AtomicU64::new(1),
             notifies: AtomicU64::new(0),
@@ -426,7 +434,9 @@ impl Pool {
 
     /// Move up to `max` completions out, in completion order. Re-arms the
     /// wake first, so a completion that lands after this call always writes
-    /// a new wake byte. `max == 0` moves nothing and changes nothing.
+    /// a new wake byte. Every completion an earlier call handed out counts
+    /// as handled from here on (the caller polls again once it has dealt
+    /// with what it got). `max == 0` moves nothing and changes nothing.
     pub fn poll(&self, max: usize) -> Vec<Done> {
         if max == 0 {
             return Vec::new();
@@ -434,7 +444,10 @@ impl Pool {
         let sh = &*self.shared;
         sh.wake.reset();
         let mut done = lock(&sh.done);
+        let taken = sh.taken.load(Ordering::Relaxed);
+        sh.handled.store(taken, Ordering::Release);
         let n = max.min(done.len());
+        sh.taken.store(taken + n as u64, Ordering::Relaxed);
         done.drain(..n).collect()
     }
 
@@ -461,6 +474,27 @@ impl Pool {
         sh.wake.close();
     }
 
+    /// Reserve a job id from the submit counter without queuing a job, for
+    /// work done outside the pool (the web client) whose completion comes
+    /// through [`Pool::post`].
+    pub fn reserve_id(&self) -> u64 {
+        reserve_id(&self.shared)
+    }
+
+    /// Queue a completion made outside the pool and wake the caller; its
+    /// place in the order completions are handed out (from 1), or `None`
+    /// when the pool is closed and it was dropped.
+    pub fn post(&self, d: Done) -> Option<u64> {
+        post(&self.shared, d)
+    }
+
+    /// A handle that reserves ids and posts completions to this pool from
+    /// other threads, and outlives it harmlessly: once the pool is closed,
+    /// posts are dropped.
+    pub fn handle(&self) -> PoolHandle {
+        PoolHandle(self.shared.clone())
+    }
+
     /// Wake bytes written so far (tests and diagnostics).
     pub fn wake_writes(&self) -> u64 {
         self.shared.wake.writes()
@@ -476,6 +510,58 @@ impl Drop for Pool {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// See [`Pool::handle`].
+#[derive(Clone)]
+pub struct PoolHandle(Arc<Shared>);
+
+impl PoolHandle {
+    /// See [`Pool::reserve_id`].
+    pub fn reserve_id(&self) -> u64 {
+        reserve_id(&self.0)
+    }
+
+    /// See [`Pool::post`].
+    pub fn post(&self, d: Done) -> Option<u64> {
+        post(&self.0, d)
+    }
+
+    /// How many completions the caller has handled: those a `poll` handed
+    /// out before its latest `poll` began. A completion posted at place
+    /// `n` is handled once this is `n` or more. Something a completion
+    /// names (a web frame) is kept at least that long.
+    pub fn handled(&self) -> u64 {
+        self.0.handled.load(Ordering::Acquire)
+    }
+
+    /// Whether the pool is closed (a post is then dropped).
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// The next id of the submit counter (ids are unique, from 1, increasing).
+fn reserve_id(sh: &Shared) -> u64 {
+    sh.next.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Push a completion and wake the caller, unless the pool is closed: then
+/// nobody can poll it any more and it is dropped (`None`). (A post racing
+/// close may still land; it is freed with the pool's shared state, and
+/// close has already closed the wake socket, so it wakes nobody.) Its
+/// place: the completions handed out so far plus those queued up to it.
+fn post(sh: &Shared, d: Done) -> Option<u64> {
+    if sh.closed.load(Ordering::SeqCst) {
+        return None;
+    }
+    let place = {
+        let mut done = lock(&sh.done);
+        done.push_back(d);
+        sh.taken.load(Ordering::Relaxed) + done.len() as u64
+    };
+    sh.wake.signal();
+    Some(place)
 }
 
 /// A worker: take the most urgent job, run it under the panic guard with no
@@ -1102,6 +1188,69 @@ mod tests {
         let got = collect(&h, 1, Duration::from_secs(5));
         assert_eq!((got[0].job, got[0].status), (id, ERR));
         assert_eq!(result(&got[0]), b"SLEEP wants 4 bytes (u32 milliseconds)");
+    }
+
+    #[test]
+    fn reserved_ids_share_the_submit_counter_and_posts_wake_the_caller() {
+        let h = open(1);
+        let a = submit(&h, KIND_NOP, PRIO_NORMAL, b"");
+        let r = h.pool.reserve_id();
+        let hd = h.pool.handle();
+        let r2 = hd.reserve_id();
+        let b = submit(&h, KIND_NOP, PRIO_NORMAL, b"");
+        assert_eq!((r, r2, b), (a + 1, a + 2, a + 3), "one counter for both");
+        let got = collect(&h, 2, Duration::from_secs(2));
+        assert_eq!(got.len(), 2);
+        // A post from another thread: one wake byte, then poll returns it.
+        drain(&h.rx);
+        let before = h.pool.wake_writes();
+        let t = std::thread::spawn(move || {
+            hd.post(Done { job: r, kind: KIND_WEB, status: OK, result: Some(b"{}".to_vec()) });
+            hd.post(Done { job: 0, kind: KIND_WEB_EVENT, status: OK, result: Some(b"{\"event\":1}".to_vec()) });
+        });
+        t.join().unwrap();
+        assert!(wait_readable(&h.rx, 1000), "a post wakes the caller");
+        assert_eq!(h.pool.wake_writes(), before + 1, "two posts, one wake");
+        let got = h.pool.poll(8);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].job, got[0].kind, got[0].status), (r, KIND_WEB, OK));
+        assert_eq!(result(&got[0]), b"{}");
+        assert_eq!((got[1].job, got[1].kind), (0, KIND_WEB_EVENT));
+        // After close a post is dropped and wakes nobody.
+        let hd = h.pool.handle();
+        assert!(!hd.is_closed());
+        h.pool.close();
+        assert!(hd.is_closed());
+        let writes = h.pool.wake_writes();
+        hd.post(Done { job: r2, kind: KIND_WEB, status: OK, result: None });
+        assert_eq!(h.pool.wake_writes(), writes);
+        assert!(h.pool.poll(8).is_empty(), "nothing after close");
+    }
+
+    #[test]
+    fn a_post_knows_its_place_and_the_next_poll_marks_earlier_ones_handled() {
+        let h = open(1);
+        let hd = h.pool.handle();
+        let done = |job| Done { job, kind: KIND_WEB, status: OK, result: None };
+        assert_eq!(hd.handled(), 0);
+        assert_eq!(hd.post(done(1)), Some(1), "places in the order poll hands records out, from 1");
+        assert_eq!(hd.post(done(2)), Some(2));
+        assert_eq!(h.pool.poll(1).len(), 1);
+        assert_eq!(hd.handled(), 0, "what a poll hands out is being handled until the next poll");
+        assert_eq!(hd.post(done(3)), Some(3));
+        assert_eq!(h.pool.poll(8).len(), 2);
+        assert_eq!(hd.handled(), 1);
+        assert!(h.pool.poll(0).is_empty());
+        assert_eq!(hd.handled(), 1, "a poll of 0 changes nothing");
+        assert!(h.pool.poll(8).is_empty());
+        assert_eq!(hd.handled(), 3, "an empty poll still marks the earlier records handled");
+        // The pool's own completions take their places in the same order.
+        let id = submit(&h, KIND_NOP, PRIO_NORMAL, b"");
+        let got = collect(&h, 1, Duration::from_secs(2));
+        assert_eq!(got[0].job, id);
+        assert_eq!(hd.post(done(5)), Some(5));
+        h.pool.close();
+        assert_eq!(hd.post(done(6)), None, "a post after close is dropped");
     }
 
     #[test]

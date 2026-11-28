@@ -1,0 +1,10 @@
+<!doctype html>
+<!--jnv-fake {"w":100,"h":20,"message":{"hello":1},"echo":true,"eval_value":2}-->
+<html><head><meta charset="utf-8"><title>msg fixture</title>
+<style>html,body{margin:0;padding:0}#b{width:100px;height:20px;background:#bb9af7}</style>
+</head><body><div id="b"></div>
+<script>
+addEventListener('load', function () { jupynvim.post({ hello: 1 }); });
+jupynvim.onmessage = function (v) { jupynvim.post(v); };
+</script>
+</body></html>

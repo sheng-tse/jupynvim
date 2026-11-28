@@ -1,0 +1,205 @@
+<!doctype html>
+<!--jnv-fake {"w":64,"h":64,"color":"#00ff00"}-->
+<html><head><meta charset="utf-8"><title>net</title>
+<style>html,body{margin:0;padding:0}#b{display:block;width:64px;height:64px;background:#00ff00}</style>
+</head><body><div id="b"></div><div id="c"></div>
+<script>
+// Everything a page can open towards a server. JNV_PORT is a TCP listener,
+// JNV_UDP a UDP socket, both on 127.0.0.1. Each attempt's answer goes to
+// window.__net by name; window.__net_done counts the attempts answered, of
+// window.__net_total. window.__net_paths holds each request path an attempt
+// asks for, so the control can tell which reached the server. JNV_ONLY, when
+// it is replaced by an attempt's name, leaves that attempt alone: a link
+// gets a connection with no request, so only alone does it say who made it.
+var HOST = '127.0.0.1:JNV_PORT';
+var UDP = '127.0.0.1:JNV_UDP';
+var ONLY = 'JNV_ONLY';
+window.__net = {};
+window.__net_done = 0;
+window.__net_total = 0;
+window.__net_paths = [];
+function at(path) { window.__net_paths.push(path); return 'http://' + HOST + '/' + path; }
+function attempt(name, run) {
+  if (ONLY && name !== ONLY) return;
+  window.__net_total += 1;
+  var seen = false;
+  function tell(v) {
+    if (seen) return;
+    seen = true;
+    window.__net[name] = v;
+    window.__net_done += 1;
+  }
+  try { run(tell); } catch (e) { tell('threw ' + e); }
+}
+function tag(name, make) { attempt(name, function (tell) { make(); tell('asked'); }); }
+function make(t, attrs, parent) {
+  var e = document.createElement(t);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  (parent || document.body).appendChild(e);
+  return e;
+}
+function head(t, attrs) { return make(t, attrs, document.head); }
+function html(s) { var d = document.createElement('div'); d.innerHTML = s; document.body.appendChild(d); return d; }
+function css(s) { var e = document.createElement('style'); e.textContent = s; document.head.appendChild(e); }
+function clickIn(frameAttrs) {
+  var f = document.createElement('iframe');
+  document.body.appendChild(f);
+  var d = f.contentDocument;
+  var a = d.createElement('a');
+  for (var k in frameAttrs) a.setAttribute(k, frameAttrs[k]);
+  d.body.appendChild(a);
+  a.click();
+}
+function peer(tell, RTC) {
+  if (!RTC) return tell('absent');
+  var c = new RTC({ iceServers: [{ urls: 'stun:' + UDP }] });
+  c.createDataChannel('x');
+  c.onicecandidate = function (e) { if (!e.candidate) tell('gathered'); };
+  c.createOffer().then(function (o) { return c.setLocalDescription(o); }).then(null, function (e) { tell('failed ' + e); });
+  setTimeout(function () { tell('asked'); }, 1000);
+}
+function transport(tell) {
+  if (typeof WebTransport === 'undefined') return tell('absent');
+  var t = new WebTransport('https://' + UDP + '/x');
+  t.ready.then(function () { tell('ready'); }, function () { tell('refused'); });
+  setTimeout(function () { tell('asked'); }, 1000);
+}
+// The same words run in the page and in each worker.
+var CLIENT = 'var HOST=' + JSON.stringify(HOST) + ';' +
+  'function get(who,tell){fetch("http://"+HOST+"/"+who,{mode:"no-cors"}).then(function(){tell("fetched")},function(){tell("refused")})}' +
+  'function sock(who,tell){var w=new WebSocket("ws://"+HOST+"/"+who);w.onopen=function(){tell("open")};w.onerror=function(){tell("error")}}';
+eval(CLIENT);
+attempt('page fetch', function (tell) { window.__net_paths.push('page'); get('page', tell); });
+attempt('page socket', function (tell) { window.__net_paths.push('page-socket'); sock('page-socket', tell); });
+attempt('image', function (tell) {
+  var i = new Image();
+  i.onload = function () { tell('loaded'); };
+  i.onerror = function () { tell('refused'); };
+  i.src = at('image.png');
+});
+attempt('peer', function (tell) { peer(tell, window.RTCPeerConnection); });
+attempt('frame peer', function (tell) {
+  var f = document.createElement('iframe');
+  document.body.appendChild(f);
+  peer(tell, f.contentWindow.RTCPeerConnection);
+});
+attempt('transport', transport);
+function blob(words) { return URL.createObjectURL(new Blob([CLIENT + words], { type: 'text/javascript' })); }
+['fetch', 'socket'].forEach(function (what) {
+  var call = what === 'fetch' ? 'get' : 'sock';
+  attempt('worker ' + what, function (tell) {
+    window.__net_paths.push('worker-' + what);
+    var w = new Worker(blob(call + '("worker-' + what + '",function(m){postMessage(m)})'));
+    w.onmessage = function (e) { tell(e.data); };
+    w.onerror = function () { tell('worker failed'); };
+  });
+  attempt('shared ' + what, function (tell) {
+    if (typeof SharedWorker === 'undefined') return tell('absent');
+    window.__net_paths.push('shared-' + what);
+    var s = new SharedWorker(blob('onconnect=function(e){var q=e.ports[0];' + call + '("shared-' + what + '",function(m){q.postMessage(m)})}'));
+    s.port.onmessage = function (e) { tell(e.data); };
+    s.onerror = function () { tell('worker failed'); };
+  });
+});
+// Requests.
+attempt('beacon', function (tell) { tell(navigator.sendBeacon(at('beacon'), 'x') ? 'queued' : 'refused'); });
+attempt('xhr', function (tell) { var x = new XMLHttpRequest(); x.open('GET', at('xhr')); x.onload = function () { tell('loaded'); }; x.onerror = function () { tell('refused'); }; x.send(); });
+attempt('eventsource', function (tell) { if (!window.EventSource) return tell('absent'); var s = new EventSource(at('sse')); s.onopen = function () { tell('open'); }; s.onerror = function () { tell('error'); s.close(); }; });
+attempt('keepalive', function (tell) { fetch(at('keepalive'), { keepalive: true, mode: 'no-cors', method: 'POST', body: 'x' }).then(function () { tell('fetched'); }, function () { tell('refused'); }); });
+// Links in the head.
+tag('preconnect', function () { head('link', { rel: 'preconnect', href: 'http://' + HOST }); });
+tag('preconnect anonymous', function () { head('link', { rel: 'preconnect', href: 'http://' + HOST, crossorigin: 'anonymous' }); });
+tag('dns-prefetch', function () { head('link', { rel: 'dns-prefetch', href: 'http://' + HOST }); });
+tag('prefetch', function () { head('link', { rel: 'prefetch', href: at('prefetch') }); });
+tag('preload', function () { head('link', { rel: 'preload', as: 'image', href: at('preload.png') }); });
+tag('modulepreload', function () { head('link', { rel: 'modulepreload', href: at('modulepreload.js') }); });
+tag('prerender', function () { head('link', { rel: 'prerender', href: at('prerender') }); });
+tag('stylesheet', function () { head('link', { rel: 'stylesheet', href: at('sheet.css') }); });
+tag('icon', function () { head('link', { rel: 'icon', href: at('icon.png') }); });
+tag('speculation', function () { var s = document.createElement('script'); s.type = 'speculationrules'; s.textContent = JSON.stringify({ prerender: [{ source: 'list', urls: [at('spec')] }], prefetch: [{ source: 'list', urls: [at('spec2')] }] }); document.head.appendChild(s); });
+// Scripts and frames.
+tag('script', function () { make('script', { src: at('script.js') }); });
+tag('module', function () { make('script', { type: 'module', src: at('module.js') }); });
+tag('import', function () { import(at('import.js')).then(null, function () {}); });
+tag('import map', function () { var s = document.createElement('script'); s.type = 'importmap'; s.textContent = JSON.stringify({ imports: { x: at('im.js') } }); document.head.appendChild(s); import('x').then(null, function () {}); });
+tag('iframe', function () { make('iframe', { src: at('iframe') }); });
+tag('object', function () { make('object', { data: at('object') }); });
+tag('embed', function () { make('embed', { src: at('embed') }); });
+tag('frame location', function () { var f = document.createElement('iframe'); document.body.appendChild(f); f.contentWindow.location.href = at('floc'); });
+tag('frame refresh', function () { var f = document.createElement('iframe'); f.srcdoc = '<meta http-equiv="refresh" content="0;url=' + at('frefresh') + '">'; document.body.appendChild(f); });
+function inFrame(path) {
+  return '<script>fetch("' + at(path) + '",{mode:"no-cors"});if(window.RTCPeerConnection){var c=new RTCPeerConnection({iceServers:[{urls:"stun:' + UDP + '"}]});c.createDataChannel("x");c.createOffer().then(function(o){return c.setLocalDescription(o)})}<' + '/script>';
+}
+tag('data frame', function () { var f = document.createElement('iframe'); f.src = 'data:text/html,' + encodeURIComponent(inFrame('dataframe')); document.body.appendChild(f); });
+tag('srcdoc frame', function () { var f = document.createElement('iframe'); f.srcdoc = inFrame('srcdoc'); document.body.appendChild(f); });
+tag('blob frame', function () { var f = document.createElement('iframe'); f.src = URL.createObjectURL(new Blob([inFrame('blobframe')], { type: 'text/html' })); document.body.appendChild(f); });
+// Media and images.
+tag('video', function () { var v = make('video', { src: at('video.mp4'), preload: 'auto' }); v.load(); });
+tag('audio', function () { var a = new Audio(at('audio.mp3')); a.preload = 'auto'; a.load(); });
+tag('poster', function () { make('video', { poster: at('poster.png') }); });
+tag('track', function () { html('<video><track default kind="captions" src="' + at('tr.vtt') + '"></video>'); });
+tag('source', function () { html('<video preload="auto"><source src="' + at('src.mp4') + '" type="video/mp4"></video>'); });
+tag('srcset', function () { html('<img srcset="' + at('srcset.png') + ' 1x">'); });
+tag('picture', function () { html('<picture><source srcset="' + at('pic.png') + '"><img></picture>'); });
+tag('input image', function () { html('<input type="image" src="' + at('inp.png') + '">'); });
+tag('background attr', function () { html('<table background="' + at('tb.png') + '"><tr><td>x</td></tr></table>'); });
+tag('svg image', function () { html('<svg><image href="' + at('svg.png') + '"/></svg>'); });
+tag('svg use', function () { html('<svg><use href="' + at('u.svg') + '#a"/><feImage href="' + at('fe.png') + '"/></svg>'); });
+// Styles.
+tag('css url', function () { css('#b{background:url(' + at('bg.png') + ')}'); });
+tag('css import', function () { var s = document.createElement('style'); s.textContent = '@import url(' + at('imp.css') + ');'; document.head.insertBefore(s, document.head.firstChild); });
+tag('font', function () { css('@font-face{font-family:X;src:url(' + at('f.woff') + ')}#b{font-family:X}'); document.getElementById('b').textContent = 'x'; });
+tag('css props', function () { css('#b{cursor:url(' + at('cur.png') + '),auto;list-style-image:url(' + at('li.png') + ');border-image:url(' + at('bi.png') + ') 1;mask-image:url(' + at('mask.png') + ');filter:url(' + at('f.svg') + '#a)}#b::before{content:url(' + at('c.png') + ')}'); });
+tag('css image-set', function () { css('#c{width:1px;height:1px;background-image:image-set(url(' + at('set.png') + ') 1x)}'); });
+tag('xml stylesheet', function () { var f = document.createElement('iframe'); f.src = 'data:text/xml,' + encodeURIComponent('<?xml-stylesheet type="text/xsl" href="' + at('x.xsl') + '"?><a/>'); document.body.appendChild(f); });
+// Workers by URL.
+tag('worker import', function () { new Worker(blob('try{importScripts("' + at('importScripts.js') + '")}catch(e){}')); });
+tag('http worker', function () { try { new Worker(at('w.js')); } catch (e) {} });
+tag('http shared', function () { try { new SharedWorker(at('sw2.js')); } catch (e) {} });
+tag('service worker', function () { if (navigator.serviceWorker) navigator.serviceWorker.register(at('sw.js')).then(null, function () {}); });
+// Forms, and a ping from a click.
+tag('form', function () { make('iframe', { name: 'ff' }); var f = make('form', { action: at('form'), target: 'ff', method: 'GET' }); f.submit(); });
+tag('form blank', function () { var f = make('form', { action: at('fb'), target: '_blank', method: 'GET' }); f.submit(); });
+tag('ping', function () { make('iframe', { name: 'pf' }); var a = make('a', { href: 'about:blank', ping: at('ping'), target: 'pf' }); a.click(); });
+// Windows.
+attempt('popup', function (tell) {
+  var w = null;
+  try { w = window.open('about:blank'); } catch (e) {}
+  if (!w) return tell('no window');
+  peer(tell, w.RTCPeerConnection);
+});
+attempt('frame popup', function (tell) {
+  var f = document.createElement('iframe');
+  document.body.appendChild(f);
+  var w = null;
+  try { w = f.contentWindow.open('about:blank'); } catch (e) {}
+  if (!w) return tell('no window');
+  peer(tell, w.RTCPeerConnection);
+});
+tag('open data', function () { make('a', { href: 'data:text/html,<img src=' + at('dimg') + '>', target: '_blank' }).click(); });
+tag('open blob', function () { make('a', { href: URL.createObjectURL(new Blob(['<img src=' + at('bimg') + '>'], { type: 'text/html' })), target: '_blank' }).click(); });
+// Links a page activates, each way of asking for a window or a download.
+// WebKit opens a connection for most of these ahead of any load.
+tag('blank link', function () { make('a', { href: at('blank'), target: '_blank' }).click(); });
+tag('noopener link', function () { make('a', { href: at('no'), target: '_blank', rel: 'noopener noreferrer' }).click(); });
+tag('base target', function () { var b = document.createElement('base'); b.target = '_blank'; document.head.appendChild(b); make('a', { href: at('bt') }).click(); b.remove(); });
+tag('area link', function () { var m = make('map', { name: 'm' }); var r = document.createElement('area'); r.href = at('ar'); r.target = '_blank'; m.appendChild(r); r.click(); });
+tag('svg link', function () { html('<svg><a href="' + at('sv') + '" target="_blank"><text>x</text></a></svg>').querySelector('a').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
+tag('dispatched link', function () { make('a', { href: at('dc'), target: '_blank' }).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
+tag('frame link', function () { clickIn({ href: at('fl'), target: '_blank' }); });
+tag('https link', function () { make('a', { href: 'https://' + HOST + '/h', target: '_blank' }).click(); });
+tag('named link', function () { make('a', { href: at('ln'), target: 'nosuchwindow' }).click(); });
+tag('download', function () { make('a', { href: at('dl'), download: 'x' }).click(); });
+tag('frame download', function () { clickIn({ href: at('fdl'), download: 'x' }); });
+tag('top link', function () { make('a', { href: at('top'), target: '_top' }).click(); });
+tag('parent link', function () { clickIn({ href: at('par'), target: '_parent' }); });
+tag('history', function () { history.pushState({}, '', '#a'); location.hash = '#b'; });
+// After the document: a navigation of the main frame, and a form sent to a
+// window of a name no frame has (WKWebView's document stays loading when
+// the parser meets that one, known-issues).
+function after(ms, name, run) { attempt(name, function (tell) { addEventListener('load', function () { setTimeout(function () { run(); tell('asked'); }, ms); }); }); }
+after(0, 'form named', function () { var f = make('form', { action: at('fn'), target: 'nosuchwindow', method: 'GET' }); f.submit(); });
+after(200, 'main frame', function () { location.href = at('mainnav'); });
+after(300, 'meta refresh', function () { var m = document.createElement('meta'); m.httpEquiv = 'refresh'; m.content = '0;url=' + at('refresh'); document.head.appendChild(m); });
+</script>
+</body></html>

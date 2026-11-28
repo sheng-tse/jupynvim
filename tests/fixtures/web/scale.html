@@ -1,0 +1,37 @@
+<!doctype html>
+<!--jnv-fake {"w":64,"h":16,"color":"#000000"}-->
+<html><head><meta charset="utf-8"><title>scale</title>
+<style>html,body{margin:0;padding:0;background:transparent}#c{display:block;width:64px;height:16px}</style>
+</head><body><canvas id="c" width="64" height="16"></canvas>
+<script>
+// A canvas drawn the way canvas widgets draw: its backing store sized by
+// devicePixelRatio, here in columns one backing pixel wide (black, white,
+// black, ...), drawn again when the ratio changes (the resolution media
+// query of the current ratio stops matching) or the viewport resizes.
+// window.D is the ratio of the last drawing; window.K is the page's own
+// state, which a scale change must keep.
+window.K = 0;
+var mq = null;
+function draw() {
+  var r = devicePixelRatio, c = document.getElementById('c');
+  var w = Math.round(64 * r), h = Math.round(16 * r);
+  c.width = w;
+  c.height = h;
+  var g = c.getContext('2d');
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = '#000000';
+  for (var x = 0; x < w; x += 2) {
+    g.fillRect(x, 0, 1, h);
+  }
+  window.D = r;
+  if (mq) {
+    mq.removeEventListener('change', draw);
+  }
+  mq = matchMedia('(resolution: ' + r + 'dppx)');
+  mq.addEventListener('change', draw);
+}
+addEventListener('load', draw);
+addEventListener('resize', draw);
+</script>
+</body></html>

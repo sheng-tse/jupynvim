@@ -1,0 +1,30 @@
+<!doctype html>
+<!--jnv-fake {"w":320,"h":160,"color":"#ffffff"}-->
+<html><head><meta charset="utf-8"><title>widget b</title>
+<style>
+html,body{margin:0;padding:0;background:#ffffff}
+canvas{display:block;width:320px;height:160px}
+</style>
+</head><body>
+<canvas id="c"></canvas>
+<script>
+// A plot widget's canvas, drawn once at the page's device pixel ratio.
+var c = document.getElementById('c');
+var r = window.devicePixelRatio || 1;
+c.width = Math.round(320 * r);
+c.height = Math.round(160 * r);
+var g = c.getContext('2d');
+g.scale(r, r);
+g.fillStyle = '#f4f5fa';
+g.fillRect(0, 0, 320, 160);
+var bars = [[20, 90], [80, 50], [140, 120], [200, 30], [260, 70]];
+g.fillStyle = '#7aa2f7';
+bars.forEach(function (b) { g.fillRect(b[0], 150 - b[1], 40, b[1]); });
+g.strokeStyle = '#1a1b26';
+g.lineWidth = 1;
+g.beginPath();
+g.moveTo(10, 150.5);
+g.lineTo(310, 150.5);
+g.stroke();
+</script>
+</body></html>

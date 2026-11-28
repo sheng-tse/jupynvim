@@ -1,0 +1,23 @@
+<!doctype html>
+<!--jnv-fake {"w":200,"h":100,"color":"#24283b"}-->
+<html><head><meta charset="utf-8"><title>order</title>
+<style>
+html,body{margin:0;padding:0}
+#a{width:200px;height:100px;background:#24283b;overflow:auto}
+#t{height:2000px}
+</style>
+</head><body><div id="a"><div id="t"></div></div>
+<script>
+var L = [];
+['mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'wheel'].forEach(function (t) {
+  window.addEventListener(t, function (e) {
+    if (!e.isTrusted) return;
+    var what = t;
+    if (t === 'keydown' || t === 'keyup') what += ' ' + e.key;
+    if (t === 'mousedown' || t === 'mouseup' || t === 'click') what += ' ' + e.button;
+    L.push(what);
+  }, true);
+});
+window.jnvOrder = function () { return L; };
+</script>
+</body></html>

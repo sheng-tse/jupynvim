@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<body>
+<script>
+// Writes the page's storage for as long as it lives: a Cache, IndexedDB and
+// localStorage. E42 ends the helper while these writes are on their way.
+window.__writes = 0;
+(async function () {
+  var text = 'x'.repeat(65536);
+  var cache = await caches.open('jnv-store');
+  var db = await new Promise(function (ok, no) {
+    var r = indexedDB.open('jnv-store', 1);
+    r.onupgradeneeded = function () { r.result.createObjectStore('s'); };
+    r.onsuccess = function () { ok(r.result); };
+    r.onerror = function () { no(r.error); };
+  });
+  for (var i = 0; ; i++) {
+    var key = 'k' + (i % 64);
+    await cache.put('/' + key, new Response(text));
+    db.transaction('s', 'readwrite').objectStore('s').put(text, key);
+    localStorage.setItem(key, text.slice(0, 4096));
+    window.__writes = i + 1;
+  }
+})();
+</script>
+</body>
+</html>

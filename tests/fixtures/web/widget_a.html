@@ -1,0 +1,35 @@
+<!doctype html>
+<!--jnv-fake {"w":320,"h":40,"frames":["#ffffff","#f4f5fa","#e0e4f5"],"frame_ms":120}-->
+<html><head><meta charset="utf-8"><title>widget a</title>
+<style>
+html,body{margin:0;padding:0;background:#ffffff}
+.widget-slider{position:relative;display:flex;align-items:center;width:320px;height:40px;font:13px/28px Helvetica, Arial, sans-serif;color:#1a1b26}
+.widget-label{width:60px;padding-left:8px}
+.track{position:relative;width:180px;height:4px;background:#d0d4e5;border-radius:2px}
+.fill{position:absolute;left:0;top:0;height:4px;width:0;background:#2196f3;border-radius:2px;transition:width 400ms ease-out}
+.handle{position:absolute;top:-6px;left:-8px;width:16px;height:16px;border-radius:8px;background:#2196f3;transition:left 400ms ease-out}
+.moved .fill{width:126px}
+.moved .handle{left:118px}
+.readout{width:60px;padding-left:12px}
+</style>
+</head><body>
+<div class="widget-slider" id="w">
+<div class="widget-label">x</div>
+<div class="track"><div class="fill"></div><div class="handle" id="h"></div></div>
+<div class="readout" id="r">0</div>
+</div>
+<script>
+// An IntSlider's first draw: the handle eases to its value, then nothing
+// changes. window.__ended turns true once the transition ended.
+window.__ended = false;
+document.getElementById('h').addEventListener('transitionend', function () {
+  document.getElementById('r').textContent = '70';
+  window.__ended = true;
+});
+requestAnimationFrame(function () {
+  requestAnimationFrame(function () {
+    document.getElementById('w').classList.add('moved');
+  });
+});
+</script>
+</body></html>

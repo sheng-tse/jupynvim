@@ -1,0 +1,98 @@
+<!doctype html>
+<!--jnv-fake {"w":93,"h":93,"color":"#7aa2f7","stale_frames":12}-->
+<html data-hold="12">
+<head>
+<meta charset="utf-8">
+<title>a viewport that comes late</title>
+<style>
+html, body { margin: 0; padding: 0; }
+#b { width: 93px; height: 93px; background: #7aa2f7; }
+html.wide { width: 300px; }
+html.wide #b { height: 50px; }
+</style>
+<script>
+// Stands for a page that sees its viewport late. Until the hold ends the
+// page has the viewport of the render before: innerHeight reads 300 and the
+// root is 300 CSS px tall. With data-side="width" it is the width that
+// comes late: innerWidth reads 300, the root is laid out 300 CSS px wide
+// and the block as that width would have it, 50 CSS px high. data-hold is
+// the number of animation frames the hold lasts, counted from the first
+// time anything reads the held side (so a page is held as long on a slow
+// machine as on a fast one), or "forever"; both are given back in one frame
+// callback, which then fires a resize event, as an engine does when a
+// viewport changes. staleLooks() is how often the held side was read while
+// held. data-react (with data-side="width"): the block's height is set by
+// the page's own script to the viewport's width (a square as wide as the
+// viewport, as a chart sized by its script is) when the script runs and
+// again when the page sees the change: "frame" in an animation frame it
+// asks for in a resize listener, "observer" in a ResizeObserver of the
+// root, "observer-frame" in a frame it asks for in that observer.
+(function () {
+  var root = document.documentElement;
+  var hold = root.getAttribute('data-hold');
+  var wide = root.getAttribute('data-side') === 'width';
+  var side = wide ? 'innerWidth' : 'innerHeight';
+  var own = Object.getOwnPropertyDescriptor(window, side);
+  var left = hold === 'forever' ? -1 : Math.max(1, +hold || 0);
+  var counting = false;
+  var looks = 0;
+  window.staleLooks = function () { return looks; };
+  function step() {
+    if (--left > 0) {
+      requestAnimationFrame(step);
+      return;
+    }
+    if (own) {
+      Object.defineProperty(window, side, own);
+    } else {
+      delete window[side];
+    }
+    if (wide) {
+      root.className = '';
+    } else {
+      root.style.minHeight = '';
+    }
+    window.dispatchEvent(new Event('resize'));
+  }
+  Object.defineProperty(window, side, {
+    get: function () {
+      looks++;
+      if (!counting && left > 0) {
+        counting = true;
+        requestAnimationFrame(step);
+      }
+      return 300;
+    },
+    configurable: true
+  });
+  if (wide) {
+    root.className = 'wide';
+  } else {
+    root.style.minHeight = '300px';
+  }
+})();
+</script>
+</head>
+<body><div id="b"></div>
+<script>
+(function () {
+  var react = document.documentElement.getAttribute('data-react');
+  if (!react) {
+    return;
+  }
+  var b = document.getElementById('b');
+  function size() {
+    b.style.height = window.innerWidth + 'px';
+  }
+  size();
+  if (react === 'frame') {
+    window.addEventListener('resize', function () { requestAnimationFrame(size); });
+  } else if (react === 'observer') {
+    new ResizeObserver(size).observe(document.documentElement);
+  } else if (react === 'observer-frame') {
+    new ResizeObserver(function () { requestAnimationFrame(size); }).observe(document.documentElement);
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Check a built libjupynvim file: what Neovim will load, before it ships.
+"""Check a built libjupynvim file (what Neovim will load) or the web engine's
+helper executable (jupynvim-web, --exe), before it ships.
 
     python3 -I tests/lib/native/native_artifact.py LIB (--target TRIPLE | --host)
                                             [--header H] [--max-glibc X.Y]
+    python3 -I tests/lib/native/native_artifact.py EXE --exe (--target TRIPLE | --host)
+                                            [--max-glibc X.Y] [--max-size MIB]
     python3 -I tests/lib/native/native_artifact.py --self-test
 
 Checks, each printed as `ok ...` or `FAIL ...`:
@@ -25,14 +28,33 @@ Checks, each printed as `ok ...` or `FAIL ...`:
                 unmap code a worker thread may still run
   glibc         with --max-glibc X.Y (ELF only): the highest GLIBC_x.y
                 version the library needs (.gnu.version_r) is at most X.Y
-It also prints the file size (no budget: the library grows on purpose). The
-last line is `ALL ARTIFACT CHECKS PASSED` (exit 0) or `<n> ARTIFACT CHECKS
-FAILED` (exit 1); a usage error exits 2.
+It also prints the file size (no budget: the library grows on purpose).
 
---self-test runs the checks that need no library on synthetic input: the
+With --exe the file is the helper, an executable that links only what every
+system has (its browser engines are loaded at run time, never linked, and
+none is bundled):
+  format        ELF ET_EXEC, or ET_DYN with a PT_INTERP program header (a
+                PIE), or a Mach-O MH_EXECUTE, of the target's machine
+  dependencies  ELF DT_NEEDED only the C library set below; Mach-O only
+                /usr/lib/{libSystem.B,libobjc.A,libc++.1,libiconv.2}.dylib
+                and the system frameworks AppKit, WebKit, Foundation,
+                CoreGraphics, CoreFoundation, QuartzCore, CoreServices,
+                Security and ApplicationServices
+  info plist    Mach-O only: an __info_plist section in __TEXT holding a
+                property list (what keeps the helper a background process)
+  glibc         as above
+  size          with --max-size MIB: the file is at most MIB MiB
+There is no export, identity or nodelete check for an executable.
+
+The last line is `ALL ARTIFACT CHECKS PASSED` (exit 0) or `<n> ARTIFACT
+CHECKS FAILED` (exit 1); a usage error exits 2.
+
+--self-test runs the checks that need no built file on synthetic input: the
 nodelete check on raw .dynamic entries (DT_FLAGS_1 = 0x9 must pass, 0x1 must
-fail), and the target, version and header parsers. It exits non-zero when a
-verdict is wrong.
+fail), the target, version and header parsers, and the whole --exe check on
+ELF and Mach-O files it builds (formats, dependencies, the info plist, the
+glibc limit and the size limit, each passing and failing). It exits non-zero
+when a verdict is wrong.
 
 The file is read directly (no nm, otool or readelf), so any host can check
 any target's file and no tool on PATH can change the answer. Stdlib only.
@@ -54,17 +76,26 @@ MACHO_DEPS = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib",
               "/usr/lib/libresolv.9.dylib"}
 ELF_SONAME = "libjupynvim.so"
 MACHO_ID = "@rpath/libjupynvim.dylib"
+# The helper (--exe): the system libraries and frameworks it may link.
+MACHO_EXE_DEPS = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libobjc.A.dylib", "/usr/lib/libc++.1.dylib",
+                  "/usr/lib/libiconv.2.dylib"}
+MACHO_EXE_FRAMEWORKS = re.compile(
+    r"/System/Library/Frameworks/(AppKit|WebKit|Foundation|CoreGraphics|CoreFoundation|QuartzCore|CoreServices"
+    r"|Security|ApplicationServices)\.framework/(?:Versions/[A-Z]/)?\1")
+MIB = 1048576
 
 # ELF constants
-ET_DYN = 3
+ET_EXEC, ET_DYN = 2, 3
+PT_INTERP = 3
+SHT_STRTAB = 3
 SHT_DYNAMIC, SHT_DYNSYM, SHT_GNU_VERNEED = 6, 11, 0x6FFFFFFE
 DT_NULL, DT_NEEDED, DT_SONAME, DT_FLAGS_1 = 0, 1, 14, 0x6FFFFFFB
 DF_1_NODELETE = 0x8
 STB_GLOBAL, STT_FUNC, SHN_UNDEF = 1, 2, 0
 
 # Mach-O constants
-MH_MAGIC_64, FAT_MAGIC, MH_DYLIB = 0xFEEDFACF, 0xCAFEBABE, 6
-LC_SYMTAB, LC_DYSYMTAB, LC_ID_DYLIB = 0x2, 0xB, 0xD
+MH_MAGIC_64, FAT_MAGIC, MH_EXECUTE, MH_DYLIB = 0xFEEDFACF, 0xCAFEBABE, 2, 6
+LC_SYMTAB, LC_DYSYMTAB, LC_ID_DYLIB, LC_SEGMENT_64 = 0x2, 0xB, 0xD, 0x19
 LC_DEP = {0xC: "LC_LOAD_DYLIB", 0x80000018: "LC_LOAD_WEAK_DYLIB",
           0x8000001F: "LC_REEXPORT_DYLIB", 0x20: "LC_LAZY_LOAD_DYLIB",
           0x80000023: "LC_LOAD_UPWARD_DYLIB"}
@@ -72,11 +103,19 @@ N_STAB, N_TYPE, N_EXT, N_UNDF = 0xE0, 0x0E, 0x01, 0x0
 
 
 class Report:
-    def __init__(self):
+    """Each verdict as an `ok ...` or `FAIL ...` line: printed, or, with
+    quiet (a list), kept there (the self-test's own checks)."""
+
+    def __init__(self, quiet=None):
         self.failed = 0
+        self.quiet = quiet
 
     def check(self, ok, what):
-        print(("ok " if ok else "FAIL ") + what)
+        line = ("ok " if ok else "FAIL ") + what
+        if self.quiet is None:
+            print(line)
+        else:
+            self.quiet.append(line)
         if not ok:
             self.failed += 1
         return ok
@@ -195,23 +234,46 @@ def elf_sections(data):
     return e_type, e_machine, secs
 
 
-def check_elf(data, rep, osname, arch, want_funcs, max_glibc):
+def elf_has_interp(data):
+    """Whether the program headers hold a PT_INTERP (a dynamic executable's
+    loader; a shared library has none)."""
+    e_phoff, = struct.unpack_from("<Q", data, 32)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    for i in range(e_phnum):
+        p_type, = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)
+        if p_type == PT_INTERP:
+            return True
+    return False
+
+
+def check_elf(data, rep, osname, arch, want_funcs, max_glibc, exe=False):
     if data[4] != 2 or data[5] != 1:
         rep.check(False, "format: ELF but not 64-bit little endian (class %d, data %d)" % (data[4], data[5]))
         return
     e_type, e_machine, secs = elf_sections(data)
     rev = {v: k for k, v in ELF_MACHINE.items()}
-    rep.check(e_type == ET_DYN and osname == "linux" and e_machine == ELF_MACHINE[arch],
-              "format: ELF64 LE %s, machine %d (%s); the target wants a %s %s shared object" % (
-                  "ET_DYN" if e_type == ET_DYN else "e_type %d (not ET_DYN)" % e_type,
-                  e_machine, rev.get(e_machine, "unknown"), osname, arch))
+    if exe:
+        interp = e_type == ET_DYN and elf_has_interp(data)
+        kind = {ET_EXEC: "ET_EXEC"}.get(e_type) or ("ET_DYN with PT_INTERP (PIE)" if interp else
+                                                   "ET_DYN without PT_INTERP (a shared object)" if e_type == ET_DYN
+                                                   else "e_type %d" % e_type)
+        rep.check((e_type == ET_EXEC or interp) and osname == "linux" and e_machine == ELF_MACHINE[arch],
+                  "format: ELF64 LE %s, machine %d (%s); the target wants a %s %s executable" % (
+                      kind, e_machine, rev.get(e_machine, "unknown"), osname, arch))
+    else:
+        rep.check(e_type == ET_DYN and osname == "linux" and e_machine == ELF_MACHINE[arch],
+                  "format: ELF64 LE %s, machine %d (%s); the target wants a %s %s shared object" % (
+                      "ET_DYN" if e_type == ET_DYN else "e_type %d (not ET_DYN)" % e_type,
+                      e_machine, rev.get(e_machine, "unknown"), osname, arch))
 
     def find(kind):
         return [s for s in secs if s[1] == kind]
 
     # exports
     dynsym = find(SHT_DYNSYM)
-    if not dynsym:
+    if exe:
+        pass
+    elif not dynsym:
         rep.check(False, "exports: no .dynsym section")
     else:
         s = dynsym[0]
@@ -230,8 +292,9 @@ def check_elf(data, rep, osname, arch, want_funcs, max_glibc):
     dyn = find(SHT_DYNAMIC)
     if not dyn:
         rep.check(False, "dependencies: no .dynamic section")
-        rep.check(False, "identity: no .dynamic section")
-        rep.check(False, "nodelete: no .dynamic section")
+        if not exe:
+            rep.check(False, "identity: no .dynamic section")
+            rep.check(False, "nodelete: no .dynamic section")
     else:
         d = dyn[0]
         raw = data[d[4]:d[4] + d[5]]
@@ -248,9 +311,10 @@ def check_elf(data, rep, osname, arch, want_funcs, max_glibc):
         extra = [n for n in needed if n not in ELF_DEPS]
         rep.check(not extra, "dependencies: DT_NEEDED %s%s" % (
             ", ".join(needed) or "(none)", "; not allowed: " + ", ".join(extra) if extra else ""))
-        rep.check(soname == ELF_SONAME, "identity: DT_SONAME %s (want %s)" % (soname, ELF_SONAME))
-        ok, detail = nodelete_verdict(raw)
-        rep.check(ok, "nodelete: " + detail)
+        if not exe:
+            rep.check(soname == ELF_SONAME, "identity: DT_SONAME %s (want %s)" % (soname, ELF_SONAME))
+            ok, detail = nodelete_verdict(raw)
+            rep.check(ok, "nodelete: " + detail)
 
     if max_glibc is not None:
         vr = find(SHT_GNU_VERNEED)
@@ -267,16 +331,18 @@ def check_elf(data, rep, osname, arch, want_funcs, max_glibc):
 
 # ── Mach-O ─────────────────────────────────────────────────────────────────
 
-def check_macho(data, rep, osname, arch, want_funcs, max_glibc):
+def check_macho(data, rep, osname, arch, want_funcs, max_glibc, exe=False):
     _magic, cputype, _sub, filetype, ncmds, _sizeofcmds, _flags, _res = struct.unpack_from("<IiiIIIII", data, 0)
     cputype &= 0xFFFFFFFF
     rev = {v: k for k, v in MACHO_CPU.items()}
-    rep.check(filetype == MH_DYLIB and osname == "macos" and cputype == MACHO_CPU[arch],
-              "format: Mach-O 64 %s, cputype 0x%08x (%s); the target wants a %s %s dylib" % (
-                  "dylib" if filetype == MH_DYLIB else "filetype %d (not a dylib)" % filetype,
-                  cputype, rev.get(cputype, "unknown"), osname, arch))
+    want_type, want_name = (MH_EXECUTE, "executable") if exe else (MH_DYLIB, "dylib")
+    rep.check(filetype == want_type and osname == "macos" and cputype == MACHO_CPU[arch],
+              "format: Mach-O 64 %s, cputype 0x%08x (%s); the target wants a %s %s %s" % (
+                  want_name if filetype == want_type else "filetype %d (not %s)" % (
+                      filetype, "an executable" if exe else "a dylib"),
+                  cputype, rev.get(cputype, "unknown"), osname, arch, want_name))
     off = 32
-    ident, deps, symtab, dysymtab = None, [], None, None
+    ident, deps, symtab, dysymtab, plist = None, [], None, None, None
     for _ in range(ncmds):
         cmd, size = struct.unpack_from("<II", data, off)
         if cmd == LC_ID_DYLIB or cmd in LC_DEP:
@@ -289,9 +355,30 @@ def check_macho(data, rep, osname, arch, want_funcs, max_glibc):
             symtab = struct.unpack_from("<IIII", data, off + 8)
         elif cmd == LC_DYSYMTAB:
             dysymtab = struct.unpack_from("<IIIIII", data, off + 8)
+        elif cmd == LC_SEGMENT_64:
+            nsects, = struct.unpack_from("<I", data, off + 64)
+            for i in range(nsects):
+                so = off + 72 + 80 * i
+                sect = data[so:so + 16].rstrip(b"\0")
+                seg = data[so + 16:so + 32].rstrip(b"\0")
+                _addr, ssize, soff = struct.unpack_from("<QQI", data, so + 32)
+                if sect == b"__info_plist" and seg == b"__TEXT":
+                    plist = data[soff:soff + ssize]
         if size < 8:
             raise ValueError("load command of size %d" % size)
         off += size
+
+    if exe:
+        extra = [d for d in deps if d not in MACHO_EXE_DEPS and not MACHO_EXE_FRAMEWORKS.fullmatch(d)]
+        rep.check(not extra, "dependencies: %s%s" % (", ".join(deps) or "(none)",
+                                                     "; not allowed: " + ", ".join(extra) if extra else ""))
+        rep.check(bool(plist) and b"<plist" in plist,
+                  "info plist: " + ("__TEXT,__info_plist of %d bytes" % len(plist) if plist else
+                                    "no __TEXT,__info_plist section") +
+                  ("" if not plist or b"<plist" in plist else ", not a property list"))
+        if max_glibc is not None:
+            rep.check(False, "glibc: --max-glibc is for ELF (glibc) files, not Mach-O")
+        return
 
     if symtab is None:
         rep.check(False, "exports: no LC_SYMTAB")
@@ -330,15 +417,16 @@ def exports_verdict(rep, got, want):
 
 # ── main ───────────────────────────────────────────────────────────────────
 
-def check_file(path, target, header, max_glibc):
+def check_file(path, target, header, max_glibc, exe=False, max_mib=None):
     rep = Report()
-    print("native artifact: %s (target %s %s)" % (path, target[0], target[1]))
-    try:
-        with open(header, "r", encoding="utf-8") as f:
-            want = header_functions(f.read())
-    except (OSError, ValueError) as e:
-        rep.check(False, "header %s: %s" % (header, e))
-        want = set()
+    print("native artifact: %s (target %s %s%s)" % (path, target[0], target[1], ", an executable" if exe else ""))
+    want = set()
+    if not exe:
+        try:
+            with open(header, "r", encoding="utf-8") as f:
+                want = header_functions(f.read())
+        except (OSError, ValueError) as e:
+            rep.check(False, "header %s: %s" % (header, e))
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -346,18 +434,100 @@ def check_file(path, target, header, max_glibc):
         rep.check(False, "read %s: %s" % (path, e))
         return finish(rep)
     print("size %d bytes (%.1f KiB)" % (len(data), len(data) / 1024.0))
+    check_data(data, rep, target, want, max_glibc, exe, max_mib)
+    return finish(rep)
+
+
+def check_data(data, rep, target, want, max_glibc, exe=False, max_mib=None):
+    """Every check of one file's bytes into rep."""
     try:
         if data[:4] == b"\x7fELF":
-            check_elf(data, rep, target[0], target[1], want, max_glibc)
+            check_elf(data, rep, target[0], target[1], want, max_glibc, exe)
         elif len(data) >= 32 and struct.unpack_from("<I", data, 0)[0] == MH_MAGIC_64:
-            check_macho(data, rep, target[0], target[1], want, max_glibc)
+            check_macho(data, rep, target[0], target[1], want, max_glibc, exe)
         elif len(data) >= 4 and struct.unpack_from(">I", data, 0)[0] == FAT_MAGIC:
             rep.check(False, "format: a universal (fat) Mach-O; each target ships its own file")
         else:
             rep.check(False, "format: neither ELF nor 64-bit little-endian Mach-O (starts %r)" % data[:8])
     except (struct.error, ValueError, IndexError, UnicodeDecodeError) as e:
         rep.check(False, "the file is truncated or malformed: %s" % e)
-    return finish(rep)
+    if max_mib is not None:
+        rep.check(len(data) <= max_mib * MIB, "size: %d bytes (%.2f MiB), at most %g MiB allowed" % (
+            len(data), len(data) / float(MIB), max_mib))
+
+
+# ── synthetic files (the self-test) ────────────────────────────────────────
+
+def synth_elf(e_type, machine, interp, needed, glibc=None):
+    """A small ELF64 LE file: a PT_INTERP program header when interp, a
+    .dynstr, a .dynamic naming `needed` and, with glibc (version names),
+    a .gnu.version_r needing them from libc.so.6."""
+    strtab = b"\0"
+    names = {}
+
+    def name(n):
+        nonlocal strtab
+        if n not in names:
+            names[n] = len(strtab)
+            strtab += n.encode() + b"\0"
+        return names[n]
+
+    dyn = b"".join(struct.pack("<qQ", DT_NEEDED, name(n)) for n in needed) + struct.pack("<qQ", DT_NULL, 0)
+    verneed = b""
+    if glibc:
+        verneed = struct.pack("<HHIII", 1, len(glibc), name("libc.so.6"), 16, 0)
+        for i, g in enumerate(glibc):
+            verneed += struct.pack("<IHHII", 0, 0, 2 + i, name(g), 16 if i + 1 < len(glibc) else 0)
+    interp_s = b"/lib/ld-linux-aarch64.so.1\0"
+    phnum = 1 if interp else 0
+    off = 64 + 56 * phnum
+    interp_off = off
+    off += len(interp_s) if interp else 0
+    str_off = off
+    off += len(strtab)
+    dyn_off = off
+    off += len(dyn)
+    vr_off = off
+    off += len(verneed)
+    sections = [(0, 0, 0, 0, 0, 0), (SHT_STRTAB, str_off, len(strtab), 0, 0, 0),
+                (SHT_DYNAMIC, dyn_off, len(dyn), 1, 0, 16)]
+    if verneed:
+        sections.append((SHT_GNU_VERNEED, vr_off, len(verneed), 1, 1, 0))
+    shoff = off
+    head = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\0" * 9, e_type, machine, 1, 0,
+                       64 if interp else 0, shoff, 0, 64, 56, phnum, 64, len(sections), 0)
+    body = head
+    if interp:
+        body += struct.pack("<IIQQQQQQ", PT_INTERP, 4, interp_off, 0, 0, len(interp_s), len(interp_s), 1)
+        body += interp_s
+    body += strtab + dyn + verneed
+    for typ, o, size, link, info, ent in sections:
+        body += struct.pack("<IIQQQQIIQQ", 0, typ, 0, 0, o, size, link, info, 1, ent)
+    return body
+
+
+def synth_macho(filetype, cpu, deps, plist=True):
+    """A small 64-bit Mach-O: an LC_LOAD_DYLIB per dep and, with plist, a
+    __TEXT segment holding an __info_plist section."""
+    text = b'<?xml version="1.0"?><plist version="1.0"><dict></dict></plist>'
+    cmds = []
+    for d in deps:
+        raw = d.encode() + b"\0"
+        size = (24 + len(raw) + 7) // 8 * 8
+        cmds.append(struct.pack("<IIIIII", 0xC, size, 24, 0, 0, 0) + raw + b"\0" * (size - 24 - len(raw)))
+    seg_at = None
+    if plist:
+        seg_at = len(cmds)
+        cmds.append(None)  # placed below, once the plist's offset is known
+    sizeofcmds = sum(len(c) for c in cmds if c is not None) + (72 + 80 if plist else 0)
+    plist_off = 32 + sizeofcmds
+    if plist:
+        seg = struct.pack("<II16sQQQQiiII", LC_SEGMENT_64, 72 + 80, b"__TEXT", 0, 0, 0, 0, 5, 5, 1, 0)
+        sect = struct.pack("<16s16sQQIIIIIIII", b"__info_plist", b"__TEXT", 0, len(text), plist_off, 0, 0, 0, 0, 0,
+                           0, 0)
+        cmds[seg_at] = seg + sect
+    head = struct.pack("<IiiIIIII", MH_MAGIC_64, cpu, 0, filetype, len(cmds), sizeofcmds, 0, 0)
+    return head + b"".join(cmds) + (text if plist else b"")
 
 
 def finish(rep):
@@ -420,6 +590,8 @@ def self_test():
           "uint32_t jnv_abi_version(void);\nvoid jnv_buf_free(jnv_buf *buf);\n/* JNV-CDEF-END */ jnv_out(void);"
     rep.check(header_functions(hdr) == {"jnv_abi_version", "jnv_buf_free"},
               "self-test header: only the functions inside the CDEF markers")
+
+    exe_self_test(rep)
     if rep.failed:
         print("%d SELF-TEST VERDICTS WRONG" % rep.failed)
         return 1
@@ -427,19 +599,99 @@ def self_test():
     return 0
 
 
+def exe_self_test(rep):
+    """The --exe mode's verdicts on synthetic input: whole ELF and Mach-O
+    files built here, each checked the way a real one is."""
+    def elf(e_type, interp, needed, machine=183, glibc=None):
+        return synth_elf(e_type, machine, interp, needed, glibc)
+
+    def macho(filetype, deps, plist=True, cpu=MACHO_CPU["aarch64"]):
+        return synth_macho(filetype, cpu, deps, plist)
+
+    def verdict(data, target, max_glibc=None, max_mib=8):
+        out = []
+        r = Report(quiet=out)
+        check_data(data, r, target, set(), max_glibc, exe=True, max_mib=max_mib)
+        return r.failed == 0, out
+
+    linux, mac = ("linux", "aarch64"), ("macos", "aarch64")
+    libc = ["libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libgcc_s.so.1",
+            "ld-linux-aarch64.so.1"]
+    system = ["/usr/lib/libSystem.B.dylib", "/usr/lib/libobjc.A.dylib", "/usr/lib/libc++.1.dylib",
+              "/usr/lib/libiconv.2.dylib"] + ["/System/Library/Frameworks/%s.framework/Versions/%s/%s" % (f, v, f)
+                                             for f, v in (("AppKit", "C"), ("WebKit", "A"), ("Foundation", "C"),
+                                                          ("CoreGraphics", "A"), ("CoreFoundation", "A"),
+                                                          ("QuartzCore", "A"), ("CoreServices", "A"),
+                                                          ("Security", "A"), ("ApplicationServices", "A"))]
+    cases = [
+        ("an ELF ET_EXEC with the libc set passes", elf(2, False, libc), linux, None, 8, True),
+        ("a PIE (ET_DYN with an interpreter) passes", elf(3, True, libc), linux, None, 8, True),
+        ("a shared library (ET_DYN, no interpreter) fails", elf(3, False, libc), linux, None, 8, "format:"),
+        ("an ELF of another machine fails", elf(2, False, libc, machine=62), linux, None, 8, "format:"),
+        ("an ELF needing libwebkit2gtk-4.1.so.0 fails", elf(3, True, libc + ["libwebkit2gtk-4.1.so.0"]), linux,
+         None, 8, "dependencies:"),
+        ("an ELF needing libgtk-3.so.0 fails", elf(3, True, ["libc.so.6", "libgtk-3.so.0"]), linux, None, 8, "dependencies:"),
+        ("an ELF at GLIBC_2.17 passes --max-glibc 2.17", elf(3, True, ["libc.so.6"], glibc=["GLIBC_2.17", "GLIBC_2.3"]),
+         linux, (2, 17), 8, True),
+        ("an ELF at GLIBC_2.34 fails --max-glibc 2.17", elf(3, True, ["libc.so.6"], glibc=["GLIBC_2.34"]), linux,
+         (2, 17), 8, "glibc:"),
+        ("a Mach-O MH_EXECUTE with the system set and an __info_plist passes", macho(MH_EXECUTE, system), mac, None,
+         8, True),
+        ("a Mach-O dylib fails", macho(MH_DYLIB, system), mac, None, 8, "format:"),
+        ("a Mach-O without __info_plist fails", macho(MH_EXECUTE, system, plist=False), mac, None, 8, "info plist:"),
+        ("a Mach-O linking Homebrew's libwebkit fails",
+         macho(MH_EXECUTE, system + ["/opt/homebrew/lib/libwebkit2gtk-4.1.dylib"]), mac, None, 8, "dependencies:"),
+        ("a Mach-O linking the Metal framework fails",
+         macho(MH_EXECUTE, system + ["/System/Library/Frameworks/Metal.framework/Versions/A/Metal"]), mac, None, 8,
+         "dependencies:"),
+        ("a Mach-O linking @rpath/Chromium Framework fails",
+         macho(MH_EXECUTE, system + ["@rpath/Chromium Framework.framework/Chromium Framework"]), mac, None, 8,
+         "dependencies:"),
+        ("a Mach-O of another CPU fails", macho(MH_EXECUTE, system, cpu=MACHO_CPU["x86_64"]), mac, None, 8, "format:"),
+        ("--max-glibc on a Mach-O fails", macho(MH_EXECUTE, system), mac, (2, 17), 8, "glibc:"),
+    ]
+    # want: True (every check passes), or the one check that fails
+    def right(got, out, want):
+        fails = [o for o in out if o.startswith("FAIL ")]
+        if want is True:
+            return got and not fails
+        return not got and fails != [] and all(o.startswith("FAIL " + want) for o in fails)
+
+    for name, data, target, mg, mib, want in cases:
+        got, out = verdict(data, target, mg, mib)
+        ok = right(got, out, want)
+        rep.check(ok, "self-test exe: %s (verdict %s%s)" % (
+            name, "ok" if got else "FAIL", "" if ok else ": " + "; ".join(out)))
+    big = elf(2, False, libc)
+    big += b"\0" * (8 * 1048576 - len(big))
+    got, out = verdict(big, linux, None, 8)
+    rep.check(right(got, out, True), "self-test exe: a file of exactly 8 MiB passes --max-size 8")
+    got, out = verdict(big + b"\0", linux, None, 8)
+    rep.check(right(got, out, "size:"), "self-test exe: 8 MiB and one byte fails --max-size 8")
+
+
 USAGE = ("usage: native_artifact.py LIB (--target TRIPLE | --host) [--header H] [--max-glibc X.Y]\n"
+         "       native_artifact.py EXE --exe (--target TRIPLE | --host) [--max-glibc X.Y] [--max-size MIB]\n"
          "       native_artifact.py --self-test")
 
 
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
-    path, target, header, max_glibc = None, None, DEFAULT_HEADER, None
+    path, target, header, max_glibc, exe, max_mib = None, None, DEFAULT_HEADER, None, False, None
     i = 0
     try:
         while i < len(argv):
             a = argv[i]
-            if a == "--target":
+            if a == "--exe":
+                exe = True
+                i += 1
+            elif a == "--max-size":
+                if not re.fullmatch(r"\d+(\.\d+)?", argv[i + 1]):
+                    raise ValueError("--max-size wants MiB as a number, got " + argv[i + 1])
+                max_mib = float(argv[i + 1])
+                i += 2
+            elif a == "--target":
                 target = parse_target(argv[i + 1])
                 i += 2
             elif a == "--host":
@@ -468,7 +720,7 @@ def main(argv):
     if path is None or target is None:
         print(USAGE, file=sys.stderr)
         return 2
-    return check_file(path, target, header, max_glibc)
+    return check_file(path, target, header, max_glibc, exe, max_mib)
 
 
 if __name__ == "__main__":

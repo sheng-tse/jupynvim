@@ -14,7 +14,11 @@
 -- The in-process library (libjupynvim) comes with the same install: the
 -- same release and the same signature check, then a check in a Neovim of
 -- its own that it loads here before it is renamed into place. It is
--- optional, so nothing about it ever fails the install of the core.
+-- optional, so nothing about it ever fails the install of the core. So does
+-- the web engine's helper (jupynvim-web): the same signature check, then a
+-- run of its --version, which must report the plugin's version. No install
+-- fetches a browser: headless Chrome comes only from :JupynvimWeb install
+-- (web/chrome.lua).
 
 local M = {}
 
@@ -448,12 +452,34 @@ local function build_from_source(plugin_dir, opts, why, tag)
   end
 end
 
+-- The coroutine machinery of backend/async.lua when this code runs inside a
+-- coroutine of it (the remote verify of a remote open, which waits for no
+-- process), else nil. Read from package.loaded, never required: this file is
+-- loaded by path (a build hook) where the plugin's other modules may not be
+-- on the path, and no code runs in such a coroutine unless the module is
+-- loaded.
+local function async_verify()
+  local A = package.loaded["jupynvim.backend.async"]
+  if type(A) == "table" and type(A.in_async) == "function" and A.in_async() then return A end
+  return nil
+end
+
+-- A process as vim.system(cmd, opts):wait(timeout) runs it, inside pcall:
+-- ok and the result, or false and why it could not start. Inside the remote
+-- verify it waits for nothing (async_verify).
+local function run_process(cmd, opts, timeout)
+  local A = async_verify()
+  if A then return A.guarded(function() return A.system(cmd, opts, timeout) end) end
+  return pcall(function() return vim.system(cmd, opts):wait(timeout) end)
+end
+
 -- sha256 of a file via shasum (macOS + most Linux) or sha256sum. nil if
 -- neither answers: through vim.system, which a missing tool makes fail
--- (vim.fn.system raises E475 for it instead).
+-- (vim.fn.system raises E475 for it instead). Inside the remote verify that
+-- runs with no wait (backend/async.lua) it waits for nothing either.
 local function sha256_of(path)
   for _, cmd in ipairs({ { "shasum", "-a", "256", path }, { "sha256sum", path } }) do
-    local ok, r = pcall(function() return vim.system(cmd, { text = true }):wait(30000) end)
+    local ok, r = run_process(cmd, { text = true }, 30000)
     local hex = ok and r and r.code == 0 and (r.stdout or ""):match("^(%x+)")
     if hex then return hex:lower() end
   end
@@ -605,10 +631,10 @@ end
 local function keygen_verify(keygen, allowed, principal, namespace, sig, file)
   local want = ('Good "%s" signature for %s with '):format(namespace, principal)
   local t0 = vim.uv.hrtime()
-  local ok, res = pcall(function()
-    return vim.system({ "/bin/sh", "-c", 'exec "$0" -Y verify -f "$1" -I "$2" -n "$3" -s "$4" < "$5"',
-      keygen, allowed, principal, namespace, sig, file }, { text = true }):wait(M.SIG_TIMEOUT_MS)
-  end)
+  -- inside the remote verify that runs with no wait (backend/async.lua) the
+  -- process is waited for by its exit callback
+  local ok, res = run_process({ "/bin/sh", "-c", 'exec "$0" -Y verify -f "$1" -I "$2" -n "$3" -s "$4" < "$5"',
+    keygen, allowed, principal, namespace, sig, file }, { text = true }, M.SIG_TIMEOUT_MS)
   if not ok then return false, "ssh-keygen could not start: " .. tostring(res), false, false end
   if not res or res.signal == 9 then
     -- the wait kills it on a Ctrl-C as it does at the limit
@@ -974,6 +1000,12 @@ local function refused_forms(asset, kind)
   if asset:find("^libjupynvim") then
     return { "jupynvim: libjupynvim download refused: " .. what, "jupynvim: libjupynvim download refused" }
   end
+  -- the helper's name is one cell longer than the library's, so its bare
+  -- refusal is one cell too long for a 50-column message line: one form more
+  if asset:find("^jupynvim%-web") then
+    return { "jupynvim: jupynvim-web download refused: " .. what, "jupynvim: jupynvim-web download refused",
+      "jupynvim: jupynvim-web refused" }
+  end
   return { "jupynvim: jupynvim-core download refused: " .. what, "jupynvim: core download refused: " .. what,
     "jupynvim: core refused: " .. what, "jupynvim: core download refused" }
 end
@@ -1106,6 +1138,7 @@ function M.run(plugin, opts)
   if not opts.lib_later and not stopped then
     local built = ok and res == false
     M.run_lib(plugin_dir, { force = opts.force and not built, no_cargo = opts.no_cargo })
+    pcall(M.run_web, plugin_dir, { force = opts.force and not built, no_cargo = opts.no_cargo, built = built })
   end
   gate_noted, run_sig, run_say = nil, nil, nil
   if not ok then error(res, 0) end
@@ -1255,13 +1288,14 @@ local function curl_watched(args, cap, dest)
   local function take(_, data)
     if data then chunks[#chunks + 1] = data end
   end
-  local ok, proc = pcall(vim.system, args, { stdout = take, stderr = take }, function(r) res = r end)
-  if not ok then return "curl could not start: " .. tostring(proc), false, nil, false end
   -- the file's size when it is past the cap, else nil
   local function past()
     local st = vim.uv.fs_stat(dest)
     return st and st.size > cap and st.size or nil
   end
+  if async_verify() then return M._curl_watched_async(args, past, take, chunks, cap) end
+  local ok, proc = pcall(vim.system, args, { stdout = take, stderr = take }, function(r) res = r end)
+  if not ok then return "curl could not start: " .. tostring(proc), false, nil, false end
   local over
   vim.wait(2147483647, function()
     if res then return true end
@@ -1288,6 +1322,57 @@ local function curl_watched(args, cap, dest)
     return ("curl: (63) stopped by the size watch at %d bytes, over its %d-byte cap"):format(over, cap), false, 63, true
   end
   return table.concat(chunks), false, CURL_INTERRUPTED, true
+end
+
+-- curl_watched inside the remote verify that runs with no wait
+-- (backend/async.lua): the same watch with no vim.wait. A timer looks at the
+-- file every 50 ms; one past the cap stops curl (SIGTERM, then SIGKILL 1 s
+-- later) and the coroutine goes on 1 s after that whatever curl's pipes do,
+-- or at its exit when that comes first. There is no Ctrl-C to take: the
+-- editor runs on meanwhile.
+function M._curl_watched_async(args, past, take, chunks, cap)
+  local Async = async_verify()
+  local over
+  local ok, res = Async.guarded(function()
+    return Async.system(args, { stdout = take, stderr = take }, nil, {
+      started = function(proc, resume)
+        local timer = vim.uv.new_timer()
+        if not timer then return end
+        local termed, killed
+        timer:start(50, 50, function()
+          local now = vim.uv.hrtime() / 1e6
+          if not over then
+            if proc:is_closing() then
+              timer:stop(); timer:close()
+              return
+            end
+            over = past()
+            if over then
+              termed = now
+              pcall(proc.kill, proc, 15)
+            end
+          elseif not killed then
+            if now - termed >= 1000 then
+              killed = now
+              pcall(proc.kill, proc, 9)
+            end
+          elseif now - killed >= 1000 then
+            timer:stop(); timer:close()
+            resume({ cut = true })
+          end
+        end)
+      end,
+    })
+  end)
+  if not ok then return "curl could not start: " .. tostring(res), false, nil, false end
+  if not over and not res.cut then
+    local code = (res.signal or 0) ~= 0 and (128 + res.signal) or res.code
+    -- a reply that ended past the cap between two looks is too large all
+    -- the same; a curl that failed keeps its own words
+    over = code == 0 and past() or nil
+    if not over then return table.concat(chunks), code == 0, code, true end
+  end
+  return ("curl: (63) stopped by the size watch at %d bytes, over its %d-byte cap"):format(over, cap), false, 63, true
 end
 
 -- The download itself, separate so tests can stand in for the network.
@@ -1509,6 +1594,278 @@ function M.run_lib_background(plugin_dir, on_done)
       local out, errs = vim.trim(res.stdout or ""), vim.trim(res.stderr or "")
       local msg = (out ~= "" and errs ~= "") and (out .. "\n" .. errs) or (out .. errs)
       if on_done then on_done(res.code == 0 and out:find("jnv-lib ok", 1, true) ~= nil, msg) end
+    end)
+  end)
+  if not ok then return false, tostring(err) end
+  return true
+end
+
+-- ── the web engine's helper (jupynvim-web) ──────────────────────────────
+-- The offscreen web engine runs in a helper process next to jupynvim-core,
+-- one executable per OS and CPU, made for the library's four targets and
+-- linked against the C library only (glibc 2.17 symbols on Linux): the
+-- browser engines it drives are the system's, loaded when it runs, and it
+-- bundles none. It is installed like the library: the same release and the
+-- same signature check (one that cannot be checked is refused), a run of
+-- its --version before it is renamed into place, a stamp of its own, and
+-- nothing about it ever fails the install of the core.
+local WEB_TARGETS = {
+  ["Darwin arm64"]  = "aarch64-apple-darwin",
+  ["Darwin x86_64"] = "x86_64-apple-darwin",
+  ["Linux x86_64"]  = "x86_64-unknown-linux-gnu",
+  ["Linux aarch64"] = "aarch64-unknown-linux-gnu",
+  ["Linux arm64"]   = "aarch64-unknown-linux-gnu",
+}
+local WEB_PUBLISHED = { "Darwin arm64", "Darwin x86_64", "Linux x86_64", "Linux aarch64" }
+
+-- This machine's helper prebuilt, { target }, or nil when none is made.
+function M._web_target()
+  local u = vim.uv.os_uname()
+  local t = WEB_TARGETS[u.sysname .. " " .. u.machine]
+  return t and { target = t } or nil
+end
+-- Every helper prebuilt a release publishes.
+function M._web_targets_all()
+  local all = {}
+  for i, key in ipairs(WEB_PUBLISHED) do all[i] = { target = WEB_TARGETS[key] } end
+  return all
+end
+-- Where cargo builds it and the installer puts it, next to jupynvim-core.
+function M.web_path(plugin_dir) return plugin_dir .. "/core/target/release/jupynvim-web" end
+function M._web_asset(t) return "jupynvim-web-" .. t.target end
+
+-- The helper's stamp, with the library's rules: the version it was
+-- installed as, then the file's size:mtime it was written for. No stamp:
+-- a helper you put there, left alone. A stamp the file does not match: an
+-- install that did not finish, done again.
+local function web_stamp_path(plugin_dir) return plugin_dir .. "/core/target/release/.jupynvim-web-installed" end
+local function web_stamp_read(plugin_dir)
+  local f = io.open(web_stamp_path(plugin_dir), "r")
+  if not f then return nil end
+  local text = f:read("*a"); f:close()
+  return text
+end
+local function web_stamp_write(plugin_dir, text)
+  local path = web_stamp_path(plugin_dir)
+  local part = ("%s.%d"):format(path, vim.fn.getpid())
+  local f = io.open(part, "w")
+  if not f then return false end
+  f:write(text); f:close()
+  if not os.rename(part, path) then
+    os.remove(part)
+    return false
+  end
+  return true
+end
+local function stamp_web(plugin_dir, version)
+  local bin = M.web_path(plugin_dir)
+  for _ = 1, 5 do
+    local fp = stamp_of(bin)
+    if not fp or not web_stamp_write(plugin_dir, lib_stamp_text(version, fp)) then return false end
+    if stamp_of(bin) == fp then return true end
+  end
+  return false
+end
+
+-- The version the installer put there, or nil (no stamp, or a stamp the
+-- file does not match).
+function M.web_installed_version(plugin_dir)
+  local version, fp = (web_stamp_read(plugin_dir) or ""):match("^([^\n]+)\n([^\n]+)")
+  if not version then return nil end
+  return stamp_of(M.web_path(plugin_dir)) == fp and version or nil
+end
+
+-- Whether the installer should fetch the helper, and why.
+function M.web_needs_install(plugin_dir, want)
+  if not M._web_target() then return false, "no web engine prebuilt is made for this platform" end
+  if M.is_dev_build(plugin_dir) then return false, "a cargo build of yours builds it" end
+  if not writable_dir(plugin_dir) then return false, "the plugin's directory is not writable" end
+  local present = vim.uv.fs_stat(M.web_path(plugin_dir)) ~= nil
+  if present and not web_stamp_read(plugin_dir) then return false, "a helper you put there" end
+  if not present then return true, "missing" end
+  local have = M.web_installed_version(plugin_dir)
+  if not have then return true, "it changed after it was installed, or its install did not finish" end
+  if want and have ~= want then return true, ("is v%s, the plugin is v%s"):format(have, want) end
+  return false, "v" .. have .. " is installed"
+end
+
+-- `path --version`, which must print `jupynvim-web <version>`: { version }
+-- or { err }; `transient` when it gave no answer in time (killed), which
+-- says nothing about the helper.
+function M._probe_web(path)
+  local ok, res = pcall(function()
+    return vim.system({ path, "--version" }, { text = true }):wait(10000)
+  end)
+  if not ok then return { err = tostring(res) } end
+  if not res or res.signal == 9 then return { err = "no answer within 10s", transient = true } end
+  local v = res.code == 0 and (res.stdout or ""):match("^jupynvim%-web (%S+)") or nil
+  if v then return { version = v } end
+  local why = vim.trim(((res.stderr or ""):match("[^\n]+")) or "")
+  if why == "" then why = ("exit %s, no version"):format(tostring(res.code)) end
+  return { err = why }
+end
+
+-- A session that already loaded the web engine finds the new helper at its
+-- next request: the engine is configured again, which clears a verdict of
+-- unavailable. Only a module that is loaded already.
+local function web_look_again()
+  local W = package.loaded["jupynvim.web"]
+  if type(W) == "table" and type(W._helper_installed) == "function" then pcall(W._helper_installed) end
+end
+
+-- Download the helper of `tag` for target `t`, check it and rename it into
+-- `final`. Returns true, or false, why, and whether the release just does
+-- not publish it; why says so when a Ctrl-C stopped its download. It lands
+-- beside its place under a name of its own and is renamed in only once its
+-- signature has verified and it has run: a running helper keeps the file
+-- it was started from.
+function M._fetch_web(tag, t, final, want, plugin_dir)
+  local okb, bwhy = M._release_base_ok()
+  if not okb then
+    refuse_base(bwhy)
+    return false, bwhy
+  end
+  local asset = M._web_asset(t)
+  local ready, rwhy, transient = sig_gate(plugin_dir, tag, asset)
+  if not ready then
+    local reason = "signature: cannot be checked here, " .. rwhy
+    -- The library's rule: what this ssh-keygen and these release keys
+    -- cannot check stays so until one of them changes, so it is remembered
+    -- with their identity and first uses stop asking, and a changed
+    -- ssh-keygen or keys file is checked again at once. A self-test that
+    -- could not run or gave no answer says nothing of them and is not
+    -- remembered.
+    if not transient then
+      remember_bad(tag .. "|web-" .. t.target, reason, nil, (M._sig_identity(plugin_dir)))
+    end
+    return false, reason
+  end
+  local dest = ("%s.download.%d"):format(final, vim.fn.getpid())
+  vim.notify(("jupynvim: downloading jupynvim-web %s (%s)..."):format(tag, t.target), vim.log.levels.INFO)
+  local out, fetched, code = M._curl(curl_argv(
+    "-fsSL", "--connect-timeout", "10", "--max-time", "300", "--max-filesize", "67108864",
+    "--retry", "3", "--retry-delay", "2", "-o", dest, M._release_base() .. "/" .. tag .. "/" .. asset))
+  if code == CURL_INTERRUPTED then
+    vim.fn.delete(dest)
+    return false, "the download of " .. asset .. " was interrupted"
+  end
+  local wrote = curl_write_failed(out, code)
+  if not fetched or wrote then
+    vim.fn.delete(dest)
+    out = vim.trim(out or "")
+    if wrote then
+      return false, ("could not store %s in %s: %s"):format(asset, vim.fs.dirname(dest), curl_line(out, code))
+    end
+    if curl_absent(out) then return false, "not published in " .. tag, true end
+    return false, "download failed (" .. curl_line(out, code) .. ")"
+  end
+
+  -- The helper runs here with the user's rights: its signature must verify
+  -- like the core's and the library's. One that does not, or whose
+  -- signature did not come, is refused, never installed with a warning,
+  -- and never remembered, so a mirror that is fixed works the next time.
+  local vok, vreason, vkind = M._verify_download(dest, tag, asset, plugin_dir)
+  if not vok then
+    vim.fn.delete(dest)
+    notify_sig_refused(vreason, vkind, tag, asset)
+    return false, vreason
+  end
+  vim.uv.fs_chmod(dest, 493) -- 0755
+  if vim.uv.os_uname().sysname == "Darwin" then
+    pcall(function() vim.system({ "xattr", "-cr", dest }):wait(10000) end)
+  end
+
+  local key = tag .. "|web-" .. t.target
+  local p = M._probe_web(dest)
+  if not p.version or (want and p.version ~= want) then
+    vim.fn.delete(dest)
+    local reason = p.version and ("it is v" .. p.version .. ", not v" .. tostring(want))
+      or ("does not run here: " .. tostring(p.err):gsub(vim.pesc(dest), asset))
+    if not p.transient then remember_bad(key, reason) end
+    return false, reason
+  end
+
+  -- stamped before the rename, for the file about to land (see _fetch_lib)
+  local old_stamp = web_stamp_read(plugin_dir)
+  local fp = stamp_of(dest)
+  if fp then web_stamp_write(plugin_dir, lib_stamp_text(p.version, fp)) end
+  local rok, rerr = os.rename(dest, final)
+  if not rok then
+    vim.fn.delete(dest)
+    if old_stamp then web_stamp_write(plugin_dir, old_stamp) else os.remove(web_stamp_path(plugin_dir)) end
+    return false, "could not replace " .. final .. ": " .. tostring(rerr)
+  end
+  stamp_web(plugin_dir, p.version)
+  forget_bad(key)
+  return true
+end
+
+-- Install the helper from the release this copy matches. Never throws.
+-- Returns true when it is in place or there is nothing to install, else
+-- false and why. Without opts.force it skips a helper that needs nothing,
+-- and one this release does not publish, that did not run here before, or
+-- that this machine's ssh-keygen and release keys could not check;
+-- opts.force (:JupynvimInstall) fetches it regardless. opts.built: a cargo
+-- build of the installer's own just built it (the core had no prebuilt
+-- that ran), so it is stamped as the installer's and kept, and a later
+-- release replaces it like any helper the installer put there.
+function M.run_web(plugin, opts)
+  opts = opts or {}
+  local ok, res, why = pcall(function()
+    local plugin_dir = resolve_dir(plugin)
+    if not plugin_dir or vim.fn.filereadable(plugin_dir .. "/core/Cargo.toml") ~= 1 then
+      return false, "not a jupynvim checkout: " .. tostring(plugin_dir)
+    end
+    local t = M._web_target()
+    if not t then return true, "no web engine prebuilt is made for this platform" end
+    local want = M.source_version(plugin_dir)
+    if opts.built and vim.uv.fs_stat(M.web_path(plugin_dir)) then
+      stamp_web(plugin_dir, want)
+      return true, "cargo built it"
+    end
+    if not opts.force then
+      local need, nwhy = M.web_needs_install(plugin_dir, want)
+      if not need then return true, nwhy end
+    end
+    local tag = detect_tag(plugin_dir)
+    if not tag then return false, "no release tag found" end
+    local key = tag .. "|web-" .. t.target
+    if not opts.force then
+      local bad = M.known_bad(tag, "web-" .. t.target, plugin_dir)
+      if bad then return false, bad end
+    end
+    local final = M.web_path(plugin_dir)
+    M._make_dir(vim.fs.dirname(final))
+    local fok, reason, not_published = M._fetch_web(tag, t, final, want, plugin_dir)
+    if fok then
+      web_look_again()
+      vim.notify(("jupynvim: jupynvim-web %s installed"):format(t.target), vim.log.levels.INFO)
+      return true
+    end
+    if not_published then remember_bad(key, reason, M.LIB_RECHECK_S) end
+    return false, reason
+  end)
+  if not ok then res, why = false, tostring(res) end
+  if not res then
+    vim.notify(("jupynvim: jupynvim-web not installed (%s); only the web engine needs it"):format(tostring(why)),
+      vim.log.levels.WARN)
+  end
+  return res, why
+end
+
+-- The helper's install in a Neovim of its own, for the web engine's first
+-- request with no helper in the plugin's place: the download and the check
+-- never block the editor. on_done(ok, output) runs on the main loop.
+-- Returns whether the install started.
+function M.run_web_background(plugin_dir, on_done)
+  local ok, err = pcall(vim.system, {
+    vim.v.progpath, "--clean", "--headless", "-l",
+    plugin_dir .. "/lua/jupynvim/backend/install_web_job.lua", plugin_dir,
+  }, { text = true }, function(res)
+    vim.schedule(function()
+      local out, errs = vim.trim(res.stdout or ""), vim.trim(res.stderr or "")
+      local msg = (out ~= "" and errs ~= "") and (out .. "\n" .. errs) or (out .. errs)
+      if on_done then on_done(res.code == 0 and out:find("jnv-web ok", 1, true) ~= nil, msg) end
     end)
   end)
   if not ok then return false, tostring(err) end

@@ -1,0 +1,135 @@
+<!doctype html>
+<!--jnv-fake {"w":64,"h":64,"color":"#00ff00"}-->
+<html><head><meta charset="utf-8"><title>web apis</title>
+<style>html,body{margin:0;padding:0}#b{display:block;width:64px;height:64px;background:#00ff00}</style>
+</head><body><div id="b"></div>
+<script>
+// Each browser API a third-party widget may wait on, its result by name in
+// window.__apis: true when it answered as it should, the error's words when
+// it failed. window.__apis_done counts the checks that have answered.
+window.__apis = {};
+window.__apis_done = 0;
+var CHECKS = {
+  localStorage: async function () {
+    localStorage.setItem('k', 'v');
+    return localStorage.getItem('k') === 'v';
+  },
+  sessionStorage: async function () {
+    sessionStorage.setItem('k', 'v');
+    return sessionStorage.getItem('k') === 'v';
+  },
+  indexedDB: function () {
+    return new Promise(function (ok, no) {
+      var r = indexedDB.open('jnv', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('s'); };
+      r.onerror = function () { no(r.error); };
+      r.onsuccess = function () {
+        var t = r.result.transaction('s', 'readwrite');
+        t.objectStore('s').put('v', 'k');
+        t.oncomplete = function () {
+          var g = r.result.transaction('s').objectStore('s').get('k');
+          g.onsuccess = function () { ok(g.result === 'v'); };
+          g.onerror = function () { no(g.error); };
+        };
+        t.onerror = function () { no(t.error); };
+      };
+    });
+  },
+  cacheStorage: async function () {
+    var c = await caches.open('jnv');
+    await c.put('/x', new Response('v'));
+    var m = await c.match('/x');
+    return (await m.text()) === 'v';
+  },
+  storageEstimate: async function () {
+    var e = await navigator.storage.estimate();
+    return typeof e.quota === 'number';
+  },
+  locks: async function () {
+    return await navigator.locks.request('jnv', async function () { return true; });
+  },
+  broadcast: function () {
+    return new Promise(function (ok) {
+      var a = new BroadcastChannel('jnv'), b = new BroadcastChannel('jnv');
+      b.onmessage = function (e) { ok(e.data === 'v'); };
+      a.postMessage('v');
+    });
+  },
+  worker: function () {
+    return new Promise(function (ok, no) {
+      var u = URL.createObjectURL(new Blob(['postMessage(21 * 2)'], { type: 'text/javascript' }));
+      var w = new Worker(u);
+      w.onmessage = function (e) { ok(e.data === 42); };
+      w.onerror = function (e) { no(new Error(e.message)); };
+    });
+  },
+  blobFetch: async function () {
+    var u = URL.createObjectURL(new Blob(['v']));
+    return (await (await fetch(u)).text()) === 'v';
+  },
+  dataFetch: async function () {
+    return (await (await fetch('data:text/plain,v')).text()) === 'v';
+  },
+  canvasBlob: function () {
+    return new Promise(function (ok) {
+      var c = document.createElement('canvas');
+      c.width = c.height = 8;
+      c.getContext('2d').fillRect(0, 0, 8, 8);
+      c.toBlob(function (b) { ok(!!b && b.size > 0); });
+    });
+  },
+  offscreen: async function () {
+    var c = new OffscreenCanvas(8, 8);
+    c.getContext('2d').fillRect(0, 0, 8, 8);
+    return (await c.convertToBlob()).size > 0;
+  },
+  imageBitmap: async function () {
+    var c = document.createElement('canvas');
+    c.width = c.height = 8;
+    c.getContext('2d').fillRect(0, 0, 8, 8);
+    return (await createImageBitmap(c)).width === 8;
+  },
+  imageDecode: async function () {
+    var i = new Image();
+    i.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    await i.decode();
+    return i.naturalWidth === 1;
+  },
+  wasm: async function () {
+    var b = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    return !!(await WebAssembly.instantiate(b)).instance;
+  },
+  digest: async function () {
+    return (await crypto.subtle.digest('SHA-256', new Uint8Array(1))).byteLength === 32;
+  },
+  offlineAudio: async function () {
+    var a = new OfflineAudioContext(1, 128, 44100);
+    return (await a.startRendering()).length === 128;
+  },
+  fonts: async function () {
+    await document.fonts.ready;
+    return true;
+  },
+  webgl: async function () {
+    return !!document.createElement('canvas').getContext('webgl');
+  }
+};
+// What a check needs: without it the engine's build has no such API, which
+// is no failure of the view.
+var NEEDS = {
+  localStorage: 'localStorage', sessionStorage: 'sessionStorage', indexedDB: 'indexedDB', cacheStorage: 'caches',
+  broadcast: 'BroadcastChannel', worker: 'Worker', offscreen: 'OffscreenCanvas', imageBitmap: 'createImageBitmap',
+  wasm: 'WebAssembly', offlineAudio: 'OfflineAudioContext'
+};
+window.__apis_total = Object.keys(CHECKS).length;
+Object.keys(CHECKS).forEach(function (name) {
+  var absent = (NEEDS[name] && typeof window[NEEDS[name]] === 'undefined')
+    || (name === 'storageEstimate' && !(navigator.storage && navigator.storage.estimate))
+    || (name === 'locks' && !navigator.locks)
+    || (name === 'digest' && !(window.crypto && crypto.subtle));
+  var run = absent ? Promise.resolve('absent') : new Promise(function (ok) { ok(CHECKS[name]()); });
+  run.then(function (v) { window.__apis[name] = v; }, function (e) { window.__apis[name] = String(e); })
+    .then(function () { window.__apis_done += 1; });
+});
+</script>
+</body></html>

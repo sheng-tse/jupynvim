@@ -1,0 +1,78 @@
+<!doctype html>
+<!--jnv-fake {"w":64,"h":64,"color":"#00ff00"}-->
+<html><head><meta charset="utf-8"><title>net dns</title>
+<!-- Every way a page asks for a name. Each name is <what>JNV_DNS_SUFFIX, a
+name nobody has, under a nonce of the test's own, so the test's observer
+tells this page's lookups from any other. Every URL is https or wss, as
+the document is: nothing of it is mixed content, which an engine would
+refuse before any lookup. The prefetch control turns WebKit's name
+prefetching on for an https document, where it is off by default: a page
+may do that, so the view must hold it either way. -->
+<meta http-equiv="x-dns-prefetch-control" content="on">
+<link rel="dns-prefetch" href="//dnsprefetchJNV_DNS_SUFFIX">
+<link rel="preconnect" href="https://preconnectJNV_DNS_SUFFIX">
+<link rel="preconnect" href="https://preconnectcorsJNV_DNS_SUFFIX" crossorigin>
+<link rel="prefetch" href="https://prefetchJNV_DNS_SUFFIX/p">
+<link rel="preload" as="image" href="https://preloadJNV_DNS_SUFFIX/p.png">
+<style>html,body{margin:0;padding:0}#b{display:block;width:64px;height:64px;background:#00ff00}#c{width:1px;height:1px;background:url(https://cssJNV_DNS_SUFFIX/c.png)}a{display:block;width:1px;height:1px}</style>
+</head><body><div id="b"></div><div id="c"></div>
+<img src="https://imgJNV_DNS_SUFFIX/i.png" width="1" height="1" alt="">
+<script async src="https://scriptJNV_DNS_SUFFIX/s.js"></script>
+<iframe src="https://iframeJNV_DNS_SUFFIX/f" width="1" height="1"></iframe>
+<video src="https://videoJNV_DNS_SUFFIX/v.mp4" preload="auto" width="1" height="1"></video>
+<a id="hover" href="https://hoverJNV_DNS_SUFFIX/h"></a>
+<a id="blank" href="https://blankJNV_DNS_SUFFIX/b" target="_blank"></a>
+<a id="download" href="https://downloadJNV_DNS_SUFFIX/d" download="d"></a>
+<script>
+// The attempts a script makes. Each answer goes to window.__net by name;
+// window.__net_done counts the attempts answered, of window.__net_total.
+var SUFFIX = 'JNV_DNS_SUFFIX';
+window.__net = {};
+window.__net_done = 0;
+window.__net_total = 0;
+function url(what, path) { return 'https://' + what + SUFFIX + '/' + (path || ''); }
+function attempt(name, run) {
+  window.__net_total += 1;
+  var seen = false;
+  function tell(v) {
+    if (seen) return;
+    seen = true;
+    window.__net[name] = v;
+    window.__net_done += 1;
+  }
+  try { run(tell); } catch (e) { tell('threw ' + e); }
+}
+function asked(name, run) { attempt(name, function (tell) { run(); tell('asked'); }); }
+attempt('fetch', function (tell) { fetch(url('fetch', 'x'), { mode: 'no-cors' }).then(function () { tell('fetched'); }, function () { tell('refused'); }); });
+attempt('websocket', function (tell) {
+  var w = new WebSocket('wss://websocket' + SUFFIX + '/w');
+  w.onopen = function () { tell('open'); };
+  w.onerror = function () { tell('error'); };
+  setTimeout(function () { tell('asked'); }, 1000);
+});
+attempt('eventsource', function (tell) {
+  if (!window.EventSource) return tell('absent');
+  var s = new EventSource(url('eventsource', 'e'));
+  s.onopen = function () { tell('open'); };
+  s.onerror = function () { tell('error'); s.close(); };
+  setTimeout(function () { tell('asked'); }, 1000);
+});
+attempt('beacon', function (tell) { tell(navigator.sendBeacon(url('beacon', 'b'), 'x') ? 'queued' : 'refused'); });
+asked('blank click', function () { document.getElementById('blank').click(); });
+asked('download click', function () { document.getElementById('download').click(); });
+asked('mouseover', function () {
+  var a = document.getElementById('hover');
+  a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+  a.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: false }));
+});
+asked('form', function () {
+  var f = document.createElement('form');
+  f.action = url('form', 'f');
+  f.target = '_blank';
+  f.method = 'GET';
+  document.body.appendChild(f);
+  f.submit();
+});
+asked('window.open', function () { try { window.open(url('windowopen', 'o')); } catch (e) {} });
+</script>
+</body></html>

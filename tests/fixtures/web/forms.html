@@ -1,0 +1,48 @@
+<!doctype html>
+<!--jnv-fake {"w":400,"h":420,"color":"#24283b"}-->
+<html lang="en"><head><meta charset="utf-8"><title>forms</title>
+<style>
+html,body{margin:0;padding:0;background:#24283b;color:#c0caf5;font:14px Helvetica, Arial, sans-serif}
+form{margin:0;padding:0}
+input,select,button{display:block;box-sizing:border-box;width:380px;height:28px;margin:4px 10px;border:0;padding:0 4px;font:14px Helvetica, Arial, sans-serif}
+textarea{display:block;box-sizing:border-box;width:380px;height:56px;margin:4px 10px;border:0;padding:4px;font:14px Helvetica, Arial, sans-serif}
+p{margin:4px 10px;line-height:18px}
+</style>
+</head><body>
+<form id="f" action="#" method="post">
+<input id="name" name="name" autocomplete="name">
+<input id="email" name="email" type="email" autocomplete="email">
+<input id="street" name="street" autocomplete="street-address">
+<input id="tel" name="tel" type="tel" autocomplete="tel">
+<input id="card" name="card" autocomplete="cc-number">
+<input id="user" name="user" autocomplete="username">
+<input id="pass" name="pass" type="password" autocomplete="current-password">
+<textarea id="note" name="note" spellcheck="true">Ths sentense has speling erors</textarea>
+<select id="country" name="country" autocomplete="country"><option value="FR">France</option><option value="CA">Canada</option></select>
+<button id="go" type="submit">Send</button>
+</form>
+<p lang="fr">Le renard brun saute par-dessus le chien paresseux. Il fait beau aujourd'hui et la mer est calme.</p>
+<script>
+window.__sent = false;
+document.getElementById('f').addEventListener('submit', function (e) {
+  e.preventDefault();
+  window.__sent = true;
+});
+// Each field's centre in CSS pixels, by its id, in the page's order.
+window.jnvFields = function () {
+  return ['name', 'email', 'street', 'tel', 'card', 'user', 'pass', 'note', 'country', 'go'].map(function (id) {
+    var r = document.getElementById(id).getBoundingClientRect();
+    return { id: id, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+};
+window.jnvValues = function () {
+  var v = {};
+  ['name', 'email', 'street', 'tel', 'card', 'user', 'pass', 'note'].forEach(function (id) {
+    v[id] = document.getElementById(id).value;
+  });
+  v.sent = window.__sent;
+  v.focus = document.activeElement ? document.activeElement.id : null;
+  return v;
+};
+</script>
+</body></html>

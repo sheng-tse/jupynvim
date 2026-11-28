@@ -83,6 +83,6 @@ strip = true
 opt-level = 1
 
 [workspace]
-members = [".", "native"]
-default-members = [".", "native"]
+members = [".", "native", "web"]
+default-members = [".", "native", "web"]
 resolver = "2"

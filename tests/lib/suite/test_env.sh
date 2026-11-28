@@ -505,12 +505,8 @@ _jnv_fill_run() {
   _jnv_provision_kernel || return 1
   _jnv_seed_mpl || return 1
   _jnv_seed_parsers || return 1
-  # default-terminal is set because its default is the build's own choice (Homebrew's
-  # tmux gives the panes tmux-256color, conda-forge's screen, which has no italics), and
-  # the screen tests read what a Neovim draws under one terminal on every machine
   printf '%s\n' 'set -g default-shell /bin/sh' 'set -g default-command /bin/sh' \
     'set -g status off' 'set -g allow-passthrough on' 'set -g history-limit 5000' \
-    'set -g default-terminal tmux-256color' \
     > "$R/tmux.conf" || return 1
   # a server takes its environment from the client that starts it, which
   # tests/lib/screen/tmux.sh gives the caller's socket dir; the panes get the run's

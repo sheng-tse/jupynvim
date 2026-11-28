@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<body>
+<script>
+window.__cache = {};
+window.__cache_done = false;
+(async function () {
+  var r = window.__cache;
+  try {
+    var c = await caches.open('JNV_CACHE');
+    r.keys = (await c.keys()).length;
+    r.hit = !!(await c.match('/x'));
+    await c.put('/x', new Response('v'));
+    var m = await c.match('/x');
+    r.first = m ? await m.text() : null;
+    await c.put('/x', new Response('w'));
+    var n = await c.match('/x');
+    r.second = n ? await n.text() : null;
+  } catch (e) {
+    r.error = String(e);
+  }
+  window.__cache_done = true;
+})();
+</script>
+</body>
+</html>

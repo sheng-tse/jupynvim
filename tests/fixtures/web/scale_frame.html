@@ -1,0 +1,40 @@
+<!doctype html>
+<!--jnv-fake {"w":160,"h":80,"color":"#000000"}-->
+<html><head><meta charset="utf-8"><title>scale frame</title>
+<style>html,body{margin:0;padding:0;background:transparent}#f{display:block;border:0;width:160px;height:80px}</style>
+</head><body>
+<!--
+scale.html's canvas in a same-origin frame (srcdoc): its backing store is
+sized by the frame's devicePixelRatio, in columns one backing pixel wide,
+drawn again on the frame's resize events and when the resolution media
+query of the current ratio stops matching. Each drawing writes
+window.jnvFrame = {D, resizes} into this document: the ratio it drew for and
+how many resize events the frame had got.
+-->
+<iframe id="f" srcdoc="<!doctype html><html><head><meta charset='utf-8'>
+<style>html,body{margin:0;padding:0;background:transparent}#c{display:block;width:160px;height:80px}</style>
+</head><body><canvas id='c' width='160' height='80'></canvas><script>
+var resizes = 0, mq = null;
+function draw() {
+  var r = devicePixelRatio, c = document.getElementById('c');
+  var w = Math.round(160 * r), h = Math.round(80 * r);
+  c.width = w;
+  c.height = h;
+  var g = c.getContext('2d');
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = '#000000';
+  for (var x = 0; x < w; x += 2) {
+    g.fillRect(x, 0, 1, h);
+  }
+  parent.jnvFrame = { D: r, resizes: resizes };
+  if (mq) {
+    mq.removeEventListener('change', draw);
+  }
+  mq = matchMedia('(resolution: ' + r + 'dppx)');
+  mq.addEventListener('change', draw);
+}
+addEventListener('load', draw);
+addEventListener('resize', function () { resizes += 1; draw(); });
+</script></body></html>"></iframe>
+</body></html>

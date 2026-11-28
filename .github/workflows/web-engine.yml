@@ -1,0 +1,260 @@
+name: web-engine
+
+# The offscreen web engine's helper (core/web) and its engine suite on
+# real engines: WebKitGTK and Chrome on Ubuntu, WebKitGTK, WPE WebKit and
+# Chromium in Debian 13 (Ubuntu ships no WPE), the system WebKit and Chrome
+# on macOS. A named engine that is missing fails its tests, never skips.
+# Each Linux job also runs the headless pass: engine `auto` with no display
+# at all picks Chrome on Ubuntu (no WPE there) and WPE in Debian 13, where
+# a Wayland session without XWayland is checked too (WebKitGTK picked, on
+# headless displays of the helper's own, with no connection to the
+# session's compositor).
+# A pushed run's Ubuntu job also fetches the pinned headless Chrome the way
+# a user does (:JupynvimWeb install from Neovim 0.11.5), renders through
+# it, runs the scale and viewport tests on it, and checks that on Ubuntu
+# as it ships its start reports the browser sandbox that cannot start.
+# During each Linux job's engine suite the only name server is one of the
+# job's own (tests/container/web/resolver.pl: every name NXDOMAIN, each one
+# logged, JNV_DNS_LOG), so E45 sees every name an engine asks: each
+# engine's E45 line must show it seeing the control's names and none of
+# a page without the network. Everything is built before it starts, and
+# the system's resolver is back right after.
+
+on:
+  push:
+    paths:
+      - "core/**"
+      - "tests/fixtures/web/**"
+      - "tests/container/web/**"
+      - "lua/jupynvim/web/init.lua"
+      - "lua/jupynvim/web/chrome.lua"
+      - "lua/jupynvim/backend/install_web_job.lua"
+      - "lua/jupynvim/init.lua"
+      - "lua/jupynvim/native.lua"
+      - ".github/workflows/web-engine.yml"
+  pull_request:
+    paths:
+      - "core/**"
+      - "tests/fixtures/web/**"
+      - "tests/container/web/**"
+      - "lua/jupynvim/web/init.lua"
+      - "lua/jupynvim/web/chrome.lua"
+      - "lua/jupynvim/backend/install_web_job.lua"
+      - "lua/jupynvim/init.lua"
+      - "lua/jupynvim/native.lua"
+      - ".github/workflows/web-engine.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: linux (webkitgtk, chrome)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - name: install WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 xvfb bubblewrap
+
+      - name: build the helper
+        working-directory: core
+        run: cargo build --release -p jupynvim-web
+
+      - name: build the tests
+        working-directory: core
+        run: cargo test --release -p jupynvim-web --no-run
+
+      # Ubuntu 24.04 lets only programs with an AppArmor profile make user
+      # namespaces, so WebKit's sandbox cannot start here: this line shows
+      # the reason users on such hosts get.
+      - name: probe the engines as the runner is
+        working-directory: core
+        run: xvfb-run -a target/release/jupynvim-web --probe --start --chrome /usr/bin/google-chrome
+
+      - name: the job's own name server
+        run: |
+          sudo cp -P /etc/resolv.conf "$RUNNER_TEMP/resolv.conf.keep"
+          sudo cp /etc/nsswitch.conf "$RUNNER_TEMP/nsswitch.conf.keep"
+          sudo rm -f /etc/resolv.conf
+          echo "nameserver 127.0.0.1" | sudo tee /etc/resolv.conf > /dev/null
+          sudo sed -i 's/^hosts:.*/hosts: files dns/' /etc/nsswitch.conf
+          : > "$RUNNER_TEMP/dns.log"
+          chmod 0644 "$RUNNER_TEMP/dns.log"
+          sudo env JNV_DNS_SECS=3600 sh -c 'nohup perl tests/container/web/resolver.pl "$1" > "$2" 2>&1 & echo $! > "$3"' sh \
+            "$RUNNER_TEMP/dns.log" "$RUNNER_TEMP/resolver.out" "$RUNNER_TEMP/resolver.pid"
+          echo "JNV_DNS_LOG=$RUNNER_TEMP/dns.log" >> "$GITHUB_ENV"
+
+      - name: engine suite
+        working-directory: core
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web
+
+      - name: E45 with the job's name server
+        working-directory: core
+        shell: bash
+        run: |
+          xvfb-run -a env JNV_WEB_ENGINES=webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web --test engines -- \
+            --exact webkitgtk::e45_network_false_asks_no_name chrome::e45_network_false_asks_no_name --nocapture | tee "$RUNNER_TEMP/e45.log"
+          for e in webkitgtk chrome; do
+            grep -qE "^E45 $e DNS observed \(resolver\): view 0, render 0, control [1-9][0-9]*$" "$RUNNER_TEMP/e45.log" \
+              || { echo "$e: no E45 line with the resolver seeing the control's names and nothing else"; exit 1; }
+          done
+
+      - name: the system's name server again
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/resolver.pid" ]; then sudo kill "$(cat "$RUNNER_TEMP/resolver.pid")" 2> /dev/null || true; fi
+          if [ -e "$RUNNER_TEMP/resolv.conf.keep" ] || [ -L "$RUNNER_TEMP/resolv.conf.keep" ]; then
+            sudo rm -f /etc/resolv.conf
+            sudo cp -P "$RUNNER_TEMP/resolv.conf.keep" /etc/resolv.conf
+          fi
+          if [ -f "$RUNNER_TEMP/nsswitch.conf.keep" ]; then sudo cp "$RUNNER_TEMP/nsswitch.conf.keep" /etc/nsswitch.conf; fi
+          echo "JNV_DNS_LOG=" >> "$GITHUB_ENV"
+
+      # No display at all (no xvfb-run, DISPLAY and WAYLAND_DISPLAY unset),
+      # no WPE package, Google Chrome installed: auto picks Chrome.
+      - name: headless pass (chrome)
+        working-directory: core
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY JNV_WEB_HEADLESS_EXPECT=chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web --test engines -- --ignored --exact headless::auto_without_a_display
+
+      # The pinned headless Chrome as a user gets it: Neovim 0.11.5 (checked
+      # against the SHA-256 its release publishes: its shasum.txt, else the
+      # asset's digest in the release record), :JupynvimWeb install with
+      # JUPYNVIM_CHROME unset (the zip's SHA-256 checked before it is
+      # unpacked or run), a render through it from Lua, then E32, E33 and
+      # E34 (the scale and viewport rules) on the fetched build, and its
+      # start on Ubuntu as it ships (the browser sandbox's reason). Pushed
+      # runs only: it downloads from Google.
+      - name: fetch
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd core && cargo build --release -p libjupynvim -p jupynvim-web)
+          nv="$RUNNER_TEMP/nvim"
+          tar_name=nvim-linux-x86_64.tar.gz
+          rel=https://github.com/neovim/neovim/releases/download/v0.11.5
+          mkdir -p "$nv"
+          curl --proto '=https' --proto-redir '=https' -fsSL -o "$nv/$tar_name" "$rel/$tar_name"
+          if curl --proto '=https' --proto-redir '=https' -fsSL -o "$nv/shasum.txt" "$rel/shasum.txt"; then
+            want=$(awk -v f="$tar_name" '$2 == f || $2 == "*" f { print $1 }' "$nv/shasum.txt")
+          else
+            want=$(gh api repos/neovim/neovim/releases/tags/v0.11.5 --jq ".assets[] | select(.name == \"$tar_name\") | .digest" | sed 's/^sha256://')
+          fi
+          got=$(sha256sum "$nv/$tar_name" | cut -d' ' -f1)
+          echo "Neovim v0.11.5 $tar_name: want ${want:-none}, got $got"
+          [ -n "$want" ] || { echo "no published SHA-256 for $tar_name"; exit 1; }
+          [ "$want" = "$got" ] || { echo "$tar_name does not match its published SHA-256"; exit 1; }
+          tar -xzf "$nv/$tar_name" -C "$nv"
+          x="$RUNNER_TEMP/xdg"
+          mkdir -p "$x/config" "$x/data" "$x/state" "$x/cache"
+          env -u JUPYNVIM_CHROME XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" \
+            XDG_CACHE_HOME="$x/cache" "$nv/nvim-linux-x86_64/bin/nvim" --headless --clean -l tests/container/web/fetch_check.lua \
+            "$RUNNER_TEMP/fetch.json" | tee "$RUNNER_TEMP/fetch.log"
+          chrome=$(sed -n 's/^chrome //p' "$RUNNER_TEMP/fetch.log" | tail -n 1)
+          test -x "$chrome"
+          (cd core && env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
+          # Ubuntu 24.04 as users have it (the engine suite step lifted the
+          # user namespace restriction): the fetched build's start with its
+          # sandbox ends for the sandbox, the reason the install's outcome
+          # and :checkhealth give, and without it the build starts.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          env XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" XDG_CACHE_HOME="$x/cache" \
+            "$nv/nvim-linux-x86_64/bin/nvim" --headless --clean -l tests/container/web/fetch_check.lua --sandbox "$chrome"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+  linux-wpe:
+    name: linux (webkitgtk, wpe, chromium in debian 13)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: debian:trixie-slim
+      # The least WebKit's sandbox (bubblewrap) needs in a container, and an
+      # init that reaps orphans (a helper's engine processes outlive it for
+      # a moment), as every host has.
+      options: --init --security-opt seccomp=unconfined --security-opt systempaths=unconfined
+    steps:
+      - name: install the engines and a build environment
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libwpewebkit-2.0-1 libwpebackend-fdo-1.0-1 chromium \
+            xvfb xauth bubblewrap fonts-dejavu-core libegl-mesa0 libgl1-mesa-dri ca-certificates procps \
+            curl build-essential pkg-config git
+
+      - uses: actions/checkout@v7
+
+      # The tests run as a normal user: WebKit's sandbox makes its user
+      # namespace as one.
+      - name: make the test user and its rust
+        run: |
+          useradd -m jnv
+          chown -R jnv "$GITHUB_WORKSPACE"
+          su jnv -s /bin/sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95.0'
+
+      - name: build the tests
+        run: |
+          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && cargo test --release -p jupynvim-web --no-run'
+
+      - name: the job's own name server
+        run: |
+          cp /etc/resolv.conf /tmp/jnv-resolv.conf.keep
+          : > /tmp/jnv-dns.log
+          chmod 0644 /tmp/jnv-dns.log
+          echo "nameserver 127.0.0.1" > /etc/resolv.conf
+          JNV_DNS_SECS=3600 nohup perl "$GITHUB_WORKSPACE/tests/container/web/resolver.pl" /tmp/jnv-dns.log > /tmp/jnv-resolver.out 2>&1 &
+          echo $! > /tmp/jnv-resolver.pid
+
+      - name: engine suite
+        run: |
+          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web'
+
+      - name: E45 with the job's name server
+        shell: bash
+        run: |
+          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && xvfb-run -a env JNV_WEB_ENGINES=webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web --test engines -- --exact webkitgtk::e45_network_false_asks_no_name wpe::e45_network_false_asks_no_name chrome::e45_network_false_asks_no_name --nocapture' | tee /tmp/jnv-e45.log
+          for e in webkitgtk wpe chrome; do
+            grep -qE "^E45 $e DNS observed \(resolver\): view 0, render 0, control [1-9][0-9]*$" /tmp/jnv-e45.log \
+              || { echo "$e: no E45 line with the resolver seeing the control's names and nothing else"; exit 1; }
+          done
+
+      - name: the system's name server again
+        if: always()
+        run: |
+          if [ -f /tmp/jnv-resolver.pid ]; then kill "$(cat /tmp/jnv-resolver.pid)" 2> /dev/null || true; fi
+          if [ -f /tmp/jnv-resolv.conf.keep ]; then cp /tmp/jnv-resolv.conf.keep /etc/resolv.conf; fi
+
+      # No display at all, WPE installed: auto picks WPE; on a Wayland
+      # session without XWayland, and with an X display forwarded by ssh
+      # (localhost:<n>.0, never connected to), WebKitGTK on displays of the
+      # helper's own (the three headless:: tests).
+      - name: headless pass (wpe)
+        run: |
+          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && env -u DISPLAY -u WAYLAND_DISPLAY JNV_WEB_HEADLESS_EXPECT=wpe JUPYNVIM_CHROME=/usr/bin/chromium cargo test --release -p jupynvim-web --test engines -- --ignored headless::'
+
+  macos:
+    name: macos (wkwebview, chrome)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - name: engine suite
+        working-directory: core
+        run: JNV_WEB_ENGINES=fake,wkwebview,chrome cargo test --release -p jupynvim-web
