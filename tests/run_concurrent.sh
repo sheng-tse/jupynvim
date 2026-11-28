@@ -197,10 +197,13 @@ done
 # dropped so that each makes its own run even when this script was started
 # from inside one, and each leads a process group of its own, as a suite
 # started on its own does (an orphan one copy leaves in its group is then
-# never taken for another copy's; the copies are stopped by pid).
+# never taken for another copy's; the copies are stopped by pid). Each is
+# told how many there are, so a section that sizes itself by the machine
+# (tests/spec/web/web_engines.sh) takes its share of it.
 i=1
 while [ "$i" -le "$N" ] && [ -z "$SIGNALLED" ]; do
   ( cd "$BASE/copy$i" && exec env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO \
+      JNV_SUITE_COPIES="$N" \
       "JNV_EXIT_STATUS=$BASE/copy$i.rc" perl -e 'setpgrp(0, 0) or exit 126; exec @ARGV or exit 127' bash tests/run_all.sh ) \
     < /dev/null > "$BASE/copy$i.log" 2>&1 &
   PIDS[$i]=$!

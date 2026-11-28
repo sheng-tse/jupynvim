@@ -7,13 +7,16 @@ the answers it got, as the relay (relay.py) saw them. The layout is:
       blobs/NNNNNN.bin  the bytes of a file or shared memory object the tap read
       events.jsonl  one JSON object per line, in arrival order (start, data, resize, reattach,
                     blob, resp, mark, error, end)
-      live_final.json  the report of the live terminal at the end (only with --respond ghostty);
+      live_final.json  the report of the live terminal at the end (only with --respond other
+                    than none);
                     the live terminal (live.py, its own process) writes it before the relay
                     closes the recording
       done          written last, atomically: the word "done" and a newline
 
-The start event holds the metadata of the run, and with --respond ghostty the pid of the live
-terminal's worker as live_pid. It is flushed at once, so it is on disk before the child runs.
+The start event holds the metadata of the run, and with a live terminal its pid as live_pid; the
+mode of the live terminal (--respond) is `respond`, and a replay answers as that mode does
+(Recording.walk, Recording.snapshot). It is flushed at once, so it is on disk before the child
+runs.
 
 With a live terminal the resp events come when its answers reach the relay, so a resp event can
 follow later data events than the query it answers (and its t can be later than the end event's
@@ -27,6 +30,8 @@ event is fed on its channel with its arrival time, a resize calls Terminal.resiz
 calls Terminal.reattach (a new outer terminal: empty graphics storage), a blob is the media the
 terminal asks for (RecordedMedia), and a resp event is the answer the child got. A mark
 names a point in the events; a mark used more than once resolves to its last occurrence.
+Recording.walk replays up to a mark and then yields after each event up to a second mark, for the
+checks that look at what happens between two marks (checks.py anim).
 
 Ported behaviour, the reasons are in the modules that use this one: the relay drains the child's
 output before it records a mark or a resize, so every byte before the event is before it in the
@@ -236,7 +241,9 @@ class Recording:
         meta = self.meta
         term = Terminal(meta["cols"], meta["rows"], cell=tuple(meta.get("cell", (13, 33))),
                         pad=meta.get("pad", 4), profile=profile or meta.get("profile"),
-                        hop=hop or meta.get("hop", "none"))
+                        hop=hop or meta.get("hop", "none"),
+                        answers=meta.get("respond", "ghostty") if meta.get("respond") in (
+                            "ghostty", "ghostty-noxtv", "plain") else "ghostty")
         term.media = RecordedMedia(self.blobs, warnings=term.warnings)
         target = None
         if at is not None:
@@ -282,6 +289,49 @@ class Recording:
         if target is None:
             t_stop = t_seen
         return term, t_stop, answers, list(term.responses)
+
+    def _terminal(self, profile=None, hop=None):
+        """A new terminal as the recording's start event describes it, with the recorded media."""
+        from vkitty.media import RecordedMedia
+        from vkitty.vt import Terminal
+        meta = self.meta
+        term = Terminal(meta["cols"], meta["rows"], cell=tuple(meta.get("cell", (13, 33))),
+                        pad=meta.get("pad", 4), profile=profile or meta.get("profile"),
+                        hop=hop or meta.get("hop", "none"),
+                        answers=meta.get("respond") if meta.get("respond") in (
+                            "ghostty", "ghostty-noxtv", "plain") else "ghostty")
+        term.media = RecordedMedia(self.blobs, warnings=term.warnings)
+        return term
+
+    def walk(self, at_from, at_to, profile=None, hop=None):
+        """Replay the events and yield (terminal, event, phase) while they run between the marks
+        at_from and at_to: phase "start" at the first mark (nothing before it is yielded), "event"
+        after each event between the two, "end" at the second mark. The terminal is the same
+        object each time, so a caller reads what it needs when it is yielded."""
+        for name in (at_from, at_to):
+            if name not in self.marks:
+                raise KeyError("the recording has no mark %r" % (name,))
+        first, last = self.marks[at_from], self.marks[at_to]
+        if last < first:
+            raise ValueError("the mark %r comes before %r" % (at_to, at_from))
+        term = self._terminal(profile, hop)
+        for index, ev in enumerate(self.events):
+            kind = ev.get("e")
+            if kind == "data":
+                term.feed(self._chunk(ev), ev["ch"], ev["t"])
+            elif kind == "resize":
+                term.resize(ev["cols"], ev["rows"])
+            elif kind == "reattach":
+                term.reattach()
+            elif kind == "mark":
+                term.stats["since_prev_mark"] = {"apc_bytes": 0, "transmit_wire_bytes": 0}
+            if index == first:
+                yield term, ev, "start"
+            if first < index < last:
+                yield term, ev, "event"
+            if index == last:
+                yield term, ev, "end"
+                return
 
     def replay(self, at=None, profile=None, hop=None):
         """The terminal after the events up to the mark `at` (all of them when None)."""

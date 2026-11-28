@@ -2311,47 +2311,88 @@ do
   answer(OSC); answer(DSR)
   wait_for(function() return handlers() == 1 end, 1000)
 
-  -- a held question: SafeState gives it its whole limit again, so an answer after the first limit is ours
+  -- No wall clock decides any of this. A stall of the main loop (a machine under load, one more suite beside
+  -- this one) can let a limit run out before the moment a case is about, and then the case has shown nothing:
+  -- it neither passes nor fails and runs again (at most 5 times, `ran` says whether one of them could be
+  -- told). What a case can tell is told by a count of the limits armed (P._stats.limits), or by waiting for
+  -- the window to have ended, never by a time.
+  local function ran(case)
+    for _ = 1, 5 do
+      local told = case()
+      if told then return told end
+      -- the case is given up with its window open: it ends at its limit, and Neovim's handler is back
+      -- by then; a world made before that would be given a second handler by the late end
+      wait_for(function() return handlers() == 1 end, 3000)
+    end
+    return false
+  end
+
+  -- a held question: SafeState gives it its whole limit again, so an answer after the first limit is ours.
+  -- The reference times are taken so that no stall can make a claim wrong: `t0` before the question (its
+  -- limit is due at t0 + 1 s at the earliest), `ts9` before the SafeState (the new one is due at ts9 + 1 s
+  -- at the earliest). A limit cannot run out before it is due, so an answer given before 900 ms have passed
+  -- since the reference is given to an open window.
   local h0 = P._stats.held
-  world()
-  say_held = true
-  ask()
-  chk("P9 a held question is counted", P._stats.held == h0 + 1, P._stats.held - h0)
-  vim.wait(500)
-  vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
-  local ts9 = uvnow()
-  vim.wait(750)
-  answer(OSC); answer(DSR)
-  wait_for(function() return handlers() == 1 end, 1000)
-  chk("P9 ...an answer 1.25 s after it (the limit is 1 s), 750 ms after a SafeState, is ours: Neovim's handler sees nothing",
-      #seen == 0 and handlers() == 1, handlers() .. " " .. vim.inspect(seen))
-  -- the new limit counts from the SafeState, once
-  world()
-  say_held = true
-  P._set_terminal_bg("#222436")
-  ask()
-  vim.wait(300)
-  vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
-  ts9 = uvnow()
-  vim.wait(500)
-  vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
-  local ts9b = uvnow()
-  wait_for(function() return handlers() == 1 end, 3000)
-  local te9 = uvnow()
-  chk(("P9 ...the limit runs out a whole limit after the SafeState (%d ms), not after the question"):format(te9 - ts9),
-      te9 - ts9 >= 990, te9 - ts9)
-  chk(("P9 ...and a second SafeState does not start it again (%d ms after it)"):format(te9 - ts9b), te9 - ts9b < 800,
-      te9 - ts9b)
-  -- a question that was flushed is not held: a SafeState does not lengthen its window
+  local late = ran(function()
+    world()
+    say_held = true
+    local t0 = uvnow()
+    local held0 = P._stats.held
+    ask()
+    local held1 = P._stats.held
+    vim.wait(500)
+    local ts9 = uvnow()
+    vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
+    if uvnow() - t0 >= 900 then return false end -- the first limit may have run out before the SafeState
+    vim.wait(750)
+    local after_safe = uvnow() - ts9
+    if after_safe >= 900 then return false end -- and the new one before the answer
+    local after_ask = uvnow() - t0
+    answer(OSC); answer(DSR)
+    wait_for(function() return handlers() == 1 end, 1000)
+    return { held = held1 - held0, ask = after_ask, safe = after_safe, own = #seen == 0 and handlers() == 1, detail = handlers() .. " " .. vim.inspect(seen) }
+  end)
+  chk("P9 a held question is counted", late and late.held == 1, late and late.held)
+  chk("P9 ...an answer after the limit of the question (1 s) and before that of its SafeState is ours: Neovim's handler sees nothing",
+      late and late.own, late and late.detail)
+  chk(("P9 ...(that case ran with both limits open: the answer came %s ms after the question and %s ms after the SafeState)"):format(
+      late and late.ask or "?", late and late.safe or "?"), late and late.ask > 1000 and late.safe < 900, vim.inspect(late))
+  -- the new limit counts from the SafeState, once: it is armed once more, and a second SafeState arms nothing
+  local timed = ran(function()
+    world()
+    say_held = true
+    P._set_terminal_bg("#222436")
+    local t0 = uvnow()
+    ask()
+    local l0 = P._stats.limits
+    vim.wait(300)
+    local ts9 = uvnow()
+    vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
+    local l1 = P._stats.limits
+    if uvnow() - t0 >= 900 then return false end -- the question was no longer waiting for its limit
+    vim.wait(500)
+    vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
+    local l2 = P._stats.limits
+    wait_for(function() return handlers() == 1 end, 3000)
+    return { first = l1 - l0, second = l2 - l1, ends = uvnow() - ts9 }
+  end)
+  chk("P9 ...the first SafeState arms the limit again", timed and timed.first == 1, vim.inspect(timed))
+  chk("P9 ...and a second SafeState does not arm it again", timed and timed.second == 0, vim.inspect(timed))
+  -- a limit cannot run out before it is due: a whole limit after the SafeState, not after the question
+  chk(("P9 ...the limit runs out a whole limit after the SafeState (%s ms), not after the question"):format(timed and timed.ends or "?"),
+      timed and timed.ends >= 990, vim.inspect(timed))
+  -- a question that was flushed is not held: a SafeState does not arm its limit again, so the window
+  -- ends at its own limit, and an answer after that is Neovim's
   world()
   say_held = false
   ask()
+  local l0 = P._stats.limits
   vim.wait(500)
   vim.api.nvim_exec_autocmds("SafeState", { modeline = false })
-  vim.wait(750)
+  chk("P9 ...a question that was flushed is not held: SafeState leaves its limit", P._stats.limits == l0, P._stats.limits - l0)
+  wait_for(function() return handlers() == 1 end, 3000)
   answer(OSC)
-  chk("P9 ...a question that was flushed is not held: SafeState leaves its limit, and an answer after it is Neovim's",
-      #seen == 1, vim.inspect(seen))
+  chk("P9 ...and an answer after its window is Neovim's", #seen == 1, vim.inspect(seen))
   say_held = false
   P._send = function(s) sent[#sent + 1] = s; return reach end
 

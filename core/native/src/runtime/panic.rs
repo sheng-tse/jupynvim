@@ -66,6 +66,11 @@ fn describe(info: &PanicHookInfo<'_>) -> Record {
     Record { ty: type_of(payload), text, msg }
 }
 
+/// Whether the hook of this process is in place.
+pub fn installed() -> bool {
+    INSTALL.is_completed()
+}
+
 fn install() {
     INSTALL.call_once(|| {
         let prev = panic::take_hook();

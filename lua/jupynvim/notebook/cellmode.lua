@@ -82,6 +82,15 @@ function M.cell_idx_at(buf, lnum)
 end
 
 function M.mode(buf) return (state[buf] or {}).mode or "edit" end
+-- The mode a notebook opens in: command, with no cell being edited. The open
+-- sets it before its first render (which comes before attach, and is what
+-- the redraw attach ends with paints), so that render draws every cell as the
+-- notebook stays. Read before it, the "edit" above (a buffer not known yet)
+-- or the mode a notebook read again in place was left in drew the selected
+-- markdown or raw cell as its edit box for the first frame.
+function M.opening(buf)
+  state[buf] = { mode = "command", pos = {}, region = "src" }
+end
 function M._state_for_test(buf) return state[buf] or {} end
 function M.is_command(buf) return M.mode(buf) == "command" end
 

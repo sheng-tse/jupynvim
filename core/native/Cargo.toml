@@ -1,6 +1,6 @@
 [package]
 name = "libjupynvim"
-version = "0.4.6"
+version = "0.5.0-beta.1"
 edition = "2021"
 description = "In-process library for jupynvim, loaded by Neovim through LuaJIT's FFI"
 license = "MIT"
@@ -13,6 +13,26 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 libc = "0.2"
+# The header readers, shared with the backend's open (core/imghead).
+jupynvim-imghead = { path = "../imghead" }
+
+# The image engine (see src/image): decoders, resize, zlib and the hashes.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+fast_image_resize = { version = "5.5", features = ["only_u8x4"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# The checksum of a zlib stream finished by hand; the image crate already builds it.
+simd-adler32 = { version = "0.3", default-features = false, features = ["std"] }
+base64 = "0.22"
+# Indexed PNG for frames of at most 256 colours; the image crate already builds it.
+png = "0.18"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+memchr = "2"
+# ICC profiles to sRGB; the image crate already builds it.
+moxcms = "0.8"
+# Pictures past 64 million pixels (src/image/big.rs): JPEG decoded at 1/2, 1/4 or 1/8 of its size by the
+# decoder's own DCT scaling. No default features: no thread pool in a process of its own.
+jpeg-decoder = { version = "0.3", default-features = false }
 
 # Fake libraries for the loader tests: standalone, they never use this crate.
 [[example]]
@@ -30,4 +50,11 @@ crate-type = ["cdylib"]
 [[test]]
 name = "no_stderr"
 path = "tests/no_stderr.rs"
+harness = false
+
+# Its own binary without the test harness: it defines `getenv` to record the
+# names a worker thread asks for (tests/worker_env.rs).
+[[test]]
+name = "worker_env"
+path = "tests/worker_env.rs"
 harness = false

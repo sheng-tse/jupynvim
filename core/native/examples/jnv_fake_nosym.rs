@@ -1,6 +1,6 @@
 //! A fake libjupynvim that misses symbols, for the loader tests. Standalone:
 //! it never links the real library. It exports only `jnv_abi_version`
-//! (ABI 1.3) and `jnv_version` (the package version), so a loader that
+//! (ABI 1.5) and `jnv_version` (the package version), so a loader that
 //! checks the version first and resolves the other functions second must
 //! still refuse it.
 
@@ -8,7 +8,7 @@ use std::ffi::c_char;
 
 #[no_mangle]
 pub extern "C" fn jnv_abi_version() -> u32 {
-    (1 << 16) | 3
+    (1 << 16) | 5
 }
 
 #[no_mangle]

@@ -7,7 +7,8 @@
 
 local M = {}
 
--- per_cell[cell_id] = { images = { { idx, alt, b64, mime } }, replacements = N }
+-- per_cell[cell_id] = { images = { { idx, alt, b64, enc, mime } }, replacements = N }
+-- An embedded image is the base64 text of its data URI (enc = "base64"), never raw bytes.
 local per_cell = {}
 
 -- Pattern: ![alt](data:<mime>;base64,<payload>) — accepts ANY image/*.
@@ -33,7 +34,7 @@ local function find_data_uri(s, init)
   return {
     match_start = bs,
     match_end = url_end,
-    alt = alt, mime = mime, b64 = b64,
+    alt = alt, mime = mime, b64 = b64, enc = "base64",
   }
 end
 
@@ -73,7 +74,7 @@ function M.scan(cell_id, source)
       end_col = #last_seg
     end
     table.insert(per_cell[cell_id].images, {
-      idx = idx, alt = found.alt, mime = found.mime, b64 = found.b64,
+      idx = idx, alt = found.alt, mime = found.mime, b64 = found.b64, enc = found.enc,
       lnum = lnum, col = col,
       end_lnum = end_lnum, end_col = end_col,
     })
@@ -101,7 +102,7 @@ function M.preprocess(cell_id, source)
     idx = idx + 1
     table.insert(out, string.format("![%s](jupynvim-img:%d)", found.alt, idx))
     table.insert(per_cell[cell_id].images, {
-      idx = idx, alt = found.alt, mime = found.mime, b64 = found.b64,
+      idx = idx, alt = found.alt, mime = found.mime, b64 = found.b64, enc = found.enc,
     })
     table.insert(per_cell[cell_id].originals, source:sub(found.match_start, found.match_end))
     pos = found.match_end + 1
@@ -157,7 +158,7 @@ function M.preprocess_incremental(cell_id, source)
     max_idx = max_idx + 1
     table.insert(out, string.format("![%s](jupynvim-img:%d)", found.alt, max_idx))
     table.insert(entry.images, {
-      idx = max_idx, alt = found.alt, mime = found.mime, b64 = found.b64,
+      idx = max_idx, alt = found.alt, mime = found.mime, b64 = found.b64, enc = found.enc,
     })
     table.insert(entry.originals, source:sub(found.match_start, found.match_end))
     pos = found.match_end + 1

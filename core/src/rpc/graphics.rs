@@ -5,8 +5,25 @@ use base64::Engine as _;
 use serde_json::{json, Value as Json};
 use std::path::PathBuf;
 
+use rmpv::Value as Mp;
+
 use super::Server;
 use crate::kitty::{self, KittyMode, LocalTty};
+
+/// The `data` of a kitty_write request's params (an array of one map, or the
+/// map): the bytes of a binary value, or of a string value whatever they hold.
+fn write_data(params: &Mp) -> Option<&[u8]> {
+    let map = match params {
+        Mp::Array(a) if a.len() == 1 => &a[0],
+        other => other,
+    };
+    let Mp::Map(pairs) = map else { return None };
+    match &pairs.iter().find(|(k, _)| k.as_str() == Some("data"))?.1 {
+        Mp::Binary(b) => Some(b),
+        Mp::String(s) => Some(s.as_bytes()),
+        _ => None,
+    }
+}
 
 impl Server {
     /// Tell the backend how kitty escapes should reach the user's terminal.
@@ -44,8 +61,35 @@ impl Server {
         }
     }
 
-    /// `a=t`: transmit only, no placement. Used for direct-placement
-    /// renderer + GIF frame retransmits. Requires `image_id` (frontend-owned).
+    /// Writes escapes the image library built (`data`, a string or binary
+    /// value of the request) to the terminal exactly as they are: the library
+    /// has chunked them and wrapped them for tmux, so they are not wrapped again.
+    /// Local mode writes them to the tty. Remote mode (the editor writes to its
+    /// own terminal) hands them back as `escape_b64`, as `emit_kitty` does.
+    /// Takes the raw params: the bytes of a binary or string value must not go
+    /// through the JSON conversion.
+    pub(super) async fn kitty_write(&self, params: &Mp) -> Result<Json> {
+        let data = write_data(params).ok_or_else(|| anyhow!("data required"))?;
+        match self.kitty.lock().await.as_ref() {
+            None => Err(anyhow!("kitty_attach not called")),
+            Some(KittyMode::Local(t)) => {
+                t.write_raw(data)?;
+                Ok(json!({ "ok": true, "bytes": data.len() }))
+            }
+            Some(KittyMode::Remote) => Ok(json!({
+                "ok": true,
+                "bytes": data.len(),
+                "escape_b64": base64::engine::general_purpose::STANDARD.encode(data),
+            })),
+        }
+    }
+
+    /// `a=t`: transmit only, no placement. The frontend asks for it for the
+    /// direct-placement renderer and for each frame of a replace-mode
+    /// animation (an animation too big for the terminal's memory, or shown by
+    /// the kitty renderer), and for a PNG that goes up without libjupynvim,
+    /// which makes every other escape (`kitty_write`). Requires `image_id`
+    /// (frontend-owned).
     pub(super) async fn kitty_transmit_only(&self, p: Json) -> Result<Json> {
         let b64 = p.get("png_b64").and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("png_b64 required"))?;
@@ -59,8 +103,9 @@ impl Server {
         self.emit_kitty(bytes, base).await
     }
 
-    /// `a=T, U=1`: transmit + register for Unicode-placeholder placement.
-    /// Requires `image_id`, `cols`, `rows`.
+    /// `a=T, U=1`: transmit + register for Unicode-placeholder placement,
+    /// asked for by the same callers as `kitty_transmit_only` when the image
+    /// is drawn by placeholders. Requires `image_id`, `cols`, `rows`.
     pub(super) async fn kitty_transmit_virtual(&self, p: Json) -> Result<Json> {
         let b64 = p.get("png_b64").and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("png_b64 required"))?;
@@ -142,6 +187,6 @@ impl Server {
     //
     // All paths are absolute on the remote filesystem; the leading `~/` is
     // expanded to the server-process's $HOME. File contents are base64
-    // (msgpack-safe binary transport — same trick we use for PNGs).
+    // (msgpack-safe binary transport, the same trick we use for PNGs).
     // ===========================================================
 }

@@ -1,7 +1,7 @@
 -- :checkhealth jupynvim
 local M = {}
 
-local WITHOUT = "; everything works without it"
+local WITHOUT = "; the editor works without it, with PNG images only"
 
 -- The in-process library. Checking it loads it, as its first use would,
 -- with the first open away from this Neovim first (macOS): this is what the
@@ -152,6 +152,307 @@ function M._jit(h)
   end
 end
 
+-- A command's result within ms: the vim.system result, or nil and why.
+local function run(cmd, ms)
+  local ok, obj = pcall(vim.system, cmd, { text = true })
+  if not ok then return nil, tostring(obj) end
+  local okw, r = pcall(obj.wait, obj, ms)
+  if not okw then return nil, tostring(r) end
+  return r
+end
+
+-- The offscreen web engine: the config, the helper (its version), what its
+-- probe finds on this machine, the running state and the log. It never
+-- starts the helper's engine: the probe starts none (on Linux each WebKit
+-- engine starts once in a child of the probe, which ends with it), and the
+-- state is the library's own (nothing is configured or loaded for it).
+function M._web(h, J)
+  h.start("jupynvim: web engine")
+  local okw, W = pcall(require, "jupynvim.web")
+  if not okw then
+    h.warn("the web engine's module failed: " .. tostring(W))
+    return
+  end
+  local st = W.state()
+  local c = st.config
+  if c.disabled then
+    h.info("the web engine is " .. c.disabled)
+    return
+  end
+  h.info(("enabled; engine preference %s%s"):format(c.engine, c.engine == "fake" and " (the test engine)" or ""))
+  if c.invalid then h.warn("the web engine is misconfigured: " .. c.invalid) end
+  local path = c.path
+  local fix
+  if c.source == "env" then
+    fix = "JUPYNVIM_WEB names this file; unset it, or point it at a helper you built"
+  elseif c.source == "setup" then
+    fix = "web.path in setup() names this file; remove it, or point it at a helper you built"
+  else
+    local root = J._plugin_root()
+    fix = (root and vim.uv.fs_stat(root .. "/core/target/release/.fingerprint"))
+      and "Build it: cargo build --release in core/" or "Run :JupynvimInstall"
+  end
+  local want = require("jupynvim.native")._version()
+  if not path or vim.fn.executable(path) ~= 1 then
+    h.warn("jupynvim-web is not found at " .. tostring(path), { fix })
+  else
+    local r, why = run({ path, "--version" }, 8000)
+    local have = r and r.code == 0 and (r.stdout or ""):match("^jupynvim%-web (%S+)")
+    if not have then
+      h.warn(("%s does not run here: %s"):format(path, tostring(why or (r and (r.stderr ~= "" and r.stderr or ("exit " .. tostring(r.code)))))),
+        { fix })
+    elseif want and have ~= want then
+      h.warn(("jupynvim-web is v%s but the plugin is v%s"):format(have, want), { fix })
+    else
+      h.ok(("jupynvim-web v%s at %s"):format(have, path))
+    end
+    -- Which engines the helper could start here (it starts none to tell).
+    -- The probe lists only the engines its --engine allows, so the lines
+    -- come from auto's probe, every engine whatever the preference (one
+    -- that is ruled out may be the one that works), and the pick from the
+    -- preference's own probe.
+    -- On Linux the probe also starts each WebKit engine once in a child
+    -- (--start): WebKit cannot start where its sandbox cannot, and only a
+    -- start tells. Each child has 10 s at most.
+    local linux = vim.uv.os_uname().sysname == "Linux"
+    local function probe(pref)
+      local cmd = { path, "--probe", "--engine", pref }
+      for _, p in ipairs(c.chrome or {}) do
+        cmd[#cmd + 1] = "--chrome"
+        cmd[#cmd + 1] = p
+      end
+      if linux then
+        vim.list_extend(cmd, { "--start", "--sandbox", c.sandbox == false and "false" or "true" })
+      end
+      local pr, pwhy = run(cmd, linux and 30000 or 8000)
+      local okj, v = pcall(vim.json.decode, pr and pr.code == 0 and pr.stdout or "")
+      if okj and type(v) == "table" then return v end
+      return nil, "the engine probe could not run: " .. tostring(pwhy or (pr and ("exit " .. tostring(pr.code))) or v)
+    end
+    local all, awhy = probe("auto")
+    -- headless Chrome: Google's build for this machine (nil where it makes
+    -- none) and the one :JupynvimWeb install fetched
+    local okc, C = pcall(require, "jupynvim.web.chrome")
+    if not okc or type(C) ~= "table" then C = nil end
+    local cplat = C and C.platform()
+    local fetched = C and C.path()
+    -- the fetched build started once, as the helper starts it, with the
+    -- configured sandbox: only a start tells whether its sandbox can start
+    -- here (Ubuntu 23.10 on lets only programs with an AppArmor profile
+    -- make user namespaces)
+    local fstart = all and fetched and type(C.start_check) == "function" and C.start_check(fetched, c.sandbox ~= false)
+      or nil
+    -- WebKitGTK draws in a desktop session: through X11 (an X server or
+    -- XWayland of this host), or on displays of the helper's own on a
+    -- Wayland session without XWayland or with an X display forwarded over
+    -- ssh (the helper's reason says so); the note is for a session with
+    -- no display at all
+    local function gtk_note(e, why)
+      local function set(k) return vim.env[k] ~= nil and vim.env[k] ~= "" end
+      if e.engine == "webkitgtk" and not set("DISPLAY") and not set("WAYLAND_DISPLAY") then
+        return why .. "; WebKitGTK needs a desktop session (X11 or Wayland)"
+      end
+      return why
+    end
+    if not all then
+      h.info(awhy)
+    else
+      local chrome_ok, any_ok = false, false
+      -- the probe never starts Chrome, so it lists (and may pick) the
+      -- fetched build even where that does not start (fstart): such a line
+      -- is info that points at the headless Chrome warning, not OK
+      local function fetched_fails(p)
+        if not (fetched and fstart) then return false end
+        for _, e in ipairs(type(p) == "table" and type(p.engines) == "table" and p.engines or {}) do
+          if type(e) == "table" and e.engine == "chrome" and e.ok == true then return e.path == fetched end
+        end
+        return false
+      end
+      local function pick_line(p, pick)
+        if pick == "chrome" and fetched_fails(p) then
+          h.info("the helper picks chrome, but the fetched headless Chrome does not start here; see the headless Chrome line")
+        else
+          h.ok("the helper picks " .. pick)
+        end
+      end
+      for _, e in ipairs(type(all.engines) == "table" and all.engines or {}) do
+        if type(e) == "table" and e.ok == true then
+          chrome_ok = chrome_ok or e.engine == "chrome"
+          any_ok = true
+          local avail = gtk_note(e, ("%s: available%s%s"):format(tostring(e.engine), type(e.version) == "string" and (" (" .. e.version .. ")") or "",
+            type(e.path) == "string" and (" at " .. e.path) or ""))
+          if e.engine == "chrome" and fetched and fstart and e.path == fetched then
+            h.info(avail .. ", but it does not start here; see the headless Chrome line")
+          else
+            h.ok(avail)
+          end
+        elseif type(e) == "table" then
+          local why = tostring(e.why)
+          if why:find("web.sandbox = false", 1, true) then
+            h.info(("%s: %s"):format(tostring(e.engine), gtk_note(e, why)), {
+              "To render here without the browser's sandbox, set web.sandbox = false in setup() (see its comment in jupynvim's defaults for what that risks)",
+            })
+          else
+            h.info(("%s: %s"):format(tostring(e.engine), gtk_note(e, why)))
+          end
+        end
+      end
+      if fetched and fstart and fstart.sandbox then
+        h.warn(("headless Chrome %s, fetched by :JupynvimWeb install, at %s: installed; its sandbox cannot start here: "
+          .. "web.sandbox = false renders without it (Chrome ended at start: %s)"):format(C.version(), fetched,
+          tostring(fstart.words)), {
+          "To render here without the browser's sandbox, set web.sandbox = false in setup() (see its comment in jupynvim's defaults for what that risks)",
+        })
+      elseif fetched and fstart then
+        h.warn(("headless Chrome %s, fetched by :JupynvimWeb install, at %s: installed; it did not start here: %s")
+          :format(C.version(), fetched, tostring(fstart.words)))
+      elseif fetched then
+        h.ok(("headless Chrome %s, fetched by :JupynvimWeb install, at %s"):format(C.version(), fetched))
+      elseif not any_ok and cplat then
+        h.info(("headless Chrome: not fetched; :JupynvimWeb install fetches %s (about %d MB)"):format(C.version(),
+          C.size_mb(cplat) or 0))
+      elseif not any_ok and C then
+        local u = C._uname() or {}
+        h.info(("Google builds no headless Chrome for %s %s; install your distribution's chromium, or WPE WebKit: "
+          .. "libwpewebkit-2.0-1 or libwpewebkit-1.1-0, with libwpebackend-fdo-1.0-1"):format(tostring(u.sysname),
+          tostring(u.machine)))
+      end
+      local alt = type(all.pick) == "string" and all.pick or nil
+      if c.engine == "fake" then
+        -- auto never picks it, so its probe does not list it
+        h.ok("fake: the test engine, built into every helper")
+      elseif c.invalid then
+        -- the misconfiguration warning above says why nothing is picked
+      elseif c.engine == "auto" and alt then
+        pick_line(all, alt)
+      else
+        local mine, mwhy = all, nil
+        if c.engine ~= "auto" then mine, mwhy = probe(c.engine) end
+        if not mine then
+          h.info(mwhy)
+        elseif type(mine.pick) == "string" then
+          pick_line(mine, mine.pick)
+        else
+          local knob = vim.env.JUPYNVIM_WEB_ENGINE and vim.env.JUPYNVIM_WEB_ENGINE ~= "" and "JUPYNVIM_WEB_ENGINE"
+            or "web.engine"
+          local install = { "Install Google Chrome or Chromium, or run :JupynvimWeb install",
+            "Or name a Chrome with web.chrome in setup()" }
+          if not cplat then
+            install[1] = "Install chromium, or WPE WebKit (Debian: libwpewebkit-2.0-1 or libwpewebkit-1.1-0, with libwpebackend-fdo-1.0-1)"
+          elseif fetched then
+            install[1] = "Install Google Chrome or Chromium (the fetched headless Chrome did not start; see the chrome line)"
+          end
+          local msg, adv = "no web engine is available here", {}
+          if c.engine ~= "auto" then
+            msg = ("the engine preference is %s, and %s is not available here"):format(c.engine,
+              c.engine == "chrome" and "Chrome" or "the system WebKit")
+          end
+          if alt == "chrome" then
+            adv[1] = ('Set %s to "auto" or "chrome": Chrome works here'):format(knob)
+          elseif alt then
+            adv[1] = ('Set %s to "auto": %s works here'):format(knob, alt)
+          end
+          if not chrome_ok and c.engine == "webkit" and not alt then
+            adv[#adv + 1] = ('Install Google Chrome or Chromium (or run :JupynvimWeb install) and set %s to "auto" or "chrome"')
+              :format(knob)
+            adv[#adv + 1] = install[2]
+          elseif not chrome_ok and c.engine ~= "webkit" then
+            table.insert(adv, 1, install[2])
+            table.insert(adv, 1, install[1])
+          end
+          h.warn(msg, adv)
+        end
+      end
+    end
+  end
+  local is = type(W.install_state) == "function" and W.install_state() or {}
+  if is.helper == "running" then h.info("jupynvim-web is being installed in the background") end
+  if is.chrome == "running" then h.info("headless Chrome is being fetched (:JupynvimWeb install)") end
+  if is.chrome_error then h.warn("the last :JupynvimWeb install failed: " .. tostring(is.chrome_error)) end
+  local s = st.state
+  if s == "running" then
+    local eng = type(st.hello) == "table" and st.hello.engine or "?"
+    h.ok(("running: engine %s, pid %s, %d start%s, %d crash%s, %d open view%s"):format(tostring(eng), tostring(st.pid),
+      st.starts or 0, st.starts == 1 and "" or "s", st.crashes or 0, st.crashes == 1 and "" or "es",
+      st.views or 0, st.views == 1 and "" or "s"))
+  elseif s == "failing" or s == "unavailable" then
+    h.warn(("%s: %s"):format(s, tostring(st.reason)))
+  else
+    h.info(("not running (%s); it starts on the first render"):format(tostring(s)))
+  end
+  h.info("log: " .. tostring(c.log))
+end
+
+-- The image pipeline (lua/jupynvim/notebook/image.lua): which kinds the
+-- library runs for it, and what the editor knows of the terminal it draws on
+-- (cell size, display scale, colour scheme, medium and storage), from the
+-- image module when a notebook has loaded it. Makes no notice and loads
+-- nothing that is not loaded.
+local IMAGE_KINDS = { "IMAGE_PROBE", "IMAGE_PREPARE", "IMAGE_UNLINK", "IMAGE_QUERY", "TMUX_WRAP", "TTY_SIZE", "B64_ENCODE",
+                      "IMAGE_SHM_STAT", "DISPLAY_SCALE", "FONT_DIR" }
+-- The font packs for SVG text (image_fonts.lua): which are fetched, which failed and why, whether fetching is off.
+-- Makes no notice and loads nothing that is not loaded.
+function M._fonts(h)
+  local F = package.loaded["jupynvim.notebook.image_fonts"]
+  if type(F) ~= "table" then
+    h.info("svg fonts: Noto Sans, Noto Sans Mono, Liberation Serif and the Noto Sans faces of Arabic and Hebrew ship with the library; the packs for other scripts are fetched when an SVG needs one (fetch_fonts)")
+    return
+  end
+  local st = F.status()
+  if #st.fetched > 0 then
+    h.ok(("svg fonts fetched: %s (in %s)"):format(table.concat(st.fetched, ", "), st.dir))
+  end
+  for _, f in ipairs(st.failed) do
+    h.warn(("svg font %s could not be fetched: %s"):format(f.name, f.why),
+      { "The characters of its script show as boxes in an SVG image", "It is tried again in the next session" })
+  end
+  if #st.fetching > 0 then h.info(("svg fonts being fetched: %s"):format(table.concat(st.fetching, ", "))) end
+  if not st.enabled then
+    h.info("svg fonts: fetch_fonts = false, so no pack is downloaded: text in Chinese, Japanese, Korean, emoji and the Indic and other scripts the library does not ship shows as boxes in an SVG image")
+  elseif #st.fetched == 0 and #st.failed == 0 and #st.fetching == 0 then
+    h.info("svg fonts: no pack fetched yet; one is downloaded the first time an SVG needs a script the library does not ship")
+  end
+end
+
+function M._images(h)
+  h.start("jupynvim: images")
+  local okn, N = pcall(require, "jupynvim.native")
+  local state = okn and N.status().state or nil
+  if state == "unloaded" then
+    -- the library section above says the same: it is still opening, not absent
+    h.info("images: libjupynvim is still being opened for the first time; run :checkhealth jupynvim again")
+    return
+  end
+  if state ~= "ok" then
+    h.info("images: PNG only without libjupynvim (other formats, SVG and text mode need it)")
+    return
+  end
+  local lib = N.lib()
+  local have, missing = {}, {}
+  for _, name in ipairs(IMAGE_KINDS) do
+    local kind = N.KIND[name]
+    if kind and lib and lib.jnv_kind_supported(kind) == 1 then have[#have + 1] = name else missing[#missing + 1] = name end
+  end
+  if #missing == 0 then
+    h.ok(("image kinds: all %d run (%s)"):format(#have, table.concat(have, ", ")))
+  else
+    h.warn(("image kinds: %s are missing from this libjupynvim"):format(table.concat(missing, ", ")),
+      { "Update libjupynvim: :JupynvimInstall, or cargo build --release in core/" })
+  end
+  M._fonts(h)
+  local Image = package.loaded["jupynvim.notebook.image"]
+  if type(Image) ~= "table" or type(Image.stats) ~= "function" then
+    h.info("terminal: no notebook has drawn an image in this session yet (cell, scale and medium are read then)")
+    return
+  end
+  local st = Image.stats()
+  h.info(("cell: %dx%d px (%s); scale: %s; scheme: %s; medium: %s"):format(st.cell_w, st.cell_h,
+    st.cell_exact and "exact" or "estimated", tostring(st.scale), st.scheme, tostring(st.medium)))
+  h.info(("terminal storage: %d MB, budget %d MB, in use %d MB; %d images, %d evicted"):format(
+    math.floor(st.storage_limit / 1048576), math.floor(st.budget / 1048576), math.floor(st.storage / 1048576),
+    st.images, st.evictions))
+end
+
 function M.check()
   local h = vim.health
   local J = require("jupynvim")
@@ -197,7 +498,9 @@ function M.check()
   M._library(h, J, Install)
   M._palette(h)
   M._ansi(h)
+  M._images(h)
   M._jit(h)
+  M._web(h, J)
 
   h.start("jupynvim: installing the prebuilt")
   local tag = want and ("v" .. want)
@@ -221,6 +524,17 @@ function M.check()
         .. "asks again, and :JupynvimInstall asks now"):format(tag, lt.target))
     elseif bad then
       h.warn(("the %s library prebuilt was refused: %s"):format(tag, bad))
+    end
+  end
+  local wt = type(Install._web_target) == "function" and Install._web_target() or nil
+  if wt then
+    h.ok("web prebuilt for this platform: " .. wt.target)
+    local bad = tag and Install.known_bad(tag, "web-" .. wt.target)
+    if bad and tostring(bad):find("^not published") then
+      h.info(("the %s release publishes no web prebuilt for %s; the web engine's first use a day after that was "
+        .. "found asks again, and :JupynvimInstall asks now"):format(tag, wt.target))
+    elseif bad then
+      h.warn(("the %s web prebuilt was refused: %s"):format(tag, bad))
     end
   end
   if vim.fn.executable("curl") == 1 then h.ok("curl found") else h.error("curl not found") end
@@ -265,7 +579,8 @@ function M.check()
   if vim.fn.executable("shasum") == 1 or vim.fn.executable("sha256sum") == 1 then
     h.info("shasum found, used to compare the backend on remotes")
   else
-    h.warn("neither shasum nor sha256sum found: the remote deploy cannot compare or upload the backend")
+    h.warn("neither shasum nor sha256sum found: the remote deploy cannot compare or upload the backend, "
+      .. "and :JupynvimWeb install refuses headless Chrome")
   end
   if vim.fn.executable("cargo") == 1 then
     h.ok("cargo found, a source build is possible")

@@ -181,13 +181,18 @@ struct LocalTtyInner {
 
 impl LocalTty {
     pub fn open(path: Option<PathBuf>) -> Result<Self> {
+        let in_tmux = std::env::var_os("TMUX").is_some()
+            && std::env::var_os("JUPYNVIM_DISABLE_TMUX_PASSTHROUGH").is_none();
+        Self::open_with(path, in_tmux)
+    }
+
+    /// As `open`, with the tmux decision made by the caller.
+    pub fn open_with(path: Option<PathBuf>, in_tmux: bool) -> Result<Self> {
         let p = path.unwrap_or_else(|| PathBuf::from("/dev/tty"));
         OpenOptions::new()
             .write(true)
             .open(&p)
             .with_context(|| format!("cannot open tty {}", p.display()))?;
-        let in_tmux = std::env::var_os("TMUX").is_some()
-            && std::env::var_os("JUPYNVIM_DISABLE_TMUX_PASSTHROUGH").is_none();
         Ok(Self {
             inner: Arc::new(Mutex::new(LocalTtyInner { path: p, in_tmux })),
         })
@@ -221,6 +226,19 @@ impl LocalTty {
         f.flush().ok();
         Ok(())
     }
+
+    /// Writes `bytes` to the tty as they are, never wrapped for tmux: for
+    /// escapes that arrive already wrapped (the image library does it).
+    pub fn write_raw(&self, bytes: &[u8]) -> Result<()> {
+        let inner = self.inner.lock();
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&inner.path)
+            .map_err(|e| anyhow!("tty open: {e}"))?;
+        f.write_all(bytes).map_err(|e| anyhow!("tty write: {e}"))?;
+        f.flush().ok();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +247,28 @@ mod tests {
 
     fn s(v: Vec<u8>) -> String {
         String::from_utf8(v).unwrap()
+    }
+
+    /// A tty that is a file, in tmux or not.
+    fn file_tty(tag: &str, in_tmux: bool) -> (LocalTty, PathBuf) {
+        let p = std::env::temp_dir().join(format!("jnv-kitty-raw-{}-{}", std::process::id(), tag));
+        std::fs::write(&p, b"").unwrap();
+        (LocalTty::open_with(Some(p.clone()), in_tmux).unwrap(), p)
+    }
+
+    #[test]
+    fn write_raw_never_wraps_for_tmux_and_write_does() {
+        let esc = b"\x1b_Ga=q,i=1;AAAA\x1b\\".to_vec();
+        let (t, p) = file_tty("raw", true);
+        t.write_raw(&esc).unwrap();
+        let raw = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(raw, esc, "write_raw leaves the bytes as they are in tmux");
+        let (t, p) = file_tty("wrapped", true);
+        t.write(&esc).unwrap();
+        let wrapped = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(wrapped.starts_with(b"\x1bPtmux;\x1b\x1b_G"), "write wraps in tmux");
     }
 
     #[test]

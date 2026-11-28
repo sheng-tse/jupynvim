@@ -1,13 +1,16 @@
 -- Native Kitty graphics protocol, Unicode placeholder mode.
 --
 -- We do NOT depend on image.nvim. Implementation:
---   1. Encode the Kitty escape (`a=t f=100 i=ID` data, then an explicit
---      `a=p U=1 p=1` virtual placement) and write it to the terminal with
---      tty_write: nvim_ui_send when a terminal UI takes it (Neovim 0.12+),
---      in order with the screen; on Neovim 0.11 the editor's stderr. The
---      backend encodes and writes it itself only for a headless editor that
---      never had a terminal UI (the tests), or on Neovim 0.11 for one whose
---      stderr is not a terminal (see M.attach).
+--   1. libjupynvim decodes the image, resizes it to the pixels it covers and
+--      makes the Kitty escape (`a=t` data by shared memory, a temporary file
+--      or direct chunks, then an explicit `a=p U=1 p=1` virtual placement);
+--      this file writes it to the terminal with tty_write: nvim_ui_send when
+--      a terminal UI takes it (Neovim 0.12+), in order with the screen; on
+--      Neovim 0.11 the editor's stderr. The backend writes it itself only for
+--      a headless editor that never had a terminal UI (the tests), or on
+--      Neovim 0.11 for one whose stderr is not a terminal (see M.attach).
+--      Without the library a PNG's escape (`a=t f=100 i=ID` data) is encoded
+--      here and written the same way (M._upload_off).
 --   2. Build placeholder text using U+10EEEE + row diacritic + col diacritic.
 --   3. Render the text via virt_lines extmarks. The foreground color of each
 --      placeholder encodes the image_id (24-bit RGB).
@@ -18,6 +21,9 @@
 
 local log = require("jupynvim.log")
 local M = {}
+-- The animation helpers (one table: this chunk is near Lua's limits of locals and upvalues). Defined with
+-- the registry's functions below, section "Animations".
+local A = {}
 
 -- The 297 row/column diacritics defined by the Kitty protocol, in protocol order
 -- (the same list as Ghostty 1.3.1 src/terminal/kitty/graphics_unicode.zig;
@@ -94,18 +100,36 @@ end
 
 -- Define a per-image highlight group with fg color encoding image_id.
 -- Kitty uses the foreground color's 24-bit RGB to identify the image.
--- 0xRRGGBB where RR=high byte of (image_id >> 16) etc.
+-- 0xRRGGBB where RR=high byte of (image_id >> 16) etc. The ids whose group
+-- is defined are kept (hl_ids): :colorscheme runs :hi clear, which empties
+-- these groups too, and M._groups_again defines them again. The name is
+-- asked of new_name of image_job.lua, which knows Neovim's table of groups
+-- and refuses a group of an image only when the table gives no id any more
+-- (it is full; a name that exists costs nothing to ask for again). The id is
+-- then carried by a free group of text mode's pool instead, held until the id
+-- is freed (hl_ids[id] is then { name, hold }); nil when there is none either
+-- (the caller fails the image). Never raises.
+local hl_ids = {}
 local function ensure_hl(image_id)
+  local have = hl_ids[image_id]
+  if type(have) == "table" then return have.name end      -- (the pool defines it again after :hi clear)
   local hl = "JupynvimImg_" .. image_id
   local r = bit.band(bit.rshift(image_id, 16), 0xff)
   local g = bit.band(bit.rshift(image_id, 8), 0xff)
   local b = bit.band(image_id, 0xff)
   -- Avoid pitch-black fg for low IDs: Kitty needs a non-zero color
   if r == 0 and g == 0 and b == 0 then b = 1 end
-  vim.api.nvim_set_hl(0, hl, {
-    fg = string.format("#%02x%02x%02x", r, g, b),
-    -- ctermfg may be needed for non-truecolor terminals; we target Kitty/Ghostty
-  })
+  -- (ctermfg may be needed for non-truecolor terminals; we target Kitty/Ghostty)
+  local attrs = { fg = string.format("#%02x%02x%02x", r, g, b) }
+  local J = require("jupynvim.notebook.image_job")
+  if not J.new_name(hl, "img") then
+    local name, hold = J.spare_group(attrs)
+    if not name then return nil end
+    hl_ids[image_id] = { name = name, hold = hold }
+    return name
+  end
+  if not pcall(vim.api.nvim_set_hl, 0, hl, attrs) then return nil end
+  hl_ids[image_id] = true
   return hl
 end
 
@@ -114,6 +138,7 @@ end
 function M.build_virt_lines(image_id, rows, cols)
   local hl = ensure_hl(image_id)
   local out = {}
+  if not hl then return out end
   for r = 0, rows - 1 do
     table.insert(out, build_row_chunks(image_id, r, cols, hl))
   end
@@ -122,14 +147,10 @@ end
 
 -- ---------- per-cell placement state ----------
 
--- cell_id -> { image_id, rows, cols, png_hash, src_hash, want }
+-- key -> the image (see the registry below) the key shows: image_id, rows, cols,
+-- state, frames; keys that show equal bytes at one size share one table
 local placements = {}
 M._placements = placements
-
--- cell_id -> the src_hash of the value ensure_transmitted refused for it
--- (not base64, see M._b64_ok): asked again for the same value it answers at
--- once, without reading the value again
-local refused = {}
 
 -- Base64 as it arrives from a notebook can be a list of strings and can carry
 -- whitespace: a trailing newline from older Jupyter stacks and Colab, or one
@@ -170,6 +191,253 @@ function M._b64_ok(s)
     return tonumber(b64_C.strspn(s, B64_ALPHABET)) == #s
   end
   return not s:find("[^A-Za-z0-9+/=]")
+end
+
+-- ---------- image values ----------
+--
+-- The backend sends a raster image (PNG, JPEG, GIF, WebP, BMP) of an output as
+-- msgpack bin, so the editor's model holds the image bytes themselves, and an
+-- SVG as its XML text. Nothing cleans or re-joins them. Raw bytes become
+-- base64 in one place only: b64_of, for what still takes base64 (a Kitty
+-- payload). A markdown cell's embedded data URIs are base64 text already
+-- (enc = "base64", see embedded.lua).
+
+-- The image types an output's data can carry, in the order they are shown: a
+-- GIF first so a bundle that holds one animates, an SVG before a PNG as VS
+-- Code and JupyterLab rank them. Every place that lists image types uses it.
+M.MIMES = { "image/gif", "image/svg+xml", "image/png", "image/jpeg", "image/webp", "image/bmp" }
+local MIMES = M.MIMES
+
+-- The text of a value that is a string, or a list of strings (nbformat's
+-- multiline form) joined as it is: no white space is touched. nil for
+-- anything else, a list with a non-string in it included.
+function M.text_of(v)
+  local t = type(v)
+  if t == "string" then return v end
+  if t ~= "table" then return nil end
+  for i = 1, #v do
+    if type(v[i]) ~= "string" then return nil end
+  end
+  return table.concat(v, "")
+end
+local text_of = M.text_of
+
+-- A stand-in (core/src/notebook/lazy.rs): an image of the open's answer as
+-- its box and a reference, { jnv_ref = { cell_id, index, mime }, format, w,
+-- h, bytes, sum [, inline] }, whose bytes come when it nears a window
+-- (notebook/image_fetch.lua) or a command needs them.
+function M.is_lazy(v) return type(v) == "table" and type(v.jnv_ref) == "table" end
+
+-- The stand-in a small image of an output came as (its bytes were in it, and
+-- are the model's value now), for the box the image has until its header is
+-- read: by the output's data table, which it lives as long as.
+M._hints = setmetatable({}, { __mode = "k" })
+function M.note_hint(data, mime, standin)
+  local h = M._hints[data]
+  if not h then h = {}; M._hints[data] = h end
+  h[mime] = standin
+end
+function M.hint_of(data, mime)
+  local h = M._hints[data]
+  return h and h[mime] or nil
+end
+
+-- The first image type `data` (an output's data) holds, in MIMES order, and
+-- its value as a string (a list is joined), or the stand-in that holds its
+-- place. nil when there is none: a value of nothing but white space (a stray
+-- newline) is no image, nor a stand-in with no width or height; the first
+-- character that is not white space is found at once in a real image.
+function M.first_image(data)
+  if type(data) ~= "table" then return nil end
+  for i = 1, #MIMES do
+    local m = MIMES[i]
+    local v = data[m]
+    if v ~= nil then
+      if type(v) == "table" and type(v.jnv_ref) == "table" then
+        local w, h = tonumber(v.w), tonumber(v.h)
+        if w and h and w > 0 and h > 0 then return m, v end
+      else
+        v = text_of(v)
+        if v ~= nil and v:find("%S") then return m, v end
+      end
+    end
+  end
+  return nil
+end
+
+-- Whether `s` starts with the signature of a raster image: PNG, JPEG, GIF87a
+-- or GIF89a, RIFF....WEBP, or a BMP file header (BM alone also starts base64
+-- text, so the reserved fields must be zero, which base64 never holds, and the
+-- information header one of the known sizes). The image library's rule, and
+-- the backend's (core/src/notebook/lazy.rs is_raster): it sends a member as
+-- bin only when its bytes pass it, so b64_of gives the file's text back.
+-- tests/fixtures/images/signatures.json holds the cases both sides are held to.
+local function raster_magic(s)
+  local b1 = s:byte(1)
+  if b1 == 0x89 then return s:sub(1, 8) == "\137PNG\r\n\26\n" end
+  if b1 == 0xFF then return s:byte(2) == 0xD8 and s:byte(3) == 0xFF end
+  if b1 == 0x47 then
+    local h = s:sub(1, 6)
+    return h == "GIF87a" or h == "GIF89a"
+  end
+  if b1 == 0x52 then return #s >= 12 and s:sub(1, 4) == "RIFF" and s:sub(9, 12) == "WEBP" end
+  if b1 == 0x42 and #s >= 18 and s:byte(2) == 0x4D and s:sub(7, 10) == "\0\0\0\0" then
+    local a, b, c, d = s:byte(15, 18)
+    local dib = a + b * 256 + c * 65536 + d * 16777216
+    return dib == 12 or dib == 40 or dib == 52 or dib == 56 or dib == 64 or dib == 108 or dib == 124
+  end
+  return false
+end
+M.raster_magic = raster_magic
+
+-- (in a block: the module's main chunk is at Lua's limit of locals)
+do
+  local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  local B64_INDEX = {}
+  for i = 1, #B64_CHARS do B64_INDEX[B64_CHARS:byte(i)] = i - 1 end
+
+  -- Base64 text with no white space (of the alphabet, see _b64_ok), decoded as
+  -- notebooks have it: its padding may be cut short and its last character may
+  -- carry stray bits, as the image library and the backend read it (an image
+  -- the backend sends as text for that reason still saves). nil when it is not
+  -- base64. Text in the usual form is decoded as it is, with no copy.
+  function M.b64_decode(clean)
+    local ok, raw = pcall(vim.base64.decode, clean)
+    if ok and raw then return raw end
+    local n = #clean
+    local pad = 0
+    while pad < n and clean:byte(n - pad) == 61 do pad = pad + 1 end
+    local body = clean:sub(1, n - pad)
+    if body:find("=", 1, true) then return nil end
+    local r = #body % 4
+    local want = r == 0 and 0 or 4 - r
+    if r == 1 or pad > want then return nil end
+    if r ~= 0 then
+      -- the last character's stray bits cleared: 2 of its bits are data after
+      -- 2 characters of a group, 4 after 3
+      local i = B64_INDEX[body:byte(-1)]
+      if not i then return nil end
+      i = i - i % (r == 2 and 16 or 4)
+      body = body:sub(1, -2) .. B64_CHARS:sub(i + 1, i + 1) .. ("="):rep(want)
+    end
+    ok, raw = pcall(vim.base64.decode, body)
+    if ok and raw then return raw end
+    return nil
+  end
+end
+
+-- The bytes of an image value, to be written to a file: raw bytes and an SVG's
+-- text as they are, base64 decoded. enc = "base64" says the value is base64
+-- text (a markdown cell's data URI): decoded, or nil when it is not. With no
+-- enc, text that decodes to a raster image is decoded too (what a backend that
+-- predates the bin transport sends, and a member the backend sends as its
+-- text: base64 with its padding cut, say); anything else is returned as it is.
+function M.bytes_of(v, enc)
+  v = text_of(v)
+  if v == nil then return nil end
+  if enc ~= "base64" and (v == "" or raster_magic(v)) then return v end
+  local clean = M.clean_b64(v)
+  if clean ~= "" and M._b64_ok(clean) then
+    local raw = M.b64_decode(clean)
+    if raw and (enc == "base64" or raster_magic(raw)) then return raw end
+  end
+  if enc == "base64" then return nil end
+  return v
+end
+
+-- Set by a spec to take the path of a machine without the image library.
+M._native_off = false
+
+-- The library's base64 once it is loaded. Never starts a load: a first open
+-- is not for a call from the render path to wait on.
+local function native_b64()
+  if M._native_off then return nil end
+  local ok, Native = pcall(require, "jupynvim.native")
+  if not ok or type(Native) ~= "table" or not Native.KIND or not Native.KIND.B64_ENCODE then return nil end
+  local okst, st = pcall(Native.status)
+  if not okst or type(st) ~= "table" or st.state ~= "ok" then return nil end
+  return Native
+end
+
+-- An image value as base64 text, for what takes base64 (a Kitty payload) and
+-- for what writes a notebook: the inverse of the backend's transport. Raw
+-- image bytes, one string that starts with an image signature (what the
+-- backend sends as bin), are encoded; every other string, base64 already, an
+-- SVG's XML or a damaged member's text, is returned as it is. nbformat's list
+-- of lines is the file's text (the backend never sends bytes as a list): it
+-- is joined, never encoded. Any other value (a stand-in, an object, a list
+-- with a non-string in it, nil) is returned as it is.
+-- The one place raw image bytes become base64.
+function M.b64_of(v)
+  if type(v) == "table" then
+    if next(v) ~= nil and vim.islist(v) then
+      local t = text_of(v)
+      if t ~= nil then return t end
+    end
+    return v
+  end
+  if type(v) ~= "string" or v == "" or not raster_magic(v) then return v end
+  local Native = native_b64()
+  if Native then
+    local ok, out = Native.call(Native.KIND.B64_ENCODE, v)
+    if ok and type(out) == "string" then return out end
+  end
+  return vim.base64.encode(v)
+end
+
+-- A value of the editor's copy of a notebook as the file has it, for what
+-- sends that copy out as the notebook's own (the model a restore gives a new
+-- backend, the file the editor writes itself when no backend is left). The
+-- backend's transport sends a raster member (MIMES without SVG) of every map
+-- named `data`, at any depth, as bin (core/src/rpc/mod.rs to_mp): an output's
+-- data, an update's data, the outputs of an Output widget in a widget's
+-- state, a map named data in metadata. This gives back exactly those places:
+-- each such member through b64_of, a stand-in's `inline` too, every other
+-- value as it is. tests/fixtures/images/transport_places.json is the list of
+-- places both sides are held to. A table with nothing to give back is
+-- returned as it is, one with something is a new table with the same
+-- metatable, so the editor's own tables never change. Once only, on what the
+-- editor holds: b64_of encodes a string that starts like image bytes, so a
+-- second pass would encode text such as "GIF89a..." that the first gave back.
+do
+  local RASTER = {}
+  for i = 1, #MIMES do
+    if MIMES[i] ~= "image/svg+xml" then RASTER[MIMES[i]] = true end
+  end
+  local function copy_of(t)
+    local c = {}
+    for k, v in pairs(t) do c[k] = v end
+    return setmetatable(c, getmetatable(t))
+  end
+  local function member(x)
+    if not M.is_lazy(x) then return M.b64_of(x) end
+    local inline = x.inline
+    local back = M.b64_of(inline)
+    if back == inline then return x end
+    local c = copy_of(x)
+    c.inline = back
+    return c
+  end
+  local function walk(v, in_data)
+    local out
+    for k, x in pairs(v) do
+      local back = x
+      if in_data and RASTER[k] then
+        back = member(x)
+      elseif type(x) == "table" then
+        back = walk(x, k == "data")
+      end
+      if back ~= x then
+        out = out or copy_of(v)
+        out[k] = back
+      end
+    end
+    return out or v
+  end
+  function M.file_form(v)
+    if type(v) ~= "table" then return v end
+    return walk(v, false)
+  end
 end
 
 local rpc_client = nil
@@ -215,14 +483,28 @@ end
 local _resolved_tty = nil
 local function resolve_tty()
   if _resolved_tty ~= nil then return _resolved_tty end
-  local out = vim.fn.system("tty 2>/dev/null"):gsub("%s+$", "")
-  if out and out ~= "" and out ~= "not a tty" and not out:match("^tty:") then
-    _resolved_tty = out
-  else
-    _resolved_tty = false
+  -- ttyname(3) of the first of stdin, stdout, stderr that is a terminal: no
+  -- process is started to ask (a signal landing in a blocked wait for one
+  -- left Neovim running for good), and the answer is the same path tty(1) gives
+  _resolved_tty = false
+  local ok_ffi, ffi = pcall(require, "ffi")
+  if ok_ffi then
+    pcall(ffi.cdef, "const char *ttyname(int fd);")
+    for fd = 0, 2 do
+      local ok, name = pcall(function()
+        local p = ffi.C.ttyname(fd)
+        return p ~= nil and ffi.string(p) or nil
+      end)
+      if ok and type(name) == "string" and name ~= "" then
+        _resolved_tty = name
+        break
+      end
+    end
   end
   return _resolved_tty
 end
+
+M._resolve_tty = resolve_tty
 
 -- tmux's `allow-passthrough on` only forwards escapes that arrive wrapped as
 -- `ESC P tmux ; <body with internal ESCs doubled> ESC \`. Raw Kitty graphics
@@ -235,9 +517,16 @@ local IN_TMUX = (vim.env.TMUX ~= nil and vim.env.TMUX ~= "")
            and vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH ~= "")
 
 local function tmux_wrap(s)
+  -- the library wraps in one pass over the bytes (no pattern scan of a
+  -- megabyte); without it the same text is built here
+  if M._lib_mode and M._lib_mode() == "lib" then
+    local ok, out = pcall(function() return require("jupynvim.notebook.image_job").tmux_wrap(s) end)
+    if ok and type(out) == "string" then return out end
+  end
   local doubled = s:gsub("\27", "\27\27")
   return "\27Ptmux;" .. doubled .. "\27\\"
 end
+M._tmux_wrap = tmux_wrap
 
 -- Since Neovim 0.10 the TUI is its own process. Bytes that the editor
 -- process (chansend to v:stderr) or the backend (/dev/tty) write to the
@@ -303,19 +592,162 @@ local function terminal_ui()
   return ui_tty_cache
 end
 
+-- What the system says about one process: proc_tty(pid) returns tty, args:
+-- its controlling terminal's device number (false when it has none) and its
+-- argument words joined by spaces. A process that is gone gives false, "".
+-- nil means this system has no direct way (see the two kinds below) or a call
+-- failed in another way, and the caller asks ps. A live process whose
+-- arguments cannot be read has args "" (a client that cannot be told from
+-- a --remote-ui one counts as none): so has one whose exec is not done yet,
+-- but a client has long started when its channel names its pid.
+--
+-- Linux reads /proc/<pid>/stat (tty_nr, the fifth field after the last ")" of
+-- the command name) and /proc/<pid>/cmdline. macOS asks proc_pidinfo for
+-- PROC_PIDTBSDINFO (e_tdev) and sysctl for KERN_PROCARGS2 through LuaJIT's
+-- FFI. Both use the device number st_rdev has, so a terminal's fs_stat
+-- compares with them directly. No process is started: nothing waits on a
+-- program that a busy host answers slowly (ps reads the whole process table
+-- and was stopped by its timeout under load, which made the answer no).
+local proc_tty
+-- (one block: this module is at Lua's limit of 200 locals in a function, so what
+-- the system's answer needs stays out of the module's own scope)
+do
+  local PROC_PIDTBSDINFO, PROC_BSDINFO_SIZE, NO_TTY_MAC = 3, 136, 0xffffffff
+  local MAC_CDEF = [[
+  struct jupynvim_proc_bsdinfo {
+    uint32_t pbi_flags, pbi_status, pbi_xstatus, pbi_pid, pbi_ppid;
+    uint32_t pbi_uid, pbi_gid, pbi_ruid, pbi_rgid, pbi_svuid, pbi_svgid, rfu_1;
+    char pbi_comm[16], pbi_name[32];
+    uint32_t pbi_nfiles, pbi_pgid, pbi_pjobc, e_tdev, e_tpgid;
+    int32_t pbi_nice;
+    uint64_t pbi_start_tvsec, pbi_start_tvusec;
+  };
+  int jupynvim_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) __asm__("proc_pidinfo");
+  int jupynvim_sysctl(int *name, unsigned int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) __asm__("sysctl");
+  ]]
+  local has_ffi, ffi = pcall(require, "ffi")
+  local pidtty_kind = nil  -- "linux", "macos", or nil: no direct way here
+  if vim.uv.os_uname().sysname == "Linux" then
+    pidtty_kind = "linux"
+  elseif has_ffi and type(jit) == "table" and jit.os == "OSX" then
+    -- declared once per process: a module loaded again must not fail on it
+    -- (the names are this module's own, the asm labels name the C symbols)
+    if not pcall(ffi.typeof, "struct jupynvim_proc_bsdinfo") then pcall(ffi.cdef, MAC_CDEF) end
+    local ok, sz = pcall(ffi.sizeof, "struct jupynvim_proc_bsdinfo")
+    if ok and sz == PROC_BSDINFO_SIZE
+      and pcall(function() return ffi.C.jupynvim_proc_pidinfo, ffi.C.jupynvim_sysctl end) then
+      pidtty_kind = "macos"
+    end
+  end
+  -- true where proc_tty can answer; the spec sets it false to reach ps
+  M._pidtty_direct = pidtty_kind ~= nil
+
+  -- A file the system makes up (/proc/...), read whole with libuv. nil and the
+  -- error's name when it cannot be opened or read ("ENOENT": no such process).
+  local function read_whole(path)
+    local fd, _, name = vim.uv.fs_open(path, "r", 438)
+    if not fd then return nil, name end
+    local parts, failed = {}, nil
+    while true do
+      local chunk, _, rname = vim.uv.fs_read(fd, 65536, -1)
+      if chunk == nil then failed = rname or "EIO"; break end
+      if chunk == "" then break end
+      parts[#parts + 1] = chunk
+    end
+    vim.uv.fs_close(fd)
+    if failed then return nil, failed end
+    return table.concat(parts)
+  end
+
+  local function proc_tty_linux(pid)
+    local stat, why = read_whole("/proc/" .. pid .. "/stat")
+    if not stat then
+      -- no such process; unless /proc is not there at all, then no way to tell
+      if (why == "ENOENT" or why == "ESRCH") and vim.uv.fs_stat("/proc/self/stat") then return false, "" end
+      return nil
+    end
+    -- pid (comm) state ppid pgrp session tty_nr ...: comm can hold ")" and
+    -- spaces, so the fields start after the last ")"
+    local rest = stat:match("^.*%)(.*)$")
+    local nr = rest and tonumber(rest:match("^%s+%S+%s+%S+%s+%S+%s+%S+%s+(%-?%d+)"))
+    if not nr then return nil end
+    local cmd = read_whole("/proc/" .. pid .. "/cmdline") or ""
+    return nr ~= 0 and nr or false, (cmd:gsub("%z", " "):gsub("%s+$", ""))
+  end
+
+  local argmax_mac = nil
+  -- KERN_PROCARGS2: int32 argc, the executable's path, NUL padding, then argc
+  -- NUL-ended words (the environment follows them)
+  local function args_mac(pid)
+    if not argmax_mac then
+      local n, len = ffi.new("int[1]"), ffi.new("size_t[1]", 4)
+      if ffi.C.jupynvim_sysctl(ffi.new("int[2]", 1, 8), 2, n, len, nil, 0) ~= 0 or n[0] <= 4 then return "" end
+      argmax_mac = n[0]
+    end
+    local buf, len = ffi.new("char[?]", argmax_mac), ffi.new("size_t[1]", argmax_mac)
+    if ffi.C.jupynvim_sysctl(ffi.new("int[3]", 1, 49, pid), 3, buf, len, nil, 0) ~= 0 then return "" end
+    local total = tonumber(len[0])
+    if total <= 4 then return "" end
+    local s, argc = ffi.string(buf, total), ffi.cast("int *", buf)[0]
+    local pos = s:find("\0", 5, true)  -- the end of the executable's path
+    pos = pos and s:find("[^%z]", pos)
+    local words = {}
+    while pos and #words < argc do
+      local e = s:find("\0", pos, true)
+      if not e then break end
+      words[#words + 1] = s:sub(pos, e - 1)
+      pos = e + 1
+    end
+    return table.concat(words, " ")
+  end
+
+  local function proc_tty_mac(pid)
+    local info = ffi.new("struct jupynvim_proc_bsdinfo[1]")
+    local n = ffi.C.jupynvim_proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, PROC_BSDINFO_SIZE)
+    if n ~= PROC_BSDINFO_SIZE then
+      if n <= 0 and ffi.errno() == 3 then return false, "" end  -- ESRCH
+      return nil
+    end
+    local dev = tonumber(info[0].e_tdev)
+    return dev ~= NO_TTY_MAC and dev or false, args_mac(pid)
+  end
+
+  proc_tty = function(pid)
+    if not pidtty_kind or type(pid) ~= "number" then return nil end
+    local ok, tty, args = pcall(pidtty_kind == "linux" and proc_tty_linux or proc_tty_mac, pid)
+    if not ok then return nil end
+    return tty, args
+  end
+end
+M._proc_tty = proc_tty
+
 -- Does process `pid` run in the terminal the writes reach (the same device
 -- is its controlling terminal), and is it a --remote-ui client? Without
 -- nvim_ui_send the writes reach the editor's stderr when that is a terminal
 -- (tty_write); when it is not (nvim --headless started with stderr on a
 -- file), the backend writes them to the editor's controlling terminal
 -- (local mode, see M.attach), so that one is compared. cb(true or false) on
--- the main loop. ps answers in a few ms (it is stopped after 3 s). No ps, a
--- process that is gone or one elsewhere (another terminal, another
--- machine), no terminal to compare with: false.
+-- the main loop. The system answers it here, in this process (proc_tty
+-- above); where it cannot (M._pidtty_direct false: a system with neither
+-- /proc nor proc_pidinfo, or a call that failed) ps answers, in a few ms
+-- and stopped after 3 s. No answer, a process that is gone or one elsewhere
+-- (another terminal, another machine), no terminal to compare with: false.
 function M._pid_in_my_terminal(pid, cb)
   local function answer(v) vim.schedule(function() cb(v) end) end
   local err = vim.uv.guess_handle(2) == "tty" and vim.uv.fs_fstat(2)
-  local me = vim.fn.getpid()
+  local me = vim.uv.os_getpid()
+  if M._pidtty_direct then
+    local client_tty, client_args = proc_tty(pid)
+    local target, known = err and err.rdev, client_tty ~= nil
+    if known and not target then
+      local mine = proc_tty(me)
+      known, target = mine ~= nil, mine or nil
+    end
+    if known then
+      answer(target ~= nil and client_tty == target and (client_args or ""):find("--remote-ui", 1, true) ~= nil)
+      return
+    end
+  end
   local ok = pcall(vim.system, { "ps", "-o", "pid=", "-o", "tty=", "-o", "args=", "-p", pid .. "," .. me },
     { text = true, timeout = 3000 }, function(r)
       local tty_of, args_of = {}, {}
@@ -443,7 +875,7 @@ local function tty_write(s, method, args)
     return true
   end
   -- counted as written, after the wrap for tmux (as the nvim_ui_send line)
-  if IN_TMUX then s = tmux_wrap(s) end
+  if IN_TMUX and not (args and args.prewrapped) then s = tmux_wrap(s) end
   M._tty_n = (M._tty_n or 0) + 1
   M._tty_bytes = (M._tty_bytes or 0) + #s
   local uv = vim.uv
@@ -669,7 +1101,10 @@ end
 -- the base with setup({ image_placeholder_bg = "#rrggbb" }) when the theme is
 -- transparent and the fallback doesn't match the terminal background.
 local NEXT_N = 0
-local function next_image_id()
+-- the ids near the background: IDS.base() (the background), IDS.near(bg, n)
+-- (the n-th of 24 x 24 x 24 = 13,824), and the tries alloc_id makes of them
+local IDS = { count = 24 * 24 * 24, tries = 256, spill = 0 }
+function IDS.base()
   local ok, cfg = pcall(function() return require("jupynvim").config end)
   local bg
   if ok and cfg and type(cfg.image_placeholder_bg) == "string" then
@@ -679,184 +1114,16 @@ local function next_image_id()
     local nrm = vim.api.nvim_get_hl(0, { name = "Normal" })
     bg = (type(nrm.bg) == "number") and (nrm.bg % 0x1000000) or 0x16161e
   end
-  local n = NEXT_N
-  NEXT_N = NEXT_N + 1
-  -- spread n across the three channels, each +0..23, so ids stay near the bg
+  return bg
+end
+-- The n-th id near the background `bg`: n spread across the three channels,
+-- each +0..23, so ids stay near the bg.
+function IDS.near(bg, n)
+  n = n % IDS.count
   local off = (n % 24) + (math.floor(n / 24) % 24) * 0x100 + (math.floor(n / 576) % 24) * 0x10000
   local id = (bg + off) % 0x1000000
   if id == 0 then id = 0x010101 end  -- never #000000 (Kitty reads it as "default")
   return id
-end
-
--- Generate ASCII art via chafa for the PNG and CACHE it per cell hash.
--- ASCII art is rendered as virt_lines in the buffer; it scrolls naturally
--- with the cell, never moves independently. Fixed size = chafa's --size arg.
-local CHAFA_ROWS, CHAFA_COLS = 32, 100
-
-local function ascii_art_for(b64, callback)
-  local tmp_png = vim.fn.tempname() .. ".png"
-  -- Decode base64 to png
-  local raw = nil
-  local ok, decoded = pcall(vim.base64.decode, b64)
-  if ok then raw = decoded end
-  if not raw then callback(nil); return end
-  local f = io.open(tmp_png, "wb")
-  if not f then callback(nil); return end
-  f:write(raw); f:close()
-  -- Block symbols + 16-color mode produces the densest, most recognizable
-  -- ASCII rendering of a plot. We strip ANSI in post-processing.
-  -- --animate=off is critical: without it, chafa animates GIFs by emitting
-  -- many frames separated by clear-screen sequences, blowing up the line
-  -- count from ~32 to thousands.
-  local cmd = string.format(
-    "chafa --format symbols --symbols block --animate=off --size %dx%d --colors=16 %s 2>/dev/null",
-    CHAFA_COLS, CHAFA_ROWS, vim.fn.shellescape(tmp_png))
-  local result = vim.fn.system(cmd)
-  pcall(os.remove, tmp_png)
-  if vim.v.shell_error ~= 0 or result == "" then callback(nil); return end
-  -- Strip all escape sequences: SGR, cursor show/hide, mode set/reset.
-  result = result:gsub("\27%[[?]?[%d;]*[a-zA-Z]", "")
-  result = result:gsub("\27%][^\27]*\27\\", "")
-  result = result:gsub("\27.", "")
-  local lines = {}
-  for line in (result .. "\n"):gmatch("([^\n]*)\n") do
-    if line ~= "" then table.insert(lines, line) end
-  end
-  callback(lines)
-end
-
--- Image grid size for Unicode-placeholder rendering (rows × cols of terminal cells).
--- Larger = higher resolution = clearer image; bounded by typical terminal size.
--- Mutable so init.lua's setup can override from user config without a
--- circular require. See `require("jupynvim").setup({ image_rows, image_cols })`.
-local PLACEHOLDER_ROWS, PLACEHOLDER_COLS = 16, 48
-
-function M.set_size(opts)
-  opts = opts or {}
-  if type(opts.rows) == "number" and opts.rows > 0 then PLACEHOLDER_ROWS = opts.rows end
-  if type(opts.cols) == "number" and opts.cols > 0 then PLACEHOLDER_COLS = opts.cols end
-end
-
--- Extract every frame of an animated GIF as PNG along with per-frame delays.
--- Returns { frames = { b64, b64, ... }, delays = { ms, ms, ... } } or nil.
--- Used to drive timer-based animation since Ghostty 1.3 doesn't implement
--- the kitty animation protocol (a=f / a=a / a=c return "unimplemented action").
--- We re-transmit each frame with the same image_id; Ghostty replaces the
--- image on retransmit and the placeholders on screen refresh automatically.
--- Asynchronously decompose an animated GIF into a sequence of PNG frames
--- plus per-frame delays. Calls callback({ frames = ..., delays = ... })
--- on success or callback(nil) on failure. Uses vim.system so the editor
--- doesn't block on the multi-frame extraction (~1.9s for a 189-frame gif).
-local MAX_ANIM_FRAMES = 500
-local function extract_gif_frames_async(b64, callback)
-  local raw_ok, raw = pcall(vim.base64.decode, b64)
-  if not raw_ok or not raw then callback(nil); return end
-  local in_path = vim.fn.tempname() .. ".gif"
-  local f = io.open(in_path, "wb")
-  if not f then callback(nil); return end
-  f:write(raw); f:close()
-  local in_q = vim.fn.shellescape(in_path)
-
-  -- frame count and delays are tiny `identify` calls. fine to run sync.
-  local fc_str = vim.fn.system(string.format(
-    "magick identify -format '%%n ' %s 2>/dev/null", in_q))
-  local frame_count = tonumber(fc_str:match("^%s*(%d+)")) or 1
-  if frame_count <= 1 then
-    pcall(os.remove, in_path)
-    callback(nil); return
-  end
-
-  local delays_str = vim.fn.system(string.format(
-    "magick identify -format '%%T\\n' %s 2>/dev/null", in_q))
-  local delays = {}
-  for d in delays_str:gmatch("(%d+)") do
-    local ms = tonumber(d) * 10
-    -- gif T is in centiseconds. T=0 means "as fast as possible" which
-    -- browsers and VSCode interpret as ~100ms. apply the same default.
-    if ms < 20 then ms = 100 end
-    table.insert(delays, ms)
-  end
-
-  -- Frame extraction is the slow part. -coalesce flattens disposal so each
-  -- frame is the full composited picture, not a delta from the previous.
-  local out_pattern = vim.fn.tempname()
-  local out_glob = out_pattern .. "_%04d.png"
-  vim.system(
-    { "sh", "-c", string.format("magick %s -coalesce %s 2>/dev/null",
-        in_q, vim.fn.shellescape(out_glob)) },
-    { text = false },
-    vim.schedule_wrap(function()
-      pcall(os.remove, in_path)
-      local frames = {}
-      for i = 0, math.min(frame_count, MAX_ANIM_FRAMES) - 1 do
-        local p = string.format("%s_%04d.png", out_pattern, i)
-        if vim.fn.filereadable(p) ~= 1 then break end
-        local pf = io.open(p, "rb")
-        local png_bytes = pf:read("*a")
-        pf:close()
-        pcall(os.remove, p)
-        table.insert(frames, vim.base64.encode(png_bytes))
-      end
-      for i = MAX_ANIM_FRAMES, frame_count - 1 do
-        pcall(os.remove, string.format("%s_%04d.png", out_pattern, i))
-      end
-      if #frames < 2 then callback(nil); return end
-      local total = 0
-      for _, d in ipairs(delays) do total = total + d end
-      log.info(string.format("extract_gif_frames_async: %d frames, %dms loop",
-        #frames, total))
-      callback({ frames = frames, delays = delays })
-    end))
-end
-
--- Convert non-PNG image bytes to PNG via ImageMagick. Returns the PNG b64
--- on success, nil on failure. Callers must handle nil (typically by falling
--- back to a renderer that can read the source format directly, like chafa).
-local _warned_missing_magick = false
-local function ensure_png(b64, mime, callback)
-  if mime == nil or mime == "image/png" or mime == "" then
-    callback(b64); return
-  end
-  if vim.fn.executable("magick") ~= 1 and vim.fn.executable("convert") ~= 1 then
-    log.warn("ensure_png: ImageMagick not found, cannot convert " .. tostring(mime))
-    if not _warned_missing_magick then
-      _warned_missing_magick = true
-      vim.schedule(function()
-        vim.notify(
-          "jupynvim: ImageMagick not found. Non-PNG images (gif, jpg, svg) will fall back to chafa ascii. Install with `brew install imagemagick` for native PNG rendering.",
-          vim.log.levels.WARN)
-      end)
-    end
-    callback(nil); return
-  end
-  local raw_ok, raw = pcall(vim.base64.decode, b64)
-  if not raw_ok or not raw then callback(nil); return end
-  local in_path = vim.fn.tempname()
-  local out_path = vim.fn.tempname() .. ".png"
-  local f = io.open(in_path, "wb")
-  if not f then callback(nil); return end
-  f:write(raw); f:close()
-  -- ImageMagick's "[0]" first-frame selector must live INSIDE the shell
-  -- quotes. shellescape(in_path) wraps with single quotes, leaving "[0]"
-  -- outside the quotes where zsh tries to glob it and aborts the command.
-  local frame0 = vim.fn.shellescape(in_path .. "[0]")
-  local out_q = vim.fn.shellescape(out_path)
-  local cmd = string.format(
-    "magick %s %s 2>/dev/null || convert %s %s 2>/dev/null",
-    frame0, out_q, frame0, out_q)
-  vim.fn.system(cmd)
-  pcall(os.remove, in_path)
-  if vim.v.shell_error ~= 0 or vim.fn.filereadable(out_path) ~= 1 then
-    pcall(os.remove, out_path)
-    log.warn("ensure_png: conversion failed for " .. tostring(mime))
-    callback(nil); return
-  end
-  local pf = io.open(out_path, "rb")
-  if not pf then pcall(os.remove, out_path); callback(nil); return end
-  local png_bytes = pf:read("*a")
-  pf:close()
-  pcall(os.remove, out_path)
-  callback(vim.base64.encode(png_bytes))
 end
 
 -- key -> function returning false while that output's rows are off screen
@@ -866,13 +1133,31 @@ end
 -- chance to land inside the TUI's output.
 local visible_probe = {}
 function M.set_visible_probe(key, fn) visible_probe[key] = fn end
-function M.has_visible_probe(key) return visible_probe[key] ~= nil end
+function M.has_visible_probe(key)
+  if visible_probe[key] ~= nil then return true end
+  local e = M._entry_view and M._registry.entries[key]
+  return e ~= nil and e.view ~= nil
+end
 
 local function on_screen(key)
   local probe = visible_probe[key]
-  if not probe then return true end
+  if not probe then
+    -- the registry's own probe (what request() was given as `view`)
+    local v = M._entry_view and M._entry_view(key)
+    return v == nil or v == "visible"
+  end
   local ok, v = pcall(probe)
   return not ok or v ~= false
+end
+-- an animation shared by several keys plays while any of them shows
+local function any_on_screen(p, first)
+  if p.keys and next(p.keys) ~= nil then
+    for key in pairs(p.keys) do
+      if on_screen(key) then return true end
+    end
+    return false
+  end
+  return on_screen(first)
 end
 M._on_screen = on_screen
 
@@ -1405,24 +1690,31 @@ end
 M._now_ms = function() return vim.uv.now() end
 
 -- A gif shows frame k from the sum of the delays before it to that plus its
--- own delay, counted from p.t0 and repeating. Returns that frame at `now` and
--- the ms until the next one starts. Reads p.delays on every call (a few
--- microseconds for hundreds of frames), so a replaced table counts at once.
-local function delay_of(p, k)
-  local d = p.delays and p.delays[k]
+-- own delay, counted from p.t0 and repeating; with a loop count (p.loops > 0:
+-- once, three times) it stops on its last frame after that many rounds and
+-- the wait is nil. Returns that frame at `now` and the ms until the next one
+-- starts. Reads p.delays on every call (a few microseconds for hundreds of
+-- frames), so a replaced table counts at once.
+local function delay_of(delays, k)
+  local d = delays and delays[k]
   if not d or d <= 0 then d = 100 end
   return d
 end
-function M._clock_frame(p, now)
-  local n, cycle = #p.frames, 0
-  for k = 1, n do cycle = cycle + delay_of(p, k) end
-  local pos, acc = (now - (p.t0 or now)) % cycle, 0
+local function clock(n, delays, t0, loops, now)
+  local cycle = 0
+  for k = 1, n do cycle = cycle + delay_of(delays, k) end
+  local el = now - (t0 or now)
+  if loops and loops > 0 and el >= cycle * loops then return n, nil end
+  local pos, acc = el % cycle, 0
   for k = 1, n do
-    local d = delay_of(p, k)
+    local d = delay_of(delays, k)
     if pos < acc + d then return k, acc + d - pos end
     acc = acc + d
   end
   return n, 1
+end
+function M._clock_frame(p, now)
+  return clock(#p.frames, p.delays, p.t0, p.loops, now)
 end
 
 -- Without nvim_ui_send (Neovim 0.10 and 0.11) the editor writes beside the
@@ -1521,6 +1813,8 @@ function M._catch_up_due()
 end
 function M._catch_up()
   if writes_held() or draining then return end
+  if M._drain_upload_q then M._drain_upload_q() end
+  A.catch_up()
   local now = M._now_ms()
   local left = quiet_left(now)
   if left > 0 then
@@ -1565,7 +1859,7 @@ local function start_animation(p, cell_id)
   p.cell_id = cell_id
   local function tick()
     -- Stop if the placement was cleared from under us.
-    if placements[cell_id] ~= p then
+    if p.dead or (placements[cell_id] ~= p and not (p.keys and next(p.keys) ~= nil)) then
       if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer) end
       p.timer = nil
       return
@@ -1577,7 +1871,7 @@ local function start_animation(p, cell_id)
     -- nothing is sent; the next tick in view (or M._catch_up) catches up.
     -- A frame the terminal has already (a catch-up sent it when the screen
     -- went quiet, just before this held tick came) is not sent again.
-    if writes_held() or not on_screen(cell_id) then
+    if writes_held() or not any_on_screen(p, cell_id) then
       M._frames_skipped = (M._frames_skipped or 0) + 1
       p.stale, p.stale_at, p.quiet_since = true, nil, nil
     elseif p.stale or idx ~= p.sent_idx then
@@ -1586,18 +1880,23 @@ local function start_animation(p, cell_id)
         p.quiet_since = p.quiet_since or now
         M._frames_quiet = (M._frames_quiet or 0) + 1
         p.stale, p.stale_at = true, nil
-        wait = math.min(wait, left, p.quiet_since + M._quiet_max_ms - now)
+        wait = math.min(wait or math.huge, left, p.quiet_since + M._quiet_max_ms - now)
       else
         send_frame(p)
       end
     end
+    -- (a gif that played its loops has nothing more to show once its last frame went out)
+    if wait == nil and not p.stale then
+      if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer); p.timer = nil end
+      return
+    end
     if p.timer then
-      pcall(p.timer.start, p.timer, math.max(1, math.ceil(wait)), 0, vim.schedule_wrap(tick))
+      pcall(p.timer.start, p.timer, math.max(1, math.ceil(wait or 100)), 0, vim.schedule_wrap(tick))
     end
   end
   p.timer = vim.uv.new_timer()
   local _, w0 = M._clock_frame(p, p.t0)
-  pcall(p.timer.start, p.timer, math.max(1, math.ceil(w0)), 0, vim.schedule_wrap(tick))
+  pcall(p.timer.start, p.timer, math.max(1, math.ceil(w0 or 100)), 0, vim.schedule_wrap(tick))
 end
 
 -- Pause / resume all gif animations. Diagnostic + workaround: each animated
@@ -1609,6 +1908,7 @@ function M.pause_animations()
   M._anim_paused = true
   for _, p in pairs(placements) do
     if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer); p.timer = nil end
+    if p.anim then p.anim.stale = true end
   end
 end
 function M.resume_animations()
@@ -1616,6 +1916,9 @@ function M.resume_animations()
   for cid, p in pairs(placements) do
     if p.frames and #p.frames > 1 and not p.timer then start_animation(p, cid) end
   end
+  -- (a swap animation runs while its cells show: the class the last look at the view gave decides, and no
+  -- visible probe is asked again for it)
+  A.sync()
 end
 function M.animations_paused() return M._anim_paused end
 
@@ -1627,229 +1930,3011 @@ local function stop_timer(p)
   end
 end
 
-local inflight = {}  -- key -> "src_hash|renderer" of a transmit under way
-local gen = {}       -- key -> number of the newest transmit started for it
+-- ═════════════════════════════════════════════════════════════════════════
+-- The registry (D10): what each output asks for, what the library made of
+-- it, and what the terminal holds.
+--
+--   entries[key] = { src, enc, mime, meta, info, ih, max_cols, view, refresh, ... }
+--       what a cell output (or a markdown image) asks for
+--   imgs[ih]     = { state = sized | queued | up | failed, box, id or ids, bytes, refs,
+--                    last_near, job, kind, frames, names, text, missing, font_mask, ... }
+--       what the terminal holds for it; equal bytes at the same size share one
+--       (`missing`: the one-row stand-in of a library that is not there;
+--       `font_mask`: the font packs an SVG's drawing lacked, a picture like
+--       any other that shows boxes for those characters until one lands)
+--   ih = hash|colsxrows|dispwxdisph@cellwxcellh|mode|scale  (text adds |bg, an
+--        SVG |dark or |light)
+--
+-- request() is O(1) while nothing it depends on changed; the library does
+-- the work (PROBE on this thread, PREPARE on a worker) and Lua moves bytes:
+-- the source goes in as the model holds it, the escapes come out ready to
+-- write. Only images in view or near it are prepared (sync_view), and what
+-- the terminal holds is kept under its storage limit.
+-- ═════════════════════════════════════════════════════════════════════════
 
--- Is the image the caller would ask for already transmitted for this cell?
--- Keyed on the request, the source bytes and the renderer asked for, not on
--- what was stored: a jpeg or gif is stored as its converted png, and a failed
--- conversion is stored as chafa, so comparing against the stored image missed
--- on every render and redid the work.
-function M.is_cached(cell_id, b64, renderer)
-  local p = placements[cell_id]
-  return p ~= nil and p.src_hash == quick_hash(b64) and p.want == (renderer or "chafa")
+local key_owner = {}   -- registry key -> the owner (a cell in one buffer) that asked for it
+
+local R = {
+  entries = {},          -- key -> entry
+  imgs = {},             -- ih -> img
+  by_id = {},            -- id -> img (the live ids)
+  free = {}, free_at = 1, free_n = 0,  -- ids freed, reused oldest first
+  used = 0,              -- bytes the terminal holds for `up` images
+  names = {},            -- shm name or file path -> ms made, handed over and not yet read
+  names_n = 0,
+  stat = { uploads = 0, terminal_bytes = 0, evictions = 0, prepares = 0, probes = 0, refreshes = 0 },
+  by_owner = {},         -- owner -> { key -> true }: the output keys of each owner (key_owner by owner)
+}
+M._registry = R
+
+local function conf()
+  local ok, J = pcall(require, "jupynvim")
+  return (ok and type(J) == "table" and J.config) or {}
 end
 
--- A newer request for this key started while this one was being sent: free
--- this image and report nothing, so it does not cover the newer one.
-local function superseded(cell_id, opts, id, callback)
-  if opts._gen and gen[cell_id] ~= opts._gen then
+-- the clock of everything below that waits (a test replaces M._now_ms)
+local function now_ms() return M._now_ms() end
+
+local function Job() return require("jupynvim.notebook.image_job") end
+
+-- ── what the library can do for us ──
+
+-- "lib": the library is loaded and runs the image kinds; "wait": it is
+-- being opened (an entry waits, M.when_ready re-renders); "off": there is
+-- none (turned off, missing, a spec's M._native_off, an older build): D15,
+-- PNG only.
+local lib_cached
+local function lib_mode()
+  if M._native_off then return "off" end
+  local ok, N = pcall(require, "jupynvim.native")
+  if not ok or type(N) ~= "table" or not N.KIND or not N.KIND.IMAGE_PREPARE then return "off" end
+  local okj = pcall(Job)
+  if not okj then return "off" end
+  local st = N.status().state
+  if st == "ok" then
+    if lib_cached == nil then
+      local lib = N.lib()
+      lib_cached = lib ~= nil and lib.jnv_kind_supported(N.KIND.IMAGE_PREPARE) == 1
+    end
+    return lib_cached and "lib" or "off"
+  end
+  if st == "unloaded" then return "wait" end
+  return "off"
+end
+M._lib_mode = lib_mode
+
+local waiting_ready = false
+local function when_library_ready()
+  if waiting_ready then return end
+  waiting_ready = true
+  local ok, N = pcall(require, "jupynvim.native")
+  if not ok then waiting_ready = false; return end
+  N.when_ready(function()
+    waiting_ready = false
+    lib_cached = nil
+    -- what only the library can tell: the terminal's cell and display (an
+    -- automatic scale it asks for is waited for as well: what waits for it
+    -- is drawn when it comes, see SC.settled)
+    M._cell_read_once = true
+    pcall(M.read_cell)
+    pcall(M.ask_scale)
+    -- the faces of the font packs an earlier session fetched are the library's from the start
+    pcall(function() require("jupynvim.notebook.image_fonts").init() end)
+    -- what waited for it is drawn now, and what was laid out with another
+    -- cell or scale than the ones now known (a stand-in's box from what
+    -- cells.json remembered) again; a notebook drawn as it stays is not
+    M._redraw_changed()
+  end)
+end
+
+-- ── ids (D10) ──
+-- Derived from the background so a cell the terminal fails to cover blends in
+-- (see IDS.near), and never an id in use, never 0: a live set (R.by_id, set
+-- by the caller as soon as it has the id, cleared by free_id) and a free
+-- list that gives the oldest freed id back first. Each call costs a bounded number of steps:
+-- once the ids near the background around the next one are all live (more
+-- than 13,824 images held), any free id of the 24-bit space is taken.
+-- (M._id_steps: the ids looked at so far beyond the free list, whose entries
+-- are each taken once; a spec reads it: a bounded number per id)
+M._id_steps = 0
+local function alloc_id()
+  local steps = 0
+  while R.free_n > 0 do
+    local id = R.free[R.free_at]
+    R.free[R.free_at] = nil
+    R.free_at = R.free_at + 1
+    R.free_n = R.free_n - 1
+    if R.free_n == 0 then R.free, R.free_at = {}, 1 end
+    if not R.by_id[id] then return id end
+  end
+  local bg = IDS.base()
+  for _ = 1, IDS.tries do
+    steps = steps + 1
+    local id = IDS.near(bg, NEXT_N)
+    NEXT_N = (NEXT_N + 1) % IDS.count
+    if not R.by_id[id] then M._id_steps = M._id_steps + steps; return id end
+  end
+  -- (the live set is far smaller than the space: this ends in a few steps)
+  for _ = 1, 0xFFFFFF do
+    steps = steps + 1
+    IDS.spill = IDS.spill % 0xFFFFFF + 1
+    if not R.by_id[IDS.spill] then M._id_steps = M._id_steps + steps; return IDS.spill end
+  end
+  error("jupynvim: no free image id")
+end
+
+local function free_id(id)
+  R.by_id[id] = nil
+  local have = hl_ids[id]
+  if type(have) == "table" then pcall(function() Job().text_release(have.hold) end) end
+  hl_ids[id] = nil
+  R.free[R.free_at + R.free_n] = id
+  R.free_n = R.free_n + 1
+end
+
+-- :colorscheme runs :hi clear, which empties the groups that carry the image
+-- ids (placeholder) and the colours of text mode: they are defined again,
+-- before the screen is drawn with the new scheme.
+function M._groups_again()
+  for id in pairs(hl_ids) do ensure_hl(id) end
+  A.groups_again()
+  local job = package.loaded["jupynvim.notebook.image_job"]
+  if type(job) == "table" and job.define_groups_again then pcall(job.define_groups_again) end
+end
+
+M._alloc_id, M._free_id = alloc_id, free_id
+
+-- ── the colour scheme (D27) ──
+
+local function luminance(hex)
+  local r, g, b = tostring(hex):match("^#(%x%x)(%x%x)(%x%x)$")
+  if not r then return nil end
+  local function lin(c)
+    c = tonumber(c, 16) / 255
+    if c <= 0.04045 then return c / 12.92 end
+    return ((c + 0.055) / 1.055) ^ 2.4
+  end
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+end
+
+-- The palette's tokens when it has derived them, else nil. Never starts a
+-- derivation: asking the palette is not for an image to do (it writes a
+-- question to the terminal); a palette that derives later says so with
+-- User JupynvimPalette, and the scheme is worked out again then. Never loads
+-- the palette either: one that is not loaded has derived nothing, and an
+-- image (or a :colorscheme with no image) must not load it.
+local function palette_tokens()
+  local P = package.loaded["jupynvim.palette"]
+  if type(P) ~= "table" or type(P.get) ~= "function" then return nil end
+  if type(P.info) == "function" then
+    local oki, info = pcall(P.info)
+    if oki and type(info) == "table" and info.state ~= "ok" then return nil end
+  end
+  local okg, t = pcall(P.get)
+  if okg and type(t) == "table" then return t end
+  return nil
+end
+
+local dark_cache
+-- The canvas an image lands on decides which side of a theme-aware SVG shows:
+-- dark when the palette's canvas has a relative luminance under 0.179 (white
+-- and black contrast equally there), else 'background' when there is no
+-- palette (yet).
+function M.dark()
+  if dark_cache ~= nil then return dark_cache end
+  local t = palette_tokens()
+  local canvas = t and t.canvas
+  local lum = canvas and luminance(canvas)
+  if lum then dark_cache = lum < 0.179 else dark_cache = vim.o.background == "dark" end
+  return dark_cache
+end
+
+-- the canvas colour as a number (text mode composites over it)
+local function canvas_rgb()
+  local t = palette_tokens()
+  if t and type(t.canvas) == "string" then
+    local n = tonumber(t.canvas:sub(2), 16)
+    if n then return n end
+  end
+  local nrm = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+  if type(nrm.bg) == "number" then return nrm.bg % 0x1000000 end
+  return vim.o.background == "light" and 0xffffff or 0x000000
+end
+
+-- ── cell size in pixels (D5) ──
+-- Neovim delivers no CSI t or cursor-position answer, so the terminal's
+-- window size comes from the tty (TTY_SIZE of the UI's terminal). A terminal
+-- that reports the grid plus leftover pixels (Ghostty) leaves, per axis with
+-- n cells over p pixels, the candidates floor(p/(n+1))+1 .. floor(p/n): one
+-- is exact; else the last exact value of this terminal (this session, then
+-- cells.json) when it is among them; else floor(p/n), not exact.
+local cell = { w = 10, h = 20, exact = false, gen = 0, source = "default" }
+M._cell = cell
+M._cell_override = nil  -- { w, h }: a spec sets the cell
+M._tty_size = nil       -- a spec's stand-in: function(pid) -> rows, cols, xpixel, ypixel
+local cells_mem, cells_file = {}, nil
+
+local function cells_path() return vim.fn.stdpath("state") .. "/jupynvim/cells.json" end
+local function cells_load()
+  if cells_file then return cells_file end
+  cells_file = {}
+  local ok, lines = pcall(vim.fn.readfile, cells_path())
+  if ok and lines then
+    local okd, t = pcall(vim.json.decode, table.concat(lines, "\n"))
+    if okd and type(t) == "table" then cells_file = t end
+  end
+  return cells_file
+end
+local function cells_save()
+  local path = cells_path()
+  pcall(vim.fn.mkdir, vim.fn.fnamemodify(path, ":h"), "p")
+  pcall(vim.fn.writefile, { vim.json.encode(cells_file or {}) }, path)
+end
+
+-- for a spec: forget what this session learned of the terminal's cell (and
+-- the scale and cell it took from cells.json before the library was open)
+function M._forget_cells_session()
+  cells_mem, cells_file = {}, nil
+  R.cell_recalled, R.env_name = nil, nil
+  M._scale_rem = nil
+end
+
+M._xtversion = nil
+local function term_key()
+  if M._term_key then return M._term_key end
+  local name = M._xtversion or ((vim.env.TERM_PROGRAM or "") .. "|" .. (vim.env.TERM or ""))
+  return name
+end
+
+-- The names what is learned of this terminal is remembered under in
+-- cells.json: term_key(), and the name its environment gives (TERM_PROGRAM
+-- and TERM), which is all an open knows before the terminal answers
+-- XTVERSION. (R.env_name: that name, read once.)
+function R.term_names()
+  if M._term_key then return M._term_key, nil end
+  local env = R.env_name
+  if not env then
+    env = (vim.env.TERM_PROGRAM or "") .. "|" .. (vim.env.TERM or "")
+    R.env_name = env
+  end
+  local name = M._xtversion or env
+  return name, name ~= env and env or nil
+end
+
+-- What cells.json remembers of this terminal under `field` ("cell": { w, h };
+-- "scale": a number), under term_key() first, then its environment's name.
+function R.remembered(field)
+  local name, env = R.term_names()
+  local f = cells_load()
+  for _, key in ipairs({ name, env }) do
+    if field == "scale" then
+      local t = f[key]
+      local s = type(t) == "table" and tonumber(t.scale)
+      if s and s > 0 then return s end
+    else
+      local t = cells_mem[key] or f[key]
+      if type(t) == "table" and tonumber(t.w) and tonumber(t.h) then
+        return { w = tonumber(t.w), h = tonumber(t.h) }
+      end
+    end
+  end
+  return nil
+end
+
+-- floor(p/(n+1))+1 and floor(p/n)
+local function axis(n, p)
+  if n < 1 or p < 1 then return nil end
+  local hi = math.floor(p / n)
+  local lo = math.floor(p / (n + 1)) + 1
+  if hi < 1 then return nil end
+  if lo > hi then lo = hi end
+  return lo, hi
+end
+M._axis = axis
+
+local function set_cell(w, h, exact, source)
+  if cell.w ~= w or cell.h ~= h or cell.exact ~= exact then cell.gen = cell.gen + 1 end
+  cell.w, cell.h, cell.exact, cell.source = w, h, exact, source
+end
+
+-- The pid whose terminal is the UI's: the first terminal UI's client, else
+-- the parent of this editor.
+local function ui_pid()
+  local ok, uis = pcall(vim.api.nvim_list_uis)
+  for _, ui in ipairs(ok and uis or {}) do
+    if ui.stdout_tty and ui.chan then
+      local oki, info = pcall(vim.api.nvim_get_chan_info, ui.chan)
+      local attrs = oki and type(info) == "table" and type(info.client) == "table" and info.client.attributes
+      local pid = type(attrs) == "table" and tonumber(attrs.pid)
+      if pid then return pid end
+    end
+  end
+  return vim.uv.os_getppid()
+end
+M._ui_pid = ui_pid
+
+-- Read the terminal's cell size now. Returns true when it changed.
+function M.read_cell()
+  local before = cell.gen
+  if M._cell_override then
+    set_cell(M._cell_override.w, M._cell_override.h, true, "override")
+    return cell.gen ~= before
+  end
+  local rows, cols, xpx, ypx
+  if M._tty_size then
+    rows, cols, xpx, ypx = M._tty_size(ui_pid())
+  else
+    local ok = pcall(function()
+      local lm = lib_mode()
+      if lm == "lib" then rows, cols, xpx, ypx = Job().tty_size(ui_pid())
+      -- the library still opening: the editor's own terminal, read at once
+      elseif lm == "wait" then rows, cols, xpx, ypx = R.tty_size_now() end
+    end)
+    if not ok then rows = nil end
+  end
+  local name = term_key()
+  -- a failed read answers nil and a message: nothing to measure then
+  if type(rows) ~= "number" or type(cols) ~= "number" or type(xpx) ~= "number" or type(ypx) ~= "number" then
+    rows, cols, xpx, ypx = 0, 0, 0, 0
+  end
+  local wlo, whi = axis(cols, xpx)
+  local hlo, hhi = axis(rows, ypx)
+  -- What was learned of this terminal is kept per font: under its name and
+  -- the exact width ("|w13"), and under its name and the exact height ("|h33")
+  -- for a window too narrow to tell the width; the name alone holds the
+  -- last cell learned (for a tty that cannot be read).
+  local function recall(key)
+    local rem = cells_mem[key]
+    if not rem then
+      local f = cells_load()[key]
+      if type(f) == "table" and tonumber(f.w) and tonumber(f.h) then rem = { w = tonumber(f.w), h = tonumber(f.h) } end
+    end
+    return rem
+  end
+  local function forget(key)
+    cells_mem[key] = nil
+    local f = cells_load()
+    if f[key] ~= nil then f[key] = nil; cells_save() end
+  end
+  if not (wlo and hlo) then
+    -- unreadable: the last cell learned, else 10 x 20
+    local rem = recall(name)
+    if rem then set_cell(rem.w, rem.h, true, "remembered") else set_cell(10, 20, false, "default") end
+    return cell.gen ~= before
+  end
+  local w, h, wex, hex = wlo, hlo, wlo == whi, hlo == hhi
+  if wex and not hex then
+    local key = name .. "|w" .. w
+    local rem = recall(key)
+    if rem and rem.w == w and rem.h >= hlo and rem.h <= hhi then h, hex = rem.h, true
+    else
+      h = hhi
+      if rem then forget(key) end   -- a remembered height the window rules out
+    end
+  elseif hex and not wex then
+    local key = name .. "|h" .. h
+    local rem = recall(key)
+    if rem and rem.h == h and rem.w >= wlo and rem.w <= whi then w, wex = rem.w, true
+    else
+      w = whi
+      if rem then forget(key) end
+    end
+  elseif not wex and not hex then
+    -- neither axis tells the font: the last cell learned when the window allows it, never exact
+    local rem = recall(name)
+    if rem and rem.w >= wlo and rem.w <= whi and rem.h >= hlo and rem.h <= hhi then w, h = rem.w, rem.h
+    else w, h = whi, hhi end
+  end
+  local exact = wex and hex
+  if exact then
+    -- learned (or confirmed): this session, and the file when it changed
+    local cur = { w = w, h = h }
+    local f = cells_load()
+    local dirty = false
+    -- (and under the environment's name, which is all the next open knows
+    -- before the terminal answers XTVERSION; a scale kept there stays)
+    local _, env = R.term_names()
+    for _, key in ipairs({ name, name .. "|w" .. w, name .. "|h" .. h, env }) do
+      cells_mem[key] = cur
+      local had = f[key]
+      if not (type(had) == "table" and had.w == w and had.h == h) then
+        f[key] = { w = w, h = h, scale = type(had) == "table" and had.scale or nil }
+        dirty = true
+      end
+    end
+    if dirty then cells_save() end
+  end
+  set_cell(w, h, exact, exact and "tty" or "floor")
+  return cell.gen ~= before
+end
+
+function M.cell_px()
+  -- read once the library can (the library being ready reads it again, see
+  -- when_library_ready). While it opens, the editor's own terminal read at
+  -- once (read_cell, R.tty_size_now), else the cell this terminal had last
+  -- time (cells.json), so that the open lays its images out as they stay
+  -- (D32); else 10 x 20.
+  if cell.source == "default" and not M._cell_read_once and not R.cell_recalled then
+    if lib_mode() ~= "wait" then
+      M._cell_read_once = true
+      pcall(M.read_cell)
+    else
+      R.cell_recalled = true
+      pcall(M.read_cell)
+      if cell.source == "default" then
+        local ok, rem = pcall(R.remembered, "cell")
+        if ok and rem then set_cell(rem.w, rem.h, true, "remembered") end
+      end
+      when_library_ready()
+    end
+  end
+  return cell
+end
+
+-- ── the terminal's size at once (D32) ──
+-- The library reads the size of the terminal of the UI's own process, and
+-- its first open runs away from the UI thread. Until it is open the size is
+-- read here with LuaJIT's FFI, TIOCGWINSZ on the editor's standard streams,
+-- for the terminal UI that started this editor only: its process is the
+-- editor's parent, whose terminal those streams are. A UI attached from
+-- elsewhere is left to the library. (Fields of R: the main chunk has no room
+-- for another local.)
+
+-- rows, cols, xpixel, ypixel of the terminal `fd` is, or nil
+function R.winsize_of_fd(fd)
+  local W = R.ws
+  if W == nil then
+    W = false
+    local ok, ffi = pcall(require, "ffi")
+    local os_, arch = type(jit) == "table" and jit.os, type(jit) == "table" and jit.arch or ""
+    local req
+    if os_ == "OSX" or os_ == "BSD" then req = 0x40087468
+    elseif os_ == "Linux" then req = (arch:find("^ppc") or arch:find("^mips")) and 0x40087468 or 0x5413 end
+    if ok and req and pcall(ffi.cdef, "int ioctl(int fd, unsigned long request, ...);") then
+      W = { ffi = ffi, req = req, buf = ffi.new("unsigned short[4]") }
+    end
+    R.ws = W
+  end
+  if not W then return nil end
+  local b = W.buf
+  b[0], b[1], b[2], b[3] = 0, 0, 0, 0
+  local ok, r = pcall(function() return W.ffi.C.ioctl(fd, W.req, b) end)
+  if not ok or r ~= 0 or b[0] == 0 or b[1] == 0 then return nil end
+  return b[0], b[1], b[2], b[3]
+end
+
+-- rows, cols, xpixel, ypixel of the terminal of the UI that started this
+-- editor, or nil (no terminal UI, one attached from elsewhere, no FFI)
+function R.tty_size_now()
+  local here = false
+  local ppid = vim.uv.os_getppid()
+  local ok, uis = pcall(vim.api.nvim_list_uis)
+  for _, ui in ipairs(ok and uis or {}) do
+    if ui.stdout_tty and ui.chan then
+      local oki, info = pcall(vim.api.nvim_get_chan_info, ui.chan)
+      local attrs = oki and type(info) == "table" and type(info.client) == "table" and info.client.attributes
+      if type(attrs) == "table" and tonumber(attrs.pid) == ppid then here = true; break end
+    end
+  end
+  if not here then return nil end
+  for _, fd in ipairs({ 2, 1, 0 }) do
+    local rows, cols, xpx, ypx = R.winsize_of_fd(fd)
+    if rows then return rows, cols, xpx, ypx end
+  end
+  return nil
+end
+
+-- ── the device scale (D25) ──
+-- "auto" on macOS asks the system (DISPLAY_SCALE). Until the first answer for
+-- the terminal (at the library's open, and again at UIEnter: another
+-- terminal, maybe another display) the scale is not known, and an image waits
+-- for it as it waits for the library, so it is sized and prepared once, at the
+-- scale it is shown at. No answer within M._scale_wait_ms (or a failed one)
+-- leaves the scale as it was (1 at first); a later answer that differs draws
+-- the images again. FocusGained asks too, with nothing waiting for it.
+-- auto: the answer; known: the answer for this terminal came (or its wait
+-- ended); gen: the question last asked; answered: the newest one answered
+local SC = { auto = 1, known = false, gen = 0, answered = 0, asking = false, timer = nil }
+M._scale_asks = 0
+M._scale_wait_ms = nil   -- (default 1000; a spec sets it)
+M._is_macos = type(jit) == "table" and jit.os == "OSX"
+function M.device_scale()
+  local c = conf().image_scale
+  if type(c) == "number" and c > 0 then return c end
+  -- "auto" before this terminal's answer: the scale it answered last time
+  -- (cells.json), so that the open lays its images out as they stay (D32)
+  if not SC.known and M._is_macos then
+    local rem = SC.recall()
+    if rem then return rem end
+  end
+  return SC.auto
+end
+
+-- The scale remembered for this terminal, while the answer can still come
+-- (the library is not off); nil when there is none. Read once a question
+-- (M._scale_rem: false when nothing is remembered).
+function SC.recall()
+  local rem = M._scale_rem
+  if rem == nil then
+    local ok, s = pcall(R.remembered, "scale")
+    rem = ok and s or false
+    M._scale_rem = rem
+  end
+  if not rem or lib_mode() == "off" then return nil end
+  return rem
+end
+
+-- An answer is kept for the next session under this terminal's names.
+function SC.remember(scale)
+  M._scale_rem = scale
+  local f = cells_load()
+  local name, env = R.term_names()
+  local dirty = false
+  for _, key in ipairs({ name, env }) do
+    local had = f[key]
+    if type(had) ~= "table" then had = {}; f[key] = had end
+    if had.scale ~= scale then had.scale = scale; dirty = true end
+  end
+  if dirty then cells_save() end
+end
+
+-- Is the scale an image would be drawn at still to come?
+local function scale_pending()
+  if SC.known then return false end
+  local c = conf().image_scale
+  if type(c) == "number" and c > 0 then return false end
+  if not M._is_macos then return false end
+  return lib_mode() == "lib"
+end
+
+function SC.stop()
+  local t = SC.timer
+  if t then pcall(t.stop, t); pcall(t.close, t); SC.timer = nil end
+end
+
+-- An answer to question `gen` (nil: none or failed; timed_out: its wait ended).
+function SC.settled(scale, gen, timed_out)
+  if timed_out then
+    if gen ~= SC.gen or SC.known then return end   -- (an older question's wait, or answered)
+    SC.stop()
+  else
+    if gen < SC.answered then return end   -- an older question's answer after a newer one's
+    SC.answered = gen
+    if gen == SC.gen then SC.asking = false; SC.stop() end
+  end
+  local was_known = SC.known
+  local answered = type(scale) == "number" and scale > 0
+  local changed = answered and scale ~= SC.auto
+  if changed then SC.auto = scale end
+  if gen == SC.gen then SC.known = true end
+  -- (kept for the next session's open, which lays its images out at it before it asks)
+  if answered then pcall(SC.remember, scale) end
+  -- what waited is drawn now, and what was drawn at another scale (a scale
+  -- remembered that the answer does not confirm) again; nothing else
+  if changed or (SC.known and not was_known) then M._redraw_changed() end
+  if SC.known then M._sync_soon() end
+end
+
+-- "auto" asks the system once per UIEnter or FocusGained (macOS, the library
+-- open); a number needs no question. `new_terminal`: the terminal is another
+-- one, so what it shows waits for the answer.
+function M.ask_scale(new_terminal)
+  local c = conf().image_scale
+  if type(c) == "number" and c > 0 then return end
+  if not M._is_macos or lib_mode() ~= "lib" then return end
+  if new_terminal then SC.known = false end
+  M._scale_asks = M._scale_asks + 1
+  SC.gen = SC.gen + 1
+  local gen = SC.gen
+  SC.asking = true
+  if not SC.known then
+    SC.stop()
+    SC.timer = vim.uv.new_timer()
+    SC.timer:start(M._scale_wait_ms or 1000, 0, vim.schedule_wrap(function() SC.settled(nil, gen, true) end))
+  end
+  -- (a question that cannot be asked answers nil through the callback)
+  SC.pid(function(pid)
+    local ok = pcall(Job().display_scale, pid, function(scale) SC.settled(scale, gen) end,
+      SC.known and "background" or "visible")
+    if not ok then SC.settled(nil, gen) end
+  end)
+end
+
+-- The pid whose display is asked: the UI's terminal. Under tmux the UI
+-- descends from the tmux server, which owns no window (so the main display
+-- would answer): tmux names the client showing this pane, which runs in the
+-- terminal's window. cb(pid), on the main loop.
+M._tmux_client_cmd = nil   -- (a spec sets it)
+function SC.pid(cb)
+  if not M._in_tmux then return cb(ui_pid()) end
+  local cmd = M._tmux_client_cmd
+  if not cmd then
+    cmd = { "tmux", "display-message", "-p" }
+    if vim.env.TMUX_PANE then cmd[#cmd + 1] = "-t"; cmd[#cmd + 1] = vim.env.TMUX_PANE end
+    cmd[#cmd + 1] = "#{client_pid}"
+  end
+  local ok = pcall(vim.system, cmd, { text = true, timeout = 1000 }, function(r)
+    local pid = r and r.code == 0 and tonumber(((r.stdout or ""):match("%d+"))) or nil
+    vim.schedule(function() cb(pid or ui_pid()) end)
+  end)
+  if not ok then cb(ui_pid()) end
+end
+
+-- an image needs the scale: the question is asked unless it is on its way
+function SC.ask_once()
+  if not SC.asking then M.ask_scale() end
+end
+
+-- for a spec: a session that has not asked yet
+function M._reset_scale()
+  SC.stop()
+  SC.auto, SC.known, SC.asking = 1, false, false
+  SC.gen = SC.gen + 1
+  SC.answered = SC.gen
+end
+
+-- ── the size an image is shown at (D4) ──
+local function rnd(x) return math.max(1, math.floor(x + 0.5)) end
+local MAX_CELLS = 297
+
+-- info: { w, h } pixels; meta: the output's metadata for the type ({ width,
+-- height } in CSS pixels, or nil); cell: { w, h }; max_cols; scale; caps:
+-- { rows = image_rows or nil, cols = image_cols or nil }.
+function M.fit(info, meta, cl, max_cols, scale, caps)
+  caps = caps or {}
+  local pw, ph = math.max(info.w or 1, 1), math.max(info.h or 1, 1)
+  local mw = meta and tonumber(meta.width)
+  local mh = meta and tonumber(meta.height)
+  if mw and mw <= 0 then mw = nil end
+  if mh and mh <= 0 then mh = nil end
+  local iw, ih
+  if mw and mh then iw, ih = mw, mh
+  elseif mw then iw, ih = mw, rnd(mw * ph / pw)
+  elseif mh then iw, ih = rnd(mh * pw / ph), mh
+  else iw, ih = pw, ph end
+  scale = scale or 1
+  iw, ih = iw * scale, ih * scale
+  local cols_cap = math.min(math.max(max_cols or MAX_CELLS, 1), MAX_CELLS)
+  if caps.cols and caps.cols > 0 then cols_cap = math.min(cols_cap, caps.cols) end
+  local rows_cap = MAX_CELLS
+  if caps.rows and caps.rows > 0 then rows_cap = math.min(rows_cap, caps.rows) end
+  local max_w, max_h = cols_cap * cl.w, rows_cap * cl.h
+  local s = math.min(max_w / iw, max_h / ih, 1)
+  local dw, dh
+  if s >= 1 then dw, dh = rnd(iw), rnd(ih) else dw, dh = rnd(iw * s), rnd(ih * s) end
+  return { disp_w = dw, disp_h = dh, cols = math.ceil(dw / cl.w), rows = math.ceil(dh / cl.h) }
+end
+
+-- ── the terminal's storage (D11) ──
+-- Ghostty keeps 320,000,000 bytes of images (graphics_storage.zig), kitty
+-- 320 MiB; image_memory_mb overrides both. The editor stays under 0.8 of it.
+M._storage_override = nil
+function M.storage()
+  if M._storage_override then return M._storage_override end
+  local mb = tonumber(conf().image_memory_mb)
+  local s
+  if mb and mb > 0 then
+    s = math.floor(mb * 1024 * 1024)
+  else
+    local who = ((M._xtversion or "") .. " " .. (vim.env.TERM_PROGRAM or "") .. " " .. (vim.env.TERM or "")):lower()
+    if who:find("kitty", 1, true) and not who:find("ghostty", 1, true) then s = 320 * 1024 * 1024 else s = 320000000 end
+  end
+  -- what the terminal showed of its storage (an animation whose frame one it evicted before the upload ended,
+  -- A.fence): never more than that, until another terminal attaches
+  if M._storage_learned then s = math.min(s, M._storage_learned) end
+  return s
+end
+function M.budget() return math.floor(M.storage() * 0.8) end
+
+-- ── the medium (D6) ──
+-- Three steps, in this order: shared memory (t=s), a temporary file (t=t), direct (o=z). Each upload takes
+-- the first the terminal confirmed and the library can make for that canvas. The terminal is asked about the
+-- first two at once: a 3-byte object for each and both a=q in one write, shared memory first. A step is
+-- confirmed by its OK answer, or by its object being gone (a terminal unlinks what it reads, and Neovim 0.11
+-- hands over no answer); refused by an error answer, by a later step being confirmed first (the terminal
+-- reads in order) or by what is still unanswered after M._probe_ms. The medium is known as soon as every
+-- step before the first confirmed one is settled; the file step's answer is kept in M._file_ok also when
+-- shared memory won. Every object of a question goes when its question ends or is cancelled.
+M._probe_ms, M._stat_ms = 1500, 50
+M._apc_answers = vim.api.nvim_ui_send ~= nil  -- Neovim 0.12 hands the terminal's APC answers over
+local medium, probe = nil, nil               -- "shm" | "file" | "direct" | nil; the questions in flight
+local qid_n = 0
+M._file_ok = false                           -- the terminal reads temporary files (the file step's answer)
+
+function M.medium() return medium end
+
+-- (one table for the steps of a question: this chunk is near Lua's limit of local variables)
+local PR = {}
+
+-- a question's objects go however it ended (a terminal that read one unlinked it already, and nothing is
+-- there to remove)
+function PR.drop(p)
+  if p.timer then pcall(p.timer.stop, p.timer); pcall(p.timer.close, p.timer) end
+  local names = {}
+  for _, st in ipairs(p.steps) do
+    if st.name then names[#names + 1] = st.name end
+  end
+  if #names > 0 then pcall(function() Job().unlink(names) end) end
+end
+
+-- a question that is cancelled (a medium that is set, a terminal that attaches, the editor that quits)
+function PR.cancel()
+  local p = probe
+  probe = nil
+  if p then PR.drop(p) end
+end
+
+function M.set_medium(m)
+  if m ~= "shm" and m ~= "file" and m ~= "direct" and m ~= nil then error("jupynvim: medium is shm, file, direct or nil", 2) end
+  medium = m
+  M._file_ok = (m == "file")
+  PR.cancel()
+  if m ~= nil then M._sync_soon() end
+end
+
+local function use_wrap() return M._in_tmux end
+
+-- The medium is the first confirmed step once every step before it is settled, direct when every step was
+-- refused; the question ends, and its objects go, once every step is settled.
+function PR.decide()
+  local p = probe
+  if not p then return end
+  if medium == nil then
+    local pick, waiting = nil, false
+    for _, st in ipairs(p.steps) do
+      if st.st == "asked" then waiting = true; break end
+      if st.st == "ok" then pick = st.kind; break end
+    end
+    if pick == nil and not waiting then pick = "direct" end
+    if pick ~= nil then
+      medium = pick
+      M._probe_result = pick
+      M._sync_soon()
+    end
+  end
+  for _, st in ipairs(p.steps) do
+    if st.st == "asked" then return end
+  end
+  probe = nil
+  PR.drop(p)
+  M._file_ok = p.steps[2].st == "ok"
+end
+
+-- A step is confirmed (the terminal reads shared memory, or files) or refused. A confirmed step refuses every
+-- step before it that is still unanswered: the terminal reads in order, so it would have answered it first.
+function PR.settle(step, ok)
+  local p = probe
+  if not p or step.st ~= "asked" then return end
+  if ok then
+    step.st = "ok"
+    for _, st in ipairs(p.steps) do
+      if st == step then break end
+      if st.st == "asked" then st.st = "no" end
+    end
+  else
+    step.st = "no"
+  end
+  PR.decide()
+end
+
+local function probe_tick()
+  local p = probe
+  if not p then return end
+  for _, st in ipairs(p.steps) do
+    if probe ~= p then return end
+    -- an object that is gone was read: a terminal unlinks what it reads
+    if st.st == "asked" and st.name and Job().shm_stat({ st.name }) == 0 then PR.settle(st, true) end
+  end
+  if probe ~= p then return end
+  if now_ms() - p.t0 >= M._probe_ms then
+    for _, st in ipairs(p.steps) do
+      if st.st == "asked" then st.st = "no" end
+    end
+    PR.decide()
+  end
+end
+
+-- The questions: XTVERSION first (so the answer to ours can tell whether the terminal answers markers at
+-- all), then both queries in one write. Only with a terminal UI that takes writes; asked at most once at a
+-- time. A step whose object the library cannot make (no shared memory, a temp folder it cannot use) is
+-- refused and not asked; with neither asked the medium is direct at once and nothing is written.
+function M.probe_medium()
+  if probe or lib_mode() ~= "lib" then return end
+  if not lua_encodes() then medium = "direct"; return end
+  if writes_held() or not terminal_ui() then return end
+  qid_n = qid_n + 1
+  local base = 0x4a4e00 + (qid_n % 0xff)
+  local steps, escapes = {}, {}
+  for k, kind in ipairs({ "shm", "file" }) do
+    local qid = base + (k - 1) * 0x100
+    -- (an editor that is handed no APC answers, Neovim 0.11, would have the terminal's answer typed into the
+    -- buffer as keys: it asks for none, and learns from the object being read or the file being removed)
+    local name, esc = Job().query(qid, use_wrap(), kind == "file" and "file" or nil, not M._apc_answers)
+    steps[k] = { kind = kind, qid = qid, name = name, st = name and "asked" or "no" }
+    if name then escapes[#escapes + 1] = esc end
+  end
+  if #escapes == 0 then
+    medium, M._file_ok, M._probe_result = "direct", false, "direct"
+    return
+  end
+  local mine = { t0 = now_ms(), steps = steps }
+  probe = mine
+  M._probe_asks = (M._probe_asks or 0) + 1
+  if ui_send_target() and not M._mark_off and mark_due == 0 then
+    in_send = true; send_marker(); in_send = false
+  end
+  tty_write(table.concat(escapes), "upload", { prewrapped = true, query = true })
+  -- (an answer can come while the write is made: nothing is left to watch once every step is settled)
+  if probe ~= mine then return end
+  mine.timer = vim.uv.new_timer()
+  mine.timer:start(M._stat_ms, M._stat_ms, vim.schedule_wrap(function()
+    local ok, err = pcall(probe_tick)
+    if not ok then
+      log.warn("image medium probe: " .. tostring(err))
+      if probe == mine then
+        for _, st in ipairs(mine.steps) do
+          if st.st == "asked" then st.st = "no" end
+        end
+        PR.decide()
+      end
+    end
+  end))
+end
+
+-- the terminal's answer to one of our a=q (ESC _ G i=<qid> ; OK ESC \)
+local function got_query_answer(seq)
+  local qid, status = seq:match("^\27_Gi=(%d+)[^;]*;([^\27]*)")
+  qid = tonumber(qid)
+  -- (the answers of an animation's fence: A.fence)
+  if qid and A.fq.cur and A.fence_answer(qid, status) then return true end
+  local p = probe
+  if not p or not qid then return false end
+  local step
+  for _, st in ipairs(p.steps) do
+    if st.qid == qid then step = st end
+  end
+  if not step then return false end
+  -- our answer came and no marker answer came before it: this terminal does
+  -- not answer XTVERSION (answers come in order), so none is waited for
+  if not M._mark_seen and mark_due > 0 and not M._mark_off then
+    mark_lost()
+    M._mark_off = true
+  end
+  PR.settle(step, status == "OK")
+  return true
+end
+
+-- ── names of shared-memory objects and files handed over by the library (D7) ──
+M._sweep_age_ms, M._sweep_every_ms = 10000, 5000
+local sweeper
+local function drop_names(names)
+  if #names == 0 then return end
+  for _, n in ipairs(names) do
+    if R.names[n] then R.names[n] = nil; R.names_n = R.names_n - 1 end
+  end
+  pcall(function() Job().unlink(names) end)
+end
+
+local function sweep_now(all)
+  local old, t = {}, now_ms()
+  for n, made in pairs(R.names) do
+    if all or t - made >= M._sweep_age_ms then old[#old + 1] = n end
+  end
+  drop_names(old)
+  if R.names_n <= 0 and sweeper then
+    pcall(sweeper.stop, sweeper); pcall(sweeper.close, sweeper); sweeper = nil
+  end
+  return #old
+end
+M._sweep = sweep_now
+
+local function keep_names(names)
+  if #names == 0 then return end
+  local t = now_ms()
+  for _, n in ipairs(names) do
+    if not R.names[n] then R.names_n = R.names_n + 1 end
+    R.names[n] = t
+  end
+  if not sweeper then
+    sweeper = vim.uv.new_timer()
+    sweeper:start(M._sweep_every_ms, M._sweep_every_ms, vim.schedule_wrap(function() pcall(sweep_now, false) end))
+  end
+end
+
+-- ── writing to the terminal ──
+
+local upload_q = {}   -- direct uploads waiting for room in the terminal's window: { img, bytes }
+
+-- Backend local mode: the backend writes the terminal. One call at a time,
+-- so a delete and the upload that reuses its image id reach the terminal in
+-- the order they were made (requests to the backend run side by side).
+local kw_busy, kw_q = false, {}
+local function backend_write(bytes)
+  kw_q[#kw_q + 1] = bytes
+  if kw_busy then return true end
+  local function pump()
+    local data = table.remove(kw_q, 1)
+    if not data then kw_busy = false; return end
+    kw_busy = true
+    -- the backend that would write them is gone (stopped, or dead before its
+    -- restart): nothing reaches the terminal through it, so nothing is asked
+    -- of it; what is drawn from now on is the editor's to write (lua_encodes)
+    if not (rpc_client and rpc_client.call) or no_writer() then kw_busy = false; kw_q = {}; return end
+    rpc_client:call("kitty_write", { data = data }, function(err)
+      if err then log.warn("kitty_write: " .. tostring(err)) end
+      pump()
+    end)
+  end
+  pump()
+  return true
+end
+M._backend_write = backend_write
+
+-- Send an upload's escape stream. Direct ones (megabytes) go through the
+-- stream window (frame_room, a status request after each); false when the
+-- write was held (no terminal shows the editor), in which case nothing was sent.
+local function send_upload(img, bytes, direct)
+  if writes_held() then return false end
+  if not lua_encodes() then return backend_write(bytes) end
+  if direct and lua_encodes() and ui_send_target() then
+    ask_tmux_version()
+    -- the books are settled with a marker first, as before a gif's frame
+    if mark_wanted and not M._mark_off then
+      in_send = true; send_marker(); in_send = false
+    end
+    if not frame_room(#bytes) then return nil end  -- no room yet
+    local ok = tty_write(bytes, "upload", { prewrapped = true, img = img })
+    if ok then tty_write(DSR, "pace", { bytes = #bytes }) end
+    return ok
+  end
+  return tty_write(bytes, "upload", { prewrapped = true, img = img })
+end
+
+-- ── placeholder text ──
+
+-- The placeholder rows of an image of `box` (cols x rows cells) with image
+-- id `image_id`: one chunk per row. The first cell of a row carries the
+-- row's diacritic and the first column's (the cell the terminal starts from);
+-- the cells after it are the bare placeholder, which the terminal reads as the
+-- next column of the same row, so a row of 297 cells is 297 + 2 characters.
+local function build_ph_rows(image_id, box, lead, group)
+  local hl = group or ensure_hl(image_id)
+  -- (no group for the id: a placeholder cell without its colour names no
+  -- image, so the rows are blank; such an image has failed before it gets here)
+  if not hl then
+    local blank = {}
+    for r = 1, box.rows do blank[r] = { { lead } } end
+    return blank
+  end
+  local ph = utf8(PLACEHOLDER)
+  local col0 = utf8(DIACRITICS[1])
+  local tail = box.cols > 1 and string.rep(ph, box.cols - 1) or ""
+  local rows = {}
+  for r = 0, box.rows - 1 do
+    local row_d = utf8(DIACRITICS[r + 1] or DIACRITICS[1])
+    rows[r + 1] = { { lead }, { ph .. row_d .. col0 .. tail, hl } }
+  end
+  return rows
+end
+M._placeholder_rows = build_ph_rows
+
+local function ph_rows(img, lead)
+  local cache = img.rowcache
+  if not cache then cache = {}; img.rowcache = cache end
+  local rows = cache[lead]
+  if rows then return rows end
+  -- (an animation's cells carry its group, whose colour is the id of the frame shown: A.take)
+  rows = build_ph_rows(img.image_id, img.box, lead, img.anim and img.anim.group or nil)
+  cache[lead] = rows
+  return rows
+end
+
+-- (a lead names no group unless one is given: the Normal group would paint
+-- Normal's background in a window drawn with NormalNC, a band beside the
+-- cell's rows; with none the row takes the window's own)
+local function blank_rows(box, lead, hl)
+  local rows = {}
+  for r = 1, box.rows do rows[r] = { { lead, hl } } end
+  return rows
+end
+
+-- ── entries and images ──
+
+local function unlink_img_names(img)
+  if img.names and #img.names > 0 then drop_names(img.names) end
+  img.names = nil
+end
+
+-- The terminal's copy goes (a=d,d=I frees the data and its placements).
+local function delete_one(id)
+  if lua_encodes() then
     kitty_call_async("kitty_clear_image", { image_id = id })
-    callback(nil)
-    return true
+  elseif not backend_held("kitty_clear_image", { image_id = id }) then
+    backend_write(encode_local("kitty_clear_image", { image_id = id }))
+  end
+end
+local function delete_from_terminal(img)
+  -- (a picture of text mode is rows of text: the terminal holds nothing of
+  -- it, and a delete written for it would only land in the middle of what
+  -- the editor is drawing)
+  if img.mode == "t" then return end
+  -- (an animation in swap mode holds one image for each distinct frame, the first among them)
+  if img.image_ids then
+    for _, id in ipairs(img.image_ids) do delete_one(id) end
+  elseif img.image_id then
+    delete_one(img.image_id)
+  end
+end
+
+local function note_used(img, delta)
+  R.used = R.used + delta
+  if R.used < 0 then R.used = 0 end
+end
+
+-- A picture of text mode gives the highlight groups it holds back to their
+-- pool (image_job.lua).
+local function drop_text(img)
+  local hold = img.tx_hold
+  img.tx_hold = nil
+  if hold then pcall(function() Job().text_release(hold) end) end
+end
+
+-- An image no entry points at any more: gone from the terminal, ids back.
+local function destroy_img(img, from_terminal)
+  if img.dead then return end
+  img.dead = true
+  drop_text(img)
+  if img.job then pcall(Job().cancel, img.job); img.job = nil end
+  stop_timer(img)
+  if img.state == "up" then note_used(img, -(img.bytes or 0)) end
+  if from_terminal ~= false and (img.state == "up" or img.uploaded) then delete_from_terminal(img) end
+  if img.anim then A.give(img) end
+  unlink_img_names(img)
+  if img.image_id then free_id(img.image_id) end
+  for _, id in ipairs(img.image_ids or {}) do if id ~= img.image_id then free_id(id) end end
+  R.imgs[img.ih] = nil
+  if img.keys then
+    for key in pairs(img.keys) do
+      if placements[key] == img then placements[key] = nil end
+    end
+  end
+end
+
+local function unref(img, key)
+  if not img or img.dead then return end
+  img.refs[key] = nil
+  img.keys[key] = nil
+  if placements[key] == img then placements[key] = nil end
+  if next(img.refs) == nil then destroy_img(img) end
+end
+
+-- the entries' refresh callbacks, once per loop turn
+local refresh_pending = {}
+local refresh_scheduled = false
+-- `up`: the entry's picture has just gone up to the terminal (img_ready): the hook
+-- draws its rows in the next frame at once (render.lua, Frame.request's `now`). The
+-- mark is the entry's own (e.up_refresh), taken by the refresh that serves it.
+local function schedule_refresh(e, up)
+  if not e.refresh then return end
+  refresh_pending[e.key] = e
+  if up then e.up_refresh = true end
+  if refresh_scheduled then return end
+  refresh_scheduled = true
+  vim.schedule(function()
+    refresh_scheduled = false
+    local list = refresh_pending
+    refresh_pending = {}
+    for key, ent in pairs(list) do
+      local was_up = ent.up_refresh == true
+      ent.up_refresh = nil
+      if R.entries[key] == ent and ent.refresh then
+        R.stat.refreshes = R.stat.refreshes + 1
+        local ok, err = pcall(ent.refresh, key, was_up)
+        if not ok then log.warn("image refresh: " .. tostring(err)) end
+      end
+    end
+  end)
+end
+
+local function refresh_entries_of(img)
+  for key in pairs(img.refs) do
+    local e = R.entries[key]
+    if e then schedule_refresh(e) end
+  end
+end
+
+-- An entry made through an old entry point (no refresh) that waited for the
+-- library or the scale is asked for again, and its callback is kept by the
+-- image it gets.
+function M._retry_waiting(e)
+  vim.schedule(function()
+    if R.entries[e.key] ~= e or not e.waiting then return end
+    M.request(e.key, e.src, e.opts)
+    M._flush_after(e)
+  end)
+end
+
+-- the entries whose image should be redrawn after a change of cell, scale or scheme
+function M._refresh_all()
+  for _, e in pairs(R.entries) do
+    if e.refresh then schedule_refresh(e) elseif e.waiting then M._retry_waiting(e) end
+  end
+end
+
+-- what waited for the library or the scale can be drawn now
+function M._wake_waiting()
+  for _, e in pairs(R.entries) do
+    if e.waiting then
+      if e.refresh then schedule_refresh(e) else M._retry_waiting(e) end
+    end
+  end
+end
+
+-- The library opened or the scale answered: what waited is drawn now, and an
+-- entry whose box was made with another cell or scale than the ones known now
+-- is drawn again (its refresh: one render of its notebook, however many of
+-- its images). An entry laid out with what is known now is left as it is.
+function M._redraw_changed()
+  local scale = M.device_scale()
+  for _, e in pairs(R.entries) do
+    if e.waiting then
+      if e.refresh then schedule_refresh(e) else M._retry_waiting(e) end
+    elseif e.refresh and e.box and ((e.cell_w ~= nil and (e.cell_w ~= cell.w or e.cell_h ~= cell.h))
+        or (e.scale_used ~= nil and e.scale_used ~= scale)) then
+      schedule_refresh(e)
+    end
+  end
+end
+
+local function ih_of(hash, box, cl, mode, scale, extra)
+  return ("%s|%dx%d|%dx%d@%dx%d|%s|%s%s"):format(hash, box.cols, box.rows, box.disp_w, box.disp_h, cl.w, cl.h,
+    mode, tostring(scale), extra or "")
+end
+
+-- a still image's ids: one; an animation in replace mode: one as well
+local function new_img(ih, box, info, mode, e)
+  local img = {
+    ih = ih, state = "sized", box = box, info = info, mode = mode, refs = {}, keys = {},
+    renderer = (mode == "t") and "text" or (e.renderer == "kitty" and "kitty" or "placeholder"), placement_id = 1,
+    cols = box.cols, rows = box.rows, last_near = now_ms(), src = e.src, enc = e.enc, mime = e.mime_code,
+    svg = info.format == 6, dark = e.dark,
+  }
+  R.imgs[ih] = img
+  return img
+end
+
+-- point an entry at an image; the image it showed before stays shown until
+-- the new one is up (e.shown), then goes
+local function attach(e, img)
+  local old = R.imgs[e.ih]
+  if old == img then return end
+  if e.shown and e.shown ~= old and e.shown ~= img then unref(e.shown, e.key); e.shown = nil end
+  if old and old.state == "up" and not old.dead and old ~= img then
+    e.shown = old                      -- keeps its ref until the new one is up
+  elseif old then
+    unref(old, e.key)
+  end
+  e.ih = img.ih
+  img.refs[e.key] = true
+  img.keys[e.key] = true
+  e.img = img
+  placements[e.key] = img
+end
+
+local function sizing_of(e, info)
+  local cl = M.cell_px()
+  local scale = M.device_scale()
+  local conf_ = conf()
+  local caps = { rows = tonumber(conf_.image_rows), cols = tonumber(conf_.image_cols) }
+  return M.fit(info, e.meta, cl, e.max_cols, scale, caps), cl, scale
+end
+
+local function mode_of(e, info)
+  if e.renderer == "text" then return "t" end
+  if info.animated and (info.frames or 1) > 1 and e.mime_code ~= 6 then return "a" end
+  return "g"
+end
+
+-- the box and the image of an entry whose header is known
+local function settle(e, info)
+  e.info = info
+  local box, cl, scale = sizing_of(e, info)
+  e.box = box
+  e.cell_gen, e.scale_used, e.cell_w, e.cell_h = cl.gen, scale, cl.w, cl.h
+  e.scheme = M.dark()
+  local mode = mode_of(e, info)
+  local extra = ""
+  if mode == "t" then extra = ("|%06x"):format(canvas_rgb()) end
+  if info.format == 6 then extra = extra .. (e.scheme and "|dark" or "|light") end
+  -- an SVG that is drawn again once a font pack it lacked has landed (M._fonts_landed) is another image
+  if info.format == 6 and (e.fgen or 0) > 0 then extra = extra .. "|f" .. e.fgen end
+  if e.renderer == "kitty" then extra = extra .. "|kitty" end
+  -- a spec of the shared writer wants one image per key (M._no_share)
+  if M._no_share then extra = extra .. "|key:" .. tostring(e.key) end
+  e.dark = e.scheme
+  local ih = ih_of(info.hash_text, box, cl, mode, scale, extra)
+  local img = R.imgs[ih]
+  if not img then img = new_img(ih, box, info, mode, e) end
+  attach(e, img)
+  return img
+end
+
+-- the PNG's size from its header (no library): IHDR holds it at byte 16
+local function png_size(b64)
+  local head = b64:sub(1, 44)
+  local raw
+  if head:sub(1, 4) == "\137PNG" then raw = b64:sub(1, 24)
+  else
+    local ok, d = pcall(vim.base64.decode, head)
+    raw = ok and d or ""
+  end
+  if #raw < 24 or raw:sub(1, 8) ~= "\137PNG\r\n\26\n" then return nil end
+  local function be32(s, i) local a, b, c, d = s:byte(i, i + 3); return ((a * 256 + b) * 256 + c) * 256 + d end
+  local w, h = be32(raw, 17), be32(raw, 21)
+  if w < 1 or h < 1 then return nil end
+  return w, h
+end
+
+local function fail_entry(e, why)
+  e.failed = why
+  local img = R.imgs[e.ih]
+  if img and not img.dead then img.state = img.state == "up" and img.state or "failed" end
+end
+
+-- ── without the library (D15): PNG only, boxed from its header ──
+local MISSING = "[%s image: needs libjupynvim, see :checkhealth jupynvim]"
+
+-- the entry shows nothing: what it showed before goes
+local function show_nothing(e)
+  if e.img then unref(e.img, e.key); e.img = nil end
+  if e.shown then unref(e.shown, e.key); e.shown = nil end
+  e.ih, e.box = nil, nil
+  placements[e.key] = nil
+end
+
+-- the one row that says what is needed, in place of the image
+local function show_missing(e, mime)
+  local box = { disp_w = 1, disp_h = 1, cols = 1, rows = 1 }
+  local ih = ("off|%s|%d|%s"):format(tostring(quick_hash(tostring(e.src))), #tostring(e.src), tostring(mime))
+  local img = R.imgs[ih] or new_img(ih, box, { format = 0, hash_text = "off" }, "g", e)
+  img.state, img.missing = "failed", true
+  img.missing_text = MISSING:format((tostring(mime or "image")):gsub("^image/", ""))
+  e.box = box
+  attach(e, img)
+end
+
+local function entry_off(e)
+  local mime = e.mime
+  -- text mode draws through the library only: every type, a PNG too, is the
+  -- row (and nothing goes to a terminal that may have no graphics at all)
+  if e.renderer == "text" then return show_missing(e, mime) end
+  local b64
+  local text = M.text_of(e.src)
+  if text and mime ~= "image/svg+xml" then b64 = M.clean_b64(M.b64_of(text)) end
+  -- Image data goes into a Kitty APC as it is: a byte outside the base64
+  -- alphabet (an ESC above all) could end the APC early and hand what follows
+  -- to the terminal, so such a value is refused before anything else is done
+  -- with it, whatever type it claims to be.
+  if b64 and b64 ~= "" and not M._b64_ok(b64) then
+    log.warn(("image %s: its data is not base64 and is not shown"):format(tostring(e.key)))
+    e.refused = true
+    show_nothing(e)
+    return
+  end
+  e.refused = nil
+  local w, h
+  if b64 and b64 ~= "" and (mime == nil or mime == "image/png") then w, h = png_size(b64) end
+  if not w then
+    -- not a PNG (or not an image this fallback can read): one row says why
+    return show_missing(e, mime)
+  end
+  local info = { w = w, h = h, format = 1, hash_text = ("%08x%s"):format(#b64, tostring(quick_hash(b64))), frames = 1 }
+  local img = settle(e, info)
+  img.b64 = img.b64 or b64
+end
+
+-- ── PROBE and the box ──
+
+local function probe_entry(e)
+  local mode = lib_mode()
+  if mode == "off" then return entry_off(e) end
+  if mode == "wait" then
+    e.waiting = true
+    when_library_ready()
+    return
+  end
+  if scale_pending() then
+    e.waiting = true
+    SC.ask_once()
+    return
+  end
+  local J = Job()
+  local enc = e.enc
+  local mime = e.mime_code == 0 and nil or ({ [1] = "image/png", [2] = "image/jpeg", [3] = "image/gif", [4] = "image/webp",
+    [5] = "image/bmp", [6] = "image/svg+xml" })[e.mime_code]
+  local src = e.src
+  -- An answer given in the request itself goes back to its caller with the box (M.request returns it, and the
+  -- render that asked draws the rows at once): only one that comes later, from a worker, draws the cell again. A
+  -- refresh for each image of an open was one more render of the whole notebook before its first paint.
+  local later = false
+  local function got(info, err)
+    if R.entries[e.key] ~= e or e.src ~= src then return end
+    e.probing = nil
+    if info then
+      -- (a header that cannot be given a box fails the entry like one that
+      -- cannot be read: nothing raises out of here, and nothing is left half made)
+      local ok, why = xpcall(settle, debug.traceback, e, info)
+      if not ok then info, err = nil, why end
+    end
+    if not info then
+      e.failed = err or "the image cannot be read"
+      e.info = nil
+      log.warn(("image %s: %s"):format(tostring(e.key), tostring(e.failed)))
+      -- the key stands for this data now: what it showed before goes
+      if e.img then unref(e.img, e.key); e.img = nil end
+      if e.shown then unref(e.shown, e.key); e.shown = nil end
+      e.ih, e.box = nil, nil
+      placements[e.key] = nil
+      if later then schedule_refresh(e) end
+      M._flush_after(e)
+      return
+    end
+    e.failed = nil
+    if later then schedule_refresh(e) end
+    M._flush_after(e)
+    M._sync_soon()
+  end
+  R.stat.probes = R.stat.probes + 1
+  local info, err = J.probe(src, enc, mime)
+  if info and info.need_async then
+    e.probing = true
+    later = true
+    local id = J.probe_async(src, enc, mime, got)
+    if not id then got(nil, "no worker to read the image") end
+    return
+  end
+  got(info, err)
+end
+
+-- ── request ──
+
+local ENC_OF = { raw = "raw", base64 = "base64" }
+local MIME_CODE = { ["image/png"] = 1, ["image/jpeg"] = 2, ["image/gif"] = 3, ["image/webp"] = 4, ["image/bmp"] = 5,
+                    ["image/svg+xml"] = 6 }
+
+local function renderer_now()
+  local r = conf().image_renderer
+  if r == "chafa" then r = "text" end
+  r = r or "placeholder"
+  -- A terminal that does not speak the Kitty graphics protocol (mosh, a plain xterm, a terminal we do not know)
+  -- gets the half blocks of the text mode, chosen for it: an image there would be a row of garbage or nothing.
+  if r ~= "text" and not M.supported() then return "text" end
+  return r
+end
+M.renderer = renderer_now
+
+local function same_meta(e, meta)
+  local w = type(meta) == "table" and tonumber(meta.width) or nil
+  local h = type(meta) == "table" and tonumber(meta.height) or nil
+  return e.meta_w == w and e.meta_h == h, w, h
+end
+
+function M.request(key, src, opts)
+  opts = opts or {}
+  -- the box the image will have, from a stand-in, until its own header is read
+  local hint = opts.hint
+  if type(src) == "table" then
+    if type(src.jnv_ref) == "table" then
+      -- a stand-in: its bytes are in it (a small image), or come when it nears a window
+      if type(src.inline) ~= "string" then return M._request_lazy(key, src, opts) end
+      hint, src = src, src.inline
+    else
+      src = M.text_of(src)
+    end
+  end
+  if type(src) ~= "string" or src == "" then
+    M.release(key)
+    return nil
+  end
+  local cl = M.cell_px()
+  local scale = M.device_scale()
+  local scheme = M.dark()
+  local c = conf()
+  local cap_r, cap_c = tonumber(c.image_rows), tonumber(c.image_cols)
+  local rd = opts.renderer or renderer_now()
+  local e = R.entries[key]
+  local meta_same, mw, mh = same_meta(e or {}, opts.meta)
+  if e and e.src == src and e.max_cols == opts.max_cols and e.cell_gen == cl.gen and e.scale_used == scale
+     and e.scheme == scheme and e.cap_r == cap_r and e.cap_c == cap_c and e.renderer == rd
+     and meta_same and not e.waiting and e.mime == opts.mime and e.enc_name == opts.enc then
+    if opts.view then e.view, e.group, e.cell = opts.view, opts.group, opts.cell end
+    if opts.refresh then e.refresh = opts.refresh end
+    return e.box
+  end
+  if not e then
+    e = { key = key }
+    R.entries[key] = e
+  end
+  if e.lazy ~= nil then
+    -- a stand-in's entry is given the bytes themselves (a run replaced the
+    -- output): nothing is fetched for it any more
+    e.lazy, e.failed = nil, nil
+    R.fetch_drop(key)
+  end
+  local same_src = e.src == src and e.mime == opts.mime and e.enc_name == opts.enc
+  e.src, e.mime, e.enc_name = src, opts.mime, opts.enc
+  e.enc = ENC_OF[opts.enc] or "auto"
+  if e.mime == "image/svg+xml" and not opts.enc then e.enc = "raw" end
+  e.mime_code = MIME_CODE[opts.mime] or 0
+  e.meta, e.meta_w, e.meta_h = opts.meta, mw, mh
+  e.max_cols, e.cap_r, e.cap_c, e.renderer = opts.max_cols, cap_r, cap_c, rd
+  e.view, e.refresh = opts.view or e.view, opts.refresh or e.refresh
+  if opts.view then e.group, e.cell = opts.group, opts.cell end
+  e.opts = opts
+  e.waiting = nil
+  e.cell_gen, e.scale_used, e.scheme, e.cell_w, e.cell_h = cl.gen, scale, scheme, cl.w, cl.h
+  if same_src and e.info and e.info.hash_text and not e.probing then
+    -- only the size changed: the header is known (an automatic scale still
+    -- to come is waited for: what shows stays until it is known)
+    if scale_pending() then
+      e.waiting = true
+      SC.ask_once()
+      return e.box
+    end
+    settle(e, e.info)
+    return e.box
+  end
+  e.info = nil
+  probe_entry(e)
+  -- (until its header is read, a stand-in's box: the rows the image will have)
+  if e.box == nil and hint and not e.failed and not e.refused then R.hint_box(e, hint) end
+  return e.box
+end
+
+-- ── stand-ins (D32) ──
+-- A stand-in is an entry with a box and no bytes (e.lazy, the stand-in): its
+-- box from the stand-in's width and height through M.fit, with the cell and
+-- scale known now or remembered (cell_px, device_scale), so the first render
+-- lays the notebook out as it stays. It never waits for the library or the
+-- scale, holds no image of the registry, shows the blank rows of its box, and
+-- costs nothing more until it nears a window: sync_view asks image_fetch.lua
+-- for its bytes then, and _lazy_landed probes and prepares it with its rows kept.
+-- (Functions of R and M: the module's main chunk has no room for another local.)
+
+R.none = {}
+
+-- the module that fetches, only once something is fetched
+function R.fetch_drop(key)
+  local F = package.loaded["jupynvim.notebook.image_fetch"]
+  if F then F.drop(key) end
+end
+function R.fetcher() return require("jupynvim.notebook.image_fetch") end
+
+-- an entry's box from a stand-in's width and height (nil when it gives none),
+-- with the cell and scale given or known now
+function R.box_of(e, sw, sh, cl, scale)
+  local w, h = tonumber(sw), tonumber(sh)
+  if not (w and h and w > 0 and h > 0) then return nil end
+  if not cl then return (sizing_of(e, { w = w, h = h })) end
+  return M.fit({ w = w, h = h }, e.meta, cl, e.max_cols, scale, { rows = e.cap_r, cols = e.cap_c })
+end
+
+-- what the bytes of an image will show as, until its header is read
+function R.hint_box(e, hint)
+  local box = R.box_of(e, hint.w, hint.h)
+  if box then e.box, e.early = box, true end
+end
+
+-- The blank rows of a box, made once for each height, lead and highlight:
+-- the rows of every stand-in of a notebook are a few shared tables.
+R.blank = {}
+R.blank_n = 0
+function R.blank_rows(box, lead, hl)
+  local k = box.rows .. "\31" .. lead .. "\31" .. (hl or "")
+  local rows = R.blank[k]
+  if rows then return rows end
+  if R.blank_n >= 256 then R.blank, R.blank_n = {}, 0 end
+  rows = blank_rows(box, lead, hl)
+  R.blank[k] = rows
+  R.blank_n = R.blank_n + 1
+  return rows
+end
+
+function M._request_lazy(key, src, opts)
+  local cl = M.cell_px()
+  local scale = M.device_scale()
+  local c = conf()
+  local cap_r, cap_c = tonumber(c.image_rows), tonumber(c.image_cols)
+  local rd = opts.renderer or renderer_now()
+  local e = R.entries[key]
+  local meta_same, mw, mh = same_meta(e or R.none, opts.meta)
+  if e and e.lazy == src and e.max_cols == opts.max_cols and e.cell_w == cl.w and e.cell_h == cl.h
+     and e.scale_used == scale and e.cap_r == cap_r and e.cap_c == cap_c and e.renderer == rd and meta_same
+     and e.mime == opts.mime and e.enc_name == opts.enc then
+    if opts.view then e.view, e.group, e.cell = opts.view, opts.group, opts.cell end
+    if opts.refresh then e.refresh = opts.refresh end
+    if opts.fetch then e.fetch = opts.fetch end
+    return e.box
+  end
+  if not e then
+    e = { key = key }
+    R.entries[key] = e
+  elseif e.lazy ~= src then
+    -- another stand-in, or a stand-in in place of an image: what it showed goes
+    if e.img then unref(e.img, key); e.img = nil end
+    if e.shown then unref(e.shown, key); e.shown = nil end
+    placements[key] = nil
+    e.ih, e.failed, e.refused, e.probing, e.early = nil, nil, nil, nil, nil
+    R.fetch_drop(key)
+  end
+  e.src, e.lazy, e.mime, e.enc_name = src, src, opts.mime, opts.enc
+  e.enc = ENC_OF[opts.enc] or "auto"
+  if e.mime == "image/svg+xml" and not opts.enc then e.enc = "raw" end
+  e.mime_code = MIME_CODE[opts.mime] or 0
+  e.meta, e.meta_w, e.meta_h = opts.meta, mw, mh
+  e.max_cols, e.cap_r, e.cap_c, e.renderer = opts.max_cols, cap_r, cap_c, rd
+  e.view, e.refresh = opts.view or e.view, opts.refresh or e.refresh
+  if opts.view then e.group, e.cell = opts.group, opts.cell end
+  e.fetch = opts.fetch or e.fetch
+  e.opts = opts
+  e.waiting = nil
+  e.cell_gen, e.scale_used, e.cell_w, e.cell_h = cl.gen, scale, cl.w, cl.h
+  e.info = { format = tonumber(src.format) or 0, w = tonumber(src.w), h = tonumber(src.h), frames = 1, animated = false,
+             lazy = true }
+  if e.failed then return nil end   -- (its fetch found nothing: as an image that cannot be read)
+  local lm = lib_mode()
+  if lm == "off" and (rd == "text" or e.mime ~= "image/png") then
+    -- without the library (D15) only a PNG is shown, boxed from its header:
+    -- any other type is the one row that says what is needed, from the start
+    show_missing(e, e.mime)
+    return e.box
+  end
+  -- (the library and the scale are asked for now, so what is near the window is drawn at once when its bytes come)
+  if lm == "wait" then when_library_ready() end
+  e.box = R.box_of(e, src.w, src.h, cl, scale)
+  return e.box
+end
+
+-- The bytes of the stand-in `standin` came (image_fetch.lua): they are the
+-- entry's source now, and it is probed and prepared as any image is, its rows
+-- kept until then. A box that differs from the stand-in's asks one refresh of
+-- its cell. False when the key no longer stands for that stand-in.
+function M._lazy_landed(key, bytes, standin)
+  local e = R.entries[key]
+  if not e or e.lazy == nil or e.failed or (standin ~= nil and e.lazy ~= standin) then return false end
+  if type(bytes) ~= "string" or bytes == "" then return M._lazy_failed(key, nil, standin) end
+  local old = e.box
+  e.lazy = nil
+  e.src, e.info = bytes, nil
+  -- (the img show_missing made for a stand-in without the library is not kept: the bytes decide now)
+  if e.img then unref(e.img, key); e.img = nil end
+  e.early = old ~= nil
+  probe_entry(e)
+  if e.failed then
+    schedule_refresh(e)
+  elseif e.box == nil then
+    e.box = old
+  elseif old and (e.box.rows ~= old.rows or e.box.cols ~= old.cols) then
+    schedule_refresh(e)
+  end
+  -- (the bytes came outside a render, whose sync_view would prepare what it
+  -- asked for: one is asked here, the probe of the library asks its own)
+  M._sync_soon()
+  return true
+end
+
+-- The fetch of the stand-in `standin` found nothing (the member is gone from
+-- the backend's model, or the request failed): the entry fails as an image
+-- that cannot be read does, and its rows go.
+function M._lazy_failed(key, why, standin)
+  local e = R.entries[key]
+  if not e or e.lazy == nil or e.failed or (standin ~= nil and e.lazy ~= standin) then return false end
+  e.failed = why or "the image cannot be read"
+  e.early = nil
+  log.warn(("image %s: %s"):format(tostring(e.key), tostring(e.failed)))
+  if e.img then unref(e.img, key); e.img = nil end
+  e.ih, e.box = nil, nil
+  placements[key] = nil
+  schedule_refresh(e)
+  return true
+end
+
+function M.release(key)
+  local e = R.entries[key]
+  if not e then return end
+  if e.lazy ~= nil then R.fetch_drop(key) end
+  R.entries[key] = nil
+  if e.img then unref(e.img, key) end
+  if e.shown then unref(e.shown, key) end
+  if placements[key] and placements[key].dead then placements[key] = nil end
+end
+
+-- every output of an owner (a cell in one buffer) except those in `keep`
+function M.release_owner(owner, keep)
+  return M.clear_outputs_for_cell(owner, keep)
+end
+
+-- the images of one notebook buffer (its wipe), the rest stay
+function M.release_buffer(buf, extra_keys)
+  local prefix = tostring(buf) .. "\31"
+  local keys = {}
+  -- (the keys of a notebook's markdown images hold only the cell id: the caller names them)
+  for _, k in ipairs(extra_keys or {}) do keys[#keys + 1] = k end
+  for key in pairs(R.entries) do
+    if key:sub(1, #prefix) == prefix then keys[#keys + 1] = key end
+  end
+  for key in pairs(key_owner) do
+    if type(key) == "string" and key:sub(1, #prefix) == prefix then keys[#keys + 1] = key end
+  end
+  local done = {}
+  for _, key in ipairs(keys) do
+    if not done[key] then
+      done[key] = true
+      M.clear_for_cell(key)
+      M._forget_output_key(key)
+    end
+  end
+  local n = 0
+  for _ in pairs(done) do n = n + 1 end
+  return n
+end
+
+-- ── the rows an entry shows ──
+
+-- The virt_lines rows of an entry: one list of chunks per row, `lead` first.
+-- Blank while the image is not in the terminal (or is not shown), the
+-- placeholder cells once it is; the one-row message when the library is
+-- missing for this kind of image. nil when the entry has no box (yet).
+function M.rows(key, lead, blank_hl)
+  local e = R.entries[key]
+  if not e then return nil end
+  lead = lead or ""
+  local img = e.img
+  if not img or img.dead or not e.box then
+    -- a stand-in, or an image laid out from one that is being read or waits:
+    -- the blank rows of the box it will have
+    if e.box and (e.lazy ~= nil or e.early) and not (img and not img.dead) then return R.blank_rows(e.box, lead, blank_hl) end
+    return nil
+  end
+  if img.missing then
+    return { { { lead, blank_hl }, { img.missing_text, "Comment" } } }
+  end
+  if img.state ~= "up" and e.shown and not e.shown.dead and e.shown.state == "up"
+     and e.shown.box.cols == img.box.cols and e.shown.box.rows == img.box.rows then
+    img = e.shown
+  end
+  if img.text and img.text_rows and (img.state == "up" or img.tx_redo) then
+    local cache = img.rowcache
+    if not cache then cache = {}; img.rowcache = cache end
+    local rows = cache[lead]
+    if not rows then
+      rows = {}
+      for r, chunks in ipairs(img.text_rows) do
+        local row = { { lead } }
+        for _, ch in ipairs(chunks) do row[#row + 1] = ch end
+        rows[r] = row
+      end
+      cache[lead] = rows
+    end
+    return rows
+  end
+  if img.state == "up" and img.renderer == "placeholder" and img.image_id then
+    return ph_rows(img, lead)
+  end
+  return blank_rows(e.box, lead, blank_hl)
+end
+
+-- the image id of a key once its image is in the terminal
+function M.image_id_of(key)
+  local e = R.entries[key]
+  local img = e and e.img
+  if img and img.state == "up" then return img.image_id end
+  return nil
+end
+
+function M.box(key)
+  local e = R.entries[key]
+  return e and e.box or nil
+end
+
+function M.image_state(key)
+  local e = R.entries[key]
+  local img = e and e.img
+  return img and img.state or nil
+end
+
+-- ── uploading ──
+
+local function class_rank(c) return c == "visible" and 3 or (c == "near" and 2 or 1) end
+
+-- Groups of entries whose owner can tell which of them may be near a window without asking each (render.lua: the
+-- cells of the notebooks in view). An entry asked for with a view, opts.group and opts.cell is asked its view in a
+-- sync_view only when the finder of its group names its cell; every other entry of the group is far, unasked, so a
+-- sync_view costs what is near the windows, not the whole notebook. finder() returns { [cell] = true } with every
+-- cell whose rows could show or be near (more is fine: those are asked), or nil when it cannot tell, and then every
+-- entry of the group is asked.
+-- (R.view_groups: name -> finder)
+R.view_groups = {}
+function M.set_view_group(name, finder) R.view_groups[name] = finder end
+
+local function view_of(e)
+  if not e.view then
+    local vp = visible_probe[e.key]
+    if vp then
+      local ok, v = pcall(vp)
+      if not ok or v ~= false then return "visible" end
+      return "far"
+    end
+    return "visible"
+  end
+  -- (a view may say how far from the window the image is, in lines)
+  local ok, v, dist = pcall(e.view)
+  if not ok then return "visible" end
+  if v == true then return "visible" end
+  if v == false then return "far" end
+  return v or "visible", tonumber(dist)
+end
+
+local function img_class(img)
+  local best = "far"
+  for key in pairs(img.refs) do
+    local e = R.entries[key]
+    if e then
+      local v = view_of(e)
+      if class_rank(v) > class_rank(best) then best = v end
+      if best == "visible" then break end
+    end
+  end
+  return best
+end
+
+-- The first of an image's keys (as text): what settles an order between
+-- images that are equal in everything else, so that no outcome depends on the
+-- order a table is walked in or the order workers finish in.
+local function img_key(img)
+  local best
+  for key in pairs(img.refs) do
+    local k = tostring(key)
+    if not best or k < best then best = k end
+  end
+  return best or tostring(img.ih)
+end
+
+-- The distance of an image the last sync_view found far without asking its views (a group's finder left its
+-- cells out): asked now, when an order of images out of view needs it (eviction, which is rare), not at each scroll.
+function M._settle_dist(img)
+  if not img.dist_due then return end
+  img.dist_due = nil
+  if img.cls ~= "far" then return end
+  local best
+  for key in pairs(img.refs) do
+    local e = R.entries[key]
+    if e and e.img == img then
+      local c, d = view_of(e)
+      if c == "far" and d and (not best or d < best) then best = d end
+    end
+  end
+  img.dist = best
+end
+
+-- Which of two images out of view goes first when room is made: one far from
+-- the window before one near it, then the one unseen for longest, then the
+-- one farther from the window (an unknown distance counts as farthest), then
+-- by key. a and b are { img, class }.
+local function goes_first(a, b)
+  if a[2] ~= b[2] then return class_rank(a[2]) < class_rank(b[2]) end
+  local ta, tb = a[1].last_near or 0, b[1].last_near or 0
+  if ta ~= tb then return ta < tb end
+  local da, db = a[1].dist or math.huge, b[1].dist or math.huge
+  if da ~= db then return da > db end
+  return img_key(a[1]) < img_key(b[1])
+end
+
+-- Which of two images near the window is prepared first: the nearer one (an
+-- unknown distance counts as farthest), then by key.
+local function comes_first(a, b)
+  local da, db = a.dist or math.huge, b.dist or math.huge
+  if da ~= db then return da < db end
+  return img_key(a) < img_key(b)
+end
+
+-- Evict until the terminal holds at most `limit` bytes: images far from the
+-- window first, then those near it, the one not seen for longest first,
+-- never one in view.
+local function evict_to(limit, classes)
+  if R.used <= limit then return 0 end
+  local victims = {}
+  for _, img in pairs(R.imgs) do
+    -- (a picture of text mode is rows of text: the terminal holds nothing of
+    -- it, so taking it away makes no room there)
+    if img.state == "up" and not img.dead and not img.text_rows then
+      local c = classes and classes[img] or img.cls or img_class(img)
+      if c ~= "visible" then victims[#victims + 1] = { img, c } end
+    end
+  end
+  for _, v in ipairs(victims) do M._settle_dist(v[1]) end
+  table.sort(victims, goes_first)
+  local n = 0
+  for _, v in ipairs(victims) do
+    if R.used <= limit then break end
+    local img = v[1]
+    delete_from_terminal(img)
+    stop_timer(img)
+    A.down(img)
+    note_used(img, -(img.bytes or 0))
+    img.state, img.uploaded = "sized", nil
+    R.stat.evictions = R.stat.evictions + 1
+    n = n + 1
+    -- its rows go blank until it is prepared again
+    for key in pairs(img.refs) do
+      local e = R.entries[key]
+      if e then schedule_refresh(e) end
+    end
+  end
+  return n
+end
+
+-- The highlight groups of text mode are a pool (image_job.lua). A picture
+-- that lands with too little of it free takes slots from pictures further
+-- from the window than itself: one in view from those far and those near, one
+-- near the window from those far only, in the order goes_first gives; never
+-- from one in view. A picture that gave its slots up shows blank rows until
+-- it is near the window again and prepared. Returns how many gave theirs up.
+local function evict_text(res, lander)
+  local J = Job()
+  local rank = class_rank(lander.cls or img_class(lander))
+  local victims = {}
+  for _, img in pairs(R.imgs) do
+    -- (the lander is never among them: no picture is further from the window
+    -- than itself; a destroyed picture holds nothing)
+    if img.tx_hold then
+      local c = img.cls or img_class(img)
+      if class_rank(c) < rank then victims[#victims + 1] = { img, c } end
+    end
+  end
+  for _, v in ipairs(victims) do M._settle_dist(v[1]) end
+  table.sort(victims, goes_first)
+  local n = 0
+  for _, v in ipairs(victims) do
+    -- (asked again each time: a pair the picture shared with one that went is no longer held)
+    if J.text_need(res) <= J.text_room() then break end
+    local img = v[1]
+    drop_text(img)
+    img.text_rows, img.rowcache = nil, nil
+    img.state, img.uploaded = "sized", nil
+    R.stat.evictions = R.stat.evictions + 1
+    n = n + 1
+    refresh_entries_of(img)
+  end
+  return n
+end
+
+local function entry_of(img)
+  for key in pairs(img.refs) do
+    local e = R.entries[key]
+    if e and e.img == img then return e end
+  end
+  for key in pairs(img.refs) do
+    local e = R.entries[key]
+    if e then return e end
+  end
+end
+
+local function img_ready(img, res_bytes)
+  img.state = "up"
+  img.uploaded = true
+  img.bytes = res_bytes or img.bytes or 0
+  note_used(img, img.bytes)
+  -- What lands may take the terminal over its budget (an animation holds as many images as it has distinct
+  -- frames, more than its estimate when the file held more than the header said): the ones out of view go,
+  -- now, not at the next scroll. An animation may take the storage less the margin (A.cap), so that is the
+  -- limit for one.
+  local limit = M.budget()
+  if img.anim then limit = math.max(limit, M.storage() - A.margin) end
+  if R.used > limit then evict_to(limit) end
+  img.placed_gen = M._place_gen
+  -- (last_near stays the last look that found it in view or near it: set at
+  -- landing it made the image freed first depend on which worker finished first)
+  for key in pairs(img.refs) do
+    local e = R.entries[key]
+    if e then
+      if e.shown and e.shown ~= img then unref(e.shown, key); e.shown = nil end
+      schedule_refresh(e, true)
+    end
+  end
+  -- a direct placement asked for while the image was not in the terminal yet
+  local pp = img.pending_place
+  if pp and img.renderer == "kitty" then
+    img.pending_place = nil
+    kitty_call_sync("kitty_place", { image_id = img.image_id, placement_id = img.image_id, cols = pp.cols, rows = pp.rows,
+      screen_row = pp.screen_row, screen_col = pp.screen_col })
+  end
+  -- an animation whose clock stopped while the image was out of the terminal plays on
+  if img.frames and #img.frames > 1 and not img.timer and not M._anim_paused then
+    local key = next(img.keys)
+    if key then start_animation(img, key) end
+  end
+  -- the callbacks of the old entry points
+  local cbs = img.callbacks
+  if cbs then
+    img.callbacks = nil
+    for _, cb in ipairs(cbs) do pcall(cb, img.image_id) end
+  end
+end
+
+-- why an image fails when its placeholder cells can get no group of their own
+local NO_GROUP = "no highlight group is left for its placeholder cells (Neovim's table of groups is full)"
+
+local function img_failed(img, why)
+  img.state = "failed"
+  img.job = nil
+  -- (an animation that failed holds no group and no frame ids but its first)
+  if img.anim then A.give(img); img.anim = nil end
+  if img.image_ids then A.free_extra(img) end
+  log.warn(("image %s: %s"):format(tostring(img.ih), tostring(why)))
+  local cbs = img.callbacks
+  img.callbacks = nil
+  for _, cb in ipairs(cbs or {}) do pcall(cb, nil) end
+  refresh_entries_of(img)
+end
+
+-- A step of an image's way to the screen that raises fails that image: it
+-- never stays queued with nothing running for it. What the library made for
+-- it goes, and what the terminal may hold of it by then (a delete of an id
+-- the terminal does not know does nothing); its rows stay blank and the log
+-- says why.
+local function guarded(img, f, ...)
+  local ok, err = xpcall(f, debug.traceback, ...)
+  if ok then return true end
+  if not img.dead and img.state == "queued" then
+    unlink_img_names(img)
+    pcall(delete_from_terminal, img)
+    img_failed(img, err)
+  else
+    log.warn(("image %s: %s"):format(tostring(img.ih), tostring(err)))
   end
   return false
 end
 
-function M.ensure_transmitted(cell_id, b64, callback, opts)
-  opts = opts or {}
-  local renderer = opts.renderer or "chafa"
-  local mime = opts.mime
-  local src_hash = opts._src_hash or quick_hash(b64)
-  local want = opts._want or renderer
-  local existing = placements[cell_id]
-  if existing and existing.src_hash == src_hash and existing.want == want then
-    callback(existing.image_id)
-    return
-  end
-  if refused[cell_id] == src_hash then
-    callback(nil)
-    return
-  end
-  -- A local-mode transmit waits in call_sync, and vim.wait runs scheduled
-  -- renders meanwhile, which asked for the same image again and sent it a
-  -- second time under a new id that nothing ever freed. The outer transmit
-  -- finishes and refreshes, so a nested request for it just stands down.
-  if not opts._src_hash then
-    local tag = tostring(src_hash) .. "|" .. want
-    if inflight[cell_id] == tag then return end
-    inflight[cell_id] = tag
-    -- A newer transmit for this key can start and finish inside this one's
-    -- wait, a frame loop for example. Whichever is older steps aside when it
-    -- lands (see superseded) instead of covering the newer image.
-    gen[cell_id] = (gen[cell_id] or 0) + 1
-    opts._gen = gen[cell_id]
-    local done = callback
-    callback = function(id)
-      if inflight[cell_id] == tag then inflight[cell_id] = nil end
-      -- the image this one replaced is still held by the terminal; free it
-      if id and existing and existing.image_id ~= id and placements[cell_id] ~= existing then
-        stop_timer(existing)
-        kitty_call_async("kitty_clear_image", { image_id = existing.image_id })
-      end
-      done(id)
-    end
-  end
-  -- Outputs are cleaned once when they enter the model. This covers anything
-  -- that did not come through there, and only runs on a miss, where a
-  -- transmit already costs time linear in the image.
-  b64 = M.clean_b64(b64)
-  if not b64 or b64 == "" then
-    callback(nil)
-    return
-  end
-  if not M._b64_ok(b64) then
-    refused[cell_id] = src_hash
-    log.warn(("image %s: its data is not base64 and is not shown"):format(tostring(cell_id)))
-    -- The key stands for this data now, so the image it showed before (other
-    -- data: an unchanged value returned above) goes too. The wrapped callback
-    -- frees a replaced image only for an id.
-    local old = placements[cell_id]
-    if old then
-      stop_timer(old)
-      kitty_call_async("kitty_clear_image", { image_id = old.image_id })
-      placements[cell_id] = nil
-    end
-    callback(nil)
-    return
-  end
-  opts._src_hash, opts._want = src_hash, want
-  local h = quick_hash(b64)
-  -- Convert non-PNG to PNG if needed for placeholder/kitty renderers.
-  -- chafa accepts any format directly via tempfile.
-  -- If conversion fails (no magick, or unsupported source), fall through to
-  -- chafa so the user sees something rather than a blank cell.
-  if mime and mime ~= "image/png" and renderer ~= "chafa" then
-    ensure_png(b64, mime, function(png_b64)
-      if png_b64 then
-        opts.mime = "image/png"
-        opts._gif_b64 = (mime == "image/gif" and renderer == "placeholder") and b64 or nil
-        M.ensure_transmitted(cell_id, png_b64, callback, opts)
-      elseif vim.fn.executable("chafa") == 1 then
-        log.info("falling back to chafa for " .. tostring(mime))
-        local fallback = vim.tbl_extend("force", opts, { renderer = "chafa", mime = mime })
-        M.ensure_transmitted(cell_id, b64, callback, fallback)
-      else
-        callback(nil)
-      end
-    end)
-    return
-  end
-  local id = next_image_id()
+-- ═════════════════════════════════════════════════════════════════════════
+-- Animations (D12, D13): a GIF, an APNG or an animated WebP.
+--
+-- Swap mode: every distinct frame is uploaded once as an image of its own
+-- (equal pictures share one, the library says which), each with its virtual
+-- placement. The animation's cells carry ONE highlight group, JupynvimAnim_<n>,
+-- whose foreground is the id of the frame shown; showing another frame is one
+-- nvim_set_hl and nothing else: no bytes to the terminal, no extmark, no render.
+-- The frame shown is the clock's (clock above: the delays since the time the
+-- animation landed, 10 ms or less played at 100 ms, loops honoured). A timer
+-- runs only while the animation is in view and writes are not held (sync_view
+-- starts and stops it); out of view the clock runs on and nothing else does.
+-- Neovim 0.12 paces the ticks: a tick that changed the colour sends a status
+-- request (DSR) and the next tick waits for its answer, so a terminal that
+-- reads slowly is not given more redraws than it has read. The names are a
+-- pool, one for each animation up at once, taken from the pool when an
+-- animation lands and given back when it goes; made through
+-- Job.new_name(name, "anim"), defined again after :hi clear only while in
+-- use (M._groups_again).
+--
+-- The cap of what an animation may hold is the terminal's storage S, less what
+-- the other images in view hold, less 16 MiB; the images out of view go to
+-- make room (sync_view, img_ready). Past the cap, or with the kitty renderer
+-- (cells that are no placeholder to recolour), or with M._anim_mode =
+-- "replace", the replace mode of the stream window plays it: one image the
+-- frames are sent to one at a time (send_frame). On 0.12 the end of an upload
+-- asks the terminal whether it still holds frame one (A.fence): if it
+-- evicted before the end, the storage is smaller than S said.
+-- ═════════════════════════════════════════════════════════════════════════
+A.margin = 16 * 1024 * 1024
+A.names = { n = 0, free = {}, live = {} }   -- the pool of group names: made, free, in use
+M._swap_ticks, M._swaps_offscreen, M._swaps_held = 0, 0, 0
+M._anim_mode = nil                           -- "replace" plays every animation in replace mode
 
-  if renderer == "placeholder" then
-    -- Real PNG via Kitty Unicode placeholder protocol: the image stays
-    -- anchored to buffer text because placeholders ARE text.
-    log.debug(string.format("placeholder: cell=%s id=%d transmitting %d b64 chars (%dx%d cells)",
-      cell_id, id, #b64, PLACEHOLDER_COLS, PLACEHOLDER_ROWS))
-    local _, terr = kitty_call_sync("kitty_transmit_virtual", {
-      image_id = id, png_b64 = b64,
-      cols = PLACEHOLDER_COLS, rows = PLACEHOLDER_ROWS,
-    })
-    if terr then
-      log.warn(string.format("placeholder: cell=%s id=%d transmit FAILED: %s", cell_id, id, tostring(terr)))
-      callback(nil)
-      return
-    end
-    if superseded(cell_id, opts, id, callback) then return end
-    local p = {
-      image_id = id, png_hash = h, b64 = b64, src_hash = src_hash, want = want,
-      placement_id = 1, renderer = "placeholder",
-      rows = PLACEHOLDER_ROWS, cols = PLACEHOLDER_COLS,
-    }
-    placements[cell_id] = p
-    -- one-time cleanup: drop any anonymous placements this image id may
-    -- have accumulated in the terminal (older sessions used a=T per
-    -- frame), leaving exactly the explicit p=1 placement
-    kitty_call_async("kitty_place_virtual", {
-      image_id = id, cols = PLACEHOLDER_COLS, rows = PLACEHOLDER_ROWS,
-    })
-    p.placed_gen = M._place_gen
-    log.debug(string.format("placeholder: cell=%s id=%d transmitted ok, fg=#%06x",
-      cell_id, id, id))
-    callback(id)
-
-    -- For gifs, extract remaining frames asynchronously and start animation
-    -- when ready. The first frame is already showing via the placement above,
-    -- so the editor isn't blocked on the multi-second magick run.
-    if opts._gif_b64 then
-      local gif_b64 = opts._gif_b64
-      extract_gif_frames_async(gif_b64, function(anim)
-        local pp = placements[cell_id]
-        if pp ~= p then return end -- placement was replaced or cleared
-        if anim and anim.frames and #anim.frames > 1 then
-          pp.frames = anim.frames
-          pp.delays = anim.delays
-          start_animation(pp, cell_id)
-        end
-      end)
-    end
-    return
-  end
-
-  if renderer == "chafa" and vim.fn.executable("chafa") == 1 then
-    ascii_art_for(b64, function(lines)
-      if lines then
-        if superseded(cell_id, opts, id, callback) then return end
-        placements[cell_id] = {
-          image_id = id, png_hash = h, b64 = b64, src_hash = src_hash, want = want,
-          ascii_lines = lines, placement_id = id, renderer = "chafa",
-        }
-        callback(id)
-      else
-        callback(nil)
-      end
-    end)
-    return
-  end
-
-  local _, terr = kitty_call_sync("kitty_transmit_only", { image_id = id, png_b64 = b64 })
-  if terr then
-    callback(nil)
-    return
-  end
-  if superseded(cell_id, opts, id, callback) then return end
-  placements[cell_id] = {
-    image_id = id, png_hash = h, b64 = b64, src_hash = src_hash, want = want,
-    placement_id = id, placed_row = nil, placed_col = nil,
-    renderer = "kitty",
-  }
-  callback(id)
+-- for the tests: the pool of group names (made, free, in use)
+function M._anim_pool()
+  local live = 0
+  for _ in pairs(A.names.live) do live = live + 1 end
+  return { made = A.names.n, free = #A.names.free, live = live }
 end
 
--- Build the placeholder virt_lines for a transmitted-virtual image.
--- Returns list of virt_lines, each = list of {text, hl_group} chunks.
-function M.placeholder_virt_lines(cell_id)
-  local p = placements[cell_id]
-  if not p or p.renderer ~= "placeholder" then return nil end
-  local id = p.image_id
-  -- Image_id encoded as 24-bit RGB foreground color (most significant byte = R)
+-- the colour of an image id (never black: the terminal reads that as the default colour)
+local function fg_of(id)
   local r = bit.band(bit.rshift(id, 16), 0xff)
   local g = bit.band(bit.rshift(id, 8), 0xff)
   local b = bit.band(id, 0xff)
-  if r == 0 and g == 0 and b == 0 then b = 1 end  -- avoid pure black (would mean "default")
-  local hl = "JupynvimPH_" .. id
-  vim.api.nvim_set_hl(0, hl, { fg = string.format("#%02x%02x%02x", r, g, b) })
-
-  local rows = {}
-  local placeholder_utf8 = utf8(0x10EEEE)
-  for ridx = 0, p.rows - 1 do
-    local row_d = utf8(DIACRITICS[ridx + 1] or DIACRITICS[1])
-    local cells_str = ""
-    for cidx = 0, p.cols - 1 do
-      local col_d = utf8(DIACRITICS[cidx + 1] or DIACRITICS[1])
-      cells_str = cells_str .. placeholder_utf8 .. row_d .. col_d
-    end
-    table.insert(rows, { { cells_str, hl } })
+  if r == 0 and g == 0 and b == 0 then b = 1 end
+  return string.format("#%02x%02x%02x", r, g, b)
+end
+function A.attrs(a, idx)
+  local at = a.attrs[idx]
+  if not at then
+    at = { fg = fg_of(a.ids[idx]) }
+    a.attrs[idx] = at
   end
-  return rows
+  return at
 end
 
--- Get the ASCII-art lines for a cell (or nil if direct placement was used).
-function M.ascii_lines_for(cell_id)
-  local p = placements[cell_id]
-  if p and p.ascii_lines then return p.ascii_lines end
+-- A group for the cells of the animation, colour of the frame shown. false when Neovim gives no name and the
+-- text pool has no slot free (the caller fails the image).
+function A.take(img)
+  local a, P = img.anim, A.names
+  local name, hold = table.remove(P.free), nil
+  local J = Job()
+  if not name then
+    local cand = "JupynvimAnim_" .. (P.n + 1)
+    if J.new_name(cand, "anim") then
+      P.n = P.n + 1
+      name = cand
+    else
+      name, hold = J.spare_group(A.attrs(a, a.shown))
+      if not name then return false end
+    end
+  end
+  if not pcall(vim.api.nvim_set_hl, 0, name, A.attrs(a, a.shown)) then
+    if hold then pcall(J.text_release, hold) else P.free[#P.free + 1] = name end
+    return false
+  end
+  P.live[name] = img
+  a.group, a.hold = name, hold
+  return true
+end
+
+-- The group goes back to the pool with its animation (a slot of the text pool goes back to it).
+function A.give(img)
+  local a = img.anim
+  if not a or not a.group then return end
+  A.names.live[a.group] = nil
+  if a.hold then pcall(function() Job().text_release(a.hold) end)
+  else A.names.free[#A.names.free + 1] = a.group end
+  a.group, a.hold = nil, nil
+  img.rowcache = nil
+end
+
+-- every group in use is defined again after :hi clear, with the colour of the frame shown
+function A.groups_again()
+  for name, img in pairs(A.names.live) do
+    local a = img.anim
+    if a and a.group == name then pcall(vim.api.nvim_set_hl, 0, name, A.attrs(a, a.shown)) end
+  end
+end
+
+-- The ids of the frames but the first go back to the free list.
+function A.free_extra(img)
+  local ids = img.image_ids
+  img.image_ids = nil
+  for _, id in ipairs(ids or {}) do
+    if id ~= img.image_id then free_id(id) end
+  end
+end
+
+-- The image leaves the terminal (the caller deleted its frames): no timer, no group, the extra ids back.
+function A.down(img)
+  -- (the clock of a replace-mode animation runs on while its image is out of the terminal: the upload that
+  -- follows puts frame one back; a swap animation has no frame to put and its timer goes with its group)
+  if img.anim then
+    stop_timer(img)
+    A.give(img)
+    img.anim = nil
+    img.rowcache = nil
+  end
+  A.free_extra(img)
+end
+
+function A.stop_all()
+  for _, img in pairs(R.imgs) do
+    if img.anim and img.timer then
+      stop_timer(img)
+      img.anim.stale = true
+    end
+  end
+end
+
+-- Whether any cell of the animation shows now.
+function A.visible(img) return img_class(img) == "visible" end
+
+-- 0.12: the next tick waits while the last one's status request is unanswered (and while any frame or
+-- upload of the stream window is: one window serves every writer). Where nothing is paced (0.11 writes
+-- beside the UI and a tick writes nothing at all) there is always room.
+function A.room()
+  if not (lua_encodes() and ui_send_target()) then return true end
+  ask_tmux_version()
+  if mark_wanted and not M._mark_off then
+    in_send = true; send_marker(); in_send = false
+  end
+  return frame_room(M._frame_window)
+end
+
+-- show frame `idx`: one highlight change, then the status request that paces the next tick
+function A.show(img, idx)
+  local a = img.anim
+  if a.ids[idx] ~= a.ids[a.shown] then
+    pcall(vim.api.nvim_set_hl, 0, a.group, A.attrs(a, idx))
+    if lua_encodes() and ui_send_target() then tty_write(DSR, "pace", { bytes = 1 }) end
+  end
+  a.shown, a.stale = idx, false
+end
+
+-- the timer's turn: show the frame the clock is at, and ask again when the next one starts
+function M._anim_tick(img)
+  local a = img.anim
+  if not a or img.dead or img.state ~= "up" then return stop_timer(img) end
+  M._swap_ticks = M._swap_ticks + 1
+  if writes_held() or M._anim_paused then
+    a.stale = true
+    return stop_timer(img)
+  end
+  if not A.visible(img) then
+    -- (sync_view stops the timer when the cells leave the view: a tick that finds them gone is counted)
+    M._swaps_offscreen = M._swaps_offscreen + 1
+    a.stale = true
+    return stop_timer(img)
+  end
+  local idx, wait = clock(a.n, a.delays, a.t0, a.loops, M._now_ms())
+  if idx ~= a.shown then
+    if A.room() then
+      A.show(img, idx)
+    else
+      -- the terminal has not read the last tick's redraw: the answer (M._catch_up) shows the clock's frame
+      a.stale = true
+      M._swaps_held = M._swaps_held + 1
+    end
+  else
+    a.stale = false
+  end
+  if wait == nil then
+    -- the loops are played: it stays on its last frame
+    a.done = true
+    return stop_timer(img)
+  end
+  if not img.timer then
+    img.timer = vim.uv.new_timer()
+    a.fire = a.fire or vim.schedule_wrap(function()
+      if img.timer and img.anim == a then M._anim_tick(img) end
+    end)
+  end
+  img.timer:start(math.max(1, math.ceil(wait)), 0, a.fire)
+end
+
+function A.start(img)
+  local a = img.anim
+  if not a or img.timer or a.done or img.dead or img.state ~= "up" or M._anim_paused or writes_held() then return end
+  M._anim_tick(img)
+end
+
+-- sync_view: the animations in view run, the rest do not
+function A.sync()
+  for _, img in pairs(R.imgs) do
+    if img.anim and not img.dead then
+      if img.state == "up" and img.cls == "visible" and not M._anim_paused then
+        A.start(img)
+      elseif img.timer then
+        stop_timer(img)
+        img.anim.stale = true
+      end
+    end
+  end
+end
+
+-- an answer freed room, a view came back: the animations that skipped a tick show their clock's frame now
+function A.catch_up()
+  for _, img in pairs(R.imgs) do
+    local a = img.anim
+    if a and a.stale and not a.done and img.state == "up" and not img.dead and A.visible(img) then
+      if img.timer then M._anim_tick(img) else A.start(img) end
+    end
+  end
+end
+
+-- What the terminal may hold of the animation at most, bytes: the storage, less what the other images in view
+-- hold (or are about to), less the margin. The others' bytes are what they hold, an upload on its way counts at
+-- its estimate.
+function A.others(img)
+  local b = 0
+  for _, o in pairs(R.imgs) do
+    if o ~= img and not o.dead and o.mode ~= "t" and (o.state == "up" or o.state == "queued") then
+      if (o.cls or img_class(o)) == "visible" then b = b + (o.state == "up" and (o.bytes or 0) or (o.est_bytes or 0)) end
+    end
+  end
+  return b
+end
+function A.cap(img) return math.max(0, M.storage() - A.others(img) - A.margin) end
+
+-- Does this image play in swap mode (when the cap holds it)?
+function A.wanted(img)
+  return img.mode == "a" and img.renderer == "placeholder" and M._anim_mode ~= "replace"
+    and (img.info and (img.info.frames or 1) or 1) > 1
+end
+
+-- A landing animation: the library's answer is a swap one (every distinct frame its own image). Nothing is
+-- written here that waits: all the frames are queued as one upload and the animation starts when the last of
+-- them was written.
+function A.land(img, res, m)
+  local ids_ok = {}
+  for _, id in ipairs(img.image_ids or { img.image_id }) do ids_ok[id] = true end
+  local a = { n = #res.frames, ids = {}, delays = {}, loops = res.loops or 0, attrs = {}, shown = 1 }
+  local sends, used, seen = {}, {}, {}
+  for k, f in ipairs(res.frames) do
+    local head = f.bytes:sub(1, 200)
+    local id = tonumber(head:match(",i=(%d+)"))
+    if not id or not ids_ok[id] then
+      return img_failed(img, "the library's answer for the animation names an image that was not asked for")
+    end
+    a.ids[k] = id
+    a.delays[k] = (f.delay <= 10) and 100 or f.delay
+    if not seen[id] then seen[id] = true; used[#used + 1] = id end
+    if head:find("a=t,", 1, true) then
+      -- a frame that holds a transmit: by an object (shared memory, a file) it goes at once, direct it waits
+      -- for room in the terminal's window
+      sends[#sends + 1] = { bytes = f.bytes, direct = not head:find(",t=[st],") }
+    end
+  end
+  -- the first frame's image is the animation's (the library takes the ids in order)
+  if used[1] ~= img.image_id then
+    return img_failed(img, "the library's answer for the animation does not start with its first image")
+  end
+  -- ids it did not use go back
+  local keep = {}
+  for _, id in ipairs(used) do keep[id] = true end
+  for _, id in ipairs(img.image_ids or {}) do
+    if not keep[id] then free_id(id) end
+  end
+  img.image_ids = used
+  img.anim = a
+  a.t0 = M._now_ms()
+  if not A.take(img) then
+    img.anim = nil
+    img.image_ids = { img.image_id }
+    unlink_img_names(img)
+    for _, id in ipairs(used) do if id ~= img.image_id then free_id(id) end end
+    return img_failed(img, NO_GROUP)
+  end
+  local function placed(ok)
+    if ok == nil then return end
+    if not ok then
+      -- held (no terminal shows the editor): back to sized, uploaded when one does
+      A.down(img)
+      img.image_ids = nil
+      unlink_img_names(img)
+      img.state = "sized"
+      return
+    end
+    R.stat.uploads = R.stat.uploads + 1
+    for _, u in ipairs(sends) do R.stat.terminal_bytes = R.stat.terminal_bytes + #u.bytes end
+    img.kind = "swap"
+    a.t0 = M._now_ms()          -- (the clock starts when the last frame is up)
+    img_ready(img, res.terminal_bytes)
+    if img.state == "up" and img.anim == a then
+      A.fence(img)
+      A.start_visible(img)
+    end
+  end
+  img.uploading = { img = img, list = sends, i = 1, after = placed }
+  upload_q[#upload_q + 1] = img.uploading
+  M._drain_upload_q()
+end
+
+-- the animation plays when its cells show (it is prepared for the view it is in, and the view may have gone by)
+function A.start_visible(img)
+  if not img.anim then return end
+  img.cls = img.cls or img_class(img)
+  if A.visible(img) then A.start(img) end
+end
+
+-- ── the fence ──
+--
+-- Neovim 0.12 hands the terminal's answers over. When the last frame of an upload is written, frame one's
+-- placement is made again with q=1 (an error is told, an OK is not) and a query follows (a fence, always
+-- answered OK). Answers come in order: an ENOENT for frame one before the fence's answer says the terminal
+-- evicted it while the frames came in, so it holds less than the storage thought. The storage is then 0.9 of
+-- what we believed it held, everything we have in the terminal is counted as gone (the oldest images go first,
+-- so frame one's going says every older one did), and what is in view is planned again under the lower cap.
+A.fq = { n = 0 }
+function A.fence(img)
+  if not M._apc_answers or not ui_send_target() or writes_held() then return end
+  local a = img.anim
+  A.fq.n = A.fq.n % 0xffff + 1
+  local qid = 0x4b4e00 + A.fq.n
+  A.fq.cur = { img = img, qid = qid, id = img.image_id, t0 = now_ms() }
+  -- (each escape alone, wrapped for tmux as every escape of an upload is)
+  for _, esc in ipairs({
+    ("\27_Ga=p,U=1,i=%d,p=1,c=%d,r=%d,q=1\27\\"):format(img.image_id, img.cols, img.rows),
+    ("\27_Ga=q,i=%d,s=1,v=1,f=24,t=d;AAAA\27\\"):format(qid),
+  }) do
+    if use_wrap() then tty_write(tmux_wrap(esc), "fence", { prewrapped = true }) else tty_write(esc, "fence") end
+  end
+  M._fences = (M._fences or 0) + 1
+end
+
+-- the terminal's answer to one of the fence's escapes; true when it was
+function A.fence_answer(qid, status)
+  local f = A.fq.cur
+  if not f then return false end
+  if qid == f.qid then
+    A.fq.cur = nil
+    return true
+  end
+  if qid ~= f.id then return false end
+  if not status:find("^ENOENT") then return true end
+  A.fq.cur = nil
+  local img = f.img
+  if img.dead or img.state ~= "up" or img.anim == nil then return true end
+  M._evicted_early = (M._evicted_early or 0) + 1
+  M._storage_learned = math.max(0, math.floor(R.used * 0.9))
+  delete_from_terminal(img)
+  M._forget_uploads()
+  M._sync_soon()
+  return true
+end
+
+-- Which medium an upload takes now: nil while the terminal's answer is awaited.
+-- The backend writing the terminal in local mode, and an editor with no
+-- terminal UI at all (headless: nothing could read a shared-memory object or a file), go
+-- the direct way; a terminal UI is asked once (probe_medium).
+local function medium_name()
+  if not lua_encodes() then return "direct" end
+  if medium then return medium end
+  if not terminal_ui() then return "direct" end
   return nil
+end
+
+local function bg_for(img)
+  if img.mode == "t" then return canvas_rgb() end
+  return 0
+end
+
+-- Start PREPARE for an image (sized -> queued); false when it cannot start yet.
+local function start_prepare(img)
+  if img.state ~= "sized" or img.dead then return false end
+  local lm = lib_mode()
+  if lm == "off" then return M._upload_off(img) end
+  if lm ~= "lib" then return false end
+  -- (a terminal that attached is asked its display first: drawn once, at its scale)
+  if scale_pending() then
+    SC.ask_once()
+    return false
+  end
+  local text = img.mode == "t"
+  -- (text mode makes no canvas and no upload: it asks the terminal nothing, whatever the medium would be)
+  local m = text and "direct" or medium_name()
+  if m == nil then
+    M.probe_medium()
+    return false
+  end
+  local e = entry_of(img)
+  if not e then return false end
+  local J = Job()
+  local canvas = text and 0 or (img.box.cols * (img.cell_w or M.cell_px().w)) * (img.box.rows * (img.cell_h or M.cell_px().h)) * 4
+  img.est_bytes = canvas
+  -- ids an earlier try of this image left (its frames, a job cancelled by a reset) go before new ones are taken
+  if img.image_ids then A.free_extra(img) end
+  -- (a picture of text mode takes an id as bookkeeping, the number its answer and its rows are known by: nothing of
+  -- it goes to the terminal)
+  img.image_id = img.image_id or alloc_id()
+  R.by_id[img.image_id] = img
+  if img.renderer == "kitty" then img.placement_id = img.image_id end
+  -- An animation asks the library for an image a distinct frame, as many as the cap holds (A.cap); past the cap
+  -- the library answers the replace mode, which needs the one image only. Its cells carry the animation's own
+  -- group (A.take), so it asks for no group of the image's id.
+  local swap_cap_mb, ids = 0, { img.image_id }
+  if not text and A.wanted(img) and canvas > 0 then
+    local cap = A.cap(img)
+    local mb = math.floor(cap / (1024 * 1024))
+    local room = math.min(img.info.frames or 1, math.floor(mb * 1024 * 1024 / canvas))
+    if room >= 1 then
+      swap_cap_mb = mb
+      for i = 2, room do
+        ids[i] = alloc_id()
+        R.by_id[ids[i]] = img
+      end
+      img.image_ids = ids
+      img.est_bytes = room * canvas
+    end
+  end
+  if not text and img.renderer ~= "kitty" and swap_cap_mb == 0 and not ensure_hl(img.image_id) then
+    img_failed(img, NO_GROUP)
+    return false
+  end
+  local flags = J.FLAG_VIRTUAL
+  if use_wrap() then flags = flags + J.FLAG_WRAP end
+  if img.svg and img.dark then flags = flags + J.FLAG_DARK end
+  -- an SVG with text: the faces an earlier session fetched are the library's before it draws (idempotent)
+  if img.svg then pcall(function() require("jupynvim.notebook.image_fonts").init() end) end
+  -- the terminal reads files as well as shared memory: a canvas that cannot go by shared memory goes by file
+  -- before it goes direct (text mode makes no canvas)
+  if m == "shm" and M._file_ok and not text then flags = flags + J.FLAG_FILE_OK end
+  -- text mode: the block characters of the cells, when a cell may get no group (the fixed set is
+  -- full) or an earlier answer for this picture found one that did. No session reaches the second
+  -- without the first today (the set stays full once a name is refused, and only the tests reset
+  -- it); it keeps the second ask of a picture flagged should the set ever be emptied in between
+  if text and (img.blocks or J.blocks_wanted()) then flags = flags + J.FLAG_BLOCKS end
+  local cl = M.cell_px()
+  local req = {
+    enc = img.enc or "auto", mime = img.mime or 0,
+    mode = text and "text" or (img.mode == "a" and "animate" or "static"),
+    medium = m, flags = flags,
+    cols = img.box.cols, rows = img.box.rows, cell_w = img.cell_w or cl.w, cell_h = img.cell_h or cl.h,
+    disp_w = img.box.disp_w, disp_h = img.box.disp_h, bg_rgb = bg_for(img), swap_cap_mb = swap_cap_mb,
+    ids = ids,
+  }
+  img.cell_w, img.cell_h = req.cell_w, req.cell_h
+  img.queued_at = now_ms()
+  img.state = "queued"
+  R.stat.prepares = R.stat.prepares + 1
+  local id, why = J.prepare(img.src, req, function(res, err)
+    img.job = nil
+    if img.dead or img.state ~= "queued" then
+      -- Released while it ran: what it made goes at once. A cancel that
+      -- reaches the job while it waits or runs has the library remove what it
+      -- made; one that comes after the job is done (its answer waiting to be
+      -- handed over) finds no job, and the answer arrives here with the names
+      -- of objects nothing else would remove.
+      if res and res.names then drop_names(res.names) end
+      return
+    end
+    if not res then
+      -- a source the library cannot draw
+      return img_failed(img, err or "the image could not be prepared")
+    end
+    -- (when taking it in fails, the objects its answer names go with it)
+    if not guarded(img, M._on_prepared, img, res, m) and res.names then drop_names(res.names) end
+  end, { priority = img.cls == "visible" and "visible" or "normal" })
+  if not id then
+    img.state = "sized"
+    log.warn("image PREPARE did not start: " .. tostring(why))
+    return false
+  end
+  img.job = id
+  return true
+end
+
+-- ── what an SVG's drawing learned (D17, D24) ──
+
+-- An engine for the SVGs the library's own layout does not draw as a browser does (the HTML of a foreignObject
+-- with a table, a picture or a float in it): fn(svg, w, h, cb) draws `svg` at w x h pixels and calls cb(png), the
+-- bytes of a PNG, or cb(nil) when it cannot. The library's drawing stands where there is none, or where it has
+-- nothing to give. (A web engine of its own registers here.)
+M._svg_renderer = nil
+function M.set_svg_renderer(fn)
+  assert(fn == nil or type(fn) == "function", "set_svg_renderer wants a function or nil")
+  M._svg_renderer = fn
+end
+
+-- how long the engine has to answer before the library's drawing stands
+M._ENGINE_WAIT_MS = 20000
+
+-- The answer of an SVG: the font packs its characters need are fetched (image_fonts.lua), and when its HTML held
+-- what the layout does not model, the registered engine draws the picture instead. True: the answer waits for the
+-- engine, and is landed or replaced by what it gives.
+function M._note_svg(img, res, m)
+  if res.missing then
+    pcall(function() require("jupynvim.notebook.image_fonts").want(res.missing) end)
+  end
+  local fn = M._svg_renderer
+  if not (res.beyond and fn and img.svg and not img.engine_done) then return false end
+  img.engine_done = true
+  local src = text_of(img.src)
+  if not src then return false end
+  if img.enc == "base64" then
+    local ok, raw = pcall(vim.base64.decode, src)
+    if not ok then return false end
+    src = raw
+  end
+  local done = false
+  local timer = vim.uv.new_timer()
+  local function finish(png)
+    if done then return end
+    done = true
+    if timer then pcall(timer.stop, timer); pcall(timer.close, timer); timer = nil end
+    vim.schedule(function()
+      if img.dead or img.state ~= "queued" then
+        if res.names then drop_names(res.names) end
+        return
+      end
+      if type(png) == "string" and png ~= "" then
+        -- the engine's picture is prepared like any PNG: the answer of the library goes
+        if res.names then drop_names(res.names) end
+        img.src, img.enc, img.mime, img.from_engine = png, "raw", 1, true
+        img.state = "sized"
+        R.stat.engine_renders = (R.stat.engine_renders or 0) + 1
+        start_prepare(img)
+      elseif not guarded(img, M._on_prepared, img, res, m) and res.names then
+        drop_names(res.names)
+      end
+    end)
+  end
+  timer:start(M._ENGINE_WAIT_MS, 0, function() finish(nil) end)
+  local ok, err = pcall(fn, src, img.box.disp_w, img.box.disp_h, function(png) finish(png) end)
+  if not ok then
+    log.warn("image svg renderer: " .. tostring(err))
+    finish(nil)
+  end
+  return true
+end
+
+-- A font pack has landed (image_fonts.lua): the SVGs whose drawing lacked a character it has are drawn again.
+function M._fonts_landed(bit)
+  local again = {}
+  for _, img in pairs(R.imgs) do
+    if img.svg and not img.dead and img.font_mask and math.floor(img.font_mask / 2 ^ bit) % 2 == 1 then
+      for key in pairs(img.refs) do
+        local e = R.entries[key]
+        if e and e.info then again[#again + 1] = e end
+      end
+    end
+  end
+  for _, e in ipairs(again) do
+    e.fgen = (e.fgen or 0) + 1
+    R.stat.font_refreshes = (R.stat.font_refreshes or 0) + 1
+    -- (a new image, its key holds the generation; the one that showed stays until it is up)
+    local ok, err = pcall(settle, e, e.info)
+    if not ok then log.warn("image fonts: " .. tostring(err)) end
+    schedule_refresh(e)
+  end
+  if #again > 0 then M._sync_soon() end
+end
+
+-- the answer of a PREPARE: write it
+function M._on_prepared(img, res, m)
+  -- the packs this drawing lacked, kept until the next answer (M._fonts_landed reads it; the image itself is
+  -- taken in below like any other)
+  img.font_mask = res.missing
+  if (res.missing or res.beyond) and M._note_svg(img, res, m) then return end
+  if res.text then
+    local J = Job()
+    -- room in the pool of groups for this picture's colour pairs: pictures
+    -- further from the window give theirs up first
+    evict_text(res, img)
+    -- A cell no group is left for is the character of the answer's byte for it; an answer made without the
+    -- characters (the table's state was not known when it was asked) is asked for once more with them, over
+    -- the same canvas. A flagged answer always holds them, so a second ask that still has none ends here.
+    local rows, hold = J.text_rows(res)
+    if rows == nil then
+      if img.blocks then return img_failed(img, "the text answer holds no block characters") end
+      img.blocks = true
+      img.state = "sized"
+      start_prepare(img)
+      return
+    end
+    img.text, img.text_rows, img.tx_hold = true, rows, hold
+    -- Drawn from the fixed set for want of room (both pixels of every cell,
+    -- 4 bits a channel): sync_view asks for it again once its pairs fit.
+    img.tx_split = hold == nil
+    img.tx_pairs = select(2, J.text_need(res))
+    img.tx_redo = nil
+    img.rowcache = nil
+    img.renderer = "text"
+    return img_ready(img, 0)
+  end
+  img.names = res.names
+  keep_names(res.names or {})
+  local first = res.frames[1]
+  if not first then return img_failed(img, "the library made no image") end
+  if res.kind == "swap" then return A.land(img, res, m) end
+  -- (an image that is not an animation in swap mode names its id in the colour of its own group; an
+  -- animation planned for swap that the library answered in replace mode or as a picture has none yet)
+  if img.renderer ~= "kitty" and not ensure_hl(img.image_id) then
+    unlink_img_names(img)
+    return img_failed(img, NO_GROUP)
+  end
+  if img.image_ids then A.free_extra(img) end
+  img.kind = res.kind
+  local function placed(ok)
+    if ok == nil then return end   -- no room yet: queued
+    if not ok then
+      -- held (no terminal shows the editor): back to sized, uploaded when one does
+      unlink_img_names(img)
+      img.state = "sized"
+      return
+    end
+    R.stat.uploads = R.stat.uploads + 1
+    R.stat.terminal_bytes = R.stat.terminal_bytes + #first.bytes
+    if res.kind == "replace" then
+      img.frames, img.delays, img.loops = {}, {}, res.loops
+      for k, f in ipairs(res.frames) do
+        img.frames[k] = f.bytes
+        local d = f.delay
+        img.delays[k] = (d <= 10) and 100 or d
+      end
+    end
+    img_ready(img, res.terminal_bytes)
+    if res.kind == "replace" and #img.frames > 1 then
+      local key = next(img.keys)
+      if key then start_animation(img, key) end
+    end
+  end
+  if res.kind == "replace" then
+    -- replace mode: the first frame goes up as a PNG of the canvas (the kitty renderer places it at the
+    -- screen position it is given, so only the image goes: no virtual placement)
+    if img.renderer == "kitty" then
+      kitty_call_async("kitty_transmit_only", { image_id = img.image_id, png_b64 = first.bytes })
+    else
+      kitty_call_async("kitty_transmit_virtual", { image_id = img.image_id, png_b64 = first.bytes, cols = img.box.cols, rows = img.box.rows })
+    end
+    return placed(true)
+  end
+  -- (an answer that names no object is a direct upload whatever was asked: a canvas that did not fit in shared
+  -- memory or in a file, and it is paced as one)
+  local r = send_upload(img, first.bytes, #(res.names or {}) == 0)
+  if r == nil then
+    upload_q[#upload_q + 1] = { img = img, bytes = first.bytes, after = placed }
+    return
+  end
+  placed(r)
+end
+
+-- Uploads that waited for room go as the terminal makes it, in the order they were asked: a single direct
+-- upload ({ img, bytes, after }) or an animation's frames ({ img, list, i, after }: each { bytes, direct },
+-- the object ones at once, the direct ones when the window has room; after(true) when the last was
+-- written, after(false) when the writes were held).
+local function drain_upload_q()
+  while upload_q[1] do
+    local u = upload_q[1]
+    if u.img.dead or u.img.state ~= "queued" then
+      table.remove(upload_q, 1)
+      if u.img.uploading == u then u.img.uploading = nil end
+    elseif u.list then
+      local r = true
+      while u.i <= #u.list do
+        local f = u.list[u.i]
+        r = send_upload(u.img, f.bytes, f.direct)
+        if r ~= true then break end
+        u.img.uploaded = true      -- (the terminal holds a frame: a delete must reach it)
+        u.i = u.i + 1
+      end
+      if r == nil then return end   -- no room yet: the rest waits
+      table.remove(upload_q, 1)
+      u.img.uploading = nil
+      guarded(u.img, u.after, r)
+    else
+      local r = send_upload(u.img, u.bytes, true)
+      if r == nil then return end
+      table.remove(upload_q, 1)
+      guarded(u.img, u.after, r)
+    end
+  end
+end
+M._drain_upload_q = drain_upload_q
+
+-- ── lazy loading (D11) ──
+M._sync_token = 0
+
+-- One sync_view on the next turn of the loop for everything that asks for one before it runs: the probes of one
+-- render (one an image), the answers of the terminal, a change of medium or scale. Each sync_view asks the view of
+-- every image near the windows, so one each would cost the open of a notebook the square of its images.
+-- (R.sync_due: one is on its way; the module has no room for another local)
+function M._sync_soon()
+  if R.sync_due then return end
+  R.sync_due = true
+  vim.schedule(function()
+    R.sync_due = false
+    pcall(M.sync_view)
+  end)
+end
+
+-- Which entries are in view, near it, far: prepare the first two kinds,
+-- visible ones first, and keep the terminal under its storage limit. Nothing
+-- while writes are held.
+function M.sync_view()
+  if next(R.entries) == nil then return end
+  if writes_held() then
+    -- no terminal shows the editor: no animation runs, none sends anything (M._ui_changed starts them again)
+    A.stop_all()
+    return
+  end
+  M._sync_token = M._sync_token + 1
+  local classes, vis, near = {}, {}, {}
+  local t = now_ms()
+  for _, img in pairs(R.imgs) do img.cls, img.dist, img.dist_due = nil, nil, nil end
+  -- (while the views are asked, render.lua finds each cell's place in its
+  -- notebook from one map per notebook instead of a search per image)
+  M._view_pass = M._sync_token
+  -- the cells each group's finder names near a window; false: ask every entry of that group
+  local near_cells = {}
+  for name, finder in pairs(R.view_groups) do
+    local ok, cells = pcall(finder)
+    near_cells[name] = ok and type(cells) == "table" and cells or false
+  end
+  -- (the stand-ins in view or near it are fetched, those in view first: image_fetch.lua; one far is not)
+  local F
+  for _, e in pairs(R.entries) do
+    local img = e.img
+    if img and not img.dead then
+      local c, d
+      local cells = e.group ~= nil and near_cells[e.group]
+      if cells and e.cell ~= nil and not cells[e.cell] then
+        -- (its distance is asked only when an eviction orders the images out of view: M._settle_dist)
+        c = "far"
+        img.dist_due = true
+      else
+        c, d = view_of(e)
+      end
+      local cur = img.cls
+      if not cur or class_rank(c) > class_rank(cur) then
+        img.cls, img.dist = c, d
+      elseif c == cur and d and (not img.dist or d < img.dist) then
+        img.dist = d
+      end
+    elseif e.lazy ~= nil and not e.failed then
+      local c, d
+      local cells = e.group ~= nil and near_cells[e.group]
+      if cells and e.cell ~= nil and not cells[e.cell] then c = "far" else c, d = view_of(e) end
+      e.cls = c
+      if c == "visible" or c == "near" then
+        if not F then F = R.fetcher(); F.begin() end
+        F.want(e, c, d)
+      end
+    end
+  end
+  if F then F.done() elseif package.loaded["jupynvim.notebook.image_fetch"] then R.fetcher().begin(); R.fetcher().done() end
+  M._view_pass = nil
+  -- the animations in view run and the others do not
+  A.sync()
+  -- text mode: the slots of its pool the pictures in view hold, those the
+  -- pictures far from the window hold, and the pictures in view drawn from
+  -- the fixed set
+  local held_vis, held_far, split = 0, 0, nil
+  for _, img in pairs(R.imgs) do
+    local c = img.cls
+    if c then
+      classes[img] = c
+      if c == "visible" or c == "near" then img.last_near = t end
+      if img.state == "sized" and not img.missing and not img.refused then
+        if c == "visible" then vis[#vis + 1] = img elseif c == "near" then near[#near + 1] = img end
+      end
+      if img.state == "up" and img.tx_hold then
+        if c == "visible" then held_vis = held_vis + #img.tx_hold
+        elseif c == "far" then held_far = held_far + #img.tx_hold end
+      elseif c == "visible" and img.state == "up" and img.tx_split then
+        split = split or {}
+        split[#split + 1] = img
+      end
+    end
+  end
+  -- What the terminal holds, and what is on its way there, stays under the
+  -- budget. Images in view always come: room is made for them first (far
+  -- images go before near ones, the one unseen for longest first); an image
+  -- near the window only comes while there is room, the nearest first.
+  local function canvas_of(img)
+    if img.mode == "t" then return 0 end
+    local cl = M.cell_px()
+    local c = img.box.cols * cl.w * img.box.rows * cl.h * 4
+    -- an animation in swap mode takes the cap, or its frames when they are fewer
+    if A.wanted(img) then c = math.max(c, math.min((img.info.frames or 1) * c, A.cap(img))) end
+    return c
+  end
+  -- the slots of text mode's pool a picture takes at most: its colour pairs
+  -- when it was drawn before, else one a cell
+  local function slots_of(img)
+    if img.mode ~= "t" then return 0 end
+    return img.tx_pairs or img.box.cols * img.box.rows
+  end
+  local budget = M.budget()
+  -- with an animation in view the others make room for it up to the storage less its margin
+  for _, img in pairs(R.imgs) do
+    if (img.anim or (img.state == "sized" and A.wanted(img))) and img.cls == "visible" then
+      budget = math.max(budget, M.storage() - A.margin)
+      break
+    end
+  end
+  local need = 0
+  for _, img in ipairs(vis) do need = need + canvas_of(img) end
+  local on_way = 0
+  for _, img in pairs(R.imgs) do if img.state == "queued" then on_way = on_way + (img.est_bytes or 0) end end
+  evict_to(math.max(budget - need - on_way, 0), classes)
+  for _, img in ipairs(vis) do start_prepare(img) end
+  -- what is on its way now, the visible images just started included
+  local committed, slots_on_way = R.used, 0
+  for _, img in pairs(R.imgs) do
+    if img.state == "queued" then
+      committed = committed + (img.est_bytes or 0)
+      slots_on_way = slots_on_way + slots_of(img)
+    end
+  end
+  table.sort(near, comes_first)
+  local slots_free
+  for _, img in ipairs(near) do
+    local c, sl = canvas_of(img), slots_of(img)
+    if sl > 0 and slots_free == nil then
+      -- (a picture that lands near the window takes the slots of those far
+      -- from it, so theirs count as room)
+      local ok, room = pcall(function() return Job().text_room() end)
+      slots_free = (ok and room or 0) + held_far - slots_on_way
+    end
+    if committed + c <= budget and (sl == 0 or sl <= slots_free) then
+      if start_prepare(img) then
+        committed = committed + c
+        if sl > 0 then slots_free = slots_free - sl end
+      end
+    end
+  end
+  -- A picture of text mode in view that was drawn from the fixed set because
+  -- the pool was full is drawn again, in its exact colours, once the pictures
+  -- in view leave room for its pairs (what it shows stays until then); at
+  -- most once a second for one picture.
+  for _, img in ipairs(split or {}) do
+    local ok, g = pcall(function() return Job().text_groups() end)
+    if ok and img.tx_pairs and img.tx_pairs <= g.cap - (g.lent or 0) - held_vis and t - (img.tx_redo_at or -1e18) >= 1000 then
+      img.tx_redo_at, img.tx_redo = t, true
+      img.state = "sized"
+      start_prepare(img)
+    end
+  end
+end
+
+-- the probe an entry registered, as on_screen asks it
+function M._entry_view(key)
+  local e = R.entries[key]
+  if not e or not e.view then return nil end
+  return view_of(e)
+end
+
+-- ── what changes the pictures ──
+
+M._got_query_answer = got_query_answer
+
+-- the terminal holds none of our images any more (a clear-all was held, or a
+-- different terminal attached): every uploaded image counts as not sent, and
+-- the ones in view or near it are prepared again
+function M._forget_uploads()
+  for _, img in pairs(R.imgs) do
+    -- (a picture of text mode that is up is rows of text: the terminal holds
+    -- nothing of it, so there is nothing to send again)
+    if (img.state == "up" and not img.text_rows) or img.state == "queued" then
+      if img.job then pcall(Job().cancel, img.job); img.job = nil end
+      -- (an animation's clock runs on: each of its frames carries the whole
+      -- picture, and the upload that follows puts the first one back)
+      if img.state == "up" then note_used(img, -(img.bytes or 0)) end
+      A.down(img)
+      img.uploading = nil
+      unlink_img_names(img)
+      -- a direct placement belongs to the terminal that had it
+      if img.renderer == "kitty" then img.placed_row, img.placed_col, img.pending_place = nil, nil, nil end
+      img.state, img.uploaded = "sized", nil
+      img.cls = nil
+    end
+  end
+  upload_q = {}
+end
+
+-- a terminal UI attached (at start-up, or another terminal after a :detach):
+-- its cell size and display, the medium it reads, and nothing of ours in it
+function M._ui_enter()
+  M._storage_learned = nil
+  A.fq.cur = nil
+  M._forget_uploads()
+  if M.read_cell() then M._refresh_all() end
+  M.ask_scale(true)
+  if medium ~= nil or probe then M.set_medium(nil) end
+  medium = nil
+  if lua_encodes() then pcall(M.probe_medium) end
+  M._sync_soon()
+end
+
+-- A change of colour scheme, palette or 'background': every SVG is drawn again
+-- for the side the canvas now shows; the new picture replaces the old one when
+-- it is up, which is then freed.
+function M._scheme_changed()
+  local before = dark_cache
+  dark_cache = nil
+  -- (no image: nothing to draw again, and nothing is asked)
+  if next(R.entries) == nil then return end
+  local now = M.dark()
+  if before == nil or before == now then
+    -- text mode composites over the canvas colour, which a colour scheme moves too
+    local any_text = false
+    for _, e in pairs(R.entries) do if e.renderer == "text" then any_text = true; break end end
+    if not any_text then return end
+  end
+  for _, e in pairs(R.entries) do
+    -- (a stand-in has no picture yet: the scheme is taken when its bytes come)
+    if e.src and e.lazy == nil and (e.renderer == "text" or (e.info and e.info.format == 6)) then
+      e.scheme = nil  -- forces the next request to settle again
+      if e.info then
+        settle(e, e.info)
+        schedule_refresh(e)
+      end
+    end
+  end
+  M._sync_soon()
+end
+
+-- the counters :JupynvimRenderStats and :checkhealth show
+function M.stats()
+  local n_up, n_sized, n_failed = 0, 0, 0
+  for _, img in pairs(R.imgs) do
+    if img.state == "up" then n_up = n_up + 1 elseif img.state == "failed" then n_failed = n_failed + 1
+    else n_sized = n_sized + 1 end
+  end
+  local cl = M.cell_px()
+  return {
+    uploads = R.stat.uploads, terminal_bytes = R.stat.terminal_bytes, storage = R.used, budget = M.budget(),
+    storage_limit = M.storage(), evictions = R.stat.evictions, medium = medium or "unknown",
+    cell_w = cl.w, cell_h = cl.h, cell_exact = cl.exact, scale = M.device_scale(),
+    scheme = M.dark() and "dark" or "light", images = n_up, waiting = n_sized, failed = n_failed,
+    entries = (function() local n = 0 for _ in pairs(R.entries) do n = n + 1 end return n end)(),
+    prepares = R.stat.prepares, probes = R.stat.probes, refreshes = R.stat.refreshes,
+  }
+end
+function M.reset_image_stats()
+  R.stat = { uploads = 0, terminal_bytes = 0, evictions = 0, prepares = 0, probes = 0, refreshes = 0 }
+end
+
+-- ── the old entry points ──
+
+-- Is the image the caller would ask for already uploaded for this key?
+function M.is_cached(key, src, renderer)
+  local e = R.entries[key]
+  if not e or e.src ~= src then return false end
+  local img = e.img
+  return img ~= nil and img.state == "up" and (renderer == nil or e.renderer == (renderer == "chafa" and "text" or renderer))
+end
+
+-- `src` is an image value as the model holds it (raw bytes, an SVG's text) or
+-- base64 text. request, then upload at once whatever is in view; callback(id)
+-- when the terminal has it (nil when it cannot).
+function M.ensure_transmitted(cell_id, src, callback, opts)
+  opts = opts or {}
+  local rd = opts.renderer
+  if rd == "chafa" then rd = "text" end
+  local box = M.request(cell_id, src, { mime = opts.mime, enc = opts.enc, meta = opts.meta, max_cols = opts.max_cols,
+    renderer = rd, view = opts.view, refresh = opts.refresh })
+  local e = R.entries[cell_id]
+  if not e then callback(nil); return end
+  -- (waiting for the library or the scale, or read on a worker: the
+  -- callback goes with the image the entry gets, see M._flush_after)
+  e.after = callback
+  M._flush_after(e)
+end
+
+-- An old entry point's callback, once its entry knows its image: called with
+-- the id when the terminal has it (nil when it cannot), kept by the image
+-- until then.
+function M._flush_after(e)
+  local cb = e.after
+  if not cb or e.waiting or e.probing then return end
+  e.after = nil
+  local img = e.img
+  if not img or img.dead or img.missing or e.failed or e.refused then return cb(nil) end
+  if img.state == "up" then return cb(img.image_id) end
+  if img.state == "failed" then return cb(nil) end
+  img.callbacks = img.callbacks or {}
+  img.callbacks[#img.callbacks + 1] = cb
+  if img.state == "sized" then start_prepare(img) end
+end
+
+
+-- ── without the library: the image goes up as the PNG it is ──
+function M._upload_off(img)
+  if img.missing or img.refused or not img.b64 then return false end
+  -- no terminal shows the editor: nothing is written; the image stays `sized`
+  -- and goes up when one does (sync_view), if it is in view or near it
+  if writes_held() then return false end
+  local id = img.image_id or alloc_id()
+  img.image_id = id
+  R.by_id[id] = img
+  if img.renderer == "kitty" then img.placement_id = id end
+  if img.renderer ~= "kitty" and not ensure_hl(id) then
+    img_failed(img, NO_GROUP)
+    return false
+  end
+  local _, terr = kitty_call_sync(img.renderer == "kitty" and "kitty_transmit_only" or "kitty_transmit_virtual", {
+    image_id = id, png_b64 = img.b64, cols = img.box.cols, rows = img.box.rows,
+  })
+  if terr then
+    log.warn(string.format("placeholder: id=%d transmit FAILED: %s", id, tostring(terr)))
+    img_failed(img, tostring(terr))
+    return false
+  end
+  img.state = "up"
+  -- one-time cleanup: drop any anonymous placements this image id may have
+  -- accumulated in the terminal, leaving exactly the explicit p=1 placement
+  if not img.sent_once and img.renderer ~= "kitty" then
+    kitty_call_async("kitty_place_virtual", { image_id = id, cols = img.box.cols, rows = img.box.rows })
+  end
+  img.sent_once = true
+  R.stat.uploads = R.stat.uploads + 1
+  img_ready(img, #img.b64)
+  return true
 end
 
 function M.placement_cols(cell_id)
@@ -1865,8 +4950,15 @@ function M.place_at_screen_row(cell_id, screen_row, screen_col, rows, cols)
   local p = placements[cell_id]
   if not p then return end
   if p.placed_row then return end  -- already placed; don't move
+  if p.state ~= "up" or not p.image_id then
+    -- not in the terminal yet (waiting to be prepared, or held): the newest
+    -- place asked for goes out right after the image does
+    p.pending_place = { screen_row = screen_row, screen_col = screen_col, rows = rows, cols = cols }
+    p.placed_row, p.placed_col = screen_row, screen_col
+    return
+  end
   local _, perr = kitty_call_sync("kitty_place", {
-    image_id = p.image_id, placement_id = p.placement_id,
+    image_id = p.image_id, placement_id = p.image_id,
     cols = cols, rows = rows,
     screen_row = screen_row, screen_col = screen_col,
   })
@@ -1920,12 +5012,17 @@ function M.reassert_virtual_placements()
       end))
     end
   end
+  local seen = {}
   for key, p in pairs(placements) do
-    if p.renderer == "placeholder" and p.cols and p.rows and not p.timer
+    if not seen[p] and p.state == "up" and p.renderer == "placeholder" and p.cols and p.rows and (not p.timer or p.anim)
        and (p.placed_gen ~= M._place_gen or (heal and on_screen(key))) then
-      kitty_call_async("kitty_place_virtual", {
-        image_id = p.image_id, cols = p.cols, rows = p.rows,
-      })
+      seen[p] = true
+      -- (an animation in swap mode holds an image for each distinct frame, each with its own placement)
+      for _, id in ipairs(p.image_ids or { p.image_id }) do
+        kitty_call_async("kitty_place_virtual", {
+          image_id = id, cols = p.cols, rows = p.rows,
+        })
+      end
       p.placed_gen = M._place_gen
       M._place_writes = (M._place_writes or 0) + 1
     end
@@ -1934,13 +5031,7 @@ end
 
 function M.clear_for_cell(cell_id)
   visible_probe[cell_id] = nil
-  -- a refused key has no placement, so this comes before the early return
-  refused[cell_id] = nil
-  local p = placements[cell_id]
-  if not p then return end
-  stop_timer(p)
-  kitty_call_async("kitty_clear_image", { image_id = p.image_id })
-  placements[cell_id] = nil
+  M.release(cell_id)
 end
 
 -- The owner of a code cell's image outputs is that cell in one notebook
@@ -1951,11 +5042,26 @@ function M.output_owner(buf, cell_id) return tostring(buf) .. "\31" .. tostring(
 -- Registry key of a code cell's image output, one per output. The owner is
 -- recorded rather than parsed back out of the key, because nothing stops a
 -- cell id from looking like another cell's id plus a suffix.
-local key_owner = {}
 function M.output_key(owner, idx)
   local key = tostring(owner) .. "\31out" .. tostring(idx)
   key_owner[key] = owner
+  -- (and by owner: a render clears each cell's gone outputs, and a walk of every key for each cell was the square
+  -- of the outputs of a notebook at each render)
+  local keys = R.by_owner[owner]
+  if not keys then keys = {}; R.by_owner[owner] = keys end
+  keys[key] = true
   return key
+end
+
+-- a key is no output any more
+function M._forget_output_key(key)
+  local owner = key_owner[key]
+  key_owner[key] = nil
+  local keys = owner ~= nil and R.by_owner[owner]
+  if keys then
+    keys[key] = nil
+    if next(keys) == nil then R.by_owner[owner] = nil end
+  end
 end
 
 -- Is `key` still one of a cell's current image outputs? A local transmit
@@ -1968,29 +5074,58 @@ function M.is_output_key_live(key) return key_owner[key] ~= nil end
 -- Returns the keys it cleared.
 function M.clear_outputs_for_cell(owner, keep)
   local cleared = {}
-  for key, o in pairs(key_owner) do
-    if o == owner and not (keep and keep[key]) then
+  local keys = R.by_owner[owner]
+  if not keys then return cleared end
+  local list = {}
+  for key in pairs(keys) do list[#list + 1] = key end
+  for _, key in ipairs(list) do
+    if key_owner[key] ~= owner then
+      keys[key] = nil
+    elseif not (keep and keep[key]) then
       M.clear_for_cell(key)
-      key_owner[key] = nil
+      M._forget_output_key(key)
       cleared[#cleared + 1] = key
     end
   end
+  if next(keys) == nil and R.by_owner[owner] == keys then R.by_owner[owner] = nil end
   return cleared
 end
 
 function M.clear_all()
+  for _, img in pairs(R.imgs) do destroy_img(img, false) end
+  for key in pairs(R.entries) do R.entries[key] = nil end
   for k, p in pairs(placements) do
     stop_timer(p)
     placements[k] = nil
   end
   for k in pairs(key_owner) do key_owner[k] = nil end
+  R.by_owner = {}
   for k in pairs(visible_probe) do visible_probe[k] = nil end
-  for k in pairs(refused) do refused[k] = nil end
+  upload_q = {}
+  R.used = 0
   kitty_call_async("kitty_clear_all", {})
 end
 
 -- Backwards-compat alias. init.lua and other call sites use Image.delete_all().
 M.delete_all = M.clear_all
+
+-- The renderer was changed (:JupynvimImageMode): every image the plugin holds goes, one delete to the terminal for
+-- each that is in it (a picture of text mode is in none) and every id comes back, and the registry is empty:
+-- the notebooks ask again, and each image is made for the renderer now chosen. Unlike clear_all it deletes only
+-- what this plugin put in the terminal, not every image there is on the screen.
+function M.reset_renderer()
+  for _, img in pairs(R.imgs) do destroy_img(img) end
+  for key in pairs(R.entries) do R.entries[key] = nil end
+  for k, p in pairs(placements) do
+    stop_timer(p)
+    placements[k] = nil
+  end
+  for k in pairs(key_owner) do key_owner[k] = nil end
+  R.by_owner = {}
+  for k in pairs(visible_probe) do visible_probe[k] = nil end
+  upload_q = {}
+  R.used = 0
+end
 
 -- Clear all VISIBLE placements but keep image data in kitty's cache. Used on
 -- notebook open to wipe stray direct placements left behind by file
@@ -2000,16 +5135,31 @@ M.delete_all = M.clear_all
 -- re-creates them when it next reads the placeholder chars on screen.
 -- Gif animation isn't disturbed because its image bytes survive.
 function M.clear_visible_placements()
+  -- (text mode has no placement of ours to clear, and on a terminal without graphics a command is only noise)
+  if renderer_now() == "text" then return end
   kitty_call_async("kitty_clear_visible", {})
   M.invalidate_placements()
 end
 
 function M.supported()
-  -- Require a TTY (interactive nvim) and Kitty-compat terminal.
-  if not vim.env.TERM then return false end
-  local term = (vim.env.TERM_PROGRAM or "") .. " " .. (vim.env.TERM or "")
-  if term:lower():find("ghostty") or term:lower():find("kitty") then return true end
-  if vim.env.KITTY_WINDOW_ID or vim.env.GHOSTTY_RESOURCES_DIR then return true end
+  -- (a fast event, a timer's or a pipe's callback, may not read the environment: the answer of the last look
+  -- stands, and a terminal never looked at is taken to have graphics)
+  if vim.in_fast_event() then return M._supported_last ~= false end
+  M._supported_last = M._supported_now()
+  return M._supported_last
+end
+
+-- Require a TTY (interactive nvim) and Kitty-compat terminal.
+-- (the process's environment, which vim.env reads and writes too, read
+-- through getenv(3): every image request asks, and vim.env's reads cost
+-- several times as much)
+function M._supported_now()
+  local getenv = os.getenv
+  local t = getenv("TERM")
+  if not t then return false end
+  local term = ((getenv("TERM_PROGRAM") or "") .. " " .. t):lower()
+  if term:find("ghostty", 1, true) or term:find("kitty", 1, true) then return true end
+  if getenv("KITTY_WINDOW_ID") or getenv("GHOSTTY_RESOURCES_DIR") then return true end
   return false
 end
 
@@ -2055,9 +5205,12 @@ function M.attach(client, tty_path)
 end
 
 -- What the terminal missed while writes were held, sent once a terminal
--- shows the editor again: the deletes, then every image whose transmit was
--- held, then the direct placements held. A playing gif is left to its next
--- frame in view (M._catch_up).
+-- shows the editor again: the deletes, and the direct placements held. No
+-- image is sent again from here: an upload whose write was held went back to
+-- `sized` (M._on_prepared), and what is in view or near it is prepared and
+-- sent by sync_view, direct uploads through the stream window (frame_room).
+-- A held clear-all took the terminal's images, so those count as not sent.
+-- A playing gif is left to its next frame in view (M._catch_up).
 local function replay_held()
   local h = held
   held = no_held()
@@ -2065,26 +5218,11 @@ local function replay_held()
   elseif h.visible then kitty_call_async("kitty_clear_visible", {}) end
   for id in pairs(h.deletes) do kitty_call_async("kitty_clear_image", { image_id = id }) end
   for _, p in pairs(placements) do
-    if h.images[p.image_id] then
-      if p.timer then
-        p.stale = true
-      elseif p.b64 and p.renderer == "placeholder" and p.cols and p.rows then
-        M._resent_n = (M._resent_n or 0) + 1
-        kitty_call_async("kitty_transmit_virtual", {
-          image_id = p.image_id, png_b64 = p.b64, cols = p.cols, rows = p.rows,
-        })
-        p.placed_gen = M._place_gen
-      elseif p.b64 and p.renderer == "kitty" then
-        M._resent_n = (M._resent_n or 0) + 1
-        kitty_call_async("kitty_transmit_only", { image_id = p.image_id, png_b64 = p.b64 })
-        -- placed again below when its placement was held too, else by the
-        -- next render
-        if not h.places[p.image_id] then p.placed_row, p.placed_col = nil, nil end
-      end
-    end
     local place = h.places[p.image_id]
     if place and p.renderer == "kitty" then kitty_call_async("kitty_place", place) end
   end
+  if h.all then M._forget_uploads() end
+  M._sync_soon()
 end
 
 -- A UI attached or left (ev "enter" or "leave"), or the editor was
@@ -2107,6 +5245,8 @@ function M._ui_changed(ev, chan)
   local now_held = writes_held()
   local resumed = was_held and not now_held
   was_held = now_held
+  -- no terminal shows the editor (:detach, CTRL-Z): no animation runs until one does
+  if now_held then A.stop_all() end
   local attached = ev == "enter" and ui_send_target()
   if M._had_ui and not M._remote_mode and lua_writes_reach_terminal() then
     M._remote_mode = true
@@ -2115,12 +5255,14 @@ function M._ui_changed(ev, chan)
     end
     log.info("kitty: a terminal UI attached; escapes now encoded in Lua and written by tty_write")
   end
+  if ev == "enter" and tty then M._ui_enter() end
   if not (attached or resumed) then return end
   M.invalidate_placements()
   if resumed then replay_held() end
   vim.schedule(function()
     pcall(M.reassert_virtual_placements)
     pcall(M._catch_up)
+    pcall(M.sync_view)
   end)
 end
 local aug = vim.api.nvim_create_augroup("jupynvim_image_ui", { clear = true })
@@ -2147,7 +5289,14 @@ vim.api.nvim_create_autocmd("VimSuspend", {
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = aug,
   nested = true,
-  callback = function() M._leaving = true; drain_acks(true) end,
+  callback = function()
+    M._leaving = true
+    -- every shared-memory object and file still named here goes with the editor, and the objects of a
+    -- question still in flight
+    pcall(M._sweep, true)
+    pcall(PR.cancel)
+    drain_acks(true)
+  end,
 })
 vim.api.nvim_create_autocmd("VimResume", {
   group = aug,
@@ -2176,7 +5325,17 @@ vim.api.nvim_create_autocmd("TermResponse", {
     local d = ev.data
     local seq = type(d) == "table" and d.sequence or d
     if type(seq) ~= "string" then return end
-    if seq:find("^\27P>|") then got_mark(); return end
+    if seq:find("^\27_G") then pcall(M._got_query_answer, seq); return end
+    if seq:find("^\27P>|") then
+      local was = M._xtversion
+      M._xtversion = seq:match("^\27P>|([^\27]*)") or M._xtversion
+      -- what is learned of the cell is kept under the terminal's name, and the name is only known now: the cell
+      -- the window gives is learned under it too, so that a resize that leaves two candidates (a short window
+      -- with leftover pixels) finds it (G4-004)
+      if M._xtversion ~= was and M.read_cell() then M._refresh_all() end
+      got_mark()
+      return
+    end
     if seq:find("^\27%]11;") then
       if #acks > 0 and mark_due == 0 and not M._mark_off then mark_wanted = true; send_marker() end
       return
@@ -2189,7 +5348,32 @@ vim.api.nvim_create_autocmd("TermResponse", {
 })
 vim.api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter", "TabEnter" }, {
   group = aug,
-  callback = function() if next(placements) then pcall(M._catch_up) end end,
+  callback = function()
+    if next(placements) then pcall(M._catch_up) end
+    pcall(M.sync_view)
+  end,
 })
+-- the window changed size: images in view or near it change with it
+vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+  group = aug,
+  callback = function(ev)
+    if ev.event == "VimResized" and M.read_cell() then M._refresh_all() end
+    pcall(M.sync_view)
+  end,
+})
+-- back from another window of the desktop: the display (and so the scale)
+-- may be another, and the terminal's cell size may have changed
+vim.api.nvim_create_autocmd("FocusGained", {
+  group = aug,
+  callback = function()
+    if M.read_cell() then M._refresh_all() end
+    M.ask_scale()
+    pcall(M.sync_view)
+  end,
+})
+-- the colour scheme decides which side of a theme-aware SVG shows (D27)
+vim.api.nvim_create_autocmd({ "ColorScheme" }, { group = aug, callback = function() M._groups_again(); M._scheme_changed() end })
+vim.api.nvim_create_autocmd("OptionSet", { group = aug, pattern = "background", callback = function() M._scheme_changed() end })
+vim.api.nvim_create_autocmd("User", { group = aug, pattern = "JupynvimPalette", callback = function() M._scheme_changed() end })
 
 return M

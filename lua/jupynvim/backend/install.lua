@@ -1575,7 +1575,7 @@ function M.run_lib(plugin, opts)
   end)
   if not ok then res, why = false, tostring(res) end
   if not res then
-    vim.notify(("jupynvim: libjupynvim not installed (%s); everything works without it"):format(tostring(why)),
+    vim.notify(("jupynvim: libjupynvim not installed (%s); the editor works without it, with PNG images only"):format(tostring(why)),
       vim.log.levels.WARN)
   end
   return res, why

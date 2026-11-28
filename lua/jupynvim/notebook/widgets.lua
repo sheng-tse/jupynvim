@@ -28,6 +28,8 @@ local log = require("jupynvim.log")
 -- the records of an output's text (rows and their colors); the module needs neither
 -- the notebook module nor the library at load
 local OT = require("jupynvim.notebook.outtext")
+-- the image types an output can carry and the one that picks among them
+local Image = require("jupynvim.notebook.image")
 
 local W = {}
 
@@ -440,7 +442,6 @@ local CSS = { black = "000000", white = "ffffff", red = "ff0000", green = "00800
   cyan = "00ffff", magenta = "ff00ff", pink = "ffc0cb", brown = "a52a2a", lime = "00ff00",
   navy = "000080", teal = "008080", olive = "808000", maroon = "800000", silver = "c0c0c0",
   gold = "ffd700", lightgreen = "90ee90" }
-local IMAGE_MIMES = { "image/gif", "image/png", "image/jpeg" }
 local BLOCK_CLOSE = { p = true, div = true, li = true, tr = true, h1 = true, h2 = true, h3 = true,
   h4 = true, h5 = true, h6 = true }
 local ENTITY = { lt = "<", gt = ">", amp = "&", quot = '"', apos = "'", nbsp = "\194\160" }
@@ -1208,16 +1209,11 @@ local function render_child(ctx, ref, depth)
 end
 
 local function collect_images(ctx, id, j, o)
-  local data = o.data
-  if type(data) ~= "table" then return end
-  for _, m in ipairs(IMAGE_MIMES) do
-    local v = data[m]
-    if type(v) == "table" then v = table.concat(v, "") end
-    if type(v) == "string" and v ~= "" then
-      ctx.images[#ctx.images + 1] = { suffix = id .. "." .. j, b64 = v, mime = m }
-      return
-    end
-  end
+  local m, v = Image.first_image(o.data)
+  if not m then return end
+  local meta = type(o.metadata) == "table" and o.metadata[m] or nil
+  ctx.images[#ctx.images + 1] = { suffix = id .. "." .. j, src = v, mime = m,
+                                  meta = type(meta) == "table" and meta or nil }
 end
 
 -- Every row of a record appended to rows, and its reference to refs.
@@ -1503,7 +1499,7 @@ function W.view_block(nb, cell, o, cap)
   return block
 end
 
--- The Output widget images under a view output, in order: { suffix, b64, mime }
+-- The Output widget images under a view output, in order: { suffix, src, mime, meta }
 -- (suffix is the model id and the 1-based index in its outputs). Cached per output
 -- table and widget revision of the cell: view_block fills the cache when the cell is
 -- built, and a walk of the images alone (no text) answers any other revision asked
@@ -1589,6 +1585,18 @@ function W.export(sid)
       end
     end
     local state = state_without_buffers(entry)
+    -- an Output widget's stream text in the notebook's form, not the one its store keeps
+    -- (notebook/outtext.lua model_text): the copy is made from the outputs that store knows
+    local outs = entry.name == OUTPUT_MODEL and nn(entry.state.outputs)
+    if type(outs) == "table" and type(state.outputs) == "table" then
+      local OT = require("jupynvim.notebook.outtext")
+      for j, o in ipairs(outs) do
+        local c = state.outputs[j]
+        if type(o) == "table" and type(c) == "table" and o.output_type == "stream" then
+          c.text = vim.deepcopy(OT.model_text(o))
+        end
+      end
+    end
     out[#out + 1] = {
       model_id = id, model_name = entry.name, model_module = entry.module,
       model_module_version = entry.version,

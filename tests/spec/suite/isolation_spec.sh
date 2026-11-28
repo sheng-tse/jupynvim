@@ -24,26 +24,95 @@
 # run file in a session of its own, a tmux server started in the run dir, a
 # `(cmd &)` job, a tail left by a shell that exited), while what the run
 # started is: a double-forked process, a tmux server and its pane after
-# their script was KILLed, an orphan in that pane's session. Scan also lists
-# a session leader whose command line names a backend dir under the run's
-# runtime dir (a kernel or the backend's guard), and neither one that names
-# only the run dir nor a process that names such a dir but leads no
-# session. When S5 cannot show that scan and snapshot are selective, S2
-# and S4 fail without running, and this script leaves without running its
-# exit hooks, because the hook of the shell that owns a run dir runs scan
-# --kill as well.
+# their script was KILLed, an orphan in that pane's session. A stop of a pane
+# (snapshot --tty, which the stops of tests/lib/screen/tmux.sh pass) lists, besides
+# what runs under the pane, the process that holds the pane's terminal on fd 0
+# to 2 and has lost its parent and its session (what is left of a pane's
+# program once it is killed: an nvim server whose TUI is gone), and nothing
+# outside the run: not a process of another tmux server's pane, not one that
+# holds the pane's terminal on another fd. Scan also lists a session leader
+# whose command line names a backend dir under the run's runtime dir (a kernel
+# or the backend's guard), and neither one that names only the run dir nor a
+# process that names such a dir but leads no session. When S5 cannot show
+# that scan and snapshot are selective, S2 and S4 fail without running, and
+# this script leaves without running its exit hooks, because the hook of the
+# shell that owns a run dir runs scan --kill as well.
 #
-# S2 also checks the exit hooks and signals (HUP like TERM), that a caller's
+# What this script starts that no run of its own takes (a double-forked log
+# holder, a (cmd &) job, a tail -F, a tmux server of its own, the processes
+# and dirs of the killed runs of the sweep checks) is recorded by pid in files
+# of its run dir, and its exit hook stops it from those files: a stop at any
+# moment (a Ctrl-C of the suite, a TERM) leaves none of it, while the run's
+# own cleanup takes only what names or holds a file of the run. Every helper of
+# 10 s or more also sleeps through jnv_life (exported at the top, with the pid of
+# this shell, which it polls every 0.5 s), so that it ends within 2 s after this
+# shell is gone when no exit hook ran either (a KILL, or a stop the runner could
+# not prove to be the run's): S7 reads this script's own text for a sleep that
+# does not.
+#
+# S2 also checks the exit hooks and signals (HUP like TERM; a write to a
+# closed pipe, of stdout, of stderr or of both, exits 141 through the hooks
+# and leaves nothing to come out later, also of a hook that ignores SIGPIPE,
+# under this script's bash and under bash 3.2), that a caller's
 # Python and matplotlib settings and JUPYNVIM_RUNTIME_DIR stay out of a run
-# and an interactive python's history stays in it, that a run's owner
-# removes the tmux socket a killed script left, and that the next run sweeps
-# a run whose owner was killed (and nothing else): while a section of that
-# run still runs it leaves the dir, a later sweep removes it once (owner
-# file last), and a kept run is never swept, killed or not. S4 also checks
-# that tmux run around the wrapper finds no server outside the run, that a
-# subshell gets a tmux server of its own, and that the screen tests'
-# barriers (nv_sync, jnv_wait_nvim_exit) wait for nvim.
+# and an interactive python's history stays in it, that a run's owner removes the tmux socket a
+# killed script left, and that the next run sweeps a run whose owner was
+# killed (and nothing else): while a section of that run still runs it
+# leaves the dir, a later sweep removes it once (owner file last), and a
+# kept run is never swept, killed or not. A run made with JNV_EXIT_STATUS
+# leaves its exit status in that file as the last thing it does (7 for an
+# exit 7, 143 after a TERM), and what it starts does not see the variable. A
+# sweep decides that a run is dead only on proof: with a live run, a dead one
+# and a ps first on the sweep's PATH that fails the way a loaded host does
+# (nothing printed, a short or cut off listing, the live run's owner left
+# out, every listing failing), the live run's dir, owner file and sleep stay,
+# the dead run is removed (or stays when there is no listing at all), scan,
+# cleanup, snapshot and reap end 2 without a listing and signal nothing, a
+# dir that a live sweep claimed is left to it, and a sweep with no dead run
+# reads the process table once. A caller's JNV_KEEP_RUN does not
+# reach the runs this script starts (fresh_run drops it): only the kept-run
+# check asks for a kept run, with iso_keep_nested=1. S4 also checks that
+# tmux run around the wrapper finds no server outside the run, that a
+# subshell gets a tmux server of its own, and that the screen tests' barriers
+# (nv_sync, jnv_wait_nvim_exit) wait for nvim.
 set -u
+# Every helper of 10 s or more that this script starts (a nested run's, a pane's, a double-forked one) sleeps through
+# jnv_life: it polls this shell every 0.5 s and ends within a poll of this shell's end, however that end came (a stop of
+# the suite, a KILL), or at its own length. What no stop of the runner can prove to be the run's (a process that names
+# nothing of it, its parent gone, in a group and session of its own) then still ends by itself. A helper calls
+# `eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])` and ends its arguments with the words `sleep N`, so that its command line
+# keeps the text its checks look for; a perl that keeps its own arguments calls jnv_life(N).
+export JNV_SPEC_OWNER=$$
+export JNV_LIFE='sub jnv_life { my $o = $ENV{JNV_SPEC_OWNER} || 0; my $end = time + $_[0]; while (time < $end) { select undef, undef, undef, 0.5; exit 0 if $o > 1 && !kill("ZERO", $o) } exit 0 }'
+# What cannot sleep through jnv_life (a nested run's tmux server, a tail -F) gets a watcher:
+#   W="$(perl -e 'eval $ENV{JNV_WATCH}; die $@' PID START CAP)"
+# START is PID's start as jnv_proc_ident prints it (or - to read it now). The watcher prints its own pid and is a process
+# no stop can find or reach, since a stop of a nested run can cut short the exit hook that would stop the server, and a
+# helper a stop reaches dies of its signal with nothing run: born orphaned (a double fork), in a session of its own, its
+# working dir /, 0 to 2 on /dev/null and every other descriptor closed, and nothing of a run in its words. It ends as
+# soon as PID is gone (its case stopped it). When this shell is gone, or at CAP s, or on a TERM, INT or HUP, it stops PID
+# first, and only while PID is still the process that started at START: TERM, then KILL 1.5 s later if it still runs.
+export JNV_WATCH='use POSIX ();
+my ($p, $id, $cap) = @ARGV; $id = "-" unless defined $id; $cap ||= 300; my $o = $ENV{JNV_SPEC_OWNER} || 0;
+sub jnv_ident { my $q = shift; if (open(my $f, "<", "/proc/$q/stat")) { my $s = <$f>; return "" unless defined $s; $s =~ s/^.*\) //s;
+    my @w = split " ", $s; return defined $w[19] ? $w[19] : "" }
+  local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC0"; open(my $h, "-|", "ps", "-o", "lstart=", "-p", $q) or return "";
+  my $s = join "", <$h>; close $h; return join " ", split " ", $s }
+exit 0 unless defined $p && $p =~ /^[0-9]+$/ && $p > 1;
+$id = jnv_ident($p) if $id eq "-"; exit 0 if $id eq "";
+chdir "/"; open STDIN, "<", "/dev/null"; open STDERR, ">", "/dev/null";
+defined(my $k1 = fork()) or exit 1; if ($k1) { waitpid($k1, 0); exit 0 }
+POSIX::setsid(); defined(my $k2 = fork()) or exit 1; if ($k2) { print "$k2\n"; exit 0 }
+open STDOUT, ">", "/dev/null";
+if (opendir(my $dh, -d "/proc/self/fd" ? "/proc/self/fd" : "/dev/fd")) { my @fd = grep { /^[0-9]+$/ && $_ > 2 } readdir $dh; closedir $dh; POSIX::close($_) for @fd }
+my $same = sub { kill("ZERO", $p) && jnv_ident($p) eq $id };
+my $stop = sub { $SIG{$_} = "IGNORE" for qw(TERM INT HUP);
+  if ($same->()) { kill "TERM", $p; for (1 .. 15) { select undef, undef, undef, 0.1; last unless kill("ZERO", $p) } kill "KILL", $p if $same->() }
+  exit 0 };
+$SIG{$_} = $stop for qw(TERM INT HUP);
+my $end = time + $cap;
+while (time < $end) { select undef, undef, undef, 0.5; exit 0 unless kill("ZERO", $p); $stop->() if $o > 1 && !kill("ZERO", $o) }
+$stop->()'
 # The run this script was given, if any. When sourcing below makes a new run
 # instead, this script owns that run dir.
 iso_inherited_root="${JNV_RUN_ROOT:-}"
@@ -137,9 +206,15 @@ iso_bg() { ISO_BG="$ISO_BG $1"; }
 _iso_cleanup() {
   local kids p
   kids=" $(ps -A -o pid=,ppid= | awk -v me="$$" '$2 == me { printf "%s ", $1 }')"
+  # (ISO_EXIT_TRACE: S2's check of this script's own early way out reads this
+  # listing; written by a program, which takes nothing of this shell's buffer)
+  [ -z "${ISO_EXIT_TRACE:-}" ] || env printf 'kids=[%s]\n' "$kids" >> "$ISO_EXIT_TRACE"
   for p in $ISO_BG; do
     case "$kids" in *" $p "*) kill -9 "$p" 2>/dev/null ;; esac
   done
+  # what the background jobs above started and nothing else takes (defined
+  # below: not there yet when this runs before them)
+  if type _iso_fixtures_cleanup >/dev/null 2>&1; then _iso_fixtures_cleanup; fi
   return 0
 }
 jnv_on_exit _iso_cleanup
@@ -150,6 +225,11 @@ jnv_on_exit _iso_cleanup
 scan_safe=0
 snap_safe=0
 iso_exit() {
+  # (a write to a stdout with no reader brings this script here through its
+  # PIPE trap, and bash 3.2 keeps the bytes it could not write for the next
+  # output: the listing of _iso_cleanup would get them. Drained as
+  # tests/lib/suite/test_env.sh's exit does.)
+  printf '%s' '' >/dev/null
   [ "$scan_safe" = 1 ] && exit "$1"
   _iso_cleanup
   # The run dir is removed here only when this script made it, and only when
@@ -165,6 +245,7 @@ iso_exit() {
 trap 'iso_exit 130' INT
 trap 'iso_exit 143' TERM
 trap 'iso_exit 129' HUP
+trap 'trap "" PIPE; iso_exit 141' PIPE
 
 # ── S1 environment ──────────────────────────────────────
 echo "S1 environment"
@@ -267,6 +348,18 @@ fi
 
 # ── S5 processes (before S2 and S4, which act on what it finds) ──
 echo "S5 processes"
+# The holder older than block O's run dir (D37): started now, so it is
+# seconds older than that dir, and until block O it refers to no run (its
+# working dir is /, the path it waits for is in its environment, its command
+# line has only a marker word), so S5's scans of this run never see it.
+O="$R/iso-ofiles"
+(cd / && ISO_OF="$O.root" exec perl -e 'alarm 300; my $f = $ENV{ISO_OF}; my $o = $ENV{JNV_SPEC_OWNER} || 0;
+  for (1 .. 1200) { last if -s $f; exit 0 if $o > 1 && !kill("ZERO", $o); select(undef, undef, undef, 0.1) }
+  open(my $r, "<", $f) or exit 1; chomp(my $d = <$r>); close $r;
+  open(my $h, ">", "$d/iso-old-held") or exit 1;
+  open(my $m, ">", "$f.held.part") or exit 1; close $m;
+  rename("$f.held.part", "$f.held"); eval $ENV{JNV_LIFE}; jnv_life(300)' iso-ofiles-old </dev/null >/dev/null 2>&1) &
+oold=$!; iso_bg "$oold"
 procs() { deadline 60 python3 -I "$PROCS" "$@"; }
 # wait_cmd PID TEXT: until the pid's command line contains TEXT, up to 5 s
 wait_cmd() {
@@ -315,8 +408,9 @@ procs_in() {
 }
 # fresh_run SCRIPT ARGS...: a fresh run, as a suite started from scratch
 # would make: none of the variables that let a child reuse this run. Each
-# gets a deadline. SCRIPT runs in the bash running this spec, and sees the
-# repo as $1 and ARGS from $2. With iso_signals=1, INT, TERM and HUP start
+# gets a deadline. SCRIPT runs in the bash running this spec (in iso_shell
+# when that is set), and sees the repo as $1 and ARGS from $2. With
+# iso_signals=1, INT, TERM, HUP and QUIT start
 # with their default actions, as in a script started from a terminal,
 # whatever started this spec: a background job starts with INT ignored,
 # and a shell cannot trap a signal that was ignored when it started. The
@@ -325,15 +419,25 @@ procs_in() {
 # is not in its group (and what another suite started by the same command
 # as this one leaves is not either). A fresh run's shell owns its run, and
 # its exit hook runs run_procs.py cleanup (scan --kill), so it is used only
-# once S5 has shown scan is selective.
+# once S5 has shown scan is selective. A caller's JNV_KEEP_RUN does not reach
+# a fresh run (D33): this script checks the normal run, which removes its
+# dir, and a suite started with JNV_KEEP_RUN=1 to keep its run for a look
+# would otherwise leave every check of a removed dir red and its nested runs
+# in the temp dir. The kept-run check asks for a kept run with
+# iso_keep_nested=1, set in the subshell that starts it.
 iso_signals=""
+iso_keep_nested=""
+# The shell a fresh run's script runs in: empty is this spec's own bash. The
+# pipe cases of S2 set it to /bin/bash for a second pass where that is bash
+# 3.2, whose builtins keep the bytes of a write that failed (see pipe_cases).
+iso_shell=""
 fresh_run() {
   local script="$1"; shift
   set -- perl -e 'my $sig = shift;
-      if ($sig) { $SIG{$_} = "DEFAULT" for qw(INT TERM HUP) }
+      if ($sig) { $SIG{$_} = "DEFAULT" for qw(INT TERM HUP QUIT) }
       setpgrp(0, 0) or exit 126;
-      exec @ARGV or exit 127' "$iso_signals" "${BASH:-bash}" -c "$script" _ "$REPO" "$@"
-  deadline 120 env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO "$@"
+      exec @ARGV or exit 127' "$iso_signals" "${iso_shell:-${BASH:-bash}}" -c "$script" _ "$REPO" "$@"
+  deadline 120 env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_KEEP_RUN ${iso_keep_nested:+JNV_KEEP_RUN=1} "$@"
 }
 # cmd_has PID TEXT: PID runs and its command line contains TEXT (so a pid
 # that was used again by another process is never signalled)
@@ -341,6 +445,160 @@ cmd_has() { case "$(ps -ww -o command= -p "$1" 2>/dev/null)" in *"$2"*) return 0
 # stop_own PID TEXT: KILL PID, a process this script started that is not its
 # child, only while its command line still contains TEXT
 stop_own() { [ -n "${1:-}" ] && cmd_has "$1" "$2" && kill -9 "$1" 2>/dev/null; return 0; }
+# stop_own_job PID TEXT: stop_own for PID that is a job of this script, waited for in the same breath. A job that ends by a signal gets a
+# line on stderr when bash next reaps it ("Killed: 9", then the text of its command), which a reader of a section's log takes
+# for trouble; the wait builtin right after the KILL, with no command run in between (any command's own wait reaps the job and
+# reports it), is told of its end and reports nothing. Nothing is waited for when the KILL was not sent (the pid is not the
+# process, or is gone): wait would last as long as the process does.
+stop_own_job() {
+  [ -n "${1:-}" ] && cmd_has "$1" "$2" || return 0
+  kill -9 "$1" 2> /dev/null && wait "$1" 2> /dev/null
+  return 0
+}
+# _iso_pid_stop FILE TEXT: stop_own for the pid recorded in FILE (nothing
+# when there is none yet), and the record is used up: FILE is emptied, so
+# that the exit hook, which runs the same cleanup at every exit, the normal
+# one too, finds nothing to signal for a fixture that was already stopped. A
+# pid recorded for good would be KILLed again 20 to 40 s later on a text
+# match that other sections' processes also have ("jnv-" is every test run's
+# tmux server, "perl" any perl), if the pid had been used again by then. The
+# pid it read is left in _ISO_PID.
+_iso_pid_stop() {
+  _ISO_PID="$(cat "$1" 2>/dev/null)"
+  if [ -s "$1" ]; then : > "$1"; fi
+  stop_own "$_ISO_PID" "$2"
+}
+# _iso_sock_rm SOCKFILE PID: a tmux socket file of a server that is gone (PID
+# was its server; the file is named jnv-... in the caller's tmux socket dir,
+# where no sweep finds it once the run that recorded it is removed); the
+# record is used up too. PID is usually a server that _iso_pid_stop has just
+# sent KILL, and a KILLed process takes a moment to end: the socket is
+# removed once the server is gone, after waiting up to 2 s for that (a
+# decision taken at once kept the socket for good, as the record was already
+# used up and nothing asks again), and kept when the server still runs then.
+_iso_sock_rm() {
+  local sock n=0
+  sock="$(cat "$1" 2>/dev/null)"
+  if [ -s "$1" ]; then : > "$1"; fi
+  case "${sock##*/}" in
+    jnv-?*)
+      [ -S "$sock" ] || return 0
+      while cmd_has "${2:-}" "jnv-" && [ "$n" -lt 20 ]; do sleep 0.1; n=$((n + 1)); done
+      cmd_has "${2:-}" "jnv-" || rm -f "$sock" ;;
+  esac
+  return 0
+}
+# _iso_dir_rm FILE: the dir recorded in FILE, a dir this script made hard to
+# remove (a file flagged immutable, a read-only dir: even its owner cannot
+# remove it whole), made removable and removed, only under "$TMPDIR"/jnv.?*;
+# the record is used up. The path is recorded before the dir becomes hard to
+# remove, so a stop at any moment finds it: no sweep clears a file flag, and
+# the section run's own removal of the temp dir stops at the flagged file.
+_iso_dir_rm() {
+  local d
+  d="$(cat "$1" 2>/dev/null)"
+  if [ -s "$1" ]; then : > "$1"; fi
+  case "$d" in
+    "$TMPDIR"/jnv.?*)
+      [ -d "$d" ] || return 0
+      if type -P chflags >/dev/null 2>&1; then chflags -R nouchg "$d" 2>/dev/null; fi
+      chmod -R u+rwx "$d" 2>/dev/null
+      rm -rf "$d" ;;
+  esac
+  return 0
+}
+# The fixtures of S5 and of the sweep checks that no run of theirs takes, from
+# the files that record them (a stop can come at any moment, also before the
+# variables below have been read; every one is stopped only while its command
+# line still has its text, so a pid used again is never touched). Run by the
+# exit hook, and by the checks that fixtures are never left.
+#   _iso_s5_cleanup      the fresh run's own processes and server, a
+#                        double-forked log holder (two), a (cmd &) job and
+#                        two tails, then the tails' watchers (JNV_WATCH)
+#   _iso_outsrv_cleanup  this script's tmux server of S5, started in the
+#                        fresh run's dir
+#   _iso_doom_cleanup [DOOM [KEPT]]
+#                        the killed runs of the sweep checks, recorded in
+#                        $R/DOOM.* and $R/KEPT.* (iso_doom and iso_kept; the
+#                        exit hook also runs it for the second doom run, iso_stop,
+#                        which has no kept run: iso_stop iso_nokept): the kept
+#                        run and the doom run (its shell, tmux server, pane
+#                        and orphans, its socket file), and both run dirs (a
+#                        read-only and an unreadable dir in them)
+#   _iso_hard_cleanup    the dir with a file flagged immutable (iso_stuck)
+#                        and the run with a read-only dir (iso_locked) of the
+#                        sweep checks, recorded before they became hard to
+#                        remove
+#   _iso_pane_cleanup    block P's orphan of a pane, the twin of it in this
+#                        script's own tmux server and the process that holds
+#                        the fresh pane's terminal on a descriptor above 2
+#                        (the twin's server is stopped by its helper's exit,
+#                        or by this script's own run once the helper is
+#                        KILLed)
+# Every record is used up by the cleanup that reads it, so the second run of
+# the same cleanup, in the exit hook, signals and removes nothing.
+_iso_s5_cleanup() {
+  local L="$R/iso_lin"
+  _iso_pid_stop "$L.pid" test_env.sh
+  _iso_pid_stop "$L.own" iso-own; _iso_pid_stop "$L.daemon" iso-daemon
+  _iso_pid_stop "$L.panedaemon" iso-panedaemon; _iso_pid_stop "$L.pane" iso-pane
+  _iso_pid_stop "$L.srv" "jnv-"; _iso_sock_rm "$L.sock" "$_ISO_PID"
+  _iso_pid_stop "$L.hold" iso-holder; _iso_pid_stop "$L.hold2" iso-holder2
+  _iso_pid_stop "$L.paren" iso-paren
+  _iso_pid_stop "$L.tail" core.log; _iso_pid_stop "$L.tail2" core.log
+  _iso_pid_stop "$L.tail.w" JNV_WATCH; _iso_pid_stop "$L.tail2.w" JNV_WATCH
+  return 0
+}
+_iso_outsrv_cleanup() {
+  local L="$R/iso_lin"
+  _iso_pid_stop "$L.opane" perl; _iso_pid_stop "$L.osrv" "jnv-"
+  return 0
+}
+_iso_doom_cleanup() {
+  local doom="${1:-iso_doom}" kept="${2:-iso_kept}" doom_srv_pid
+  _iso_pid_stop "$R/$kept.pid" test_env.sh; _iso_pid_stop "$R/$doom.pid" tmux.sh
+  _iso_pid_stop "$R/$doom.srv" "jnv-"; doom_srv_pid="$_ISO_PID"
+  _iso_pid_stop "$R/$doom.pane" iso-pane
+  _iso_pid_stop "$R/$doom.wait" iso-wait; _iso_pid_stop "$R/$doom.late" make_path
+  _iso_pid_stop "$R/$kept.orphan" iso-kept
+  _iso_sock_rm "$R/$doom.sock" "$doom_srv_pid"
+  _iso_dir_rm "$R/$doom.root"; _iso_dir_rm "$R/$kept.root"
+  return 0
+}
+_iso_hard_cleanup() {
+  _iso_dir_rm "$R/iso_stuck.root"; _iso_dir_rm "$R/iso_locked.root"
+  return 0
+}
+# _iso_sw_cleanup: the live run L of the owner-proof checks (its shell and its sleep, recorded in $R/iso_swl.*)
+_iso_sw_cleanup() {
+  _iso_pid_stop "$R/iso_swl.pid" test_env.sh; _iso_pid_stop "$R/iso_swl.sleep" "sleep 300"
+  return 0
+}
+_iso_pane_cleanup() {
+  local PP="$R/iso_p"
+  _iso_pid_stop "$PP.fd3" iso-pane-fd3; _iso_pid_stop "$PP.twin" iso-pane-twin
+  _iso_pid_stop "$PP.twin.kid" "sleep 300"
+  _iso_pid_stop "$PP.orph" iso-pane-orphan; _iso_pid_stop "$PP.orph.kid" "sleep 300"
+  return 0
+}
+_iso_fixtures_cleanup() {
+  # (the dirs no sweep can remove first: a hook that a KILL cuts short must
+  # leave the ones a later run's sweep can finish)
+  _iso_hard_cleanup; _iso_sw_cleanup; _iso_s5_cleanup; _iso_outsrv_cleanup; _iso_pane_cleanup; _iso_doom_cleanup
+  # the second doom run: its tmux server (exit-empty off, so it never ends by
+  # itself), pane and socket file are in no section's process tree from the
+  # moment this script KILLs its shell, and only these records name them
+  _iso_doom_cleanup iso_stop iso_nokept
+  return 0
+}
+# empty_records FILE...: every one is empty or not there (a record is used up
+# by the cleanup that read it)
+empty_records() {
+  local f
+  for f in "$@"; do
+    [ ! -s "$f" ] || { echo "    ${f##*/} still holds: $(cat "$f")"; return 1; }
+  done
+}
 # started_since_root PID...: every listed pid that still runs started after
 # the run dir was created; prints the ones that did not. The start is the
 # current time, read after ps returns, minus ps etime (elapsed, so no locale,
@@ -404,19 +662,19 @@ sys.exit(1 if bad else 0)' "$R" "$@"
 # made after it started, which never makes it that run's. Its command line
 # names this run, so this run's exit hook stops it if the spec is cut short.
 (cd / && exec perl -e '
-  my $go = shift; my $n = 0;
-  until (-s $go) { exit 1 if ++$n > 3000; select(undef, undef, undef, 0.1) }
+  my $go = shift; my $n = 0; my $o = $ENV{JNV_SPEC_OWNER} || 0;
+  until (-s $go) { exit 1 if ++$n > 3000; exit 0 if $o > 1 && !kill("ZERO", $o); select(undef, undef, undef, 0.1) }
   open(my $f, "<", $go) or exit 1; chomp(my $d = <$f>); close $f;
   chdir $d or exit 1;
   open(my $r, ">", "$go.ready") or exit 1; close $r;
-  sleep 300' "$R/iso-old-go" </dev/null >/dev/null 2>&1) &
+  eval $ENV{JNV_LIFE}; jnv_life(300)' "$R/iso-old-go" </dev/null >/dev/null 2>&1) &
 old=$!; iso_bg "$old"
 
 # Both run from / with no files open, so nothing but the marker in the
 # command line ties either one to the run dir.
-(cd / && exec perl -e 'sleep 300' "$R/iso-marker" </dev/null >/dev/null 2>&1) &
+(cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' "$R/iso-marker" sleep 300 </dev/null >/dev/null 2>&1) &
 marked=$!; iso_bg "$marked"
-(cd / && exec perl -e 'sleep 300' </dev/null >/dev/null 2>&1) &
+(cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' sleep 300 </dev/null >/dev/null 2>&1) &
 unmarked=$!; iso_bg "$unmarked"
 chk "the marked process started" wait_cmd "$marked" "$R/iso-marker"
 chk "the unmarked process started" wait_cmd "$unmarked" perl
@@ -469,7 +727,7 @@ chk "scan takes that dir with its own JNV_RUN_ID (rc 0)" \
 # exactly its own tree; listing anything else is what makes it unsafe. The
 # child is not a job of this shell, so the exit cleanup never sees it: it ends
 # itself within a second of its parent, however the parent goes.
-(cd / && exec perl -e 'sleep 300' </dev/null >/dev/null 2>&1) &
+(cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' sleep 300 </dev/null >/dev/null 2>&1) &
 leaf=$!; iso_bg "$leaf"
 (cd / && exec perl -e 'my $pp = $$; my $c = fork(); exit 1 unless defined $c;
   if ($c == 0) { sleep 1 while getppid() == $pp; exit 0 } waitpid($c, 0)' \
@@ -516,6 +774,118 @@ fi
 stopped "$leaf" || kill -9 "$leaf" 2>/dev/null
 wait "$leaf" 2>/dev/null
 
+# A leaked nvim says where it hung. An nvim that gets a HUP (what a closed
+# terminal sends) while it waits in vim.fn.system for a command starts its
+# exit, and the exit waits for events that the wait it interrupted is still
+# holding: it never ends, whatever the command does. That is how an nvim
+# outlives a screen test that stops its session while a kernel probe runs.
+# When reap gives up on a process whose command is nvim it takes the main
+# thread's stack first (macOS: sample; elsewhere the state and wchan) and
+# prints it as a LEAK-STACK line after the LEAK lines. A process that is not
+# nvim is not sampled: a plain perl is left with the second one.
+(cd / && exec nvim --headless --clean -n \
+  --cmd 'lua vim.defer_fn(function() vim.fn.system({"perl", "-e", "eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])", "sleep", "120"}); vim.cmd("qa!") end, 50)' \
+  </dev/null >"$R/iso-hang.out" 2>&1) &
+hang=$!; iso_bg "$hang"
+(cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' sleep 300 </dev/null >/dev/null 2>&1) &
+plain=$!; iso_bg "$plain"
+# reap ends the nvim with KILL (it does not take TERM while it hangs): out of
+# the job table, so the shell does not print "Killed" for it
+disown "$hang" "$plain"
+hang_sleep=""
+find_hang_sleep() {
+  hang_sleep="$(ps -A -o pid=,ppid=,command= | awk -v p="$hang" \
+    '$2 == p && $3 ~ /(^|\/)perl$/ && $(NF - 1) == "sleep" && $NF == "120" { print $1; exit }')"
+  [ -n "$hang_sleep" ]
+}
+chk "the nvim for the stack check started its sleep child" poll_for 20 find_hang_sleep
+chk "the plain process for the stack check started" wait_cmd "$plain" perl
+snap_hang="$(procs snapshot "$hang" "$plain" 2>/dev/null)"
+chk "snapshot lists that nvim" in_list "$snap_hang" "$hang"
+chk "snapshot lists the plain process too" in_list "$snap_hang" "$plain"
+# stack PID... is the same sample for any command, taken while nvim waits in its
+# command (what a screen test's nv_sync timeout prints for each nvim of its
+# pane and each process one started): one line for each process the run
+# started, in the order given, with its command cut to 100 characters; a pid
+# that is not the run's (here 1) is named on stderr, not sampled, and the exit
+# is still 0. A command of 260 characters is the one that shows the cut.
+long_arg="$(printf 'x%.0s' $(seq 1 240))"
+(cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' -- "$long_arg" sleep 300 </dev/null >/dev/null 2>&1) &
+longc=$!; iso_bg "$longc"; disown "$longc"
+chk "the long-command process for the stack check started" wait_cmd "$longc" perl
+# a short command with a program in a directory of 140 characters (a bash that
+# execs sleep under that name): the directory is what a long command loses first
+long_dir="/$(printf 'd%.0s' $(seq 1 70))/$(printf 'e%.0s' $(seq 1 70))"
+(cd / && exec bash -c 'exec -a "$1" perl -e '"'"'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])'"'"' sleep 300' _ "$long_dir/sleepx" </dev/null >/dev/null 2>&1) &
+longp=$!; iso_bg "$longp"; disown "$longp"
+chk "the long-program process for the stack check started" wait_cmd "$longp" sleepx
+stk_out="$(procs stack "$hang" "$hang_sleep" "$plain" "$longc" "$longp" 1 2>"$R/iso-stack-cmd.err")"; stk_rc=$?
+kill "$longc" "$longp" 2>/dev/null
+chk "stack exits 0 (rc $stk_rc)" test "$stk_rc" = 0
+chk "stack prints a line for each of the nvim, its sleep, the plain process and the two long ones, in that order, none for pid 1" \
+  test "$(printf '%s\n' "$stk_out" | awk '{ printf "%s/%s ", $1, $2 }')" \
+    = "stack/$hang stack/$hang_sleep stack/$plain stack/$longc stack/$longp "
+chk "stack gives a process that is not nvim its frames too (the sleep)" \
+  test -n "$(printf '%s\n' "$stk_out" | awk -v p="$hang_sleep" '$2 == p && $3 ~ /(^|\/)perl$/ && index($0, " sleep 120: ") > 0 && NF > 4')"
+if [ "$(uname -s)" = Darwin ]; then
+  stack_in_wait() { printf '%s\n' "$stk_out" | awk -v p="$hang" 'index($0, "stack " p " nvim ") == 1 && $0 ~ /: proc_wait/ { f = 1 } END { exit !f }'; }
+  chk "stack says the nvim is in proc_wait, waiting for its command" stack_in_wait
+else
+  stack_no_sampler() { printf '%s\n' "$stk_out" | awk -v p="$hang" 'index($0, "stack " p " nvim ") == 1 && $0 ~ /: no stack sampler here \(state / { f = 1 } END { exit !f }'; }
+  chk "stack says there is no sampler here, with the state and wchan" stack_no_sampler
+fi
+chk "stack cuts a command to 100 characters (260 given, the command's own words)" \
+  test "$(printf '%s\n' "$stk_out" | awk -v p="$longc" '$2 == p { sub(/^stack [0-9]+ /, ""); print index($0, ": ") - 1 }')" = 100
+chk "stack keeps the name of a long command's program and drops its directory (sleepx, then its arguments)" \
+  test -n "$(printf '%s\n' "$stk_out" | awk -v p="$longp" '$2 == p && $3 == "sleepx" && $4 == "-e" && index($0, " sleep 300: ") > 0 && NF > 5')"
+chk "stack names a pid that is not the run's on stderr and samples nothing for it" \
+  grep -q "^run_procs: stack: 1 is not provably this run's" "$R/iso-stack-cmd.err"
+# The innermost frame a stack names is that of the heaviest path: the graph
+# lists a frame's branches heaviest first, so the last frame listed is a branch
+# seen once. This report is a busy nvim's (most samples in mach_continuous_time).
+chk "the innermost frame of a sample is that of its heaviest path, not the last one listed" \
+  python3 -I -c '
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import run_procs
+report = """Call graph:
+    82 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
+      82 start  (in dyld) + 6688  [0x1]
+        82 main  (in nvim) + 10400  [0x2]
+          82 lua_pcall  (in libluajit) + 152  [0x3]
+            78 ???  (in libluajit)  load address 0x1 + 0x31cc  [0x4]
+            + 56 luv_hrtime  (in libluv) + 20  [0x5]
+            + ! 54 uv__hrtime  (in libuv) + 32  [0x6]
+            + ! : 54 mach_continuous_time  (in libsystem_kernel) + 96  [0x7]
+            + ! 2 uv__hrtime  (in libuv) + 28  [0x8]
+            + 20 nlua_wait  (in nvim) + 676  [0x9]
+            + ! 20 kevent  (in libsystem_kernel) + 8  [0xa]
+            2 ???  (in <unknown binary>)  [0x330]
+            + 1 last_listed  (in libluajit)  [0xb]
+    80 Thread_2
+      80 other_thread  (in nvim)  [0xc]
+
+Total number in stack (recursive counted multiple, when >=5):
+"""
+names, leaf = run_procs.main_thread_frames(report)
+ok = (names[:4] == ["start", "main", "lua_pcall", "???"] and names[-1] == "last_listed"
+      and leaf == "mach_continuous_time" and "other_thread" not in names)
+sys.exit(0 if ok else 1)' "$REPO/tests/lib/suite"
+kill -HUP "$hang" 2>/dev/null
+# What follows takes about 6 s (a second for the HUP to show, the sample, and
+# the stop of a process that takes no TERM), so it runs in the background while
+# the rest of S5 runs, and its checks come at the end of S5.
+(
+  sleep 1
+  stopped "$hang"; echo $? > "$R/iso-stack.stopped"
+  printf '%s\n' "$snap_hang" \
+    | JNV_LEAKS_FILE="$R/iso_leaks_stack" deadline 60 python3 -I "$PROCS" reap --timeout 0.5 --label iso-stack \
+        >"$R/iso-stack.out" 2>&1
+  echo $? > "$R/iso-stack.rc"
+) &
+stack_job=$!; iso_bg "$stack_job"
+
 # snapshot starts only from a process the run started: never from pid 1, from
 # this script's parent (an ancestor of the checker, or older than the run), or
 # from a process that started after the run dir but not in the run: here an
@@ -533,7 +903,8 @@ env -u JNV_RUN_ROOT ISO_OPID="$R/iso-orphan.pid" ISO_OSTOP="$R/iso-orphan.stop" 
   defined(my $b = fork()) or exit 1; if ($b) { exit 0 }
   chdir "/"; open(my $f, ">", "$ENV{ISO_OPID}.part") or exit 1; print $f "$$\n"; close $f;
   rename("$ENV{ISO_OPID}.part", $ENV{ISO_OPID});
-  my $n = 0; until (-e $ENV{ISO_OSTOP} or ++$n > 1200) { select(undef, undef, undef, 0.1) }' \
+  my $n = 0; my $o = $ENV{JNV_SPEC_OWNER} || 0;
+  until (-e $ENV{ISO_OSTOP} or ++$n > 1200) { exit 0 if $o > 1 && !kill("ZERO", $o); select(undef, undef, undef, 0.1) }' \
   </dev/null >/dev/null 2>&1
 orphan=""
 poll_for 5 test -s "$R/iso-orphan.pid" && orphan="$(cat "$R/iso-orphan.pid")"
@@ -542,6 +913,16 @@ poll_for 5 test -s "$R/iso-orphan.pid" && orphan="$(cat "$R/iso-orphan.pid")"
 orphaned() {
   local pp; pp="$(ps -o ppid= -p "${1:-}" 2>/dev/null | tr -d ' ')"
   [ -n "$pp" ] && [ "$pp" != "$$" ]
+}
+# orphan_parent: the parent a process of this script gets once its own parent
+# has exited: pid 1, or the nearest child subreaper above this script (on
+# Linux systemd --user is one for what a desktop session starts)
+orphan_parent() {
+  local p pp
+  p="$(bash -c 'perl -e '"'"'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])'"'"' sleep 30 </dev/null >/dev/null 2>&1 & echo "$!"')"
+  pp="$(ps -o ppid= -p "${p:-0}" 2>/dev/null | tr -d ' ')"
+  [ -z "$p" ] || kill -KILL "$p" 2>/dev/null
+  printf '%s\n' "$pp"
 }
 if chk "an orphan someone else started is running (no longer this script's child)" \
   orphaned "$orphan"; then
@@ -639,7 +1020,7 @@ fresh="$(mktemp -d "$TMPDIR/jnv.XXXXXXXXXX")"
 _jnv_owner_line "$$" > "$fresh/owner"
 printf '%s\n' "$fresh" > "$R/iso-old-go.part" && mv "$R/iso-old-go.part" "$R/iso-old-go"
 chk "the old process moved into the fresh run dir" poll_for 10 test -e "$R/iso-old-go.ready"
-(cd "$fresh" && exec perl -e 'sleep 300' </dev/null >/dev/null 2>&1) &
+(cd "$fresh" && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' sleep 300 </dev/null >/dev/null 2>&1) &
 young=$!; iso_bg "$young"
 chk "the young process started in the fresh run dir" wait_cmd "$young" perl
 scan_f="$(procs_in "$fresh" scan 2>/dev/null)"
@@ -678,7 +1059,7 @@ env -u JNV_RUN_ROOT ISO_RPID="$R/iso-rec.pid" perl -MPOSIX -e '
   POSIX::setsid() or exit 1;
   defined(my $b = fork()) or exit 1; if ($b) { exit 0 }
   chdir "/"; open(my $f, ">", "$ENV{ISO_RPID}.part") or exit 1; print $f "$$\n"; close $f;
-  rename("$ENV{ISO_RPID}.part", $ENV{ISO_RPID}); sleep 300' "$fresh/iso-recorded" </dev/null >/dev/null 2>&1
+  rename("$ENV{ISO_RPID}.part", $ENV{ISO_RPID}); eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' "$fresh/iso-recorded" sleep 300 </dev/null >/dev/null 2>&1
 rec=""
 poll_for 5 test -s "$R/iso-rec.pid" && rec="$(cat "$R/iso-rec.pid")"
 wait_cmd "$rec" iso-recorded
@@ -750,30 +1131,30 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
     'defined(my $a = fork()) or exit 1; if ($a) { waitpid($a, 0); exit 0 }' \
     'defined(my $b = fork()) or exit 1; if ($b) { exit 0 }' \
     'open(my $f, ">", "$pf.part") or exit 1; print $f "$$\n"; close $f; rename("$pf.part", $pf);' \
-    'sleep 300;' > "$R/iso_daemon.pl"
+    'eval $ENV{JNV_LIFE}; jnv_life(300);' > "$R/iso_daemon.pl"
   # the fresh run's tmux script: a server and a pane whose shell double-forks
   # an orphan that names the run dir, then the pane runs on; KILLed later
   printf '%s\n' 'source "$1/tests/lib/screen/tmux.sh"' \
-    "tmux new-session -d -s own -x 80 -y 20 \"perl '\$3' '\$JNV_RUN_ROOT/iso-panedaemon' '\$2.panedaemon'; exec perl -e 'sleep 300' '\$JNV_RUN_ROOT/iso-pane'\"" \
+    "tmux new-session -d -s own -x 80 -y 20 \"perl '\$3' '\$JNV_RUN_ROOT/iso-panedaemon' '\$2.panedaemon'; exec perl -e 'eval \\\$ENV{JNV_LIFE}; jnv_life(\\\$ARGV[-1])' '\$JNV_RUN_ROOT/iso-pane' sleep 300\"" \
     'tmux list-panes -t =own: -F "#{pane_pid}" > "$2.pane"' \
     '_jnv_server_pid > "$2.srv"; echo "$_JNV_TMUX_SOCKET_PATH" > "$2.sock"' \
     'n=0; until [ -s "$2.panedaemon" ]; do n=$((n + 1)); [ "$n" -ge 100 ] && break; sleep 0.1; done' \
     'echo ready > "$2.tmuxready.part" && mv "$2.tmuxready.part" "$2.tmuxready"' \
-    'exec perl -e "sleep 300"' > "$R/iso_tmuxown.sh"
+    'exec perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" sleep 300' > "$R/iso_tmuxown.sh"
   # this script's tmux server, started in the fresh run dir; stopped (by its
   # own exit hook) once told to
   printf '%s\n' 'cd "$3" || exit 1' 'source "$1/tests/lib/screen/tmux.sh"' \
-    "tmux new-session -d -s out -x 80 -y 20 \"exec perl -e 'sleep 300'\"" \
+    "tmux new-session -d -s out -x 80 -y 20 \"exec perl -e 'eval \\\$ENV{JNV_LIFE}; jnv_life(\\\$ARGV[-1])' sleep 300\"" \
     'tmux list-panes -t =out: -F "#{pane_pid}" > "$2.opane"' \
     '_jnv_server_pid > "$2.osrv"' \
     'echo ready > "$2.oready.part" && mv "$2.oready.part" "$2.oready"' \
-    'n=0; until [ -e "$2.ostop" ]; do n=$((n + 1)); [ "$n" -ge 1200 ] && break; sleep 0.1; done' \
+    'n=0; until [ -e "$2.ostop" ]; do n=$((n + 1)); [ "$n" -ge 1200 ] && break; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || break; sleep 0.1; done' \
     > "$R/iso_outsrv.sh"
   fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
     P="$1/tests/lib/suite/run_procs.py"
     echo "$$" > "$out.pid"
     : > "$JNV_RUN_ROOT/xdg/cache/jupynvim/core.log"
-    perl -e "sleep 300" "$JNV_RUN_ROOT/iso-own" </dev/null >/dev/null 2>&1 &
+    perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" "$JNV_RUN_ROOT/iso-own" sleep 300 </dev/null >/dev/null 2>&1 &
     echo "$!" > "$out.own"
     perl "$3" "$JNV_RUN_ROOT/iso-daemon" "$out.daemon" </dev/null >/dev/null 2>&1
     bash "$4" "$1" "$out" "$3" </dev/null >/dev/null 2>&1 &
@@ -781,7 +1162,7 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
     n=0; until [ -s "$out.daemon" ] && [ -s "$out.tmuxready" ]; do n=$((n + 1)); [ "$n" -ge 150 ] && break; sleep 0.1; done
     kill -KILL "$c"; wait "$c" 2>/dev/null
     echo "$JNV_RUN_ROOT" > "$out.root.part" && mv "$out.root.part" "$out.root"
-    n=0; until [ -s "$out.go" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; sleep 0.1; done
+    n=0; until [ -s "$out.go" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 9; sleep 0.1; done
     read -r named cwd < "$out.go"
     python3 -I "$P" scan > "$out.scan" 2> "$out.scan.err"
     python3 -I "$P" snapshot "$named" "$cwd" > "$out.snapx" 2>/dev/null
@@ -791,7 +1172,7 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
     echo "$?" > "$out.reaprc"
     python3 -I "$P" cleanup >/dev/null 2>&1
     echo "$?" > "$out.cleanuprc.part" && mv "$out.cleanuprc.part" "$out.cleanuprc"
-    n=0; until [ -s "$out.go2" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; sleep 0.1; done
+    n=0; until [ -s "$out.go2" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 9; sleep 0.1; done
     python3 -I "$P" scan --kill > "$out.kill" 2>/dev/null
     echo "$?" > "$out.killrc"
     exit 0' "$L" "$R/iso_daemon.pl" "$R/iso_tmuxown.sh" </dev/null 2>/dev/null &
@@ -802,9 +1183,9 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
     lroot="$(cat "$L.root")"; ldaemon="$(cat "$L.daemon" 2>/dev/null)"; lown="$(cat "$L.own" 2>/dev/null)"
     lsrv="$(cat "$L.srv" 2>/dev/null)"; lpane="$(cat "$L.pane" 2>/dev/null)"
     lpaned="$(cat "$L.panedaemon" 2>/dev/null)"; lsock="$(cat "$L.sock" 2>/dev/null)"
-    (cd / && exec perl -e 'sleep 300' "$lroot/named-by-this-script" </dev/null >/dev/null 2>&1) &
+    (cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' "$lroot/named-by-this-script" sleep 300 </dev/null >/dev/null 2>&1) &
     lnamed=$!; iso_bg "$lnamed"
-    (cd "$lroot" && exec perl -e 'sleep 300' </dev/null >/dev/null 2>&1) &
+    (cd "$lroot" && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' sleep 300 </dev/null >/dev/null 2>&1) &
     lcwd=$!; iso_bg "$lcwd"
     # parent pid 1 from birth, a session of its own, the run's log open; its
     # command line names no run path (iso-holder only marks it for the stop)
@@ -814,13 +1195,13 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
       defined(my $b = fork()) or exit 1; if ($b) { exit 0 }
       chdir "/"; open(my $h, "<", $ENV{ISO_HOLD}) or exit 1;
       open(my $f, ">", "$ENV{ISO_HPID}.part") or exit 1; print $f "$$\n"; close $f;
-      rename("$ENV{ISO_HPID}.part", $ENV{ISO_HPID}); sleep 300' iso-holder </dev/null >/dev/null 2>&1
+      rename("$ENV{ISO_HPID}.part", $ENV{ISO_HPID}); eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' iso-holder sleep 300 </dev/null >/dev/null 2>&1
     bash "$R/iso_outsrv.sh" "$REPO" "$L" "$lroot" </dev/null >/dev/null 2>&1 &
     lout=$!; iso_bg "$lout"
     ( cd / || exit 1
-      perl -e 'sleep 300' "$lroot/iso-paren" </dev/null >/dev/null 2>&1 &
+      perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' "$lroot/iso-paren" sleep 300 </dev/null >/dev/null 2>&1 &
       echo "$!" > "$L.paren" )
-    bash -c 'tail -F "$1" </dev/null >/dev/null 2>&1 & echo "$!" > "$2"' _ "$lroot/xdg/cache/jupynvim/core.log" "$L.tail"
+    bash -c 'tail -F "$1" </dev/null >/dev/null 2>&1 & t=$!; echo "$t" > "$2"; perl -e '"'"'eval $ENV{JNV_WATCH}; die $@'"'"' "$t" - 1800 </dev/null > "$3" 2>/dev/null' _ "$lroot/xdg/cache/jupynvim/core.log" "$L.tail" "$L.tail.w"
     poll_for 10 test -s "$L.hold"; poll_for 20 test -s "$L.oready"
     lhold="$(cat "$L.hold" 2>/dev/null)"; lparen="$(cat "$L.paren" 2>/dev/null)"; ltail="$(cat "$L.tail" 2>/dev/null)"
     losrv="$(cat "$L.osrv" 2>/dev/null)"; lopane="$(cat "$L.opane" 2>/dev/null)"
@@ -828,23 +1209,26 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
     wait_cmd "$lparen" iso-paren; wait_cmd "$ltail" core.log
     chk "the fresh run's double-forked process is no longer a child of its shell" \
       not test "$(ps -o ppid= -p "${ldaemon:-0}" 2>/dev/null | tr -d ' ')" = "$(cat "$L.pid" 2>/dev/null)"
-    ppid_is_1() { [ "$(ps -o ppid= -p "${1:-0}" 2>/dev/null | tr -d ' ')" = 1 ]; }
-    chk "its tmux server, and the orphan in its pane's session, have parent pid 1" \
-      eval 'ppid_is_1 "$lsrv" && ppid_is_1 "$lpaned"'
-    chk "this script's log holder, tmux server, (cmd &) job and tail have parent pid 1" \
-      eval 'ppid_is_1 "$lhold" && ppid_is_1 "$losrv" && ppid_is_1 "$lparen" && ppid_is_1 "$ltail"'
+    # (lost its parent: its parent is the one an orphan gets here, pid 1 or a
+    # subreaper)
+    adopter="$(orphan_parent)"
+    adopted() { [ -n "$adopter" ] && [ "$(ps -o ppid= -p "${1:-0}" 2>/dev/null | tr -d ' ')" = "$adopter" ]; }
+    chk "its tmux server, and the orphan in its pane's session, lost their parents (parent ${adopter:-unknown}, as an orphan's is here)" \
+      eval 'adopted "$lsrv" && adopted "$lpaned"'
+    chk "this script's log holder, tmux server, (cmd &) job and tail lost their parents (parent ${adopter:-unknown})" \
+      eval 'adopted "$lhold" && adopted "$losrv" && adopted "$lparen" && adopted "$ltail"'
     printf '%s %s\n' "$lnamed" "$lcwd" > "$L.go.part" && mv "$L.go.part" "$L.go"
     # once its cleanup is done: a second tail -F and log holder, then the
     # hygiene scan
     if poll_for 40 test -s "$L.cleanuprc"; then
-      bash -c 'tail -F "$1" </dev/null >/dev/null 2>&1 & echo "$!" > "$2"' _ "$lroot/xdg/cache/jupynvim/core.log" "$L.tail2"
+      bash -c 'tail -F "$1" </dev/null >/dev/null 2>&1 & t=$!; echo "$t" > "$2"; perl -e '"'"'eval $ENV{JNV_WATCH}; die $@'"'"' "$t" - 1800 </dev/null > "$3" 2>/dev/null' _ "$lroot/xdg/cache/jupynvim/core.log" "$L.tail2" "$L.tail2.w"
       ISO_HOLD="$lroot/xdg/cache/jupynvim/core.log" ISO_HPID="$L.hold2" perl -MPOSIX -e '
         defined(my $a = fork()) or exit 1; if ($a) { waitpid($a, 0); exit 0 }
         POSIX::setsid() or exit 1;
         defined(my $b = fork()) or exit 1; if ($b) { exit 0 }
         chdir "/"; open(my $h, "<", $ENV{ISO_HOLD}) or exit 1;
         open(my $f, ">", "$ENV{ISO_HPID}.part") or exit 1; print $f "$$\n"; close $f;
-        rename("$ENV{ISO_HPID}.part", $ENV{ISO_HPID}); sleep 300' iso-holder2 </dev/null >/dev/null 2>&1
+        rename("$ENV{ISO_HPID}.part", $ENV{ISO_HPID}); eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' iso-holder2 sleep 300 </dev/null >/dev/null 2>&1
       poll_for 10 test -s "$L.hold2"
       ltail2="$(cat "$L.tail2" 2>/dev/null)"; lhold2="$(cat "$L.hold2" 2>/dev/null)"
       wait_cmd "$ltail2" core.log
@@ -910,23 +1294,365 @@ if [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ] && type -P tmux >/dev/null 2>&1; the
   still_runs "the tail started after its cleanup" "$ltail2" core.log
   still_runs "the log holder started after its cleanup" "$lhold2" iso-holder2
   chk "the fresh run's dir is removed" gone "$lroot"
-  # never leave them, even when failing
-  stop_own "$lown" iso-own; stop_own "$ldaemon" iso-daemon; stop_own "$lpaned" iso-panedaemon
-  stop_own "$lpane" iso-pane; stop_own "$lsrv" "jnv-"
-  case "${lsock##*/}" in jnv-?*) [ -S "$lsock" ] && ! cmd_has "$lsrv" "jnv-" && rm -f "$lsock" ;; esac
+  # never leave them, even when failing: the cleanup this script's exit hook
+  # runs (a stop in this block, a Ctrl-C of the suite, must leave none of
+  # them either: the log holders are in a session of their own with parent
+  # pid 1, so only their recorded pids find them), from the files that
+  # record them
+  _iso_s5_cleanup
   for p in $lnamed $lcwd; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
-  stop_own "$lhold" iso-holder; stop_own "$lparen" iso-paren; stop_own "$ltail" core.log
-  stop_own "$ltail2" core.log; stop_own "$lhold2" iso-holder2
+  s5_gone() {
+    ! cmd_has "$lhold" iso-holder && ! cmd_has "$lhold2" iso-holder2 && ! cmd_has "$lparen" iso-paren \
+      && ! cmd_has "$ltail" core.log && ! cmd_has "$ltail2" core.log
+  }
+  chk "this script's exit hook stops what no run takes: the two log holders, the (cmd &) job and the two tails" \
+    poll_for 5 s5_gone
+  chk "and S5's records are used up, so the hook at the exit signals none of those pids a second time" \
+    empty_records "$L".{pid,own,daemon,panedaemon,pane,srv,sock,hold,hold2,paren,tail,tail2}
   : > "$L.ostop"
   [ -n "$lout" ] && wait "$lout" 2>/dev/null
   chk "this script's tmux server stops at its script's exit" poll_for 5 not cmd_has "$losrv" "jnv-"
-  stop_own "$lopane" perl; stop_own "$losrv" "jnv-"
+  _iso_outsrv_cleanup
+  chk "and so are the records of this script's tmux server and its pane" empty_records "$L".{opane,osrv}
 elif [ "$scan_ok" = 1 ] && [ "$snap_ok" = 1 ]; then
   echo "FAIL tmux missing (the lineage checks)"; FAILS=$((FAILS + 1)); scan_ok=0
 else
   echo "FAIL the lineage checks were not run: the checks above did not hold"
   FAILS=$((FAILS + 1)); scan_ok=0
 fi
+
+# The checks of the stack case (its job starts after the first reap checks of
+# S5), at the end of S5, when its job has long ended.
+wait "$stack_job" 2>/dev/null
+stack_rc="$(cat "$R/iso-stack.rc" 2>/dev/null)"
+chk "an nvim given a HUP inside vim.fn.system still runs 1 s later" \
+  test "$(cat "$R/iso-stack.stopped" 2>/dev/null)" = 1
+chk "reap exits 1 when the hung nvim outlives its timeout (rc ${stack_rc:-none})" test "$stack_rc" = 1
+chk "reap prints a LEAK line for that nvim" grep -q "^LEAK iso-stack $hang " "$R/iso-stack.out"
+if [ "$(uname -s)" = Darwin ]; then
+  stack_names_hang() {
+    awk -v p="$hang" 'index($0, "LEAK-STACK iso-stack " p " nvim: ") == 1 \
+      && $0 ~ /proc_wait/ && ($0 ~ /preserve_exit/ || $0 ~ /os_exit/) { f = 1 } END { exit !f }' \
+      "$R/iso-stack.out"
+  }
+  chk "reap says where that nvim hung: proc_wait, then preserve_exit or os_exit (LEAK-STACK)" \
+    stack_names_hang
+else
+  chk "reap says it has no stack sampler here, with the state and wchan (LEAK-STACK)" \
+    grep -q "^LEAK-STACK iso-stack $hang nvim: no stack sampler here (state " "$R/iso-stack.out"
+fi
+chk "reap prints a LEAK line for the plain process but no LEAK-STACK line for it" \
+  test -n "$(grep "^LEAK iso-stack $plain " "$R/iso-stack.out")" \
+  -a -z "$(grep "^LEAK-STACK iso-stack $plain " "$R/iso-stack.out")"
+chk "reap prints one LEAK-STACK line, for the nvim, and none for the sleep or the plain process" \
+  test "$(grep -c '^LEAK-STACK ' "$R/iso-stack.out")" = 1
+chk "reap stopped that nvim" stopped "$hang"
+chk "reap stopped the plain process" stopped "$plain"
+chk "the sleep under that nvim is gone" stopped "$hang_sleep"
+for hp in "$hang" "$plain" "$hang_sleep"; do
+  [ -z "$hp" ] || stopped "$hp" || kill -9 "$hp" 2>/dev/null
+done
+
+# O: the open-file check reads only the processes that can be the run's:
+# those that started after the run dir (rule 2). In a fresh run (only once the
+# checks above have shown scan is selective) a process the run started holds a
+# file of the run and names nothing of it, so only its open file ties it, and
+# the holder above, older than the run dir, holds a file of it too. scan runs
+# with a recording lsof first on PATH, which writes its arguments and then
+# becomes the real lsof (exec: no process of its own).
+if [ "$scan_ok" = 1 ]; then
+  mkdir -p "$O.bin"
+  printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@" > "$JNV_ISO_LSOF_ARGS"' \
+    "exec $(type -P lsof || echo /usr/sbin/lsof) \"\$@\"" > "$O.bin/lsof"
+  chmod 755 "$O.bin/lsof"
+  fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
+    perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" sleep 120 </dev/null >/dev/null 2> "$JNV_RUN_ROOT/iso-young-held" &
+    echo "$!" > "$out.young"
+    echo "$JNV_RUN_ROOT" > "$out.root.part" && mv "$out.root.part" "$out.root"
+    n=0; until [ -e "$out.root.held" ]; do n=$((n + 1)); [ "$n" -ge 100 ] && break; sleep 0.1; done
+    PATH="$3:$PATH" JNV_ISO_LSOF_ARGS="$out.args" bash -c '"'"'echo "$$" > "$1"; python3 -I "$2" scan > "$3" 2> "$4"'"'"' \
+      _ "$out.shell" "$1/tests/lib/suite/run_procs.py" "$out.scan" "$out.scan.err"
+    kill "$(cat "$out.young")"; wait
+    exit 0' "$O" "$O.bin" </dev/null 2>/dev/null
+  oyoung="$(cat "$O.young" 2>/dev/null)"
+  of_pids() { awk 'f { print; exit } $0 == "-p" { f = 1 }' "$O.args" 2>/dev/null | tr ',' '\n'; }
+  # of_old_seen: scan lists the older holder or names it as one it left alone
+  of_old_seen() {
+    in_list "$(cat "$O.scan" 2>/dev/null)" "$oold" \
+      || grep -q "^run_procs: $oold refers to the run" "$O.scan.err" 2>/dev/null
+  }
+  chk "the open-file check: a process older than the run dir holds a file of it" test -e "$O.root.held"
+  chk "the open-file check: scan lists the process the run started that holds a file of the run" \
+    in_list "$(cat "$O.scan" 2>/dev/null)" "$oyoung"
+  chk "the open-file check: scan neither lists nor names the older holder" \
+    eval '[ -n "$oold" ] && ! of_old_seen'
+  if [ "$(uname -s)" = Darwin ]; then
+    chk "the open-file check gives lsof the processes to read (-p)" grep -qx -- -p "$O.args"
+    chk "the open-file check reads the files of the process the run started that holds a file of it" \
+      test -n "$oyoung" -a -n "$(of_pids | grep -x "$oyoung")"
+    chk "the open-file check does not read the files of the holder older than the run dir" \
+      test -n "$(of_pids)" -a -z "$(of_pids | grep -x "$oold")"
+    chk "the open-file check walks no dir (no +D)" not grep -qx -- +D "$O.args"
+    chk "the open-file check does not read the files of the checker's own parent (a young shell above the scan)" \
+      test -n "$(of_pids)" -a -n "$(cat "$O.shell" 2>/dev/null)" -a -z "$(of_pids | grep -x "$(cat "$O.shell")")"
+  fi
+  stop_own_job "$oold" iso-ofiles-old
+fi
+
+# P: a stop of panes ties what a pane's program leaves to its pane by the
+# pane's terminal (D39). Killed, nvim's TUI leaves its server: a session of
+# its own, parent pid 1, nothing in its command line that only the run's
+# tmux gives it, so nothing but the pane's terminal, which it still holds on
+# fd 0 to 2, says whose it is: a process the run started that holds the
+# terminal of a pane whose process the run started is under that pane. Here
+# the pane's program (iso_tui.pl) forks and the child, which keeps the
+# terminal, leads a session of its own; the fresh run KILLs the parent, as
+# a crash of the TUI would, then takes the snapshot a stop of its pane takes
+# (with the pane's terminal), and its scan and cleanup follow. Two processes
+# this script starts stand beside it and must be left alone: a twin, the
+# same shape in a pane of this script's own tmux server (another terminal),
+# and a process that opened the fresh pane's terminal on a descriptor above 2. (Only
+# once the checks above have shown scan is selective: what the fresh run's
+# finder takes is stopped.)
+if [ "$scan_ok" = 1 ] && type -P tmux >/dev/null 2>&1; then
+  PP="$R/iso_p"
+  # the pane's program: the child leads a session of its own, goes to the dir
+  # of the mark (the run dir), keeps fd 0 to 2 and the mark in its command
+  # line, starts a sleep with no terminal (as nvim's server starts a job: only
+  # its parent ties it to the pane), and writes its pid; the parent writes its
+  # pid and waits to be KILLed
+  printf '%s\n' 'use POSIX;' 'my ($mark, $cpf, $ppf) = @ARGV;' \
+    'defined(my $k = fork()) or exit 1;' \
+    'if (!$k) {' \
+    '  POSIX::setsid() or exit 1;' \
+    '  (my $d = $mark) =~ s{/[^/]*$}{}; chdir $d or exit 1;' \
+    '  defined(my $g = fork()) or exit 1;' \
+    '  if (!$g) { open(STDIN, "<", "/dev/null"); open(STDOUT, ">", "/dev/null"); open(STDERR, ">", "/dev/null"); exec("perl", "-e", q(eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])), "sleep", "300") or exit 127 }' \
+    '  open(my $h, ">", "$cpf.kid.part") or exit 1; print $h "$g\n"; close $h; rename("$cpf.kid.part", "$cpf.kid");' \
+    '  open(my $f, ">", "$cpf.part") or exit 1; print $f "$$\n"; close $f; rename("$cpf.part", $cpf);' \
+    '  eval $ENV{JNV_LIFE}; jnv_life(300); exit 0;' \
+    '}' \
+    'open(my $g, ">", "$ppf.part") or exit 1; print $g "$$\n"; close $g; rename("$ppf.part", $ppf);' \
+    'eval $ENV{JNV_LIFE}; jnv_life(300);' > "$R/iso_tui.pl"
+  # the twin's tmux server, this script's own (it sources tests/lib/screen/tmux.sh
+  # here, in this script's run): the same pane program with its mark in the
+  # fresh run's dir, KILLed as the fresh run's is; it writes the tty of its
+  # pane, and its exit hook stops its server
+  printf '%s\n' 'source "$1/tests/lib/screen/tmux.sh"' \
+    'tmux new-session -d -s twin -x 80 -y 20 "perl $3 $4/iso-pane-twin $2.twin $2.twinp; exec perl -e '"'"'eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])'"'"' sleep 300"' \
+    'n=0; until [ -s "$2.twin" ] && [ -s "$2.twinp" ] && [ -s "$2.twin.kid" ]; do n=$((n + 1)); [ "$n" -ge 100 ] && exit 9; sleep 0.1; done' \
+    'tp="$(cat "$2.twinp")"; kill -KILL "$tp"' \
+    'n=0; until [ "$(ps -o ppid= -p "$(cat "$2.twin")" | tr -d " ")" != "$tp" ]; do n=$((n + 1)); [ "$n" -ge 100 ] && exit 9; sleep 0.1; done' \
+    'tmux list-panes -t =twin: -F "#{pane_pid} #{pane_tty}" > "$2.twintty.part" && mv "$2.twintty.part" "$2.twintty"' \
+    'n=0; until [ -e "$2.pstop" ]; do n=$((n + 1)); [ "$n" -ge 1200 ] && break; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || break; sleep 0.1; done' \
+    > "$R/iso_ptwin.sh"
+  # p_orphan_ok: the pane's orphan runs, has lost its parent (the KILLed
+  # program's) and leads a process group (and, as setsid made it, a session) of
+  # its own
+  p_orphan_ok() {
+    [ -n "$p_orph" ] && cmd_has "$p_orph" iso-pane-orphan && cmd_has "$p_kid" "sleep 300" \
+      && [ "$(ps -o ppid= -p "$p_kid" 2>/dev/null | tr -d ' ')" = "$p_orph" ] \
+      && [ "$(ps -o pgid= -p "$p_orph" 2>/dev/null | tr -d ' ')" = "$p_orph" ] \
+      && [ "$(ps -o ppid= -p "$p_orph" 2>/dev/null | tr -d ' ')" != "$(cat "$PP.tui" 2>/dev/null)" ]
+  }
+  fresh_run 'source "$1/tests/lib/screen/tmux.sh"; out=$2
+    tmux new-session -d -s p -x 80 -y 20 "perl $3 $JNV_RUN_ROOT/iso-pane-orphan $out.orph $out.tui; exec perl -e '"'"'eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])'"'"' sleep 300"
+    tmux list-panes -t =p: -F "#{pane_pid} #{pane_tty}" > "$out.pane"
+    n=0; until [ -s "$out.orph" ] && [ -s "$out.orph.kid" ] && [ -s "$out.tui" ]; do n=$((n + 1)); [ "$n" -ge 100 ] && exit 9; sleep 0.1; done
+    tp="$(cat "$out.tui")"; kill -KILL "$tp"
+    n=0; until [ "$(ps -o ppid= -p "$(cat "$out.orph")" | tr -d " ")" != "$tp" ]; do n=$((n + 1)); [ "$n" -ge 100 ] && exit 9; sleep 0.1; done
+    echo "$JNV_RUN_ROOT" > "$out.root.part" && mv "$out.root.part" "$out.root"
+    echo ready > "$out.ready.part" && mv "$out.ready.part" "$out.ready"
+    n=0; until [ -s "$out.go" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 9; sleep 0.1; done
+    read -r panepid panetty < "$out.pane"; read -r twinpane twintty < "$out.go"
+    P="$1/tests/lib/suite/run_procs.py"
+    python3 -I "$P" snapshot --tty "$panetty" "$panepid" > "$out.snap" 2> "$out.snap.err"
+    python3 -I "$P" snapshot --tty "$panetty" --tty "$twintty" "$panepid" > "$out.snap2" 2>/dev/null
+    python3 -I "$P" snapshot --tty "$twintty" "$twinpane" > "$out.snap3" 2> "$out.snap3.err"
+    ln -s "$panetty" "$out.ttylink"; python3 -I "$P" snapshot --tty "$out.ttylink" "$panepid" > "$out.snap4" 2>/dev/null
+    python3 -I "$P" snapshot --tty > "$out.usage" 2>&1; echo "$?" > "$out.usagerc"
+    python3 -I "$P" scan > "$out.scan" 2> "$out.scan.err"
+    python3 -I "$P" cleanup >/dev/null 2>&1
+    echo "$?" > "$out.cleanuprc.part" && mv "$out.cleanuprc.part" "$out.cleanuprc"
+    jnv_tmux_stop
+    exit 0' "$PP" "$R/iso_tui.pl" </dev/null >"$PP.out" 2>&1 &
+  p_run=$!; iso_bg "$p_run"
+  p_orph=""; p_twin=""; p_fd3=""; p_helper=""; p_root=""; p_tty=""; p_ttty=""; p_orph_up=0; p_out_up=0
+  p_kid=""; p_twin_kid=""
+  if poll_for 40 test -s "$PP.ready"; then
+    p_root="$(cat "$PP.root")"; p_orph="$(cat "$PP.orph" 2>/dev/null)"
+    read -r _ p_tty < "$PP.pane"
+    bash "$R/iso_ptwin.sh" "$REPO" "$PP" "$R/iso_tui.pl" "$p_root" </dev/null >/dev/null 2>&1 &
+    p_helper=$!; iso_bg "$p_helper"
+    # the process that opens the fresh pane's terminal: its fd 0 to 2 are
+    # /dev/null, so the terminal is a descriptor above 2: 3 when the parent
+    # of this script left none open, a higher one when it left some (the
+    # holder starts with its fd 3 taken here, so the check meets that case
+    # in every run; the number goes in the file it writes once it holds the
+    # terminal)
+    # (started by a shell that ends, as the tails of S5 are: no job of this
+    # script, so no "Killed" line of its own when the cleanup stops it)
+    bash -c 'perl -e '"'"'open(my $t, "+<", $ARGV[0]) or exit 1;
+      open(my $m, ">", "$ARGV[2].part") or exit 1; print $m fileno($t), "\n"; close $m;
+      rename("$ARGV[2].part", $ARGV[2]); eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])'"'"' "$1" "$2" "$3" sleep 300 </dev/null >/dev/null 2>&1 & echo "$!" > "$4"' \
+      _ "$p_tty" "$p_root/iso-pane-fd3" "$PP.fd3held" "$PP.fd3" 3</dev/null
+    poll_for 20 test -s "$PP.twintty"; poll_for 10 test -s "$PP.fd3held"
+    p_fd3="$(cat "$PP.fd3" 2>/dev/null)"
+    p_twin="$(cat "$PP.twin" 2>/dev/null)"; read -r p_tpane p_ttty < "$PP.twintty" 2>/dev/null
+    p_kid="$(cat "$PP.orph.kid" 2>/dev/null)"; p_twin_kid="$(cat "$PP.twin.kid" 2>/dev/null)"
+    # (read before the fresh run goes on: its cleanup stops the orphan)
+    p_orph_up=0; p_orphan_ok && p_orph_up=1
+    p_out_up=0
+    p_held="$(cat "$PP.fd3held" 2>/dev/null)"
+    if cmd_has "$p_twin" iso-pane-twin && cmd_has "$p_fd3" iso-pane-fd3 \
+      && case "$p_held" in ''|*[!0-9]*) false ;; *) [ "$p_held" -ge 3 ] ;; esac; then p_out_up=1; fi
+    printf '%s %s\n' "${p_tpane:-0}" "${p_ttty:-/dev/null}" > "$PP.go.part" && mv "$PP.go.part" "$PP.go"
+  else
+    echo "FAIL the fresh run for the pane checks did not start"; FAILS=$((FAILS + 1))
+    printf '%s %s\n' 0 /dev/null > "$PP.go.part" && mv "$PP.go.part" "$PP.go"
+  fi
+  wait "$p_run"; p_rc=$?
+  p_snap="$(cat "$PP.snap" 2>/dev/null)"; p_snap2="$(cat "$PP.snap2" 2>/dev/null)"
+  p_snap3="$(cat "$PP.snap3" 2>/dev/null)"; p_scan="$(cat "$PP.scan" 2>/dev/null)"
+  # p_alone PID: in none of the fresh run's snapshots or its scan
+  p_alone() {
+    ! in_list "$p_snap" "$1" && ! in_list "$p_snap2" "$1" && ! in_list "$p_snap3" "$1" && ! in_list "$p_scan" "$1"
+  }
+  chk "the fresh run for the pane checks ran its checks and exited 0 (rc $p_rc)" test "$p_rc" = 0
+  chk "the orphan of the fresh run's pane ran, with its parent gone, leading a session of its own, when its stop came" \
+    test "$p_orph_up" = 1
+  p_orph_runs() { cmd_has "$p_orph" iso-pane-orphan; }
+  chk "the twin of it, in a pane of this script's own server, ran, and so did the process that holds the fresh pane's terminal on a descriptor above 2" \
+    test "$p_out_up" = 1
+  chk "a stop of panes lists the process that holds its pane's terminal, whose parent has exited and which leads a session of its own" \
+    in_list "$p_snap" "$p_orph"
+  chk "and keeps it: scan lists it" in_list "$p_scan" "$p_orph"
+  chk "a terminal given as a link to its device counts as that terminal" in_list "$(cat "$PP.snap4" 2>/dev/null)" "$p_orph"
+  chk "and lists what runs under it, which has no terminal of its own, and scan lists that too" \
+    eval 'in_list "$p_snap" "$p_kid" && in_list "$p_scan" "$p_kid"'
+  chk "a snapshot given --tty and no terminal is a usage error (rc 2, naming --tty)" \
+    eval '[ "$(cat "$PP.usagerc" 2>/dev/null)" = 2 ] && grep -q -- "--tty" "$PP.usage" 2>/dev/null'
+  # (snap2 gives the twin's terminal beside the pane's, snap3 gives the twin's
+  # own pane and terminal: a terminal that no pid of the run holds binds nothing)
+  p_twin_alone() {
+    p_alone "$p_twin" && p_alone "$p_twin_kid" \
+      && grep -q "^run_procs: $p_twin refers to the run but the run did not start it" "$PP.scan.err" 2>/dev/null
+  }
+  chk "a process outside the run in a pane of another server, the same shape and naming the run dir, is not listed (also when that pane is the one given)" \
+    p_twin_alone || { scan_ok=0; snap_ok=0; }
+  chk "a pane that is not the run's, given to snapshot with its terminal, is skipped with a line on stderr" \
+    grep -q "^run_procs: snapshot: $p_tpane is not provably this run's" "$PP.snap3.err"
+  chk "a process outside the run that opened the run's pane terminal on another fd is not listed" \
+    p_alone "$p_fd3" || { scan_ok=0; snap_ok=0; }
+  p_kid_runs() { cmd_has "$p_kid" "sleep 300"; }
+  chk "the run's cleanup stopped the orphan of its pane" poll_for 5 not p_orph_runs
+  chk "and what ran under it" poll_for 5 not p_kid_runs
+  chk "and left the outside twin, what runs under it and the holder of the pane's terminal running" \
+    eval 'cmd_has "$p_twin" iso-pane-twin && cmd_has "$p_twin_kid" "sleep 300" && cmd_has "$p_fd3" iso-pane-fd3' \
+    || { scan_ok=0; snap_ok=0; }
+  # never leave them, even when failing: the orphan, the twin and the holder
+  # of the pane's terminal are stopped by pid, as the exit hook does from the records, and
+  # only then the twin's helper ends (its exit stops its server: it is this
+  # script's run's own tmux server, so the twin, in its pane, is that run's
+  # orphan, which its stop of the pane takes and reports as a leak)
+  _iso_pane_cleanup
+  : > "$PP.pstop"
+  [ -z "$p_helper" ] || wait "$p_helper" 2>/dev/null
+  chk "the twin's helper stopped its server and this script's records of block P are used up" \
+    empty_records "$PP".{orph,orph.kid,twin,twin.kid,fd3}
+  chk "the twin, the orphan, what ran under them and the holder of the pane's terminal are gone" \
+    eval '! cmd_has "$p_twin" iso-pane-twin && ! cmd_has "$p_orph" iso-pane-orphan && ! cmd_has "$p_fd3" iso-pane-fd3 && ! cmd_has "$p_kid" "sleep 300" && ! cmd_has "$p_twin_kid" "sleep 300"'
+elif [ "$scan_ok" = 1 ]; then
+  echo "FAIL tmux missing (the pane checks)"; FAILS=$((FAILS + 1)); scan_ok=0
+fi
+
+# Q: the Linux readers of run_procs.py (by_files' and by_tty's /proc branches), on any machine: the module is loaded with
+# LINUX on and os.listdir and os.readlink answer from a stand-in table and record what they were asked, so what a Linux run
+# reads is checked here as well as by a run there: only the pids it is given (never the list of /proc), and for the
+# terminals only fd 0 to 2 of those.
+cat > "$R/iso_linux.py" <<'PY'
+import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("run_procs", sys.argv[1])
+rp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rp)
+rp.LINUX = True
+RUN = "/iso/run"
+
+
+class FakeRun:
+    def inside(self, p):
+        return p == RUN or p.startswith(RUN + "/")
+
+
+TABLE = {
+    101: {"cwd": "/", 0: "/dev/pts/7", 1: "/dev/pts/7", 2: "/dev/pts/7", 3: "/dev/pts/9"},
+    102: {"cwd": "/", 0: "/dev/null", 1: "/dev/null", 2: "/dev/null", 3: "/dev/pts/7"},
+    103: {"cwd": RUN + "/x", 0: "/dev/pts/9", 1: "/dev/null", 2: "/dev/null"},
+    104: {"cwd": "/", 2: "/dev/pts/7", 5: RUN + "/log (deleted)"},
+    105: {"cwd": RUN},
+}
+asked = []
+
+
+def readlink(p):
+    asked.append(p)
+    parts = p.split("/")
+    if len(parts) >= 4 and parts[1] == "proc" and parts[2].isdigit() and int(parts[2]) in TABLE:
+        key = "cwd" if parts[3] == "cwd" else (int(parts[4]) if parts[3] == "fd" and len(parts) > 4 and parts[4].isdigit() else None)
+        if key in TABLE[int(parts[2])]:
+            return TABLE[int(parts[2])][key]
+    raise OSError(2, "no such link", p)
+
+
+def listdir(p):
+    asked.append(p)
+    parts = p.split("/")
+    if len(parts) == 4 and parts[1] == "proc" and parts[2].isdigit() and parts[3] == "fd" and int(parts[2]) in TABLE:
+        return [str(k) for k in TABLE[int(parts[2])] if k != "cwd"]
+    raise OSError(2, "not listed", p)
+
+
+os.readlink, os.listdir = readlink, listdir
+
+
+def pids_asked():
+    return {int(p.split("/")[2]) for p in asked if p.startswith("/proc/") and p.split("/")[2].isdigit()}
+
+
+def fd_links():
+    return [p for p in asked if p.endswith("/cwd") is False and "/fd/" in p]
+
+
+def show(name, ok):
+    print(("ok " if ok else "FAIL ") + name)
+
+
+found = rp.by_files(FakeRun(), [103, 104, 102])
+show("by_files on Linux finds the pids with a working dir or an open file (a deleted one too) inside the run dir",
+     found == {103, 104})
+show("and reads only the pids it is given, never the list of /proc", pids_asked() == {102, 103, 104} and "/proc" not in asked)
+asked.clear()
+got = rp.by_tty(["/dev/pts/7"], [101, 102, 103, 104])
+show("by_tty on Linux lists the pids that hold the terminal on fd 0 to 2, and only those",
+     got == {101: {"/dev/pts/7"}, 104: {"/dev/pts/7"}})
+show("and reads only fd 0 to 2 of the pids it is given, never the list of an fd dir",
+     pids_asked() == {101, 102, 103, 104} and all(int(p.split("/")[4]) <= 2 for p in fd_links()) and "/proc" not in asked
+     and not any(p.endswith("/fd") for p in asked))
+asked.clear()
+show("by_tty and by_files with no terminal or no pid read nothing",
+     rp.by_tty([], [101]) == {} and rp.by_tty(["/dev/pts/7"], []) == {} and rp.by_files(FakeRun(), []) == set() and not asked)
+PY
+q_out="$(python3 -I -B "$R/iso_linux.py" "$PROCS" 2>&1)"
+q_n=0
+while IFS= read -r q_line; do
+  case "$q_line" in
+    "ok "*) echo "  ok ${q_line#ok }"; q_n=$((q_n + 1)) ;;
+    "FAIL "*) echo "$q_line"; FAILS=$((FAILS + 1)) ;;
+  esac
+done <<< "$q_out"
+chk "the stand-in /proc check of run_procs.py's Linux readers ran to its end and every one of its five results held" test "$q_n" = 5 \
+  || printf '%s\n' "$q_out" | tail -n 4 | sed 's/^/    /'
 
 scan_safe=$scan_ok
 snap_safe=$snap_ok
@@ -937,6 +1663,340 @@ if [ "$scan_safe" != 1 ]; then
   echo "FAIL S2 not run: scan lists processes this run did not start, and each fresh run calls scan --kill when it exits"
   FAILS=$((FAILS + 1))
 else
+# A listing of snapshot stays in the run dir: a process it holds that has lost
+# its parent, leads a session of its own, ignores TERM and names nothing of the
+# run (not even in its environment, so on Linux rule 3c does not take it
+# either) is still the run's (scan lists it, cleanup stops it), as what a stop
+# of a tmux server orphans is when the reap that took the listing was cut
+# short. One with no line there, or with a line of another start, stays not
+# the run's. The same run then proves the read order of find(), that the
+# run's cleanup stops what a stop beside it orphans, and that a cleanup cut
+# short in its stop leaves a listing the next one stops it from (see its
+# script below).
+# A fresh run of its own: its cleanup stops what it finds. Takes about 14 s.
+KEPT_PL='
+use POSIX;
+my ($file, $ppidfile) = @ARGV;
+if ($file) {
+  defined(my $a = fork()) or exit 1;
+  if ($a) { waitpid($a, 0); exit 0 }
+  POSIX::setsid() or exit 1;
+  defined(my $b = fork()) or exit 1;
+  if ($b) { exit 0 }
+} else {
+  defined(my $a = fork()) or exit 1;
+  if ($a) { open(my $f, ">", "$ppidfile.part") or exit 1; print $f "$a\n"; close $f;
+            rename("$ppidfile.part", $ppidfile); eval $ENV{JNV_LIFE}; jnv_life(60) }
+  POSIX::setsid() or exit 1;
+}
+$SIG{$_} = "IGNORE" for qw(TERM HUP INT);
+alarm 60;
+chdir "/";
+if ($file) { open(my $f, ">", "$file.part") or exit 1; print $f "$$\n"; close $f; rename("$file.part", $file) }
+eval $ENV{JNV_LIFE}; jnv_life(60);'
+KEPT="$R/iso-kept"
+cat > "$R/iso_kept.sh" <<'KEPTSH'
+source "$1/tests/lib/suite/test_env.sh"
+O="$2"; PL="$3"; P="$1/tests/lib/suite/run_procs.py"
+env -i JNV_SPEC_OWNER="$JNV_SPEC_OWNER" JNV_LIFE="$JNV_LIFE" /usr/bin/perl -e "$PL" "" "$O.kid" </dev/null >/dev/null 2>&1 &
+parent=$!
+echo "$parent" > "$O.parent"
+n=0; until [ -s "$O.kid" ] || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" snapshot "$parent" > "$O.snap" 2>/dev/null </dev/null
+cp "$JNV_RUN_ROOT/snapshots" "$O.kept" 2>/dev/null
+ls -l "$JNV_RUN_ROOT/snapshots" > "$O.mode" 2>/dev/null
+kill -KILL "$parent" 2>/dev/null
+wait "$parent" 2>/dev/null
+kid="$(cat "$O.kid" 2>/dev/null)"
+n=0; until { pp="$(ps -o ppid= -p "${kid:-0}" 2>/dev/null | tr -d ' ')"; [ -n "$pp" ] && [ "$pp" != "$parent" ]; } || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
+ps -o ppid= -p "${kid:-0}" 2>/dev/null | tr -d ' ' > "$O.ppid"
+ps -o sess= -p "${kid:-0}" > /dev/null 2>&1
+env -i JNV_SPEC_OWNER="$JNV_SPEC_OWNER" JNV_LIFE="$JNV_LIFE" /usr/bin/perl -e "$PL" "$O.kid2" </dev/null >/dev/null 2>&1
+n=0; until [ -s "$O.kid2" ] || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+kid2="$(cat "$O.kid2" 2>/dev/null)"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" scan > "$O.scan" 2>/dev/null </dev/null
+{ printf '%s\tMon Jan  1 00:00:00 2001\n' "$kid2"; printf '%s\t1\n' "$kid2"; } >> "$JNV_RUN_ROOT/snapshots"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" scan > "$O.scan2" 2>/dev/null </dev/null
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" cleanup > /dev/null 2>&1 </dev/null
+echo "$?" > "$O.cleanuprc"
+# The read order of find(): the process table first, the kept listing after
+# it. A stop lists a process before it stops anything, so a process the table
+# shows with its parent gone is already in the listing, and one whose tmux
+# server still ran has its line of descent in the table. The window between
+# the two reads is a few milliseconds of a stop in flight, so a driver makes it
+# as long as needed: it wraps the two reads of find() so that the first of them
+# to finish waits (it writes ro.at, then waits up to 30 s for ro.go).
+# The stand-in is a process in a pane of a private tmux server that leads a
+# session of its own and ignores TERM and HUP; it is started from / with an
+# empty environment, so nothing about it (argv, open files, environment) names
+# the run, and only the listing that snapshot keeps ties it to the run. While
+# the driver waits, this script keeps the pane's listing and stops the server
+# (the stand-in loses its parent), then lets find() go on. With the table read
+# first, find() has the stand-in under its server in the table and its line in
+# the listing, and lists it. With the listing read first it has no line for it
+# and a table in which nothing ties the orphan to the run, and misses it.
+if type -P tmux >/dev/null 2>&1; then
+source "$1/tests/lib/screen/tmux.sh"
+RO="$JNV_RUN_ROOT"
+STANDIN='POSIX::setsid(); $SIG{TERM} = $SIG{HUP} = "IGNORE"; print "ready\n"; close STDOUT; eval $ENV{JNV_LIFE}; jnv_life(120)'
+RO_DRIVER='
+import os, sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import run_procs
+def owner_alive():
+    o = int(os.environ.get("JNV_SPEC_OWNER") or 0)
+    try:
+        return o <= 1 or (os.kill(o, 0) or True)
+    except ProcessLookupError:
+        return False
+d = sys.argv[2]
+state = []
+def pause():
+    if state:
+        return
+    state.append(1)
+    open(os.path.join(d, "ro.at"), "w").close()
+    end = time.time() + 30
+    while not os.path.exists(os.path.join(d, "ro.go")) and time.time() < end and owner_alive():
+        time.sleep(0.05)
+procs_init = run_procs.Procs.__init__
+def init(self):
+    procs_init(self)
+    pause()
+read_kept = run_procs.kept_snapshots
+def kept_snapshots(run_):
+    out = read_kept(run_)
+    pause()
+    return out
+run_procs.Procs.__init__ = init
+run_procs.kept_snapshots = kept_snapshots
+mine, other = run_procs.find(run_procs.Run(), True)
+for p in sorted(mine):
+    print("found", p)
+for p in sorted(other):
+    print("other", p)
+'
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+tmux new-session -d -s ro -x 80 -y 24 "cd / && { env -i JNV_SPEC_OWNER=$JNV_SPEC_OWNER JNV_LIFE='$JNV_LIFE' /usr/bin/perl -MPOSIX -e '$STANDIN' </dev/null >'$RO/ro.ready' 2>/dev/null & echo \$! > '$RO/ro.pid'; wait; }"
+n=0; until { [ -s "$RO/ro.ready" ] && [ -s "$RO/ro.pid" ]; } || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+sid="$(cat "$RO/ro.pid" 2>/dev/null)"
+pane="$(tmux display-message -p -t '=ro:' '#{pane_pid}' 2>/dev/null)"
+echo "$sid" > "$O.ro.pid"; echo "$pane" > "$O.ro.pane"
+ps -o ppid= -p "${sid:-0}" 2>/dev/null | tr -d ' ' > "$O.ro.ppid0"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I -c "$RO_DRIVER" "$1/tests/lib/suite" "$RO" > "$O.ro.found" 2> "$O.ro.err" </dev/null &
+drv=$!
+n=0; until [ -e "$RO/ro.at" ] || ! kill -0 "$drv" 2>/dev/null || [ "$n" -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" snapshot "${pane:-0}" > "$O.ro.snap" 2>/dev/null </dev/null
+_jnv_tmux kill-server 2>/dev/null
+n=0; until { pp="$(ps -o ppid= -p "${sid:-0}" 2>/dev/null | tr -d ' ')"; [ -n "$pp" ] && [ "$pp" != "$pane" ]; } || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+ps -o ppid= -p "${sid:-0}" 2>/dev/null | tr -d ' ' > "$O.ro.ppid"
+if kill -0 "$drv" 2>/dev/null && [ -e "$RO/ro.at" ] && [ ! -e "$RO/ro.go" ]; then echo 1 > "$O.ro.paused"; fi
+: > "$RO/ro.go"
+n=0; while kill -0 "$drv" 2>/dev/null && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+if kill -0 "$drv" 2>/dev/null; then kill -KILL "$drv" 2>/dev/null; echo hung > "$O.ro.rc"; else wait "$drv"; echo "$?" > "$O.ro.rc"; fi
+case "$(ps -ww -o command= -p "${sid:-0}" 2>/dev/null)" in *POSIX::setsid*) kill -KILL "$sid" 2>/dev/null ;; esac
+n=0; until { st="$(ps -o stat= -p "${sid:-0}" 2>/dev/null | tr -d ' ')"; [ -z "$st" ] || [ "${st#Z}" != "$st" ]; } || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
+[ -z "$st" ] || [ "${st#Z}" != "$st" ] && echo 1 > "$O.ro.gone"
+# The run's cleanup is a stop too, and can be the one that orphans: it runs
+# beside a stop whose listing may not be kept yet (a lane's tmux stop at the
+# same exit). A driver lets cleanup() read the table and the listing, then
+# waits (the later of the two reads writes cu.at and waits up to 30 s for
+# cu.go). Meanwhile a subshell with a tmux server of its own does what a
+# lane's tmux stop does: it keeps its pane's listing (too late for that
+# cleanup) and stops its server, so the stand-in in the pane, in a session of
+# its own and named by nothing of the run, loses its parent. Then cleanup()
+# goes on and must stop the stand-in (it ends on TERM, so no stop wait): the
+# table that cleanup read has it under the server, and the server is the
+# run's as that table showed it, though it has ended since.
+CU_STANDIN='POSIX::setsid(); $SIG{HUP} = "IGNORE"; print "ready\n"; close STDOUT; eval $ENV{JNV_LIFE}; jnv_life(120)'
+CU_DRIVER='
+import os, sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import run_procs
+def owner_alive():
+    o = int(os.environ.get("JNV_SPEC_OWNER") or 0)
+    try:
+        return o <= 1 or (os.kill(o, 0) or True)
+    except ProcessLookupError:
+        return False
+d = sys.argv[2]
+reads = []
+def read():
+    reads.append(1)
+    if len(reads) != 2:
+        return
+    open(os.path.join(d, "cu.at"), "w").close()
+    end = time.time() + 30
+    while not os.path.exists(os.path.join(d, "cu.go")) and time.time() < end and owner_alive():
+        time.sleep(0.05)
+procs_init = run_procs.Procs.__init__
+def init(self):
+    procs_init(self)
+    read()
+read_kept = run_procs.kept_snapshots
+def kept_snapshots(run_):
+    out = read_kept(run_)
+    for p in sorted(out):
+        print("read", p)
+    read()
+    return out
+run_procs.Procs.__init__ = init
+run_procs.kept_snapshots = kept_snapshots
+stopped, _ = run_procs.cleanup(run_procs.Run())
+for p in sorted(stopped):
+    print("stopped", p)
+'
+(
+source "$1/tests/lib/screen/tmux.sh"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+tmux new-session -d -s cu -x 80 -y 24 "cd / && { env -i JNV_SPEC_OWNER=$JNV_SPEC_OWNER JNV_LIFE='$JNV_LIFE' /usr/bin/perl -MPOSIX -e '$CU_STANDIN' </dev/null >'$RO/cu.ready' 2>/dev/null & echo \$! > '$RO/cu.pid'; wait; }"
+n=0; until { [ -s "$RO/cu.ready" ] && [ -s "$RO/cu.pid" ]; } || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+csid="$(cat "$RO/cu.pid" 2>/dev/null)"
+cpane="$(tmux display-message -p -t '=cu:' '#{pane_pid}' 2>/dev/null)"
+echo "$csid" > "$O.cu.pid"; echo "$cpane" > "$O.cu.pane"
+ps -o ppid= -p "${csid:-0}" 2>/dev/null | tr -d ' ' > "$O.cu.ppid0"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I -c "$CU_DRIVER" "$1/tests/lib/suite" "$RO" > "$O.cu.out" 2> "$O.cu.err" </dev/null &
+drv=$!
+n=0; until [ -e "$RO/cu.at" ] || ! kill -0 "$drv" 2>/dev/null || [ "$n" -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" snapshot "${cpane:-0}" > "$O.cu.snap" 2>/dev/null </dev/null
+_jnv_tmux kill-server 2>/dev/null
+n=0; until { pp="$(ps -o ppid= -p "${csid:-0}" 2>/dev/null | tr -d ' ')"; [ -n "$pp" ] && [ "$pp" != "$cpane" ]; } || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+ps -o ppid= -p "${csid:-0}" 2>/dev/null | tr -d ' ' > "$O.cu.ppid"
+if kill -0 "$drv" 2>/dev/null && [ -e "$RO/cu.at" ] && [ ! -e "$RO/cu.go" ]; then echo 1 > "$O.cu.paused"; fi
+: > "$RO/cu.go"
+n=0; while kill -0 "$drv" 2>/dev/null && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+if kill -0 "$drv" 2>/dev/null; then kill -KILL "$drv" 2>/dev/null; echo hung > "$O.cu.rc"; else wait "$drv"; echo "$?" > "$O.cu.rc"; fi
+# (right after cleanup returned: gone, or ended and not yet reaped)
+st="$(ps -o stat= -p "${csid:-0}" 2>/dev/null | tr -d ' ')"
+[ -z "$st" ] || [ "${st#Z}" != "$st" ] && echo 1 > "$O.cu.gone"
+case "$(ps -ww -o command= -p "${csid:-0}" 2>/dev/null)" in *POSIX::setsid*) kill -KILL "$csid" 2>/dev/null ;; esac
+)
+# A cleanup cut short in its stop: its TERM ends a tmux server, and it is
+# KILLed in the wait before its KILL (as a run whose shell is KILLed then, the
+# dir left for the next run's sweep). The process of the pane, which ignores
+# TERM and HUP and names nothing of the run, has lost its parent and its
+# session; the next cleanup (the sweep's) must still stop it, from the listing
+# the cut one kept before it signalled anything. The driver's first sleep of
+# run_procs (the stop's wait, after its TERM) writes ck.at and waits there.
+CK_DRIVER='
+import os, sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import run_procs
+d = sys.argv[2]
+class Clock:
+    def __getattr__(self, name):
+        return getattr(time, name)
+    def sleep(self, secs):
+        open(os.path.join(d, "ck.at"), "w").close()
+        time.sleep(30)
+run_procs.time = Clock()
+run_procs.cleanup(run_procs.Run())
+'
+(
+source "$1/tests/lib/screen/tmux.sh"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+tmux new-session -d -s ck -x 80 -y 24 "cd / && { env -i JNV_SPEC_OWNER=$JNV_SPEC_OWNER JNV_LIFE='$JNV_LIFE' /usr/bin/perl -MPOSIX -e '$STANDIN' </dev/null >'$RO/ck.ready' 2>/dev/null & echo \$! > '$RO/ck.pid'; wait; }"
+n=0; until { [ -s "$RO/ck.ready" ] && [ -s "$RO/ck.pid" ]; } || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+ksid="$(cat "$RO/ck.pid" 2>/dev/null)"
+kpane="$(tmux display-message -p -t '=ck:' '#{pane_pid}' 2>/dev/null)"
+echo "$ksid" > "$O.ck.pid"; echo "$kpane" > "$O.ck.pane"
+ps -o ppid= -p "${ksid:-0}" 2>/dev/null | tr -d ' ' > "$O.ck.ppid0"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I -c "$CK_DRIVER" "$1/tests/lib/suite" "$RO" > "$O.ck.out" 2>&1 </dev/null &
+drv=$!
+n=0; until [ -e "$RO/ck.at" ] || ! kill -0 "$drv" 2>/dev/null || [ "$n" -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+n=0; until { pp="$(ps -o ppid= -p "${ksid:-0}" 2>/dev/null | tr -d ' ')"; [ -n "$pp" ] && [ "$pp" != "$kpane" ]; } || [ "$n" -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+if [ -e "$RO/ck.at" ] && kill -0 "$drv" 2>/dev/null; then echo 1 > "$O.ck.inwait"; fi
+kill -KILL "$drv" 2>/dev/null
+wait "$drv" 2>/dev/null
+ps -o ppid= -p "${ksid:-0}" 2>/dev/null | tr -d ' ' > "$O.ck.ppid"
+cmd_srv="$(_jnv_server_pid)"; [ -z "$cmd_srv" ] && echo 1 > "$O.ck.srvgone"
+kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 0
+python3 -I "$P" cleanup > /dev/null 2>&1 </dev/null
+st="$(ps -o stat= -p "${ksid:-0}" 2>/dev/null | tr -d ' ')"
+[ -z "$st" ] || [ "${st#Z}" != "$st" ] && echo 1 > "$O.ck.gone"
+case "$(ps -ww -o command= -p "${ksid:-0}" 2>/dev/null)" in *POSIX::setsid*) kill -KILL "$ksid" 2>/dev/null ;; esac
+)
+fi
+KEPTSH
+fresh_run "$(cat "$R/iso_kept.sh")" "$KEPT" "$KEPT_PL" > "$KEPT.out" 2>&1
+kept_rc=$?
+kept_kid="$(cat "$KEPT.kid" 2>/dev/null)"; kept_kid2="$(cat "$KEPT.kid2" 2>/dev/null)"
+# (scan's output is pid<TAB>command, the lines of pid_of's in_list)
+kept_line() { [ -n "$kept_kid" ] && awk -F '\t' -v p="$kept_kid" '$1 == p { n = 1 } END { exit !n }' "$KEPT.kept"; }
+same_pidstart() { [ "$(cut -f 1,2 "$KEPT.snap" 2>/dev/null)" = "$(cat "$KEPT.kept" 2>/dev/null)" ] && [ -s "$KEPT.snap" ]; }
+chk "the fresh run ran its kept-listing checks (rc $kept_rc)" test "$kept_rc" = 0
+chk "snapshot keeps what it lists in the run dir: pid and start, one line each, no command" same_pidstart
+chk "that listing has the process under the one it was asked for" kept_line
+chk "the kept listing is readable by its owner alone" eval 'grep -q "^-rw-------" "$KEPT.mode"'
+chk "the listed process lost its parent" eval '[ -n "$(cat "$KEPT.ppid" 2>/dev/null)" ] && [ "$(cat "$KEPT.ppid")" != "$(cat "$KEPT.parent" 2>/dev/null)" ]'
+chk "scan lists the listed process, which names nothing of the run" in_list "$(cat "$KEPT.scan" 2>/dev/null)" "$kept_kid"
+chk "scan does not list one with no line there" not in_list "$(cat "$KEPT.scan" 2>/dev/null)" "$kept_kid2"
+chk "nor one whose line has another start" not in_list "$(cat "$KEPT.scan2" 2>/dev/null)" "$kept_kid2"
+chk "the run's cleanup stopped the listed process, which ignores TERM" not test -n "$(ps -o pid= -p "${kept_kid:-0}" 2>/dev/null)"
+chk "and left the other alone" test -n "$(ps -o pid= -p "${kept_kid2:-0}" 2>/dev/null)"
+[ -z "$kept_kid" ] || kill -KILL "$kept_kid" 2>/dev/null
+[ -z "$kept_kid2" ] || kill -KILL "$kept_kid2" 2>/dev/null
+# The read order: the stand-in is in the pane's listing (made while find() waited between
+# its two reads), had the pane for a parent until the first read ended and had lost it
+# before the second; find() lists it, and the driver ends.
+ro_sid="$(cat "$KEPT.ro.pid" 2>/dev/null)"
+ro_between() {
+  [ -n "$ro_sid" ] || return 1
+  awk -F '\t' -v p="$ro_sid" '$1 == p { n = 1 } END { exit !n }' "$KEPT.ro.snap" 2>/dev/null || return 1
+  [ -n "$(cat "$KEPT.ro.pane" 2>/dev/null)" ] && [ "$(cat "$KEPT.ro.ppid0" 2>/dev/null)" = "$(cat "$KEPT.ro.pane" 2>/dev/null)" ] || return 1
+  [ -n "$(cat "$KEPT.ro.ppid" 2>/dev/null)" ] && [ "$(cat "$KEPT.ro.ppid")" != "$(cat "$KEPT.ro.pane")" ] \
+    && [ "$(cat "$KEPT.ro.paused" 2>/dev/null)" = 1 ]
+}
+ro_found() { [ -n "$ro_sid" ] && awk -v p="$ro_sid" '$1 == "found" && $2 == p { n = 1 } END { exit !n }' "$KEPT.ro.found" 2>/dev/null; }
+chk "a process of the run's tmux server, kept by a listing made meanwhile, lost its parent while find() waited between its two reads" ro_between
+chk "find() lists it: its table was read before the listing, so it has the process under the server and the listing has its line" ro_found
+chk "and the driver ended (rc $(cat "$KEPT.ro.rc" 2>/dev/null))" test "$(cat "$KEPT.ro.rc" 2>/dev/null)" = 0
+if [ "$(cat "$KEPT.ro.gone" 2>/dev/null)" != 1 ]; then
+  echo "FAIL the read-order stand-in is still running after its KILL (process ${ro_sid:-none})"; FAILS=$((FAILS + 1))
+fi
+[ -z "$ro_sid" ] || { cmd_has "$ro_sid" POSIX::setsid && kill -KILL "$ro_sid" 2>/dev/null; }
+# The cleanup beside a stop in flight: it read the table and the listing
+# before that stop kept its pane's listing and orphaned the stand-in, and it
+# still stopped the stand-in (from the server's line of descent in its table).
+cu_sid="$(cat "$KEPT.cu.pid" 2>/dev/null)"
+cu_between() {
+  [ -n "$cu_sid" ] || return 1
+  awk -F '\t' -v p="$cu_sid" '$1 == p { n = 1 } END { exit !n }' "$KEPT.cu.snap" 2>/dev/null || return 1
+  [ -e "$KEPT.cu.out" ] || return 1
+  if awk -v p="$cu_sid" '$1 == "read" && $2 == p { n = 1 } END { exit !n }' "$KEPT.cu.out" 2>/dev/null; then return 1; fi
+  [ -n "$(cat "$KEPT.cu.pane" 2>/dev/null)" ] && [ "$(cat "$KEPT.cu.ppid0" 2>/dev/null)" = "$(cat "$KEPT.cu.pane")" ] || return 1
+  [ -n "$(cat "$KEPT.cu.ppid" 2>/dev/null)" ] && [ "$(cat "$KEPT.cu.ppid")" != "$(cat "$KEPT.cu.pane")" ] \
+    && [ "$(cat "$KEPT.cu.paused" 2>/dev/null)" = 1 ]
+}
+chk "the run's cleanup read the table and the listing, then a tmux server's stop kept its pane's listing and orphaned a process of the pane" cu_between
+chk "the cleanup stopped that process: its table has it under the server, the run's server as that table showed it" \
+  eval '[ "$(cat "$KEPT.cu.gone" 2>/dev/null)" = 1 ] && grep -qx "stopped ${cu_sid:-none}" "$KEPT.cu.out"'
+chk "and that driver ended (rc $(cat "$KEPT.cu.rc" 2>/dev/null))" test "$(cat "$KEPT.cu.rc" 2>/dev/null)" = 0
+[ -z "$cu_sid" ] || { cmd_has "$cu_sid" POSIX::setsid && kill -KILL "$cu_sid" 2>/dev/null; }
+# The cleanup cut short in its stop wait: its TERM ended the server and the
+# stand-in lost its parent; the next cleanup stops it from the cut one's listing.
+ck_sid="$(cat "$KEPT.ck.pid" 2>/dev/null)"
+ck_cut() {
+  [ -n "$ck_sid" ] && [ "$(cat "$KEPT.ck.inwait" 2>/dev/null)" = 1 ] && [ "$(cat "$KEPT.ck.srvgone" 2>/dev/null)" = 1 ] || return 1
+  [ -n "$(cat "$KEPT.ck.pane" 2>/dev/null)" ] && [ "$(cat "$KEPT.ck.ppid0" 2>/dev/null)" = "$(cat "$KEPT.ck.pane")" ] || return 1
+  [ -n "$(cat "$KEPT.ck.ppid" 2>/dev/null)" ] && [ "$(cat "$KEPT.ck.ppid")" != "$(cat "$KEPT.ck.pane")" ]
+}
+chk "a run's cleanup KILLed in its stop wait: its TERM ended the tmux server, and the pane's process, which ignores TERM, lost its parent" ck_cut
+chk "the next cleanup stops it: the cut one kept its listing before it signalled anything" test "$(cat "$KEPT.ck.gone" 2>/dev/null)" = 1
+[ -z "$ck_sid" ] || { cmd_has "$ck_sid" POSIX::setsid && kill -KILL "$ck_sid" 2>/dev/null; }
+
   S2A="$R/iso_s2_a"; S2B="$R/iso_s2_b"; S2C="$R/iso_s2_c"
   fresh_run 'source "$1/tests/lib/suite/test_env.sh"; echo "$JNV_RUN_ROOT" > "$2"; sleep 1' "$S2A" &
   pa=$!; iso_bg "$pa"
@@ -956,15 +2016,15 @@ else
   # the other, ending normally, still removes its dir: at a run's own exit
   # only what runs under its owner keeps the dir.
   printf '%s\n' 'source "$1/tests/lib/suite/test_env.sh"; echo "$JNV_RUN_ROOT" > "$2.b"' \
-    'n=0; until [ -e "$2.bgo" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; sleep 0.1; done' \
+    'n=0; until [ -e "$2.bgo" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 9; sleep 0.1; done' \
     > "$R/iso_shared_b.sh"
   printf '%s\n' 'source "$1/tests/lib/suite/test_env.sh"' \
-    '( cd / || exit 1; perl -e "sleep 30" </dev/null >/dev/null 2>&1 & echo "$!" > "$2.orphan" )' \
+    '( cd / || exit 1; perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" sleep 30 </dev/null >/dev/null 2>&1 & echo "$!" > "$2.orphan" )' \
     > "$R/iso_shared_a.sh"
   fresh_run 'out=$2
     bash "$3/iso_shared_b.sh" "$1" "$out" </dev/null 2>/dev/null &
     b=$!
-    n=0; until [ -s "$out.b" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; sleep 0.1; done
+    n=0; until [ -s "$out.b" ]; do n=$((n + 1)); [ "$n" -ge 300 ] && exit 9; kill -0 "$JNV_SPEC_OWNER" 2>/dev/null || exit 9; sleep 0.1; done
     bash "$3/iso_shared_a.sh" "$1" "$out" </dev/null 2>/dev/null
     : > "$out.bgo"
     wait "$b"' "$R/iso_shared" "$R" </dev/null 2>/dev/null
@@ -1093,6 +2153,67 @@ else
   hook_case term "a hook during which the script gets TERM" plain 'kill -TERM $$' </dev/null
   hook_case int "a hook during which the script gets INT" plain 'kill -INT $$' </dev/null
   hook_case hup "a hook during which the script gets HUP" plain 'kill -HUP $$' </dev/null
+  hook_case quit "a hook during which the script gets QUIT" plain 'kill -QUIT $$' </dev/null
+  # What a hook starts with: HUP ignored (a second HUP of a closing terminal,
+  # which arrives within milliseconds of the first, cannot end a hook in the
+  # instant between its start and its own first command: a trap that runs a
+  # command is reset in a subshell, one set to '' is kept). INT stays at its
+  # default there, so that a Ctrl-C ends only the hook that runs (below).
+  hook_run dispo plain 'trap -p HUP > "$out.hup"' </dev/null
+  dispo_ok() {
+    [ "$(sed "s/'//g; s/  */ /g" "$R/iso_hook_dispo.hup" 2>/dev/null)" = "trap -- SIGHUP" ]
+  }
+  chk "a hook starts with HUP ignored (trap -- '' SIGHUP)" dispo_ok
+  # A run made with JNV_EXIT_MARK, which a parallel suite gives each of its
+  # section runs, writes its shell's pid into that file as its exit begins,
+  # before its first hook (so the suite's stop can tell a run that is in its
+  # own exit from one that is not), and passes the variable on to nothing it
+  # starts. The hook reads the file as it finds it; the script records its
+  # own pid and what a program it starts gets of the variable.
+  fresh_run 'export JNV_EXIT_MARK="$3"; source "$1/tests/lib/suite/test_env.sh"; out=$2; mk=$3
+    echo "$$" > "$out.pid"
+    sh -c "printf \"%s\\n\" \"\${JNV_EXIT_MARK-unset}\"" > "$out.env"
+    jnv_on_exit "m=; { IFS= read -r m < \"\$mk\"; } 2>/dev/null; printf \"%s\\n\" \"\${m:-none}\" > \"\$out.mark\""' \
+    "$R/iso_exitm" "$R/iso_exitmark" </dev/null
+  exitmark_ok() {
+    [ -s "$R/iso_exitm.pid" ] && [ "$(cat "$R/iso_exitm.mark" 2>/dev/null)" = "$(cat "$R/iso_exitm.pid" 2>/dev/null)" ]
+  }
+  chk "a run made with JNV_EXIT_MARK writes its shell's pid there as its exit begins, before its first hook" exitmark_ok
+  chk "and what that run starts does not get JNV_EXIT_MARK" \
+    test "$(cat "$R/iso_exitm.env" 2>/dev/null)" = unset
+  # A run made with JNV_EXIT_STATUS, which a parallel suite gives each of its runs (and tests/run_concurrent.sh each copy
+  # of the suite), leaves its exit status there as the very last thing its shell does: after its hooks and the removal of
+  # its run dir, so that a status in the file says the run is over, whatever bash still knows of its child. The script
+  # wraps the cleanup to look at the file before and after it; the status is read from the file as the suite reads it.
+  fresh_run 'export JNV_EXIT_STATUS="$3"; source "$1/tests/lib/suite/test_env.sh"; out=$2; st=$3
+    echo "$$" > "$out.pid"; echo "$JNV_RUN_ROOT" > "$out.root"
+    sh -c "printf \"%s\\n\" \"\${JNV_EXIT_STATUS-unset}\"" > "$out.env"
+    eval "$(declare -f _jnv_cleanup_root | sed "1s/^_jnv_cleanup_root/_iso_real_cleanup/")"
+    _jnv_cleanup_root() {
+      if [ -e "$st" ]; then echo present > "$out.before"; else echo absent > "$out.before"; fi
+      _iso_real_cleanup
+      if [ -e "$JNV_RUN_ROOT" ]; then echo dir > "$out.after"; elif [ -e "$st" ]; then echo present > "$out.after"; else echo absent > "$out.after"; fi
+    }
+    exit 7' "$R/iso_exits" "$R/iso_exitstatus" </dev/null
+  exitstatus_ok() {
+    [ "$(cat "$R/iso_exitstatus" 2>/dev/null)" = 7 ] && [ "$(wc -l < "$R/iso_exitstatus" 2>/dev/null | tr -d ' ')" = 1 ]
+  }
+  chk "a run made with JNV_EXIT_STATUS that exits 7 leaves 7 there, one line" exitstatus_ok
+  exitstatus_last() {
+    [ "$(cat "$R/iso_exits.before" 2>/dev/null)" = absent ] && [ "$(cat "$R/iso_exits.after" 2>/dev/null)" = absent ]
+  }
+  chk "written last: not there while its cleanup starts, nor once its run dir is gone ($(cat "$R/iso_exits.before" 2>/dev/null), $(cat "$R/iso_exits.after" 2>/dev/null))" exitstatus_last
+  chk "and what that run starts does not get JNV_EXIT_STATUS" \
+    test "$(cat "$R/iso_exits.env" 2>/dev/null)" = unset
+  fresh_run 'export JNV_EXIT_STATUS="$3"; source "$1/tests/lib/suite/test_env.sh"; out=$2
+    echo "$$" > "$out.pid.part" && mv "$out.pid.part" "$out.pid"
+    n=0; until [ -e "$out.go" ] || [ "$n" -ge 600 ] || ! kill -0 "$JNV_SPEC_OWNER" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done
+    exit 0' "$R/iso_exitt" "$R/iso_exitstatus_t" </dev/null >/dev/null 2>&1 &
+  est_job=$!; iso_bg "$est_job"
+  if poll_for 30 test -s "$R/iso_exitt.pid"; then kill -TERM "$(cat "$R/iso_exitt.pid")"; fi
+  wait "$est_job" 2>/dev/null
+  chk "a run made with JNV_EXIT_STATUS that TERM stops leaves 143 there" \
+    test "$(cat "$R/iso_exitstatus_t" 2>/dev/null)" = 143
   hook_stops ctrlc "a hook during which the script and the hook get INT (Ctrl-C)" plain \
     'sh -c "echo \$PPID > \"\$1\"" sh "$out.hp"; read -r hp < "$out.hp"; kill -INT $$ "$hp"; sleep 2; echo after >> "$out.log"' </dev/null
   # A HUP to the script's shell alone while a command runs in the foreground
@@ -1105,7 +2226,7 @@ else
     echo "$JNV_RUN_ROOT" > "$out.root"
     jnv_on_exit "echo hook >> \"\$out.log\""
     echo "$$" > "$out.pid.part" && mv "$out.pid.part" "$out.pid"
-    perl -e "my \$n = 0; until (-e \$ARGV[1] or ++\$n > 300) { select(undef, undef, undef, 0.05) }
+    perl -e "my \$n = 0; my \$o = \$ENV{JNV_SPEC_OWNER} || 0; until (-e \$ARGV[1] or ++\$n > 300) { exit 0 if \$o > 1 && !kill(\"ZERO\", \$o); select(undef, undef, undef, 0.05) }
       select(undef, undef, undef, 1.5); print((-d \$ARGV[0]) ? \"kept\n\" : \"gone\n\")" \
       "$JNV_RUN_ROOT" "$out.sent" </dev/null > "$out.fg"
     echo after >> "$out.log"
@@ -1127,7 +2248,207 @@ else
   chk "and its hooks run (and nothing after the command)" \
     test "$(cat "$R/iso_hupfg.log" 2>/dev/null)" = hook
   chk "and its run dir is removed" gone "$hup_root"
+  # A QUIT (Ctrl-\ at the terminal) to a run's shell ends it like an INT does,
+  # through its hooks, with status 131: untrapped, a bash 3.2 dies of it with
+  # no exit hook, and a newer one ignores it.
+  fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
+    echo "$JNV_RUN_ROOT" > "$out.root"
+    jnv_on_exit "echo hook >> \"\$out.log\""
+    kill -QUIT $$
+    echo after >> "$out.log"
+    exit 0' "$R/iso_quit" </dev/null
+  rcq=$?
+  chk "a QUIT to a run's shell ends it with status 131 through its hooks, and nothing after it runs (rc $rcq)" \
+    eval '[ "$rcq" = 131 ] && [ "$(cat "$R/iso_quit.log" 2>/dev/null)" = hook ]'
+  chk "and its run dir is removed" gone "$(cat "$R/iso_quit.root" 2>/dev/null)"
   iso_signals=""
+
+  # A write of the script's own to a pipe nobody reads any more (`bash
+  # tests/run_all.sh | head`): bash dies of SIGPIPE without running its EXIT
+  # trap, which would leave the run and whatever it still runs. test_env.sh
+  # makes it exit 141 through the hooks instead. Here the run's stdout is a
+  # pipe whose reader ends once it has read the run's first line; the run
+  # waits for that, then writes. The reader closes the pipe's only read end
+  # (fd 0) before it creates the file the run waits for: with the end still
+  # open until the reader's shell exits, a run that saw the file and wrote
+  # both lines in that moment would have them taken by the pipe's buffer, and
+  # exit 0.
+  # Under bash 3.2 a builtin whose write fails keeps the bytes, and writes
+  # them with the next output of that shell or of a subshell it forks,
+  # wherever that goes: so the cases run once in this spec's bash and once in
+  # /bin/bash where that is bash 3.2. P1 is the row above (stdout a pipe), and
+  # what the failed write left must not come out on the run's stderr either,
+  # also through a hook that writes a message there (as the stop of the
+  # parallel runner does);
+  # P2 has stdout and stderr one pipe (`2>&1 | head`) and a failing write to
+  # stderr; P3 has a parallel suite's exit mark, which must hold only the
+  # run shell's pid; P4 has a dead stderr and a stdout that lives (a file),
+  # where a message of the run's own exit must not come out on that stdout;
+  # P5 the same streams and a hook that ignores SIGPIPE (as the stop of the
+  # parallel runner does) and writes to that stderr, then takes a command
+  # substitution and ends with exit: what it failed to write must not come
+  # out in that substitution, nor on stdout as its subshell exits. P6 is this
+  # script itself with a stdout that has no reader from the start: its PIPE
+  # trap takes the way out that skips the exit hooks (before S5), whose
+  # listing must not get what the script failed to write.
+  # (P6's stdout: a pipe whose read end is closed before it starts)
+  ISO_DEAD_STDOUT='pipe(my $r, my $w) or exit 126; close $r; open(STDOUT, ">&", $w) or exit 126; close $w; $SIG{PIPE} = "DEFAULT"; exec @ARGV or exit 127'
+  pipe_cases() {
+    local tag="$1" sfx _first rcp rcp4 rcp5 rcp6 j1 j2 j3 j4 j5 j6 inner
+    sfx="$(printf '%s' "$tag" | tr -c 'A-Za-z0-9' '_')"
+    # The four runs go at once (each has its own files, and every run of this
+    # script is isolated from the others: a run's setup leaves another run's
+    # dir alone while its owner runs): the cases cost one run's time, not four.
+    # Each job writes its run's status to a file of its own.
+    # P1: stdout a pipe with no reader, stderr a file.
+    ( fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
+        echo "$JNV_RUN_ROOT" > "$out.root"
+        jnv_on_exit "echo hook >> \"\$out.log\""
+        jnv_on_exit "echo \"a message of a hook\" >&2"
+        echo first
+        n=0; until [ -e "$out.go" ] || [ "$n" -ge 100 ]; do n=$((n + 1)); sleep 0.1; done
+        echo "a line for a pipe with no reader"
+        echo "another one"
+        echo after >> "$out.log"
+        exit 0' "$R/iso_pipe$sfx" </dev/null 2> "$R/iso_pipe$sfx.err" | { IFS= read -r _first; exec 0<&-; : > "$R/iso_pipe$sfx.go"; }
+      echo "${PIPESTATUS[0]}" > "$R/iso_pipe$sfx.rc" ) &
+    j1=$!; iso_bg "$j1"
+    # P2: one pipe for both streams, the failing write to stderr.
+    ( fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
+        echo "$JNV_RUN_ROOT" > "$out.root"
+        jnv_on_exit "echo hook >> \"\$out.log\""
+        echo first
+        n=0; until [ -e "$out.go" ] || [ "$n" -ge 100 ]; do n=$((n + 1)); sleep 0.1; done
+        echo "a message for a pipe with no reader" >&2
+        echo "another one" >&2
+        echo after >> "$out.log"
+        exit 0' "$R/iso_pipe_both$sfx" </dev/null 2>&1 | { IFS= read -r _first; exec 0<&-; : > "$R/iso_pipe_both$sfx.go"; }
+      echo "${PIPESTATUS[0]}" > "$R/iso_pipe_both$sfx.rc" ) &
+    j2=$!; iso_bg "$j2"
+    # P3: the exit mark a parallel suite names for a run (JNV_EXIT_MARK).
+    ( fresh_run 'out=$2; echo "$$" > "$out.pid"; JNV_EXIT_MARK="$out.mark"
+        source "$1/tests/lib/suite/test_env.sh"
+        echo "$JNV_RUN_ROOT" > "$out.root"
+        echo first
+        n=0; until [ -e "$out.go" ] || [ "$n" -ge 100 ]; do n=$((n + 1)); sleep 0.1; done
+        echo "a line for a pipe with no reader"
+        echo "another one"
+        exit 0' "$R/iso_pipe_mark$sfx" </dev/null 2>/dev/null | { IFS= read -r _first; exec 0<&-; : > "$R/iso_pipe_mark$sfx.go"; }
+      echo "${PIPESTATUS[0]}" > "$R/iso_pipe_mark$sfx.rc" ) &
+    j3=$!; iso_bg "$j3"
+    # P4: a dead stderr, stdout a file. The run's own exit writes a message
+    # to that stderr (a kept run says so), which must not come out on stdout.
+    ( iso_keep_nested=1
+      fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
+        echo "$JNV_RUN_ROOT" > "$out.root"
+        echo "a stdout line of the script"
+        echo first >&2
+        n=0; until [ -e "$out.go" ] || [ "$n" -ge 100 ]; do n=$((n + 1)); sleep 0.1; done
+        echo "a line for a stderr with no reader" >&2
+        exit 0' "$R/iso_pipe_err$sfx" </dev/null 2>&1 > "$R/iso_pipe_err$sfx.out" | { IFS= read -r _first; exec 0<&-; : > "$R/iso_pipe_err$sfx.go"; }
+      echo "${PIPESTATUS[0]}" > "$R/iso_pipe_err$sfx.rc" ) &
+    j4=$!; iso_bg "$j4"
+    # P5: P4's streams, and a hook that ignores SIGPIPE writes to that stderr,
+    # takes a command substitution and ends with exit (the hooks run the last
+    # added first). It writes what it took with a program, which takes
+    # nothing of its buffer, so what is left there comes out as it exits.
+    ( fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
+        pipe_hook() {
+          trap "" PIPE
+          echo "a message of a hook that ignores SIGPIPE" >&2
+          c="$(echo captured)"
+          env printf "%s\n" "cap=[$c]" > "$out.cap"
+          exit 0
+        }
+        jnv_on_exit "echo hook >> \"\$out.log\""
+        jnv_on_exit pipe_hook
+        echo "a stdout line of the script"
+        echo first >&2
+        n=0; until [ -e "$out.go" ] || [ "$n" -ge 100 ]; do n=$((n + 1)); sleep 0.1; done
+        echo "a line for a stderr with no reader" >&2
+        exit 0' "$R/iso_pipe_hook$sfx" </dev/null 2>&1 > "$R/iso_pipe_hook$sfx.out" | { IFS= read -r _first; exec 0<&-; : > "$R/iso_pipe_hook$sfx.go"; }
+      echo "${PIPESTATUS[0]}" > "$R/iso_pipe_hook$sfx.rc" ) &
+    j5=$!; iso_bg "$j5"
+    # P6: this script, its first write (in S1) to a stdout with no reader;
+    # its cleanup's listing written to a file (ISO_EXIT_TRACE).
+    ( fresh_run 'ISO_EXIT_TRACE="$2.kids" exec perl -e "$3" "$BASH" "$1/tests/spec/suite/isolation_spec.sh"' \
+        "$R/iso_self$sfx" "$ISO_DEAD_STDOUT" </dev/null > /dev/null 2> "$R/iso_self$sfx.err"
+      echo "$?" > "$R/iso_self$sfx.rc" ) &
+    j6=$!; iso_bg "$j6"
+    wait "$j1" "$j2" "$j3" "$j4" "$j5" "$j6" 2>/dev/null
+
+    rcp="$(cat "$R/iso_pipe$sfx.rc" 2>/dev/null)"
+    chk "a run that writes to a pipe with no reader exits 141 (rc $rcp)$tag" test "$rcp" = 141
+    chk "its hooks run, and nothing after the write does$tag" \
+      test "$(tr '\n' ' ' 2>/dev/null < "$R/iso_pipe$sfx.log")" = "hook "
+    chk "and its run dir is removed$tag" gone "$(cat "$R/iso_pipe$sfx.root" 2>/dev/null)"
+    pipe_err_ok() {
+      ! grep -q 'a line for a pipe with no reader' "$R/iso_pipe$sfx.err" \
+        && [ "$(grep -c 'write error' "$R/iso_pipe$sfx.err")" = 1 ] \
+        && [ "$(grep -c '^a message of a hook$' "$R/iso_pipe$sfx.err")" = 1 ]
+    }
+    chk "and nothing it failed to write comes out on its stderr$tag" pipe_err_ok
+
+    rcp="$(cat "$R/iso_pipe_both$sfx.rc" 2>/dev/null)"
+    chk "a run whose stdout and stderr are one pipe with no reader exits 141 (rc $rcp)$tag" test "$rcp" = 141
+    chk "its hooks run, and nothing after the write does (2>&1)$tag" \
+      test "$(tr '\n' ' ' 2>/dev/null < "$R/iso_pipe_both$sfx.log")" = "hook "
+    chk "and its run dir is removed (2>&1)$tag" gone "$(cat "$R/iso_pipe_both$sfx.root" 2>/dev/null)"
+
+    rcp="$(cat "$R/iso_pipe_mark$sfx.rc" 2>/dev/null)"
+    pipe_mark_ok() {
+      [ "$rcp" = 141 ] && [ -s "$R/iso_pipe_mark$sfx.pid" ] \
+        && printf '%s\n' "$(cat "$R/iso_pipe_mark$sfx.pid")" | cmp -s - "$R/iso_pipe_mark$sfx.mark"
+    }
+    chk "the exit mark holds only the run shell's pid (rc $rcp)$tag" pipe_mark_ok
+
+    rcp4="$(cat "$R/iso_pipe_err$sfx.rc" 2>/dev/null)"
+    pipe_errout_ok() {
+      [ "$rcp4" = 141 ] \
+        && [ "$(cat "$R/iso_pipe_err$sfx.out" 2>/dev/null)" = "a stdout line of the script" ]
+    }
+    chk "a message its exit writes to a stderr with no reader does not come out on its stdout (rc $rcp4)$tag" pipe_errout_ok
+    # (the run was kept, which is why its exit has a message to write at all;
+    # the kept dir is removed here, its kept file first)
+    pipe_kept="$(cat "$R/iso_pipe_err$sfx.root" 2>/dev/null)"
+    pipe_kept_rm() {
+      is_dir_under "$pipe_kept" "$TMPDIR" && [ -e "$pipe_kept/kept" ] || return 1
+      case "$pipe_kept" in "$TMPDIR"/jnv.?*) rm -f "$pipe_kept/kept"; rm -rf "$pipe_kept" ;; esac
+      gone "$pipe_kept"
+    }
+    chk "and that run's dir was kept (its kept file is there), and is removed here$tag" pipe_kept_rm
+
+    rcp5="$(cat "$R/iso_pipe_hook$sfx.rc" 2>/dev/null)"
+    pipe_hook_cap="$(tr '\n' '|' 2>/dev/null < "$R/iso_pipe_hook$sfx.cap")"
+    chk "a hook that ignores SIGPIPE and fails to write to a stderr with no reader gets only its own output in its next command substitution ($pipe_hook_cap, rc $rcp5)$tag" \
+      test "$rcp5 $pipe_hook_cap" = "141 cap=[captured]|"
+    pipe_hook_ok() {
+      [ "$(cat "$R/iso_pipe_hook$sfx.out" 2>/dev/null)" = "a stdout line of the script" ] \
+        && [ "$(tr '\n' ' ' 2>/dev/null < "$R/iso_pipe_hook$sfx.log")" = "hook " ]
+    }
+    chk "and nothing of that message comes out on the run's stdout as the hook ends, and the next hook runs$tag" pipe_hook_ok
+
+    rcp6="$(cat "$R/iso_self$sfx.rc" 2>/dev/null)"
+    pipe_self_kids="$(cat "$R/iso_self$sfx.kids" 2>/dev/null)"
+    pipe_self_ok() {
+      [ "$rcp6" = 141 ] || return 1
+      case "$pipe_self_kids" in "kids=["*"]") ;; *) return 1 ;; esac
+      inner="${pipe_self_kids#kids=[}"
+      inner="${inner%]}"
+      case "$inner" in *[!0-9\ ]*) return 1 ;; esac
+      return 0
+    }
+    chk "this script's own way out before S5, after its first write to a stdout with no reader, lists only processes in its cleanup ($(printf '%s' "$pipe_self_kids" | tr '\n' '|'), rc $rcp6)$tag" pipe_self_ok
+  }
+  pipe_cases ""
+  # /bin/bash where it is bash 3.2 (as the tmux check of S4 finds it)
+  b32=""
+  case "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" in 3) b32=/bin/bash ;; esac
+  if [ -n "$b32" ]; then
+    iso_shell="$b32"; pipe_cases " (bash 3.2)"; iso_shell=""
+  else
+    echo "  -- bash 3.2: /bin/bash here is not 3.2 (the pipe cases ran once)"
+  fi
 
   # jnv_on_exit with no command is a usage error the script survives.
   fresh_run 'set -u; source "$1/tests/lib/suite/test_env.sh"; out=$2
@@ -1157,7 +2478,7 @@ else
   # process that names the run dir, left running in the background.
   fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
     echo "$JNV_RUN_ROOT" > "$out.root"
-    perl -e "sleep 300" "$JNV_RUN_ROOT/iso-left" </dev/null >/dev/null 2>&1 &
+    perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" "$JNV_RUN_ROOT/iso-left" sleep 300 </dev/null >/dev/null 2>&1 &
     echo "$!" > "$out.pid"
     n=0
     until ps -ww -o command= -p "$!" 2>/dev/null | grep -q iso-left; do
@@ -1336,7 +2657,7 @@ else
     printf '%s\n' 'source "$1/tests/lib/screen/tmux.sh"' \
       'echo "$_JNV_TMUX_SOCKET_PATH" > "$2.sock"; _jnv_server_pid > "$2.srv"' \
       'echo "$$" > "$2.child.part" && mv "$2.child.part" "$2.child"' \
-      'exec perl -e "sleep 300" "$JNV_RUN_ROOT/iso-child"' > "$R/iso_tmuxchild.sh"
+      'exec perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" "$JNV_RUN_ROOT/iso-child" sleep 300' > "$R/iso_tmuxchild.sh"
     for so_mode in recorded unrecorded; do
       fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2
         echo "$JNV_RUN_ROOT" > "$out.root"
@@ -1371,6 +2692,13 @@ else
     echo "FAIL tmux missing (socket cleanup)"; FAILS=$((FAILS + 1))
   fi
 
+  # A caller's JNV_KEEP_RUN=1 (a suite started to keep its run for a look) is
+  # in this script's own environment, and a run this script starts must not
+  # inherit it (D33, fresh_run): the export below stands for that caller.
+  ( export JNV_KEEP_RUN=1; fresh_run 'source "$1/tests/lib/suite/test_env.sh"; out=$2; printf %s "${JNV_KEEP_RUN-unset}" > "$out.keep"; echo "$JNV_RUN_ROOT" > "$out.root"' "$R/iso_nokeep" </dev/null >/dev/null 2>&1 )
+  chk "a caller's JNV_KEEP_RUN=1 does not reach a run this script starts (it saw $(cat "$R/iso_nokeep.keep" 2>/dev/null))" test "$(cat "$R/iso_nokeep.keep" 2>/dev/null)" = unset
+  chk "and that run's dir is removed" gone "$(cat "$R/iso_nokeep.root" 2>/dev/null)"
+
   # A run whose owner is killed cleans nothing up itself. The next run made
   # in the same temp dir does: it stops that run's processes (its tmux server
   # and pane, an orphan that names its dir) and removes its socket file. A
@@ -1386,9 +2714,9 @@ else
   if type -P tmux >/dev/null 2>&1; then
     # The kept run first: every run made sweeps at its setup, so the run
     # under test below must be the first one made after the kill.
-    ( export JNV_KEEP_RUN=1
+    ( iso_keep_nested=1
       fresh_run 'source "$1/tests/lib/suite/test_env.sh"; echo "$JNV_RUN_ROOT" > "$2.root"
-        perl -e "sleep 300" "$JNV_RUN_ROOT/iso-kept" </dev/null >/dev/null 2>&1 &
+        perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" "$JNV_RUN_ROOT/iso-kept" sleep 300 </dev/null >/dev/null 2>&1 &
         echo "$!" > "$2.orphan"
         echo "$$" > "$2.pid.part" && mv "$2.pid.part" "$2.pid"
         wait' "$R/iso_kept" </dev/null >/dev/null 2>&1 ) &
@@ -1400,21 +2728,23 @@ else
       kill -KILL "$(cat "$R/iso_kept.pid")"
     fi
     wait "$kept_job" 2>/dev/null
-    fresh_run 'source "$1/tests/lib/screen/tmux.sh"; out=$2
+    # (the doom run's script, once more below for the stop check)
+    doom_script='source "$1/tests/lib/screen/tmux.sh"; out=$2
       echo "$JNV_RUN_ROOT" > "$out.root"; echo "$_JNV_TMUX_SOCKET_PATH" > "$out.sock"
       _jnv_server_pid > "$out.srv"
-      tmux new-session -d -s doom -x 80 -y 20 "exec perl -e \"sleep 300\" $JNV_RUN_ROOT/iso-pane"
+      tmux new-session -d -s doom -x 80 -y 20 "exec perl -e '"'"'eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])'"'"' $JNV_RUN_ROOT/iso-pane sleep 300"
       tmux list-panes -t =doom: -F "#{pane_pid}" > "$out.pane"
-      perl -e "sleep 300" "$JNV_RUN_ROOT/iso-wait" </dev/null >/dev/null 2>&1 &
+      perl -e "eval \$ENV{JNV_LIFE}; jnv_life(\$ARGV[-1])" "$JNV_RUN_ROOT/iso-wait" sleep 300 </dev/null >/dev/null 2>&1 &
       echo "$!" > "$out.wait"
       ISO_LATE_GO="$out.late.go" perl -MFile::Path=make_path -e "
-        my \$n = 0; until (-e \$ENV{ISO_LATE_GO} or ++\$n > 1200) { select(undef, undef, undef, 0.1) }
+        my \$n = 0; my \$o = \$ENV{JNV_SPEC_OWNER} || 0; until (-e \$ENV{ISO_LATE_GO} or ++\$n > 1200) { exit 0 if \$o > 1 && !kill(\"ZERO\", \$o); select(undef, undef, undef, 0.1) }
         make_path(\"\$ENV{TMPDIR}/late\"); exit 0" </dev/null >/dev/null 2>&1 &
       echo "$!" > "$out.late"
       mkdir "$JNV_RUN_ROOT/iso-locked" && : > "$JNV_RUN_ROOT/iso-locked/f" && chmod 500 "$JNV_RUN_ROOT/iso-locked"
       mkdir "$JNV_RUN_ROOT/iso-sealed" && : > "$JNV_RUN_ROOT/iso-sealed/f" && chmod 000 "$JNV_RUN_ROOT/iso-sealed"
       echo "$$" > "$out.pid.part" && mv "$out.pid.part" "$out.pid"
-      wait' "$R/iso_doom" </dev/null >/dev/null 2>&1 &
+      wait'
+    fresh_run "$doom_script" "$R/iso_doom" </dev/null >/dev/null 2>&1 &
     doom_job=$!; iso_bg "$doom_job"
     doom_root=""; doom_sock=""; doom_srv=""; doom_pane=""; doom_wait=""; doom_late=""
     if poll_for 30 test -s "$R/iso_doom.pid"; then
@@ -1430,7 +2760,7 @@ else
         && cmd_has "$doom_pane" iso-pane && cmd_has "$doom_wait" iso-wait && cmd_has "$doom_late" make_path
     }
     chk "a run whose shell is killed leaves its dir, tmux server, pane, orphans and socket" doom_left
-    (cd / && exec perl -e 'sleep 300' "$doom_root/iso-someone-else" </dev/null >/dev/null 2>&1) &
+    (cd / && exec perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' "$doom_root/iso-someone-else" sleep 300 </dev/null >/dev/null 2>&1) &
     doom_other=$!; iso_bg "$doom_other"
     wait_cmd "$doom_other" iso-someone-else
     base_mode() { python3 -I -c 'import os, stat, sys; print("%o" % stat.S_IMODE(os.stat(sys.argv[1]).st_mode))' "$TMPDIR"; }
@@ -1480,14 +2810,51 @@ sys.exit(0 if run_procs.remove_tree(sys.argv[2]) and not run_procs.remove_run_di
     chk "a dir with no owner file is left alone" test -d "$R/tmp/jnv.isodir"
     chk "a kept run whose shell was killed is left alone" is_dir_under "$kept_root" "$TMPDIR"
     chk "and so is the process it left" cmd_has "$kept_orphan" iso-kept
-    # never leave them, even when failing
+    # never leave them, even when failing: the cleanup this script's exit hook
+    # runs, from the files that record them
     kill "$doom_other" 2>/dev/null; wait "$doom_other" 2>/dev/null
-    stop_own "$doom_srv" "jnv-"; stop_own "$doom_pane" iso-pane; stop_own "$doom_wait" iso-wait
-    stop_own "$doom_late" make_path; stop_own "$kept_orphan" iso-kept
-    case "${doom_sock##*/}" in jnv-?*) [ -S "$doom_sock" ] && ! cmd_has "$doom_srv" "jnv-" && rm -f "$doom_sock" ;; esac
-    for d in "$doom_root" "$kept_root"; do
-      case "$d" in "$TMPDIR"/jnv.?*) [ -d "$d" ] && chmod -R u+rwx "$d"; rm -rf "$d" ;; esac
-    done
+    _iso_doom_cleanup
+    kept_gone() { ! cmd_has "$kept_orphan" iso-kept && [ ! -e "$kept_root" ] && [ ! -e "$doom_root" ]; }
+    chk "this script's exit hook removes the kept run: its process and its dir" poll_for 5 kept_gone
+    chk "and the records of the doom run and the kept run are used up (no pid is signalled again at the exit)" \
+      empty_records "$R"/iso_doom.{pid,srv,pane,wait,late,sock,root} "$R"/iso_kept.{pid,orphan,root}
+
+    # A stop while these fixtures are up (a Ctrl-C of the suite lands there
+    # for a few seconds of every run of this spec) must leave none of them:
+    # the doom run's tmux server and pane, its orphans, its socket in the
+    # caller's tmux socket dir (no sweep finds it once the run that recorded
+    # it is gone) and its dirs, one read-only and one unreadable, which its
+    # owner cannot remove. The same run once more, as a stop leaves it (its
+    # shell KILLed, no run made since: a new one would sweep it first), then
+    # the cleanup the exit hook runs.
+    fresh_run "$doom_script" "$R/iso_stop" </dev/null >/dev/null 2>&1 &
+    stop_job=$!; iso_bg "$stop_job"
+    stop_root=""; stop_sock=""; stop_srv=""; stop_pane=""; stop_wait=""; stop_late=""
+    if poll_for 30 test -s "$R/iso_stop.pid"; then
+      stop_root="$(cat "$R/iso_stop.root")"; stop_sock="$(cat "$R/iso_stop.sock")"
+      stop_srv="$(cat "$R/iso_stop.srv")"; stop_pane="$(cat "$R/iso_stop.pane")"
+      stop_wait="$(cat "$R/iso_stop.wait")"; stop_late="$(cat "$R/iso_stop.late")"
+      poll_for 5 cmd_has "$stop_pane" iso-pane
+      kill -KILL "$(cat "$R/iso_stop.pid")"
+    fi
+    wait "$stop_job" 2>/dev/null
+    stop_up() {
+      [ -d "$stop_root" ] && [ -S "$stop_sock" ] && cmd_has "$stop_srv" "jnv-" \
+        && cmd_has "$stop_pane" iso-pane && cmd_has "$stop_wait" iso-wait && cmd_has "$stop_late" make_path
+    }
+    chk "a run stopped in the middle of the fixtures leaves its dir, tmux server, pane, orphans and socket" stop_up
+    # the exit hook itself (with no background job of this script to stop):
+    # a hook that does not name this run's records leaves all of it
+    ( ISO_BG=""; _iso_cleanup )
+    stop_down() {
+      ! cmd_has "$stop_srv" "jnv-" && ! cmd_has "$stop_pane" iso-pane && ! cmd_has "$stop_wait" iso-wait \
+        && ! cmd_has "$stop_late" make_path && [ ! -e "$stop_sock" ] && [ ! -e "$stop_root" ]
+    }
+    chk "this script's exit hook leaves none of it: server, pane, orphans, socket file and dir (the read-only and the unreadable dir too)" \
+      poll_for 5 stop_down
+    chk "and that run's records are used up too" empty_records "$R"/iso_stop.{pid,srv,pane,wait,late,sock,root}
+    stop_own "$stop_srv" "jnv-"; stop_own "$stop_pane" iso-pane; stop_own "$stop_wait" iso-wait
+    stop_own "$stop_late" make_path
   else
     echo "FAIL tmux missing (sweep)"; FAILS=$((FAILS + 1))
   fi
@@ -1562,6 +2929,9 @@ run_procs.cmd_sweep([])' "$REPO/tests/lib/suite" "$race_dir" 2>&1)"
   # flag is cleared a later sweep removes the dir.
   if _jnv_darwin && type -P chflags >/dev/null 2>&1; then
     stuck="$(mktemp -d "$TMPDIR/jnv.XXXXXXXXXX")"
+    # (recorded before the file is flagged: a stop in the next second finds
+    # the dir through this record, the exit hook removes it)
+    echo "$stuck" > "$R/iso_stuck.root"
     printf '1\tx\n' > "$stuck/owner"; : > "$stuck/f"; : > "$stuck/immutable"
     chflags uchg "$stuck/immutable"
     procs_in "$fresh" sweep 2> "$R/iso_stuck1.err"
@@ -1570,7 +2940,8 @@ run_procs.cmd_sweep([])' "$REPO/tests/lib/suite" "$race_dir" 2>&1)"
     chflags nouchg "$stuck/immutable"
     procs_in "$fresh" sweep 2> "$R/iso_stuck2.err"
     chk "a later sweep removes it" gone "$stuck"
-    case "$stuck" in "$TMPDIR"/jnv.?*) [ -e "$stuck/immutable" ] && chflags nouchg "$stuck/immutable"; rm -rf "$stuck" ;; esac
+    # never leave it, even when failing
+    _iso_dir_rm "$R/iso_stuck.root"
   fi
 
   # A run dir that its owner cannot remove whole (a dir in it made read
@@ -1590,11 +2961,245 @@ run_procs.cmd_sweep([])' "$REPO/tests/lib/suite" "$race_dir" 2>&1)"
     chk "and keeps its owner file" test -f "$locked/owner"
     procs_in "$fresh" sweep 2>/dev/null
     chk "which a later sweep removes" gone "$locked"
-    # never leave it, even when failing
-    case "$locked" in "$TMPDIR"/jnv.?*) [ -d "$locked" ] && chmod -R u+w "$locked" && rm -rf "$locked" ;; esac
+    # never leave it, even when failing (its path is in $R/iso_locked.root
+    # since before the run made the read-only dir)
+    _iso_dir_rm "$R/iso_locked.root"
   else
     echo "  -- a read only dir did not stop the removal here (root?)"
+    _iso_dir_rm "$R/iso_locked.root"
   fi
+
+  # A stop while one of these two is up (a Ctrl-C lands in the second of the
+  # flagged file, and in the one after the run made the read-only dir) must
+  # leave neither: the section run's own removal of its temp dir stops at the
+  # flagged file or the read-only dir, no sweep clears a file flag, and every
+  # later run in that temp dir would say it could not remove the dir for good.
+  # Both again as a stop leaves them (their paths are recorded, the dirs are
+  # not removed), then the cleanup the exit hook runs, here the whole hook,
+  # as the stop calls it (ISO_BG empty: it signals no job of this script).
+  hard_stuck=""; hard_locked=""
+  if _jnv_darwin && type -P chflags >/dev/null 2>&1; then
+    hard_stuck="$(mktemp -d "$TMPDIR/jnv.XXXXXXXXXX")"
+    echo "$hard_stuck" > "$R/iso_stuck.root"
+    printf '1\tx\n' > "$hard_stuck/owner"; : > "$hard_stuck/immutable"
+    chflags uchg "$hard_stuck/immutable"
+  fi
+  fresh_run 'set -e; source "$1/tests/lib/suite/test_env.sh"; out=$2
+    echo "$JNV_RUN_ROOT" > "$out.root"
+    mkdir "$JNV_RUN_ROOT/iso-locked"; : > "$JNV_RUN_ROOT/iso-locked/f"
+    chmod 500 "$JNV_RUN_ROOT/iso-locked"
+    exit 0' "$R/iso_locked" </dev/null 2>/dev/null
+  hard_locked="$(cat "$R/iso_locked.root" 2>/dev/null)"
+  hard_up() {
+    [ -d "$hard_locked" ] || return 1
+    [ -z "$hard_stuck" ] || [ -e "$hard_stuck/immutable" ]
+  }
+  chk "a run stopped while it holds a flagged file and a read-only dir leaves both dirs" hard_up
+  ( ISO_BG=""; _iso_cleanup )
+  hard_down() {
+    [ ! -e "$hard_locked" ] && { [ -z "$hard_stuck" ] || [ ! -e "$hard_stuck" ]; }
+  }
+  chk "this script's exit hook removes them: the dir with the flagged file and the run with the read-only dir" hard_down
+  # never leave them, even when failing
+  _iso_dir_rm "$R/iso_stuck.root"; _iso_dir_rm "$R/iso_locked.root"
+  # the exit hook runs the whole cleanup: read by calling it with each part
+  # stubbed (a mutant of the hook that leaves a part out, or does not call
+  # the cleanup, is caught here and by the checks above)
+  # (each stub records its name and its arguments: the second doom run is
+  # cleaned by the same function as the first, called with other records)
+  hook_calls() {
+    local got want
+    rm -f "$R/iso_hook.calls"
+    ( ISO_BG=""
+      hook_rec() { echo "$*" >> "$R/iso_hook.calls"; }
+      for f in _iso_s5_cleanup _iso_outsrv_cleanup _iso_pane_cleanup _iso_doom_cleanup _iso_hard_cleanup _iso_sw_cleanup; do
+        eval "$f() { hook_rec $f \"\$@\"; }"
+      done
+      _iso_cleanup )
+    got="$(sort "$R/iso_hook.calls" 2>/dev/null | tr '\n' '|')"
+    want="_iso_doom_cleanup|_iso_doom_cleanup iso_stop iso_nokept|_iso_hard_cleanup|_iso_outsrv_cleanup|_iso_pane_cleanup|_iso_s5_cleanup|_iso_sw_cleanup|"
+    [ "$got" = "$want" ] || { echo "    the hook called: $got"; return 1; }
+  }
+  chk "the exit hook of this script runs the cleanup of S5's, block P's, the sweep checks' (both doom runs') and the hard-to-remove dirs' fixtures, and of the owner-proof checks' live run" hook_calls
+  # _iso_sock_rm: the server this script has just KILLed is still ending for
+  # a moment, and the socket of a server that is gone is removed all the same
+  # (cmd_has says the server runs for its first three asks); the socket of
+  # one that still runs after the wait is kept
+  python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$R/jnv-sockrm" 2>/dev/null
+  printf '%s\n' "$R/jnv-sockrm" > "$R/iso_sockrm.rec"
+  : > "$R/iso_sockrm.asks"
+  sockrm_after_ending() {
+    ( cmd_has() { echo x >> "$R/iso_sockrm.asks"; [ "$(( $(wc -l < "$R/iso_sockrm.asks") ))" -le 3 ]; }
+      _iso_sock_rm "$R/iso_sockrm.rec" 4242 )
+    [ ! -e "$R/jnv-sockrm" ] && [ ! -s "$R/iso_sockrm.rec" ]
+  }
+  chk "the socket of a server that was still ending when its cleanup asked is removed, and the record used up" sockrm_after_ending
+  python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$R/jnv-sockrm" 2>/dev/null
+  printf '%s\n' "$R/jnv-sockrm" > "$R/iso_sockrm.rec"
+  sockrm_alive() {
+    ( cmd_has() { return 0; }
+      _iso_sock_rm "$R/iso_sockrm.rec" 4242 )
+    [ -S "$R/jnv-sockrm" ] && [ ! -s "$R/iso_sockrm.rec" ]
+  }
+  chk "and the socket of a server that still runs after the wait is kept" sockrm_alive
+  rm -f "$R/jnv-sockrm"
+
+  # A sweep decides that a run is dead only on proof. The process table it reads is one reading of a busy host: it can fail,
+  # come back short or cut off, or leave out one process, and a run whose owner it does not show is not on that account
+  # dead: the sweep would stop its processes and remove its dir under it. Here a live run L (a shell of its own that lives
+  # 300 s under an alarm of 310 s, with a sleep in its run dir), a dead run D (its owner KILLed after its setup) and the run
+  # Z that sweeps, all in a dir of their own, and a ps first on the sweep's PATH that fails the way a loaded host does
+  # (FAKE_PS_MODE): v1 the first full listing prints nothing and fails, v2 the first leaves out the owner of L, v3 the
+  # first prints its first five rows, v4 the first prints the rows before the owner of L and then ends by TERM, v5 every
+  # full listing prints nothing and fails; count passes every call and logs it. L's dir, owner file and sleep stay whatever
+  # the listing says, D is removed whenever a listing is good (and stays when none is). A dir that a sweep claimed
+  # (<run>.removing-<pid>) is left to that sweep while its pid exists, whatever the listing says.
+  swx="$(mktemp -d "$JNV_RUN_ROOT/sw.XXXXXX")"
+  swz="$swx/jnv.sweeper"; mkdir "$swz"
+  mkdir -p "$swx/fakeps"
+  cat > "$swx/fakeps/ps" <<'FAKEPS'
+#!/bin/sh
+# FAKE_PS_MODE v1 to v5 and count (isolation_spec.sh): the full listing (-A) fails; any other call runs the real ps
+here=${0%/*}
+PATH=${PATH#"$here:"}
+[ "${FAKE_PS_MODE:-}" != count ] || echo "ps $*" >> "$FAKE_PS_LOG"
+case " $* " in *" -A "*) ;; *) exec ps "$@" ;; esac
+n=0
+[ ! -r "$FAKE_PS_STATE" ] || read -r n < "$FAKE_PS_STATE"
+n=$((n + 1))
+echo "$n" > "$FAKE_PS_STATE"
+case "${FAKE_PS_MODE:-}:$n" in
+  v1:1) exit 1 ;;
+  v5:*) exit 1 ;;
+  v2:1) ps "$@" | awk -v l=" ${FAKE_PS_LEAVE:-} " 'index(l, " " $1 " ") == 0' ;;
+  v3:1) ps "$@" | head -n 5 ;;
+  v4:1) ps "$@" | awk -v l=" ${FAKE_PS_LEAVE:-} " 'index(l, " " $1 " ") { exit } { print }'; kill -TERM $$ ;;
+  *) exec ps "$@" ;;
+esac
+FAKEPS
+  chmod 755 "$swx/fakeps/ps"
+  # (their pids are recorded for this script's exit hook: _iso_sw_cleanup)
+  swl="$R/iso_swl"
+  env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_KEEP_RUN "TMPDIR=$swx" \
+    perl -e 'alarm 310; setpgrp(0, 0) or exit 126; exec @ARGV or exit 127' "${BASH:-bash}" -c \
+    'source "$1/tests/lib/suite/test_env.sh"; out=$2
+     echo "$JNV_RUN_ROOT" > "$out.root"
+     ( cd "$JNV_RUN_ROOT" && exec perl -e '"'"'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])'"'"' sleep 300 </dev/null >/dev/null 2>&1 ) &
+     echo "$!" > "$out.sleep"
+     echo "$$" > "$out.pid.part" && mv "$out.pid.part" "$out.pid"
+     n=0; until [ -e "$out.go" ] || [ "$n" -ge 3000 ] || ! kill -0 "$JNV_SPEC_OWNER" 2>/dev/null; do n=$((n + 1)); sleep 0.1; done' \
+    _ "$REPO" "$swl" </dev/null >/dev/null 2>&1 &
+  sw_job=$!; iso_bg "$sw_job"
+  sw_l=""; sw_sleep=""; sw_owner=""
+  if poll_for 30 test -s "$swl.pid"; then
+    sw_l="$(cat "$swl.root")"; sw_sleep="$(cat "$swl.sleep")"; sw_owner="$(cat "$swl.pid")"
+  fi
+  # sw_dead NAME: a run of its own in the dir whose owner is KILLed after its setup: its dir and owner file stay
+  sw_dead() {
+    TMPDIR="$swx" fresh_run 'source "$1/tests/lib/suite/test_env.sh"; echo "$JNV_RUN_ROOT" > "$2.root"; kill -KILL $$' \
+      "$swx/$1" </dev/null >/dev/null 2>&1
+    sw_d="$(cat "$swx/$1.root" 2>/dev/null)"
+  }
+  # sw_sweep MODE [PIDS]: the sweep of Z with the fake ps in MODE (PIDS: FAKE_PS_LEAVE); the sweep's status in sw_rc
+  sw_sweep() {
+    rm -f "$swx/ps.n" "$swx/ps.log"
+    deadline 120 env "PATH=$swx/fakeps:$PATH" "FAKE_PS_MODE=$1" "FAKE_PS_LEAVE=${2:-}" "FAKE_PS_STATE=$swx/ps.n" \
+      "FAKE_PS_LOG=$swx/ps.log" "JNV_RUN_ROOT=$swz" "JNV_RUN_ID=${swz##*/jnv.}" python3 -I "$PROCS" sweep \
+      > "$swx/sw.out" 2> "$swx/sw.err" </dev/null
+    sw_rc=$?
+  }
+  sw_live_whole() { [ -f "$sw_l/owner" ] && [ -d "$sw_l" ]; }
+  sw_sleep_runs() { [ -n "$sw_sleep" ] && cmd_has "$sw_sleep" "sleep 300"; }
+  sw_gone() { [ ! -e "$1" ] && [ -z "$(cd "${1%/*}" 2>/dev/null && ls -d "${1##*/}".removing-* 2>/dev/null)" ]; }
+  sw_d_gone() { [ -n "$sw_d" ] && sw_gone "$sw_d"; }
+  sw_d_stays() { [ -n "$sw_d" ] && [ -f "$sw_d/owner" ]; }
+  # sw_mode LABEL MODE LEAVE WANT: a dead run, one sweep in MODE, then L whole and D gone (WANT removed) or left (WANT left)
+  sw_mode() {
+    local label="$1" mode="$2" leave="$3" want="$4"
+    sw_dead "d$mode"
+    sw_sweep "$mode" "$leave"
+    chk "$label: the live run's dir and owner file stay (sweep rc $sw_rc)" sw_live_whole
+    chk "$label: and its sleep still runs" sw_sleep_runs
+    if [ "$want" = removed ]; then
+      chk "$label: the dead run is removed all the same" sw_d_gone
+    else
+      chk "$label: the dead run is left in place, nothing decided" sw_d_stays
+    fi
+  }
+  if [ -n "$sw_l" ] && [ -n "$sw_sleep" ] && sw_live_whole && sw_sleep_runs; then
+    sw_mode "ps v1 (the first full listing prints nothing and fails)" v1 "" removed
+    sw_mode "ps v2 (the first listing leaves out the live run's owner)" v2 "$sw_owner" removed
+    sw_mode "ps v3 (the first listing is its first five rows)" v3 "" removed
+    sw_mode "ps v4 (the first listing is cut off before the live run's owner, then ends by TERM)" v4 "$sw_owner" removed
+    # no dead run: one full listing and no other call of ps
+    sw_sweep count ""
+    sw_calls() { local n; n="$(grep -c '^ps ' "$swx/ps.log" 2>/dev/null)"; echo "${n:-0}"; }
+    sw_full() { local n; n="$(grep -c ' -A ' "$swx/ps.log" 2>/dev/null)"; echo "${n:-0}"; }
+    chk "a sweep with no dead run reads the process table once and starts no other ps ($(sw_full) full listing, $(sw_calls) calls)" \
+      test "$(sw_full)" = 1 -a "$(sw_calls)" = 1
+    # the claim member: a dir claimed by a sweep (the pid of L's sleep stands for it) that the listing leaves out
+    sw_claim="$swx/jnv.claim.removing-$sw_sleep"
+    mkdir "$sw_claim" && printf '1\tx\n' > "$sw_claim/owner" && : > "$sw_claim/f"
+    sw_sweep v2 "$sw_sleep"
+    chk "a dir a sweep claimed is left to it while its pid exists, also when the listing leaves that pid out" test -f "$sw_claim/owner"
+    rm -rf "$sw_claim"
+    sw_mode "ps v5 (every full listing prints nothing and fails)" v5 "" left
+    chk "ps v5: the sweep says it has no process table and ends 2 ($(head -c 120 "$swx/sw.err" | tr '\n' ' '))" \
+      eval 'test "$sw_rc" = 2 && grep -q "ps failed" "$swx/sw.err"'
+    # what else reads the process table takes it on the same terms: scan --kill, cleanup, snapshot and reap of the live run's own
+    # dir, with every listing failing (v5), end 2 and signal nothing, and with the first one failing (v1) go on once it is read again
+    sw_run() {
+      local mode="$1"; shift
+      rm -f "$swx/ps.n"
+      deadline 120 env "PATH=$swx/fakeps:$PATH" "FAKE_PS_MODE=$mode" "FAKE_PS_STATE=$swx/ps.n" "FAKE_PS_LOG=$swx/ps.log" \
+        "JNV_RUN_ROOT=$sw_l" "JNV_RUN_ID=${sw_l##*/jnv.}" python3 -I "$PROCS" "$@" > "$swx/rp.out" 2> "$swx/rp.err" < "${SW_IN:-/dev/null}"
+      sw_rc=$?
+    }
+    sw_refuses() { [ "$sw_rc" = 2 ] && grep -q "ps failed" "$swx/rp.err" && sw_sleep_runs; }
+    printf '%s\t%s\n' "$sw_sleep" "$(jnv_proc_ident "$sw_sleep")" > "$swx/rp.in"
+    sw_run v5 scan --kill
+    chk "ps v5: scan --kill of the live run's dir ends 2 with no process table and stops nothing (rc $sw_rc)" sw_refuses
+    sw_run v5 cleanup
+    chk "ps v5: cleanup ends 2 with no process table and stops nothing (rc $sw_rc)" sw_refuses
+    sw_run v5 snapshot "$sw_owner"
+    chk "ps v5: snapshot ends 2 with no process table (rc $sw_rc)" sw_refuses
+    SW_IN="$swx/rp.in" sw_run v5 reap --timeout 1 --label iso-sw
+    chk "ps v5: reap of a process that outlives its timeout ends 2 with no process table and stops nothing (rc $sw_rc)" sw_refuses
+    sw_run v1 scan
+    chk "ps v1: scan of the live run's dir reads the table again and lists the run's sleep (rc $sw_rc)" \
+      eval '[ "$sw_rc" = 1 ] && grep -q "^$sw_sleep$(printf "\t")" "$swx/rp.out"'
+    pid_gone_unit() {
+      python3 -I -c 'import os, sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1])
+import run_procs as r
+sys.exit(0 if r.pid_gone(0) and r.pid_gone(-5) and r.pid_gone(2 ** 40) and not r.pid_gone(os.getpid()) and not r.pid_gone(os.getppid()) else 1)' \
+        "$REPO/tests/lib/suite"
+    }
+    chk "pid_gone: pid 0, a negative pid and a pid out of range are gone, a running process and its parent are not" pid_gone_unit
+    # a listing counts as complete when it holds this process and its parent (a parent outside this pid space, which reads 0, is not looked for)
+    listing_unit() {
+      python3 -I -c 'import os, sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1])
+import run_procs as r
+me = os.getpid()
+rows = lambda *p: "\n".join("  %d 1 1 S 00:01 Sat Nov 14 00:00:00 2026 cmd" % x for x in p)
+os.getppid = lambda: 4242
+ok = r.listing_complete(rows(me, 4242, 1)) and not r.listing_complete(rows(4242, 1)) and not r.listing_complete(rows(me, 1)) and not r.listing_complete("")
+os.getppid = lambda: 0
+ok = ok and r.listing_complete(rows(me)) and not r.listing_complete(rows(4242))
+sys.exit(0 if ok else 1)' "$REPO/tests/lib/suite"
+    }
+    chk "listing_complete: a listing that holds this process and its parent is complete, one without either is not" listing_unit
+    # the dead run v5 left, swept with a good listing: removed, and the cost of that sweep is the count's
+    sw_sweep count ""
+    chk "with a good listing the sweep removes the dead run it left" sw_d_gone
+    echo "  -- a sweep that removes a dead run: $(sw_full) full listings and $(( $(sw_calls) - $(sw_full) )) other calls of ps"
+  else
+    chk "the live run L is up (its dir, owner file and sleep): the sweep cases cannot run without it" sw_live_whole
+  fi
+  # L ends: released, then it removes its own run (and stops its sleep), and its pids are not signalled a second time
+  : > "$swl.go"
+  wait "$sw_job" 2>/dev/null
+  _iso_sw_cleanup
+  case "$swx" in "$R"/sw.?*) rm -rf "$swx" ;; esac
 fi
 
 # ── S3 nvim ─────────────────────────────────────────────
@@ -1651,6 +3256,8 @@ elif ! wrapper_ready; then
   FAILS=$((FAILS + 1))
 else
   tmux new-session -d -s iso -x 80 -y 20
+  iso_srv="$(_jnv_server_pid)"
+  iso_w="$(perl -e 'eval $ENV{JNV_WATCH}; die $@' "$iso_srv" "$(jnv_proc_ident "$iso_srv")" 1800)"
   sock="$(tmux display-message -p -t iso '#{socket_path}' 2>/dev/null)"
   wrapper_sock() { [ -n "$sock" ] && [ "${sock##*/}" = "$JNV_TMUX_SOCKET" ]; }
   chk "tmux runs on the wrapper's socket (${sock##*/})" wrapper_sock
@@ -1664,10 +3271,27 @@ else
   # whole and then renamed, so the reader never sees half of it.
   tmux send-keys -t iso "{ env; printf 'PANE_HISTFILE=%s\n' \"\${HISTFILE-}\"; } > '$R/iso_env.part' && mv '$R/iso_env.part' '$R/iso_env'" Enter
   chk "the pane writes its environment" jnv_wait_lines "$R/iso_env" 1
+  # The pane's pid is its shell. tmux runs the run's default-command as `default-shell -c COMMAND`; under a /bin/sh that does
+  # not exec a plain -c command (dash on Debian and Ubuntu) a command without `exec` leaves `sh -c /bin/sh` as the pane's
+  # process and the shell as its child, and a test that takes the pane's pid for the shell misreads the tree.
+  chk "the run's tmux.conf starts each pane's shell with exec" grep -qx 'set -g default-command "exec /bin/sh"' "$R/tmux.conf"
+  iso_pp="$(tmux display-message -p -t iso '#{pane_pid}' 2>/dev/null)"
+  pane_pid_is_shell() {
+    local a
+    a="$(LC_ALL=C ps -o args= -p "$iso_pp" 2>/dev/null)"
+    [ -n "$a" ] || return 1
+    case "$a" in *" -c "*) return 1 ;; esac
+    return 0
+  }
+  chk "the pane's pid is its shell, not a sh -c that runs it" pane_pid_is_shell
   pane_var() { sed -n "s/^$1=//p" "$R/iso_env" 2>/dev/null | head -n 1; }
   chk "the pane has SHELL=/bin/sh" grep -qx 'SHELL=/bin/sh' "$R/iso_env"
   chk "the pane has KITTY_WINDOW_ID=1" grep -qx 'KITTY_WINDOW_ID=1' "$R/iso_env"
   chk "the pane has TERM_PROGRAM=tmux" grep -qx 'TERM_PROGRAM=tmux' "$R/iso_env"
+  # the build's own default decides otherwise (conda-forge's tmux gives screen, which has no
+  # italics: the ansi screen test then fails on Linux), so the run's config sets it
+  chk "the run's tmux.conf sets default-terminal tmux-256color" grep -qx 'set -g default-terminal tmux-256color' "$R/tmux.conf"
+  chk "the pane has TERM=tmux-256color" grep -qx 'TERM=tmux-256color' "$R/iso_env"
   chk "the pane's TMPDIR is under the run dir" is_under "$(pane_var TMPDIR)" "$R"
   chk "the pane's XDG_CACHE_HOME is under the run dir" is_under "$(pane_var XDG_CACHE_HOME)" "$R"
   no_ghostty() { [ -f "$R/iso_env" ] && ! grep -q '^GHOSTTY_' "$R/iso_env"; }
@@ -1731,6 +3355,11 @@ else
   leaks_before="$(leak_lines)"
   jnv_tmux_stop
   stop_rc=$?
+  # (the server's watcher, JNV_WATCH: a process no stop can find, that ends as
+  # soon as the server is gone)
+  iso_w_gone() { case "${iso_w:-}" in ''|*[!0-9]*) return 1 ;; esac; ! cmd_has "$iso_w" JNV_WATCH; }
+  chk "the server's watcher (${iso_w:-none}) ends once the server is stopped" poll_for 5 iso_w_gone
+  stop_own "${iso_w:-}" JNV_WATCH
   chk "jnv_tmux_stop returns 0 (rc $stop_rc)" test "$stop_rc" = 0
   chk "jnv_tmux_stop adds no LEAK line" test "$(leak_lines)" = "$leaks_before"
   chk "the socket is removed when the server stops" gone "$sock"
@@ -1740,12 +3369,14 @@ else
   # has taken every key sent before it (here a :sleep 2 still running), and
   # jnv_wait_nvim_exit only once nvim has quit (after a :sleep 2). A barrier
   # that returned at once would let a test read the screen too early. A
-  # script of its own (tests/lib/screen/screen_lib.sh, its own tmux server) runs them.
+  # script of its own (tests/lib/screen/screen_lib.sh, its own tmux server) runs them; its
+  # nvim (on no file) starts through nvim_in_pane, as every pane nvim there does,
+  # so a timeout's evidence says how that nvim ended.
   printf '%s\n' 'source "$1/tests/lib/screen/screen_lib.sh"' \
     'now() { perl -MTime::HiRes=time -e "printf q(%.2f), time"; }' \
     'took() { perl -e "exit !(\$ARGV[1] - \$ARGV[0] >= \$ARGV[2])" "$1" "$2" "$3"; }' \
     'tmux new-session -d -s "$S" -x 100 -y 20' \
-    'tmux send-keys -t "$S" "nvim -u $WORK/init.lua" Enter' \
+    'nvim_in_pane "$WORK/init.lua" ""' \
     'jnv_wait_nvim_up 20 || { echo "FAIL nvim did not start"; FAILS=$((FAILS + 1)); finish "sync barriers"; }' \
     'nv_sync' \
     't0=$(now); tmux send-keys -t "$S" ":sleep 2" Enter; nv_sync; t1=$(now)' \
@@ -1768,6 +3399,40 @@ echo "S6 backend and kernel"
 deadline 300 python3 "$REPO/tests/e2e/isolation_spec.py"
 py_rc=$?
 chk "the backend and its kernel stay in the run dir (isolation_spec.py rc $py_rc)" test "$py_rc" = 0
+
+# ── S7 every helper of 10 s or more ends with this script ─
+echo "S7 every helper of 10 s or more ends with this script"
+# life_text_bad FILE: the lines of FILE (code, not comments) that hold a sleep of 10 s or more outside a line that calls
+# jnv_life, or a sleep that never ends. What only looks like one is allowed, by its text:
+#   cmd_has, stop_own, stop_own_job, _iso_pid_stop ... "sleep 300"   a check or a stop of a helper by its command line (the helper's
+#                                                      arguments end in the words sleep 300)
+#   index($0, " sleep 120: ")                          a check of a stack line, which shows a helper's command
+life_text_bad() {
+  awk '
+    /^[ \t]*#/ { next }
+    /jnv_life/ { next }
+    /(cmd_has|stop_own|stop_own_job|_iso_pid_stop) .*"sleep [0-9]+"/ { next }
+    /index\(\$0, " sleep [0-9]+: "\)/ { next }
+    /sleep[ \t]+[0-9][0-9]+/ || /sleep.*while[ ]1/ { printf "%d: %s\n", NR, $0 }
+  ' "$1"
+}
+# life_text_case: the check finds the lines it is for, and only those (a planted file), and this script has none
+life_text_case() {
+  local f="$R/iso_life.text" bad
+  {
+    printf "perl -e 'sleep %s' marker\n" 300
+    printf 'exec perl -e "alarm 9; sleep %s while %s"\n' 300 1
+    printf "perl -e '%s' sleep %s\n" 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' 300
+    printf '# a comment about sleep %s\n' 300
+    printf 'cmd_has "$pid" "sleep %s" || alive=1\n' 300
+    printf 'sleep 0.1; sleep 2; sleep %s\n' 9
+  } > "$f"
+  bad="$(life_text_bad "$f" | cut -d: -f1 | tr '\n' ' ')"
+  [ "$bad" = "1 2 " ] || { echo "    the planted file's bad lines: '$bad' (1 2 wanted)"; return 1; }
+  bad="$(life_text_bad "$0")"
+  [ -z "$bad" ] || { printf '%s\n' "$bad" | head -n 5 | cut -c1-160 | sed 's/^/    /'; return 1; }
+}
+chk "life: this script holds no sleep of 10 s or more outside a call of jnv_life, and no sleep that never ends (the check finds the planted ones)" life_text_case
 
 echo
 if [ "$FAILS" -eq 0 ]; then

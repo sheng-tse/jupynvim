@@ -79,11 +79,12 @@ impl Server {
                     let body = buf[body_start..body_start + len].to_vec();
                     buf.drain(..body_start + len);
                     if let Ok(val) = serde_json::from_slice::<Json>(&body) {
-                        server.notify("lsp_message", json!({ "lsp_id": lsp_id, "message": val })).await;
+                        // what the server wrote reaches the editor as it is
+                        server.notify_verbatim("lsp_message", json!({ "lsp_id": lsp_id, "message": val })).await;
                     }
                 }
             }
-            server.notify("lsp_message", json!({ "lsp_id": lsp_id, "exit": true })).await;
+            server.notify_verbatim("lsp_message", json!({ "lsp_id": lsp_id, "exit": true })).await;
             server.lsps.remove(&lsp_id);
         });
 

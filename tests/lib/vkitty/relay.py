@@ -3,8 +3,9 @@
 
     relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
              [--profile ghostty-1.4.0|ghostty-1.3.1|kitty]
-             [--hop auto|tmux|tmux-off|none] [--respond ghostty|none] [--gfx-fifo PATH] [--ctl PATH]
-             [--no-forward] [--media-unlink yes|no] -- CMD ARGS...
+             [--hop auto|tmux|tmux-off|none] [--respond ghostty|ghostty-noxtv|plain|none]
+             [--gfx-fifo PATH] [--ctl PATH] [--no-forward] [--media-unlink yes|no] [--no-shm]
+             [--no-file] [--leftover X,Y] -- CMD ARGS...
 
 The child runs on a new pty. Every byte the child writes is recorded in tui.bin (and forwarded
 to this process's stdout unless --no-forward). Input from this process's stdin (in tty mode) goes
@@ -13,19 +14,30 @@ its tty is that FIFO); it is recorded in gfx.bin and never forwarded.
 
 Media: the tap reads every file or shared memory object the terminal would read, once, and
 removes it as the terminal does (--media-unlink yes, the default). --media-unlink no leaves the
-files for a real terminal downstream.
+files for a real terminal downstream. --no-shm makes the terminal one that does not read shared
+memory (a transmission or a query with t=s is answered EINVAL: invalid data and the object is left
+where it is), --no-file one that reads no file (f and t alike): the editor on another machine
+than its terminal, as over ssh, has both.
 
 Live terminal: with --respond ghostty the child is answered by a live terminal (the answers are
-those of vt.Terminal in the recorded profile). It runs in a worker process of its own (live.py),
-which the relay feeds with one line per event: the bytes themselves stay in the recording's
-files, and the media the tap read are named by their file. The answers come back asynchronously,
-when the worker has handled the bytes that asked for them, as a real terminal's do, and they are
-recorded and delivered to the child while it runs. A mark, and the end of the run, wait until the
-worker has handled everything before them, so every answer before a mark is recorded before the
-mark. An answer that arrives after the child exited is recorded and not delivered. A failure of the
-worker is an error event (where "live") and the relay goes on without it, as does a worker that
-does not answer a mark or the end within LIVE_WAIT seconds. The worker's pid is in the start event
-as live_pid.
+those of vt.Terminal in the recorded profile). --respond ghostty-noxtv is the same terminal with
+no answer to XTVERSION (a terminal behind a link that does not carry it, as under mosh), and
+--respond plain one with no graphics at all: it answers DSR and DA1 only and drops every APC, as a
+terminal that does not speak the Kitty protocol does. Without a hop through tmux (--hop none) the
+live terminal answers XTVERSION itself (ESC P > | ghostty VERSION ESC \\); behind tmux, tmux
+answers it, as it answers DSR and DA. --leftover X,Y sets the pixel size the child reads from its
+terminal to cells times the cell size plus X and Y pixels (Ghostty reports the grid and what is
+left of the window; the default is twice --pad on both axes). The mode of the live terminal is in
+the start event as respond, so a replay answers as the run did. It runs in a worker process of its
+own (live.py), which the relay feeds with one line per event: the bytes themselves stay in the
+recording's files, and the media the tap read are named by their file. The answers come back
+asynchronously, when the worker has handled the bytes that asked for them, as a real terminal's
+do, and they are recorded and delivered to the child while it runs. A mark, and the end of the
+run, wait until the worker has handled everything before them, so every answer before a mark is
+recorded before the mark. An answer that arrives after the child exited is recorded and not
+delivered. A failure of the worker is an error event (where "live") and the relay goes on without
+it, as does a worker that does not answer a mark or the end within LIVE_WAIT seconds. The worker's
+pid is in the start event as live_pid.
 
 Control: --ctl PATH is a FIFO with lines, each acknowledged or applied in order:
     mark NAME     drain what the child and the graphics FIFO have written, wait until the live
@@ -160,12 +172,23 @@ def parse_args(argv):
     parser.add_argument("--pad", type=int, default=4)
     parser.add_argument("--profile", default=kgp.DEFAULT_PROFILE, choices=kgp.PROFILES)
     parser.add_argument("--hop", default="auto", choices=("auto", "tmux", "tmux-off", "none"))
-    parser.add_argument("--respond", default="none", choices=("ghostty", "none"))
+    parser.add_argument("--respond", default="none",
+                        choices=("ghostty", "ghostty-noxtv", "plain", "none"))
     parser.add_argument("--gfx-fifo", default=None)
     parser.add_argument("--ctl", default=None)
     parser.add_argument("--no-forward", action="store_true")
     parser.add_argument("--media-unlink", default="yes", choices=("yes", "no"))
+    parser.add_argument("--no-shm", action="store_true")
+    parser.add_argument("--no-file", action="store_true")
+    parser.add_argument("--leftover", default=None,
+                        help="X,Y pixels beyond the cells in the window size")
     ns = parser.parse_args(options)
+    ns.leftover_px = None
+    if ns.leftover is not None:
+        match = re.match(r"^(\d+),(\d+)$", ns.leftover)
+        if match is None:
+            raise UsageError("--leftover takes X,Y pixels, not %r" % (ns.leftover,))
+        ns.leftover_px = (int(match.group(1)), int(match.group(2)))
     ns.cols, ns.rows = parse_size(ns.size or "80x24")
     ns.cell_w, ns.cell_h = parse_size(ns.cell)
     ns.command = command
@@ -177,11 +200,13 @@ def _tty_size(fd):
     return cols, rows
 
 
-def _winsize_bytes(cols, rows, cell, pad):
+def _winsize_bytes(cols, rows, cell, pad, leftover=None):
     """struct winsize for a screen of cols x rows cells: the pixel size is the screen's, as Ghostty
-    reports it (cells times the cell size, plus the padding on both sides)."""
-    xpx = min(cols * cell[0] + 2 * pad, 65535)
-    ypx = min(rows * cell[1] + 2 * pad, 65535)
+    reports it (cells times the cell size, plus the padding on both sides, or the leftover pixels
+    --leftover names for each axis)."""
+    extra = leftover if leftover is not None else (2 * pad, 2 * pad)
+    xpx = min(cols * cell[0] + extra[0], 65535)
+    ypx = min(rows * cell[1] + extra[1], 65535)
     return struct.pack("HHHH", rows, cols, xpx, ypx)
 
 
@@ -454,13 +479,14 @@ class Relay:
         if opts.ctl is not None:
             # an ack from an earlier run must not look like one of this run
             _remove_acks(opts.ctl)
-        direct = media.DirectMedia(unlink=(opts.media_unlink == "yes"))
+        refuse = (("s",) if opts.no_shm else ()) + (("f", "t") if opts.no_file else ())
+        direct = media.DirectMedia(unlink=(opts.media_unlink == "yes"), refuse=refuse)
         meta = {"cols": self.cols, "rows": self.rows, "cell": [self.cell[0], self.cell[1]],
                 "pad": self.pad, "profile": opts.profile, "hop": self.hop,
-                "tmpdir": direct._temp_dir(), "t": 0.0}
-        if opts.respond == "ghostty":
+                "tmpdir": direct._temp_dir(), "t": 0.0, "respond": opts.respond}
+        if opts.respond != "none":
             self.live = LiveClient(os.path.abspath(opts.rec), self.cols, self.rows, self.cell,
-                                   self.pad, opts.profile, self.hop)
+                                   self.pad, opts.profile, self.hop, answers=opts.respond)
             meta["live_pid"] = self.live.pid
         self.writer = RecordingWriter(opts.rec, meta, gfx=opts.gfx_fifo is not None)
         self.direct = direct
@@ -482,7 +508,8 @@ class Relay:
 
     def _fork(self):
         command = self.opts.command
-        winsize = _winsize_bytes(self.cols, self.rows, self.cell, self.pad)
+        winsize = _winsize_bytes(self.cols, self.rows, self.cell, self.pad,
+                                 getattr(self.opts, "leftover_px", None))
         pid, master = pty.fork()
         if pid == 0:
             try:
@@ -692,7 +719,8 @@ class Relay:
             self.live.resize(cols, rows)
         try:
             fcntl.ioctl(self.master, termios.TIOCSWINSZ,
-                        _winsize_bytes(cols, rows, self.cell, self.pad))
+                        _winsize_bytes(cols, rows, self.cell, self.pad,
+                                       getattr(self.opts, "leftover_px", None)))
         except OSError:
             pass
         self._signal_child(signal.SIGWINCH)

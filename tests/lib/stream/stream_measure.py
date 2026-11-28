@@ -33,6 +33,11 @@ pipeline run. A timed check beyond its limit is UNDECIDED, not failed, when the
 processes of the run waited for a CPU, or the host had almost no idle CPU, for more
 than BUSY_SHARE of a window's wall time plus BUSY_SLACK (host_window); --decide makes
 UNDECIDED a failure. Every other check always decides.
+
+JNV_STREAM_FORCE_BUSY=1 makes host_window read every window busy, whatever the host did: it is for
+the tests of the suite's decision only (a timed check beyond its limit is then UNDECIDED, and a
+failure with --decide, so the suite's rule for an undecided section can be checked on any host),
+never for a run whose result is read.
 """
 import argparse
 import bisect
@@ -257,6 +262,18 @@ def saturated_s(procs, ia, ib):
 
 
 def host_window(procs, a, b):
+    """host_window_real, except that JNV_STREAM_FORCE_BUSY=1 reads every window busy (see the module's
+    docstring): busy, with the numbers the window has (zeros when it has none)."""
+    w = host_window_real(procs, a, b)
+    if os.environ.get("JNV_STREAM_FORCE_BUSY") == "1":
+        w = dict(w, busy=True)
+        w.setdefault("wall", 0.0)
+        w.setdefault("wait", 0.0)
+        w.setdefault("limit", BUSY_SLACK)
+    return w
+
+
+def host_window_real(procs, a, b):
     """What the host did to the processes of the run between mark a and mark b: the first
     reading tagged a and the first tagged b (for b == "e" with none, the last reading).
     Returns wall (s), wait (summed growth of the seconds the processes waited for a CPU, over
@@ -629,6 +646,9 @@ def build(run, mode, pre011):
 def self_test():
     """The stripper and the damage test on streams with known answers. Returns the failures."""
     fails = []
+    # the seam of the suite's tests (JNV_STREAM_FORCE_BUSY) is no part of the host rule these checks test, whatever the
+    # caller's environment holds (this process only runs them); H10 sets it itself where it tests the seam
+    os.environ.pop("JNV_STREAM_FORCE_BUSY", None)
 
     def check(name, ok, detail=""):
         if not ok:
@@ -831,6 +851,45 @@ def self_test():
           and (unknown or (len(kids) == len(lines) and (not told or not no_idle))),
           "rc %r, stderr %r, %d readings, %d with the child, readings with no idle share: %r" % (
               sp.returncode, err.strip(), len(lines), len(kids), no_idle))
+    # H10 the seam of the suite's tests: JNV_STREAM_FORCE_BUSY=1, and only 1, reads every window busy
+    quiet2 = host_window(procs_with((0.001, 0.002), (0.005, 0.008)), "a", "b")
+    saved = os.environ.get("JNV_STREAM_FORCE_BUSY")
+    try:
+        os.environ["JNV_STREAM_FORCE_BUSY"] = "1"
+        forced = host_window(procs_with((0.001, 0.002), (0.005, 0.008)), "a", "b")
+        forced_none = host_window([], "a", "b")
+        os.environ["JNV_STREAM_FORCE_BUSY"] = "0"
+        not_forced = host_window(procs_with((0.001, 0.002), (0.005, 0.008)), "a", "b")
+    finally:
+        if saved is None:
+            os.environ.pop("JNV_STREAM_FORCE_BUSY", None)
+        else:
+            os.environ["JNV_STREAM_FORCE_BUSY"] = saved
+    t_forced = tchk("T", False, "slow", [("a", "b", forced)])
+    t_ok = tchk("T", True, "fine", [("a", "b", forced)])
+    t_none = tchk("T", False, "slow", [("a", "b", forced_none)])
+    line_u, fail_u = result_line("2", "M1 x", t_forced[1], t_forced[2], False)
+    line_n, _ = result_line("2", "M1 x", t_none[1], t_none[2], False)
+    line_d, fail_d = result_line("2", "M1 x", t_forced[1], t_forced[2], True)
+    check("H10 JNV_STREAM_FORCE_BUSY=1 reads every window busy: a timed check beyond its limit is UNDECIDED, "
+          "a failure with --decide, one that holds stays ok, a window with no readings is busy too; 0 or unset leaves the host rule",
+          quiet2["busy"] is False and forced["busy"] is True and forced["known"] is True
+          and forced_none["busy"] is True and not_forced["busy"] is False
+          and t_forced[1] == "undecided" and t_ok[1] == "ok" and t_none[1] == "undecided"
+          and line_u.startswith("UNDECIDED run 2: M1 x  -- slow; the host was busy: a-b waited ") and fail_u is False
+          and line_n.startswith("UNDECIDED run 2: M1 x  -- slow; the host was busy: a-b waited ")
+          and line_d.startswith("FAIL run 2: M1 x  -- slow; the host was busy: ") and line_d.endswith(
+              "(undecided, and JNV_STREAM_DECIDE=1 wants a decided result)") and fail_d is True,
+          repr((quiet2, forced, forced_none, not_forced, t_forced, line_u, line_d)))
+    # H11 the checks above read the host rule, not the seam: a run of this self-test whose environment holds
+    # JNV_STREAM_FORCE_BUSY=1 (the suite's proof of its decision sets it for the whole section, this script's own
+    # self-test included) ends 0. The child takes the same path and skips this check (JNV_STREAM_SELFTEST_NESTED).
+    if not os.environ.get("JNV_STREAM_SELFTEST_NESTED"):
+        nest = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--self-test"], capture_output=True, text=True,
+                              timeout=120, env=dict(os.environ, JNV_STREAM_FORCE_BUSY="1", JNV_STREAM_SELFTEST_NESTED="1"))
+        check("H11 the self-test with JNV_STREAM_FORCE_BUSY=1 in the caller's environment is the same self-test: rc 0",
+              nest.returncode == 0 and "  ok stream_measure self-test" in nest.stdout,
+              "rc %r, %r" % (nest.returncode, (nest.stdout + nest.stderr).strip()[:300]))
     forms = [result_line("2", "M1 x", "ok", "d", False), result_line("2", "M1 x", "fail", "d", False),
              result_line("2", "M1 x", "undecided", "d", False), result_line("2", "M1 x", "undecided", "d", True)]
     check("H6 the print forms: ok, FAIL, UNDECIDED, and FAIL when a decided result is wanted",

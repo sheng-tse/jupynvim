@@ -92,6 +92,19 @@ HOP_TMUX = "tmux"     # behind tmux 3.5a: passthrough unwrapped by tmux's rules,
 # tokenizer, the UTF-8 rule, the VT queries tmux answers) with `passthrough` false.
 HOP_TMUX_OFF = "tmux-off"
 
+# What the terminal answers (Terminal(answers=), relay.py --respond): "ghostty" everything the model
+# knows (DSR, DA1, DA2, XTVERSION and the Kitty graphics commands); "ghostty-noxtv" the same without
+# XTVERSION (a Kitty terminal behind a link that eats it, as under mosh); "plain" a terminal with no
+# graphics: DSR and DA1 only, every APC dropped, XTVERSION and DA2 unanswered.
+ANSWERS_GHOSTTY = "ghostty"
+ANSWERS_NOXTV = "ghostty-noxtv"
+ANSWERS_PLAIN = "plain"
+ANSWERS = (ANSWERS_GHOSTTY, ANSWERS_NOXTV, ANSWERS_PLAIN)
+# XTVERSION (CSI > q) answers by profile: ESC P > | TEXT ESC \ (Ghostty's `ghostty VERSION`, kitty's
+# `kitty(VERSION)`). Only without a hop through tmux, which answers XTVERSION itself.
+XTVERSION_TEXT = {"ghostty-1.4.0": "ghostty 1.4.0", "ghostty-1.3.1": "ghostty 1.3.1",
+                  "kitty": "kitty(0.42.2)"}
+
 _GB_EXT_PICT = _widths.GB_INDEX["extended_pictographic"]
 _DEFAULT_TABSTOP_INTERVAL = 8
 _WIDE_TAIL, _WIDE_NARROW, _WIDE_HEAD, _WIDE_SPACER_HEAD = 0, 1, 2, 3
@@ -193,11 +206,13 @@ class Terminal:
 
     def __init__(self, cols, rows, *, cell=(13, 33), pad=4, profile="ghostty-1.3.1", hop="none",
                  media=None, tmpdir=None, storage_limit=320_000_000, respond=None, clock=None,
-                 grapheme_cluster=True, tmux_libc="darwin"):
+                 grapheme_cluster=True, tmux_libc="darwin", answers=ANSWERS_GHOSTTY):
         if hop not in (HOP_NONE, HOP_TMUX, HOP_TMUX_OFF):
             raise ValueError("hop must be none, tmux or tmux-off, not %r" % (hop,))
         if tmux_libc not in ("darwin", "glibc"):
             raise ValueError("tmux_libc must be darwin or glibc, not %r" % (tmux_libc,))
+        if answers not in ANSWERS:
+            raise ValueError("answers must be one of %s, not %r" % (", ".join(ANSWERS), answers))
         self.tmux_libc = tmux_libc
         if cols < 1 or rows < 1:
             raise ValueError("a terminal needs at least 1 column and 1 row")
@@ -215,6 +230,7 @@ class Terminal:
         self.tmpdir = tmpdir
         self.storage_limit = storage_limit
         self.respond = respond
+        self.answers = answers
         self.clock = clock
         self.styles = _style.StyleTable()
         self.warnings = []
@@ -238,7 +254,8 @@ class Terminal:
         self._tokenizers = {}
         self._offsets = {}
         self._tk_seen = {}
-        self._apc_handler = self._graphics_apc   # the Kitty graphics layer (kgp)
+        # the Kitty graphics layer (kgp); a plain terminal has none: every APC is dropped
+        self._apc_handler = self._graphics_apc if answers != ANSWERS_PLAIN else None
         self._now = None               # the latest arrival time given to feed (animation time)
         self._dec = {}
         self._ansi = {}
@@ -1279,6 +1296,8 @@ class Terminal:
             self._csi_private(params, final)
         elif inter == b">" and final == 0x63:       # > c: secondary device attributes
             self._device_attributes("secondary")
+        elif inter == b">" and final == 0x71:       # > q: XTVERSION
+            self._xtversion(params)
         elif inter == b"=" and final == 0x63:       # = c: tertiary device attributes
             self._device_attributes("tertiary")
         elif inter == b" " and final == 0x71:       # SP q: DECSCUSR
@@ -1477,8 +1496,20 @@ class Terminal:
         self.stats["vt_queries"] += 1
         if kind == "primary":
             self._respond_vt(b"\x1b[?62;22;52c")
-        elif kind == "secondary":
+        elif kind == "secondary" and self.answers != ANSWERS_PLAIN:
             self._respond_vt(b"\x1b[>1;10;0c")
+
+    def _xtversion(self, params):
+        """XTVERSION (CSI > q, or CSI > 0 q): Ghostty answers ESC P > | ghostty VERSION ESC \\ and
+        kitty ESC P > | kitty(VERSION) ESC \\. Counted as a VT query. Behind tmux (hop tmux) tmux
+        answers it itself, so the model sends none, as for DA and DSR; a terminal of the
+        `ghostty-noxtv` or `plain` kind answers none at all."""
+        self.stats["vt_queries"] += 1
+        if params not in (b"", b"0") or self.answers != ANSWERS_GHOSTTY:
+            return
+        text = XTVERSION_TEXT.get(self.profile)
+        if text is not None:
+            self._respond_vt(b"\x1bP>|" + text.encode("ascii") + b"\x1b\\")
 
     def _device_status(self, request, question):
         """A device status report (stream_handler.zig deviceStatusReport). CSI 5 n answers

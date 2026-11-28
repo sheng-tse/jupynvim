@@ -73,7 +73,8 @@ for i, t in ipairs(M.TOKENS) do
 end
 
 M._stats = {
-  derives = 0, skipped_same = 0, queries = 0, held = 0, answers = 0, forwarded = 0, fallbacks = 0, events = 0, last_ms = nil,
+  derives = 0, skipped_same = 0, queries = 0, held = 0, answers = 0, forwarded = 0, fallbacks = 0, events = 0, limits = 0,
+  last_ms = nil,
 }
 local stats = M._stats
 
@@ -734,6 +735,7 @@ end
 -- unanswered, the window ends and the canvas falls back.
 local function arm_limit()
   local limit = M._osc_timeout_ms
+  stats.limits = stats.limits + 1
   arm(limit, function()
     -- The terminal has not read what was written before our question yet
     -- (frames in flight, see M._fence): it cannot have answered, and its

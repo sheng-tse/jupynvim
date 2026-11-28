@@ -3,7 +3,7 @@
 the child wrote into a vt.Terminal and answers the child as Ghostty would, in a process of its own.
 
     live.py --rec DIR --size CxR --cell WxH --pad N --profile ghostty-1.4.0|ghostty-1.3.1|kitty
-            --hop tmux|tmux-off|none
+            --hop tmux|tmux-off|none [--answers ghostty|ghostty-noxtv|plain]
 
 The relay starts it with LiveClient (below) and talks to it in JSON lines, ASCII, one object per
 line. The relay sends
@@ -67,10 +67,10 @@ def _send(fd, obj):
         view = view[os.write(fd, view):]
 
 
-def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1):
+def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1, answers="ghostty"):
     """Replay the lines of the relay into one terminal, answering on out. Returns the exit status:
     0 after the end line, 3 when the input ends before it, 1 after an error (one error line
-    sent)."""
+    sent). answers is what the terminal answers (vt.ANSWERS)."""
     files = {}
     last_t = None
     try:
@@ -83,7 +83,7 @@ def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1):
             _send(out, {"r": "resp", "b64": base64.b64encode(data).decode("ascii")})
 
         term = vt.Terminal(cols, rows, cell=cell, pad=pad, profile=profile, hop=hop,
-                           respond=respond)
+                           respond=respond, answers=answers)
         term.media = RecordedMedia({}, warnings=term.warnings)
         with os.fdopen(inp, "rb", buffering=1 << 16, closefd=False) as lines:
             for raw in lines:
@@ -144,7 +144,7 @@ def _size(text):
 def main(argv=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    from vkitty import kgp
+    from vkitty import kgp, vt
     parser = argparse.ArgumentParser(prog="live.py", description="the live terminal of relay.py")
     parser.add_argument("--rec", required=True, help="the recording folder")
     parser.add_argument("--size", type=_size, required=True, help="CxR")
@@ -152,9 +152,11 @@ def main(argv=None):
     parser.add_argument("--pad", type=int, default=4)
     parser.add_argument("--profile", required=True, choices=kgp.PROFILES)
     parser.add_argument("--hop", required=True, choices=("tmux", "tmux-off", "none"))
+    parser.add_argument("--answers", default="ghostty", choices=vt.ANSWERS)
     ns = parser.parse_args(argv)
     cols, rows = ns.size
-    return worker(os.path.abspath(ns.rec), cols, rows, ns.cell, ns.pad, ns.profile, ns.hop)
+    return worker(os.path.abspath(ns.rec), cols, rows, ns.cell, ns.pad, ns.profile, ns.hop,
+                  answers=ns.answers)
 
 
 class LiveClient:
@@ -163,11 +165,11 @@ class LiveClient:
     does not take yet wait in a queue that flush() writes when the pipe is writable again, so the
     relay never blocks on the worker. Only self.proc is ever signalled."""
 
-    def __init__(self, rec, cols, rows, cell, pad, profile, hop):
+    def __init__(self, rec, cols, rows, cell, pad, profile, hop, answers="ghostty"):
         self.proc = subprocess.Popen(
             [sys.executable, "-I", "-B", LIVE_PY, "--rec", rec, "--size", "%dx%d" % (cols, rows),
              "--cell", "%dx%d" % tuple(cell), "--pad", str(pad), "--profile", profile,
-             "--hop", hop],
+             "--hop", hop, "--answers", answers],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, bufsize=0)
         self.pid = self.proc.pid

@@ -2,7 +2,9 @@
 //!
 //! Kinds 0x0001 to 0x00ff are diagnostics, always built: the release check
 //! and the tests use them to prove the boundary, the worker pool and the
-//! wake path. 0x0800 to 0x0802 are the palette's (see `palette`). Later
+//! wake path. 0x0500 to 0x0509 are the images' (see `image`), 0x0600 and
+//! 0x0601 the output text builder's (see `outtext`; 0x0602 is the window over
+//! a growing store), 0x0800 to 0x0802 the palette's (see `palette`). Later
 //! features add their kinds in their own ranges (see the header) and extend
 //! [`supported`] and [`run`].
 
@@ -10,10 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::runtime::abi::{
-    KIND_BYTESUM, KIND_ECHO, KIND_FILL, KIND_NOP, KIND_PALETTE, KIND_PALETTE_READABLE,
-    KIND_PALETTE_SCHEMA, KIND_PANIC, KIND_PTR, KIND_SLEEP,
+    KIND_B64_ENCODE, KIND_BYTESUM, KIND_DISPLAY_SCALE, KIND_ECHO, KIND_FILL, KIND_FONT_DIR, KIND_IMAGE_PREPARE,
+    KIND_IMAGE_PROBE, KIND_IMAGE_QUERY, KIND_IMAGE_SHM_STAT, KIND_IMAGE_UNLINK, KIND_NOP, KIND_OUTTEXT,
+    KIND_OUTTEXT_STORE_WINDOW, KIND_OUTTEXT_WINDOW, KIND_PALETTE, KIND_PALETTE_READABLE, KIND_PALETTE_SCHEMA,
+    KIND_PANIC, KIND_PTR, KIND_SLEEP, KIND_TMUX_WRAP, KIND_TTY_SIZE,
 };
-use crate::palette;
+use crate::image;
+use crate::{outtext, palette};
 
 /// The most bytes a FILL job makes (1 GiB).
 pub const FILL_MAX: u64 = 1 << 30;
@@ -23,6 +28,14 @@ pub struct JobCx<'a> {
     /// Set by `jnv_cancel` (or `jnv_close`) while the job runs; long jobs
     /// check it and stop with [`JobErr::Cancelled`].
     pub cancel: &'a AtomicBool,
+    /// The job runs on a worker thread (`jnv_submit`), not inside `jnv_call`
+    /// on the caller's thread: work that may take long is only done here.
+    pub on_worker: bool,
+    /// On a worker: the context and job that own the shared-memory objects
+    /// the job makes until the caller polls its completion
+    /// ([`image::shm`]). `None` inside `jnv_call`, whose answer hands the
+    /// names over at once.
+    pub shm: Option<image::shm::Scope>,
 }
 
 /// How a job fails.
@@ -36,7 +49,35 @@ pub enum JobErr {
 
 /// Whether this library runs `kind`.
 pub fn supported(kind: u32) -> bool {
-    (KIND_NOP..=KIND_FILL).contains(&kind) || (KIND_PALETTE..=KIND_PALETTE_READABLE).contains(&kind)
+    (KIND_NOP..=KIND_FILL).contains(&kind)
+        || (KIND_IMAGE_PROBE..=KIND_FONT_DIR).contains(&kind)
+        || kind == KIND_OUTTEXT
+        || kind == KIND_OUTTEXT_WINDOW
+        || kind == KIND_OUTTEXT_STORE_WINDOW
+        || (KIND_PALETTE..=KIND_PALETTE_READABLE).contains(&kind)
+}
+
+/// Whether a job of `kind` may write a temporary file (the file medium): its
+/// submitter reads `$TMPDIR` for it ([`image::shm::JobTemp`]).
+pub fn writes_files(kind: u32) -> bool {
+    kind == KIND_IMAGE_PREPARE || kind == KIND_IMAGE_QUERY
+}
+
+/// Whether a job of `kind` may need the font search of the process (an SVG with text): its submitter
+/// reads the environment the search takes its variables from ([`image::fonts::FontEnv`]).
+pub fn reads_fonts(kind: u32) -> bool {
+    kind == KIND_IMAGE_PREPARE || kind == KIND_IMAGE_PROBE
+}
+
+/// An OS error told as text on a worker: what Rust knows of it, `<kind> (os error N)`. The C library's
+/// own text for the number (`strerror`, which glibc translates through gettext, and gettext reads
+/// `LANGUAGE` with `getenv` whenever the locale is not C, which Neovim sets from the user's) is never
+/// asked for. An error that is not an OS error says what its maker wrote.
+pub fn os_error_text(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(n) => format!("{} (os error {n})", e.kind()),
+        None => e.to_string(),
+    }
 }
 
 /// Run `kind` on `input`. `Ok(None)` is success without a result. Callers
@@ -53,6 +94,25 @@ pub fn run(kind: u32, input: &[u8], cx: &JobCx) -> Result<Option<Vec<u8>>, JobEr
         KIND_SLEEP => sleep(input, cx),
         KIND_PANIC => panic!("jnv test panic: {}", String::from_utf8_lossy(input)),
         KIND_FILL => fill(input),
+        KIND_IMAGE_PROBE => image::run_probe(input, cx).map(Some),
+        KIND_IMAGE_PREPARE => image::run_prepare(input, cx).map(Some),
+        KIND_IMAGE_UNLINK => image::run_unlink(input).map(Some),
+        KIND_IMAGE_QUERY => image::run_query(input, cx).map(Some),
+        KIND_TMUX_WRAP => Ok(Some(image::encode::tmux_wrap(input))),
+        KIND_TTY_SIZE => image::run_tty_size(input).map(Some),
+        KIND_B64_ENCODE => Ok(Some(image::run_b64_encode(input))),
+        KIND_IMAGE_SHM_STAT => image::run_shm_stat(input).map(Some),
+        KIND_DISPLAY_SCALE => image::display::run_scale(input).map(Some),
+        KIND_FONT_DIR => image::run_font_dir(input).map(Some),
+        KIND_OUTTEXT => outtext::build(input).map(Some).map_err(JobErr::Err),
+        // The request holds the address of the caller's text, which the
+        // caller keeps alive and unchanged while the job can read it (the
+        // header's memory rule), so a worker runs it as `jnv_call` does.
+        KIND_OUTTEXT_WINDOW => outtext::window::run_request(input).map(Some).map_err(JobErr::Err),
+        // The request holds the address of the caller's store (a `jnv_text`),
+        // which the caller keeps alive until the completion is polled; the
+        // job reads the length the request gives, whatever is appended.
+        KIND_OUTTEXT_STORE_WINDOW => outtext::store::run_request(input).map(Some).map_err(JobErr::Err),
         KIND_PALETTE => palette::run_derive(input).map(Some).map_err(JobErr::Err),
         KIND_PALETTE_SCHEMA => Ok(Some(palette::run_schema())),
         KIND_PALETTE_READABLE => palette::run_readable(input).map(Some).map_err(JobErr::Err),
@@ -132,7 +192,7 @@ mod tests {
 
     fn run_free(kind: u32, input: &[u8]) -> Result<Option<Vec<u8>>, JobErr> {
         let cancel = AtomicBool::new(false);
-        run(kind, input, &JobCx { cancel: &cancel })
+        run(kind, input, &JobCx { cancel: &cancel, on_worker: false, shm: None })
     }
 
     fn u64le(v: &[u8]) -> u64 {
@@ -148,8 +208,25 @@ mod tests {
         assert!(!supported(8));
         assert!(!supported(0x100));
         assert!(!supported(0x700));
+        // the image kinds, 0x0500 to 0x0508
+        for k in 1280..=1289 {
+            assert!(supported(k), "{k}");
+        }
+        assert!(!supported(1279));
+        assert!(!supported(1290));
         assert!(!supported(u32::MAX));
         assert_eq!(KIND_FILL, 7);
+        // Output text, 0x0600 and 0x0601 (ABI 1.2): 1536 here, the window kind below.
+        assert_eq!(KIND_OUTTEXT, 1536);
+        assert!(supported(1536));
+        assert!(!supported(1535));
+        // The window kind, 1537 (ABI 1.2), and the one over a growing store,
+        // 1538 (ABI 1.3): the next one up is not a kind.
+        assert_eq!(KIND_OUTTEXT_WINDOW, 1537);
+        assert!(supported(1537));
+        assert_eq!(KIND_OUTTEXT_STORE_WINDOW, 1538);
+        assert!(supported(1538));
+        assert!(!supported(1539));
         // The palette kinds, 0x0800 to 0x0802.
         assert_eq!((KIND_PALETTE, KIND_PALETTE_SCHEMA, KIND_PALETTE_READABLE), (2048, 2049, 2050));
         for k in 2048..=2050 {
@@ -182,6 +259,35 @@ mod tests {
             Err(JobErr::Err(m)) => assert!(m.starts_with("palette readable: "), "{m}"),
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    fn window_request(text: &[u8], head: u32, tail: u32) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&(text.as_ptr() as usize as u64).to_ne_bytes());
+        r.extend_from_slice(&(text.len() as u64).to_ne_bytes());
+        r.extend_from_slice(&head.to_ne_bytes());
+        r.extend_from_slice(&tail.to_ne_bytes());
+        r
+    }
+
+    /// Kind 1537's request holds the address of the caller's text, which the
+    /// caller keeps alive and unchanged (the header's rule for a call and for
+    /// a submit), so it runs the same way on every path: a worker reads the
+    /// text as `jnv_call` does, and the doc is `build_window`'s.
+    #[test]
+    fn the_window_kind_runs_on_a_worker_and_in_call() {
+        let text = b"a\n\x1b[31mb\nc\nd";
+        let req = window_request(text, 1, 1);
+        let want = crate::outtext::window::build_window(text, 1, 1).unwrap();
+        let cancel = AtomicBool::new(false);
+        let cx = JobCx { cancel: &cancel, on_worker: true, shm: None };
+        assert_eq!(run(KIND_OUTTEXT_WINDOW, &req, &cx), Ok(Some(want)));
+        assert_eq!(run_free(KIND_OUTTEXT_WINDOW, &req), run(KIND_OUTTEXT_WINDOW, &req, &cx));
+        // The full build runs the same on both paths too.
+        assert_eq!(run(KIND_OUTTEXT, text, &cx), run_free(KIND_OUTTEXT, text));
+        // A bad request is an error.
+        assert!(matches!(run(KIND_OUTTEXT_WINDOW, &req[..23], &cx), Err(JobErr::Err(_))));
+        assert!(matches!(run_free(KIND_OUTTEXT_WINDOW, &[0u8; 25]), Err(JobErr::Err(_))));
     }
 
     #[test]
@@ -241,7 +347,7 @@ mod tests {
             at
         });
         let start = Instant::now();
-        let r = run(KIND_SLEEP, &5000u32.to_le_bytes(), &JobCx { cancel: &cancel });
+        let r = run(KIND_SLEEP, &5000u32.to_le_bytes(), &JobCx { cancel: &cancel, on_worker: false, shm: None });
         let done = Instant::now();
         let set_at = setter.join().unwrap();
         assert_eq!(r, Err(JobErr::Cancelled));
@@ -254,7 +360,7 @@ mod tests {
     fn sleep_with_cancel_already_set_returns_at_once() {
         let cancel = AtomicBool::new(true);
         let t = Instant::now();
-        let r = run(KIND_SLEEP, &5000u32.to_le_bytes(), &JobCx { cancel: &cancel });
+        let r = run(KIND_SLEEP, &5000u32.to_le_bytes(), &JobCx { cancel: &cancel, on_worker: false, shm: None });
         assert_eq!(r, Err(JobErr::Cancelled));
         assert!(t.elapsed() < Duration::from_millis(50));
     }
@@ -309,6 +415,33 @@ mod tests {
             other => panic!("expected an error, got {other:?}"),
         }
         assert!(matches!(run_free(KIND_FILL, &u64::MAX.to_le_bytes()), Err(JobErr::Err(_))));
+    }
+
+    #[test]
+    fn only_a_prepare_or_a_probe_asks_for_the_fonts_of_the_process() {
+        use crate::runtime::abi::*;
+        let asking: Vec<u32> = (0..0x1000).filter(|k| reads_fonts(*k)).collect();
+        assert_eq!(asking, [KIND_IMAGE_PROBE, KIND_IMAGE_PREPARE], "an SVG with text starts the font search, and nothing else does");
+        // every kind that writes a file is told apart from them
+        assert!(!reads_fonts(KIND_IMAGE_QUERY) && writes_files(KIND_IMAGE_QUERY));
+    }
+
+    #[test]
+    fn an_os_error_is_told_by_its_kind_and_number_and_never_by_the_c_librarys_text() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(os_error_text(&Error::from_raw_os_error(libc::ENOENT)), "entity not found (os error 2)");
+        assert_eq!(os_error_text(&Error::from_raw_os_error(libc::EACCES)), "permission denied (os error 13)");
+        assert_eq!(os_error_text(&Error::from_raw_os_error(libc::EEXIST)), "entity already exists (os error 17)");
+        assert_eq!(os_error_text(&Error::from_raw_os_error(libc::ENOMEM)), "out of memory (os error 12)");
+        // a code Rust has no kind for still says its number, and the C library's words are not in it
+        let e = Error::from_raw_os_error(libc::EMFILE);
+        let told = os_error_text(&e);
+        assert_eq!(told, format!("{} (os error {})", e.kind(), libc::EMFILE));
+        let c_text = e.to_string().replace(&format!(" (os error {})", libc::EMFILE), "");
+        assert!(!told.contains(&c_text), "{told:?} holds the text of the C library, {c_text:?}");
+        // an error that is no OS error says what its maker wrote
+        assert_eq!(os_error_text(&Error::new(ErrorKind::InvalidInput, "workers must be 1 to 64")), "workers must be 1 to 64");
+        assert_eq!(os_error_text(&Error::from(ErrorKind::WriteZero)), ErrorKind::WriteZero.to_string());
     }
 
     #[test]

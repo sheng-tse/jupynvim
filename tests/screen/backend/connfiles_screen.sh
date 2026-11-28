@@ -54,7 +54,7 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
 cat > "$WORK/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
 local function put(name, s)
   local f = io.open("$WORK/" .. name .. ".tmp", "w"); f:write(s); f:close()
   os.rename("$WORK/" .. name .. ".tmp", "$WORK/" .. name)

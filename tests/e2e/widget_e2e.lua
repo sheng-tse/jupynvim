@@ -25,6 +25,14 @@
 --         replaces the old one in place (interact clears with wait=True): the
 --         region shows '  x=7 ...' and no other '  x=' row, and a buffer that
 --         was clean stays clean.
+--   oi    an Output widget that shows an image (IPython's Image of
+--         tests/fixtures/images/pal.png) and a png member that is no image
+--         ('aGVsbG8='): the live mirror holds the image as its bytes (the
+--         transport's bin), Image.file_form of the mirror's export gives base64
+--         of those bytes and the other member as it came, the mirror is not
+--         changed, and both equal, white space aside, what the save writes from
+--         the kernel's own message: what a restore or the editor's own write
+--         sends out for a live widget is the file's text.
 --   save  a save leaves the buffer unmodified, and a W.set after it leaves the
 --         buffer unmodified too; the saved file holds the widget state (the
 --         slider at 10, the Output widget's output); reopened with no kernel,
@@ -44,6 +52,7 @@ local VIEW_MIME = "application/vnd.jupyter.widget-view+json"
 local STATE_MIME = "application/vnd.jupyter.widget-state+json"
 local clock = vim.uv or vim.loop
 local tmp = vim.fn.tempname() .. ".ipynb"
+local PAL = vim.fn.fnamemodify("tests/fixtures/images/pal.png", ":p")
 local nb, buf, client, sid
 local failures = {}
 local function chk(name, ok, detail)
@@ -172,6 +181,10 @@ local ok, err = xpcall(function()
       .. "b.on_click(lambda _: print('pressed'))\nb"),
     code("ia", "from ipywidgets import interact\ndef f(x):\n    print('x=%d ...' % x)\n"
       .. "_ = interact(f, x=(0, 10))"),
+    code("oi", "import ipywidgets as w\nfrom IPython.display import display, Image\n"
+      .. "png = open(" .. ("%q"):format(PAL) .. ", 'rb').read()\noi = w.Output()\ndisplay(oi)\n"
+      .. "with oi:\n    display(Image(data=png))\n"
+      .. "    display({'image/png': 'aGVsbG8=', 'text/plain': 'not an image'}, raw=True)"),
   }
   local file = assert(io.open(tmp, "w"))
   file:write(vim.json.encode({ nbformat = 4, nbformat_minor = 5, cells = cells,
@@ -332,6 +345,57 @@ local ok, err = xpcall(function()
   chk("ia: the old print is replaced in place, with no stray '  x=' row",
     not has_line(region(7), "  x=5 ...") and stray == 1, show(region(7)))
   chk("ia: a clean buffer stays clean after the change", vim.bo[buf].modified == false)
+
+  -- oi: a live Output widget's image leaves the editor as the file's text.
+  local pf = assert(io.open(PAL, "rb"))
+  local pal = pf:read("*a")
+  pf:close()
+  local function strip(x) return type(x) == "string" and (x:gsub("%s", "")) or x end
+  local function member(outs, i, mime)
+    local o = type(outs) == "table" and outs[i]
+    local d = type(o) == "table" and o.data
+    return type(d) == "table" and d[mime] or nil
+  end
+  local function brief(x)
+    return type(x) == "string" and (#x .. " bytes " .. vim.inspect(x:sub(1, 10))) or vim.inspect(x)
+  end
+  run(8, nil, 15000)
+  local oi_id = view_id(8)
+  local entry
+  vim.wait(5000, function()
+    entry = oi_id and W.get(sid, oi_id)
+    return entry ~= nil and type(entry.state) == "table" and type(entry.state.outputs) == "table"
+      and #entry.state.outputs >= 2
+  end, 20)
+  local outs = entry and entry.state and entry.state.outputs
+  chk("oi: the live Output widget holds the image as its bytes", member(outs, 1, "image/png") == pal,
+    brief(member(outs, 1, "image/png")))
+  local exported
+  for _, m in ipairs(W.export(sid)) do
+    if m.model_id == oi_id then exported = m end
+  end
+  local Image = require("jupynvim.notebook.image")
+  local okf, back = pcall(function() return Image.file_form(exported) end)
+  local bouts = okf and type(back) == "table" and type(back.state) == "table" and back.state.outputs
+  local b1, b2 = member(bouts, 1, "image/png"), member(bouts, 2, "image/png")
+  chk("oi: Image.file_form of the export gives the image as base64 of its bytes",
+    type(b1) == "string" and select(2, pcall(vim.base64.decode, strip(b1))) == pal, okf and brief(b1) or tostring(back))
+  chk("oi: and the member that is no image as it came", b2 == "aGVsbG8=", brief(b2))
+  chk("oi: the mirror still holds the bytes", member(outs, 1, "image/png") == pal)
+  -- the run's own output sync first (debounced): a save before it lands is
+  -- followed by a rewrite of the cell's rows, and the save checks below read
+  -- the buffer as clean
+  vim.wait(5000, function() return not J._output_sync_pending(buf) end, 20)
+  J._save(nb)
+  local sv = vim.json.decode(table.concat(vim.fn.readfile(tmp), "\n"))
+  local sblock = (sv.metadata or {}).widgets and sv.metadata.widgets[STATE_MIME]
+  local sm = sblock and sblock.state and oi_id and sblock.state[oi_id]
+  local souts = type(sm) == "table" and type(sm.state) == "table" and sm.state.outputs
+  local s1, s2 = member(souts, 1, "image/png"), member(souts, 2, "image/png")
+  s1 = type(s1) == "table" and table.concat(s1) or s1
+  chk("oi: the file holds what Image.file_form gave, white space aside",
+    type(s1) == "string" and strip(s1) == strip(b1) and s2 == b2,
+    "file " .. brief(s1) .. ", " .. brief(s2) .. "; file_form " .. brief(b1))
 
   -- save: the buffer stays unmodified, and the file holds the widget state.
   J._save(nb)

@@ -24,7 +24,7 @@
 # more than a few frames, or when an escape sequence was cut
 # (tests/lib/stream/escape_scan.py).
 #
-# Needs Neovim 0.12+ (nvim_ui_send), tmux and ImageMagick 7 (gif playback).
+# Needs Neovim 0.12+ (nvim_ui_send), tmux and a python3 with Pillow (make_gif.py makes the gifs).
 # JNV_STREAM_NVIM=/path/to/nvim runs another Neovim; JNV_FAIR_HOLD=S sets the
 # measured window (default 20 s; a value that is not a whole number above 0
 # is ignored).
@@ -33,12 +33,13 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_fair: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
+source "$(dirname "$0")/../../lib/vkitty/python.sh"
+GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_fair: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
 HOLD="${JNV_FAIR_HOLD:-20}"
 case "$HOLD" in ''|*[!0-9]*) HOLD=0 ;; esac
 HOLD=$((10#$HOLD))
 [ "$HOLD" -gt 0 ] || { echo "stream_fair: JNV_FAIR_HOLD=${JNV_FAIR_HOLD:-} is not a whole number above 0; using 20"; HOLD=20; }
-command -v magick >/dev/null || { echo "SKIP stream_fair: no ImageMagick 7 (magick)"; exit 0; }
 "$NVIM_BIN" --headless -u NONE -c 'lua io.stdout:write(vim.api.nvim_ui_send and "y" or "n")' -c 'qa!' 2>/dev/null \
   | grep -q y || { echo "SKIP stream_fair: $NVIM_BIN has no nvim_ui_send (Neovim 0.12+)"; exit 0; }
 WORK="$(mktemp -d "$TMPDIR/jupynvim_fair.XXXXXX")"
@@ -47,14 +48,9 @@ jnv_on_exit cleanup
 
 # heavy: 12 frames at 40 ms, each with a block of noise PNG cannot squeeze;
 # light: 6 small frames at 1 s
-( cd "$WORK" && for i in $(seq 0 11); do
-    magick -size 640x480 gradient:'#203040-#506070' \( -size 320x240 xc: -seed $((i + 1)) +noise Random \) \
-      -geometry +$((i * 20))+$((i * 10)) -composite -depth 8 "h_$(printf %02d "$i").png" || exit 1
-  done && magick -delay 4 -loop 0 h_*.png heavy.gif \
-  && for i in $(seq 0 5); do
-    magick -size 200x100 xc:"rgb($((i * 40)),80,$((200 - i * 30)))" "l_$i.png" || exit 1
-  done && magick -delay 100 -loop 0 l_*.png light.gif ) \
-  || { echo "FAIL stream_fair: ImageMagick could not make the gifs"; exit 1; }
+"$GIFPY" -I -B "$ROOT/tests/lib/outputs/make_gif.py" "$WORK/heavy.gif" 640 480 12 4 --noise \
+  && "$GIFPY" -I -B "$ROOT/tests/lib/outputs/make_gif.py" "$WORK/light.gif" 200 100 6 100 \
+  || { echo "FAIL stream_fair: make_gif.py could not make the gifs"; exit 1; }
 
 python3 - "$WORK" <<'PY'
 import base64, json, os, sys
@@ -80,7 +76,9 @@ local D = "$WORK/state"
 local function put(name, s, mode)
   local f = io.open(D .. "/" .. name, mode or "a"); f:write(s); f:close()
 end
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
+-- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
+require("jupynvim.notebook.image")._anim_mode = "replace"
 local I = require("jupynvim.notebook.image")
 put("addr", vim.v.servername, "w")
 put("pid", tostring(vim.fn.getpid()), "w")

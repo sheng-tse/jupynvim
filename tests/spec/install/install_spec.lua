@@ -76,6 +76,9 @@ local REAL_LIB = REPO .. "/core/target/release/libjupynvim." .. HOST_EXT
 local FAKE_LIB = REPO .. "/core/target/release/examples/libjnv_fake." .. HOST_EXT
 local LIBF = PACK .. "/core/target/release/libjupynvim." .. HOST_EXT
 local LSTAMP = PACK .. "/core/target/release/.libjupynvim-installed"
+-- The web engine's helper and the installer's stamp for it.
+local WEBF = PACK .. "/core/target/release/jupynvim-web"
+local WSTAMP = PACK .. "/core/target/release/.jupynvim-web-installed"
 local FAILED_JSON = tmp .. "/state/jupynvim/prebuilt_failed.json"
 local TAG = "v" .. VERSION
 
@@ -305,6 +308,17 @@ local function fake_binary(path, version)
   vim.fn.setfperm(path, "rwxr-xr-x")
 end
 
+-- A web engine helper that answers --version (and, with mark, notes each
+-- run there), served without its execute bit: the installer sets it.
+local function fake_web(path, version, mark)
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  local f = io.open(path, "w")
+  f:write("#!/bin/sh\n" .. (mark and ("echo \"$*\" >> '" .. mark .. "'\n") or "")
+    .. "echo 'jupynvim-web " .. version .. "'\n")
+  f:close()
+  vim.fn.setfperm(path, "rw-r--r--")
+end
+
 -- ── the hook vim.pack runs, before the plugin is on 'runtimepath' ────────
 local ok, Install = pcall(dofile, PACK .. "/lua/jupynvim/install.lua")
 chk("install.lua loads by path with the plugin not on 'runtimepath'",
@@ -344,6 +358,8 @@ local downloads, last_out, fetched = 0, nil, {}
 -- asked for is kept in ever_urls, which no case resets.
 local lib_downloads, last_lib_out, lib_fetched, all_urls = 0, nil, {}, {}
 local sig_downloads, ever_urls = 0, {}
+-- The web engine's helper (jupynvim-web) is counted apart too.
+local web_downloads, last_web_out, web_fetched = 0, nil, {}
 -- every argv the stub was handed, for the check that each one limits curl
 -- to https and file
 local all_argv = {}
@@ -359,6 +375,10 @@ local NOT_FOUND = "curl: (22) The requested URL returned error: 404"
 -- libjupynvim-<target>.<ext>; opts.lib_fail is what curl prints instead
 -- (true: a 404). A release without opts.lib does not publish the library
 -- (404), so a case that predates it keeps its result.
+-- The web engine's helper: opts.web (a path, or a path per target) is
+-- served as jupynvim-web-<target>, opts.web_fail is what curl prints
+-- instead (true: a 404), and opts.web_sig says which signature it has, as
+-- opts.lib_sig does. A release without opts.web does not publish it (404).
 -- Signatures: every asset it serves has <asset>.sig, as the release
 -- workflow publishes it. opts.sig (the core's, a value or one per target)
 -- and opts.lib_sig (the library's) say which: nil or "good" (the release
@@ -414,8 +434,11 @@ local function stub_release(opts)
       sig_downloads = sig_downloads + 1
       local served, how
       local slt = name:match("^libjupynvim%-([%w_%-]+)%.%a+$")
+      local swt = name:match("^jupynvim%-web%-([%w_%-]+)$")
       if slt then
         served, how = pick(opts.lib, slt), pick(opts.lib_sig, slt)
+      elseif swt then
+        served, how = pick(opts.web, swt), pick(opts.web_sig, swt)
       else
         local t = name:match("^jupynvim%-core%-([%w_%-]+)$")
         served, how = t and pick(opts.served, t), pick(opts.sig, t)
@@ -442,6 +465,20 @@ local function stub_release(opts)
       last_lib_out = out
       vim.fn.system({ "cp", served, out })
       tamper(out, pick(opts.lib_sig, lt))
+      return "", true
+    end
+    local wt = url:match("/jupynvim%-web%-([%w_%-]+)$")
+    if wt then
+      web_downloads = web_downloads + 1
+      web_fetched[#web_fetched + 1] = wt
+      local served, fail = pick(opts.web, wt), pick(opts.web_fail, wt)
+      if fail or not served then
+        return type(fail) == "string" and fail or NOT_FOUND, false
+      end
+      local out = out_of(args)
+      last_web_out = out
+      vim.fn.system({ "cp", served, out })
+      tamper(out, pick(opts.web_sig, wt))
       return "", true
     end
     local t = url:match("jupynvim%-core%-([%w_%-]+)$")
@@ -995,7 +1032,7 @@ case("the release workflow publishes every library the installer fetches", funct
       if ref:find("^%x+$") and #ref == 40 then pinned = pinned + 1 else loose[#loose + 1] = who .. "@" .. ref end
     end
   end
-  chk("every third-party action is pinned to a commit", #loose == 0 and pinned == 5,
+  chk("every third-party action is pinned to a commit", #loose == 0 and pinned == 7,
       pinned .. " pinned; not pinned: " .. table.concat(loose, " "))
   local at_checkout = line_of(rel, "uses: actions/checkout@")
   local at_download = line_of(rel, "uses: actions/download-artifact@")
@@ -1068,10 +1105,12 @@ if target and HOST_LT then
   write_file(garbage, "this is not a library\n")
   local function lib_reset()
     os.remove(LIBF); os.remove(LSTAMP); os.remove(FAILED_JSON)
+    os.remove(WEBF); os.remove(WSTAMP)
     vim.fn.delete(PACK .. "/core/target/release/.fingerprint", "rf")
     os.remove(PACK .. "/core/target/release/.jupynvim-installed")
     downloads, lib_downloads, lib_fetched, last_lib_out, all_urls = 0, 0, {}, nil, {}
     sig_downloads = 0
+    web_downloads, web_fetched, last_web_out = 0, {}, nil
   end
   local lib_asset = Install._lib_asset(HOST_LT)
   -- no download and no half-written stamp left beside the library
@@ -1093,8 +1132,10 @@ if target and HOST_LT then
 
   case("a release with the library", function()
     lib_reset(); os.remove(final)
+    local served_web = tmp .. "/served-web-for-lib"
+    fake_web(served_web, VERSION)
     vim.env.JUPYNVIM_RELEASE_BASE = "https://mirror.example/jnv/"
-    stub_release({ served = served_lc, lib = REAL_LIB })
+    stub_release({ served = served_lc, lib = REAL_LIB, web = served_web })
     local ok, res = pcall(Install.run, { path = PACK })
     vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
     chk("a release with the library installs the core and the library",
@@ -1111,10 +1152,12 @@ if target and HOST_LT then
         last_lib_out == LIBF .. ".download." .. vim.fn.getpid(), tostring(last_lib_out))
     -- each asset, then its signature, and nothing else
     local at = "https://mirror.example/jnv/" .. TAG .. "/"
+    local web_asset = Install._web_asset(Install._web_target())
     local want_urls = { at .. "jupynvim-core-" .. target, at .. "jupynvim-core-" .. target .. ".sig",
-                        at .. lib_asset, at .. lib_asset .. ".sig" }
-    chk("every download goes to JUPYNVIM_RELEASE_BASE: the core, its .sig, the library and its .sig",
-        vim.deep_equal(all_urls, want_urls) and lib_downloads == 1 and sig_downloads == 2, table.concat(all_urls, " "))
+                        at .. lib_asset, at .. lib_asset .. ".sig", at .. web_asset, at .. web_asset .. ".sig" }
+    chk("every download goes to JUPYNVIM_RELEASE_BASE: the core, the library and the web helper, each then its .sig",
+        vim.deep_equal(all_urls, want_urls) and lib_downloads == 1 and web_downloads == 1 and sig_downloads == 3,
+        table.concat(all_urls, " "))
     -- a signature is small: curl stops at 64 KiB and 30 s
     local sig_argv = {}
     for _, a in ipairs(all_argv) do
@@ -1213,7 +1256,7 @@ if target and HOST_LT then
     local p = Install._probe_lib(REAL_LIB, PACK)
     local ms = (vim.uv.hrtime() - t0) / 1e6
     chk(("the probe loads the real library in a Neovim of its own, in under 2 s (%.0f ms)"):format(ms),
-        p.version == VERSION and p.abi == "1.3" and not p.err and ms < 2000, vim.inspect(p))
+        p.version == VERSION and p.abi == "1.5" and not p.err and ms < 2000, vim.inspect(p))
     local g = Install._probe_lib(garbage, PACK)
     chk("and says why a file does not load", g.version == nil and type(g.err) == "string" and g.err ~= ""
         and not g.transient, vim.inspect(g))
@@ -1255,7 +1298,7 @@ if target and HOST_LT then
     chk("and says what ssh-keygen said in one pair of brackets, not `bad signature` again",
         not noted(notes, vim.log.levels.ERROR, "(bad signature") and not noted(notes, vim.log.levels.ERROR, "))"),
         vim.inspect(notes))
-    chk("and says the editor works without it", noted(notes, vim.log.levels.WARN, "everything works without it"),
+    chk("and says the editor works without it", noted(notes, vim.log.levels.WARN, "the editor works without it, with PNG images only"),
         vim.inspect(notes))
     chk("and it is not remembered", lib_bad() == nil, tostring(lib_bad()))
   end)
@@ -1622,7 +1665,12 @@ if target and HOST_LT then
   -- and order, and no warning or error.
   case("SG-05 a good install says what v0.4.6 said", function()
     lib_reset(); os.remove(final)
-    stub_release({ served = served_lc, lib = REAL_LIB })
+    -- the web engine's helper, which v0.4.6 did not have, comes last and
+    -- says its two lines the same way
+    local served_web = tmp .. "/served-web-for-sg05"
+    fake_web(served_web, VERSION)
+    local web_target = Install._web_target().target
+    stub_release({ served = served_lc, lib = REAL_LIB, web = served_web })
     local notes, ok, res = capture(function() return Install.run(PACK, { force = true }) end)
     local I_ = vim.log.levels.INFO
     local want = {
@@ -1631,6 +1679,8 @@ if target and HOST_LT then
       { "jupynvim: prebuilt " .. target .. " installed", I_ },
       { "jupynvim: downloading libjupynvim " .. TAG .. " (" .. HOST_LT.target .. ")...", I_ },
       { "jupynvim: libjupynvim " .. HOST_LT.target .. " installed", I_ },
+      { "jupynvim: downloading jupynvim-web " .. TAG .. " (" .. web_target .. ")...", I_ },
+      { "jupynvim: jupynvim-web " .. web_target .. " installed", I_ },
     }
     local function lines(t)
       local out = {}
@@ -1643,6 +1693,7 @@ if target and HOST_LT then
     chk("SG-05 and no WARN or ERROR", #at_level(notes, vim.log.levels.WARN) == 0
         and #at_level(notes, vim.log.levels.ERROR) == 0, vim.inspect(notes))
     chk("SG-05 the core and the library are in place", vim.fn.executable(final) == 1 and same_file(LIBF, REAL_LIB))
+    chk("SG-05 and the web helper", same_file(WEBF, served_web) and Install.web_installed_version(PACK) == VERSION)
     lib_reset(); os.remove(final)
   end)
 
@@ -1793,7 +1844,7 @@ if target and HOST_LT then
     local ln, lok, done, lwhy = capture(function() return Install.run_lib(PACK, { force = true }) end)
     local lwant = ("could not store %s in %s: %s"):format(lib_asset, rdir, W)
     chk("store: a library curl cannot write says so, and is not remembered", lok and done == false and lwhy == lwant
-        and noted(ln, vim.log.levels.WARN, "jupynvim: libjupynvim not installed (" .. lwant .. "); everything works without it")
+        and noted(ln, vim.log.levels.WARN, "jupynvim: libjupynvim not installed (" .. lwant .. "); the editor works without it, with PNG images only")
         and lib_bad() == nil and not exists(LIBF) and no_partial(), ("%s / %s"):format(tostring(lwhy), vim.inspect(ln)))
 
     lib_reset()
@@ -2111,6 +2162,7 @@ if target and HOST_LT then
     local script = REPO .. "/.github/scripts/release_sign.sh"
     chk("the release job's signing script is there (" .. script .. ")", vim.fn.filereadable(script) == 1)
     local core_asset = "jupynvim-core-" .. target
+    local web_asset = Install._web_asset(Install._web_target())
     local function signed_release(label, key, allowed)
       local rel = tmp .. "/rel-signed-" .. label
       local dir = rel .. "/" .. TAG
@@ -2118,6 +2170,7 @@ if target and HOST_LT then
       vim.fn.mkdir(tmp .. "/sign-tmp-" .. label, "p")
       fake_binary(dir .. "/" .. core_asset, VERSION)
       vim.fn.system({ "cp", REAL_LIB, dir .. "/" .. lib_asset })
+      fake_web(dir .. "/" .. web_asset, VERSION)
       -- the key text as a secret set from the key file has it: with its
       -- trailing newline
       local r = REAL_SYSTEM({ "/bin/sh", script, dir, TAG, allowed, PACK .. "/core/Cargo.toml" }, { text = true,
@@ -2139,17 +2192,19 @@ if target and HOST_LT then
     end
 
     local rel, dir, r = signed_release("good", RELEASE, ALLOWED)
-    chk("the release job's script signs a core and a library for " .. TAG .. " with the release key",
+    chk("the release job's script signs a core, a library and a web helper for " .. TAG .. " with the release key",
         r.code == 0 and exists(dir .. "/" .. core_asset .. ".sig") and exists(dir .. "/" .. lib_asset .. ".sig")
+        and exists(dir .. "/" .. web_asset .. ".sig")
         and exists(dir .. "/SHA256SUMS.sig"), ("exit %s: %s"):format(tostring(r.code), tostring(r.stderr)))
     local notes, rok, res = install_from(rel, { force = true })
     local verified = 0
     for _, n in ipairs(notes) do
       if n[2] == vim.log.levels.INFO and n[1] == "jupynvim: signature verified" then verified = verified + 1 end
     end
-    chk("a release signed by the release job's script installs the core and the library",
+    chk("a release signed by the release job's script installs the core, the library and the web helper",
         rok and res == true and same_file(final, dir .. "/" .. core_asset) and same_file(LIBF, REAL_LIB)
-        and Install.lib_installed_version(PACK) == VERSION and no_partial(),
+        and Install.lib_installed_version(PACK) == VERSION and no_partial()
+        and same_file(WEBF, dir .. "/" .. web_asset) and Install.web_installed_version(PACK) == VERSION,
         ("ok=%s res=%s %s"):format(tostring(rok), tostring(res), vim.inspect(at_level(notes, vim.log.levels.ERROR))))
     -- the core says so; the library is installed only once its signature
     -- verified
@@ -2170,6 +2225,10 @@ if target and HOST_LT then
     chk("control: the library is refused on its signature too",
         noted(onotes, vim.log.levels.WARN, "libjupynvim not installed (signature: " .. lib_asset .. " from " .. TAG
           .. " failed its signature check ("), vim.inspect(at_level(onotes, vim.log.levels.WARN)))
+    chk("control: and so is the web helper",
+        noted(onotes, vim.log.levels.WARN, "jupynvim-web not installed (signature: " .. web_asset .. " from " .. TAG
+          .. " failed its signature check (") and not exists(WEBF) and not exists(WSTAMP),
+        vim.inspect(at_level(onotes, vim.log.levels.WARN)))
 
     lib_reset()
     if had_final then vim.fn.system({ "cp", "-p", saved_final, final }) end
@@ -2770,8 +2829,8 @@ if target and HOST_LT then
       end
       local label = ":JupynvimInstall, a Ctrl-C during the library's download"
       local notes = install(LA)
-      local warn = ("jupynvim: libjupynvim not installed (the download of %s was interrupted); everything works"
-        .. " without it"):format(LA)
+      local warn = ("jupynvim: libjupynvim not installed (the download of %s was interrupted); the editor works"
+        .. " without it, with PNG images only"):format(LA)
       chk(label .. ": the core is installed, with no cargo build", same_file(final, served) and read_file(CARGO_LOG) == nil,
           tostring(read_file(CARGO_LOG)))
       chk(label .. ": the WARN says the library's download was interrupted: " .. warn,
@@ -4839,10 +4898,13 @@ do
     return ((read_file(REPO .. "/lua/jupynvim/" .. name) or ""):gsub('"%s*%.%.%s*"', ""))
   end
   local INSTALL, CONNECT, HEALTH = src("backend/install.lua"), src("backend/connect.lua"), src("health.lua")
+  local RECOVER = src("backend/recover.lua")
   local PREFIX = '"jupynvim: %s: %s"'
   local NOTICES = {
     { "jupynvim: libjupynvim not checked here; build it, or native = false", CONNECT,
       { '"jupynvim: libjupynvim not checked here; build it, or native = false"' } },
+    { "jupynvim: jupynvim-web not checked here; build it or disable web", src("web/init.lua"),
+      { '"jupynvim: jupynvim-web not checked here; build it or disable web"' } },
     { "jupynvim: release downloads cannot be checked here (<why>). Refusing <asset> from <tag>.", INSTALL,
       { "jupynvim: release downloads cannot be checked here (%s). Refusing %s from %s." } },
     { "ssh-keygen not found; it comes with OpenSSH 8.1 or newer", INSTALL,
@@ -4908,7 +4970,7 @@ do
     { "jupynvim: <alias>: auto_install is off", CONNECT, { PREFIX, 'prefix("auto_install is off")' } },
     { "jupynvim: auto_install off", CONNECT, { '"jupynvim: auto_install off"' } },
     { "jupynvim-core (<alias>) exited (code=N); auto_install is off", CONNECT,
-      { '"jupynvim-core (%s) exited (code=%s); %s"', 'unsaid = "auto_install is off"' } },
+      { '"jupynvim-core (%s) exited (%s); %s"', 'unsaid = "auto_install is off"' } },
     { "jupynvim: <alias>: signature check interrupted; the next connect retries", CONNECT,
       { PREFIX, 'prefix("signature check interrupted; " .. retry_words())', 'return "the next connect retries"' } },
     { "jupynvim: <alias>: remote check interrupted; the next connect retries", CONNECT,
@@ -4937,6 +4999,19 @@ do
     { "authenticate <alias> here; press i to type", CONNECT, { '("authenticate %s here; press i to type")' } },
     { "jupynvim: <alias> connect failed (code=N); :q closes this split", CONNECT,
       { '"jupynvim: %s connect failed (code=%s); :q closes this split"' } },
+    -- the forms with no alias, where the alias does not fit (M._notice_forms)
+    { "jupynvim: unsupported arch ppc64le", CONNECT,
+      { 'prefix("unsupported arch " .. arch)', 'add("jupynvim: " .. short:sub(#p + 1))' } },
+    { "jupynvim: backend refused", CONNECT,
+      { 'prefix("backend refused")', 'add("jupynvim: " .. short:sub(#p + 1))' } },
+    { "jupynvim: now on job 34567890", CONNECT,
+      { '("jupynvim: now on %s"):format(brief)', '"job " .. jobid' } },
+    -- a backend that exits before it answers, with no notebook open on it (recover.lua, held like any notice)
+    { "jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is gone",
+      RECOVER, { 'start_failed_remote = "jupynvim: the %s backend could not be started (%s). :JupynvimConnect %s if the'
+        .. ' connection is gone"' } },
+    { "jupynvim: <alias> did not start; :JupynvimConnect <alias>", RECOVER,
+      { '"jupynvim: " .. a .. " did not start; :JupynvimConnect " .. a' } },
   }
   local quoted, known = {}, {}
   for _, n in ipairs(NOTICES) do known[n[1]] = true end
@@ -4981,8 +5056,12 @@ do
           .. " `:JupynvimDisconnect`:"
           .. " `jupynvim-core (<alias>) exited (code=N); auto_install is off`."))
   chk("README: with auto_install = false, once a backend there has answered, a wrapper's exit is said alone",
-      has(rem, "Once one has, such an exit (a job that has ended, a login node with no `srun`) is said alone, as"
-          .. " `jupynvim-core (<alias>) exited (code=N)`."))
+      has(rem, "Once one has, such an exit of a backend that was running (a job that has ended) is said alone, as"
+          .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers (a login node with no"
+          .. " `srun`) is said alone as a backend that did not start,"
+          .. " `jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is"
+          .. " gone`, or `jupynvim: <alias> did not start; :JupynvimConnect <alias>` where that does not fit the message"
+          .. " line."))
   chk("README: behind a setup_cmd or slurm the exit is said, and with auto_install = false, which says nothing before,"
       .. " the exit's line names it",
       has(rem, "with one, the exit is said and `:messages` keeps the notice; `auto_install = false` says no notice before"
@@ -4997,19 +5076,23 @@ do
           .. " narrower still, `jupynvim: auto_install off`. With a `setup_cmd` or `slurm`, which can be what exits, the"
           .. " backend's exit is said with the reason while no backend has answered from that `core_path` since Neovim"
           .. " started or the last `:JupynvimDisconnect`: `jupynvim-core (<alias>) exited (code=N); auto_install is"
-          .. " off`. Once one has, such an exit (a job that has ended, a login node with no `srun`) is said alone, as"
-          .. " `jupynvim-core (<alias>) exited (code=N)`. `dev_core` and `local_core` are a build you asked for, so they"
-          .. " still go up."))
+          .. " off`. Once one has, such an exit of a backend that was running (a job that has ended) is said alone, as"
+          .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers (a login node with no"
+          .. " `srun`) is said alone as a backend that did not start,"
+          .. " `jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is"
+          .. " gone`, or `jupynvim: <alias> did not start; :JupynvimConnect <alias>` where that does not fit the message"
+          .. " line. `dev_core` and `local_core` are a build you asked for, so they still go up."))
   chk("README: with auto_install = false, the exit of a backend behind a setup_cmd or slurm names the reason while"
       .. " none has answered from that core_path: the sentence, whole",
       has(rem, "With a `setup_cmd` or `slurm`, which can be what exits, the backend's exit is said with the reason"
           .. " while no backend has answered from that `core_path` since Neovim started or the last"
           .. " `:JupynvimDisconnect`: `jupynvim-core (<alias>) exited (code=N); auto_install is off`."))
-  chk("README: with no ssh master no deploy runs, so a remote with no backend says only that the backend exited,"
-      .. " auto_install on or off: the sentence, whole",
+  chk("README: with no ssh master no deploy runs, so a remote with no backend says only that its backend could not be"
+      .. " started, auto_install on or off: the sentence, whole",
       has(rem, "With no ssh master (a key login before any `:JupynvimConnect <alias>`, or after the master has gone) no"
-          .. " deploy runs: a remote with no backend says only `jupynvim-core (<alias>) exited (code=N)`, with"
-          .. " `auto_install` on or off, and nothing is downloaded, uploaded or tried again until"
+          .. " deploy runs: a remote with no backend says only that its backend could not be started"
+          .. " (`jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is"
+          .. " gone`), with `auto_install` on or off, and nothing is downloaded, uploaded or tried again until"
           .. " `:JupynvimConnect <alias>`."))
   chk("README: a failed release download is not tried again for 60 s by a connect not asked for, and is tried again"
       .. " 60 s after it over a live ssh master: the sentences, whole",
@@ -5053,6 +5136,1146 @@ do
   chk(("nothing asks for SHA256SUMS (%d requests)"):format(#ever_urls), #ever_urls > 0 and #sums == 0,
       table.concat(sums, " "))
 end
+
+-- ── the web engine's helper (jupynvim-web): the helpers of I1 to I12 ─────
+-- The installer fetches jupynvim-web with the core and the library: the
+-- same release and the same signature check (a helper whose signature does
+-- not verify, or that this machine cannot check, is refused like the
+-- library), then a run of its --version before the rename. The helpers
+-- served here are shell scripts that answer --version, and the stub
+-- release serves each with its signature (opts.web, opts.web_sig). I13
+-- holds the installer's sources to it.
+local function web_reset()
+  os.remove(WEBF); os.remove(WSTAMP); os.remove(FAILED_JSON)
+  vim.fn.delete(PACK .. "/core/target/release/.fingerprint", "rf")
+  os.remove(PACK .. "/core/target/release/.jupynvim-installed")
+  downloads, lib_downloads, lib_fetched, last_lib_out, all_urls = 0, 0, {}, nil, {}
+  sig_downloads = 0
+  web_downloads, web_fetched, last_web_out = 0, {}, nil
+end
+-- no download, no signature and no half-written stamp left beside the helper
+local function no_web_partial()
+  return #vim.fn.glob(WEBF .. ".download*", false, true) == 0 and #vim.fn.glob(WSTAMP .. ".*", false, true) == 0
+end
+local function fp_of(p)
+  local st = vim.uv.fs_stat(p)
+  return st and ("%d:%d:%d"):format(st.size, st.mtime.sec, st.mtime.nsec) or "none"
+end
+local function write_web_stamp(version) write_file(WSTAMP, version .. "\n" .. fp_of(WEBF) .. "\n") end
+local function host_wt() return type(Install._web_target) == "function" and Install._web_target() or nil end
+local function web_bad()
+  local t = host_wt()
+  return t and Install.known_bad(TAG, "web-" .. t.target, PACK) or nil
+end
+-- What is kept of the helper in prebuilt_failed.json, as it is written.
+local function web_kept()
+  local t = host_wt()
+  local okd, all = pcall(vim.json.decode, read_file(FAILED_JSON) or "{}")
+  return t and okd and type(all) == "table" and all[TAG .. "|web-" .. t.target] or nil
+end
+-- A PATH with the tools the headless Chrome fetch runs here (curl, which is
+-- never stubbed there, cp, chmod, sh and, on macOS, xattr), and neither
+-- shasum nor sha256sum.
+local NOHASH = links_dir("nohash", { "cp", "chmod", "sh", "xattr", "curl" })
+local function without_hash_tools(fn)
+  local prev = vim.env.PATH
+  vim.env.PATH = NOHASH
+  local ok, a, b, c = pcall(fn)
+  vim.env.PATH = prev
+  if not ok then error(a, 0) end
+  return a, b, c
+end
+local served_wc = tmp .. "/served-core-for-web"
+fake_binary(served_wc, VERSION)
+local WEB_MARK = tmp .. "/web-ran"
+local served_web = tmp .. "/served-web"
+fake_web(served_web, VERSION, WEB_MARK)
+
+case("I1 web_needs_install", function()
+  for _, e in ipairs(LIB_EXPECT) do
+    local t = as_uname(e[1], e[2], function() return Install._web_target() end)
+    chk(("I1 %s %s gets the jupynvim-web-%s prebuilt"):format(e[1], e[2], e[3]),
+        type(t) == "table" and t.target == e[3] and Install._web_asset(t) == "jupynvim-web-" .. e[3], vim.inspect(t))
+  end
+  chk("I1 Plan9 mips gets no web prebuilt", as_uname("Plan9", "mips", function() return Install._web_target() end) == nil)
+  local all = {}
+  for _, t in ipairs(Install._web_targets_all()) do all[#all + 1] = t.target end
+  chk("I1 the release publishes four web prebuilts, the library's targets", vim.deep_equal(all, {
+    "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu" }),
+    table.concat(all, ", "))
+  chk("I1 the helper is installed next to jupynvim-core", Install.web_path(PACK) == WEBF, tostring(Install.web_path(PACK)))
+  web_reset()
+  local need, why = Install.web_needs_install(PACK, VERSION)
+  chk("I1 missing: it needs an install", need == true and why == "missing", tostring(why))
+  fake_web(WEBF, VERSION)
+  need, why = Install.web_needs_install(PACK, VERSION)
+  chk("I1 user-owned: a helper with no stamp is one you put there, left alone", need == false
+      and why == "a helper you put there", tostring(why))
+  write_web_stamp(VERSION)
+  need, why = Install.web_needs_install(PACK, VERSION)
+  chk("I1 current: the installer's helper of this version needs nothing", need == false
+      and why == "v" .. VERSION .. " is installed" and Install.web_installed_version(PACK) == VERSION, tostring(why))
+  write_web_stamp("0.0.1")
+  need, why = Install.web_needs_install(PACK, VERSION)
+  chk("I1 stale: an older release's helper needs an install", need == true
+      and why == "is v0.0.1, the plugin is v" .. VERSION, tostring(why))
+  write_web_stamp(VERSION)
+  local f = assert(io.open(WEBF, "a")); f:write("# changed\n"); f:close()
+  need, why = Install.web_needs_install(PACK, VERSION)
+  chk("I1 a helper changed after its install (the stamp does not match) needs one", need == true
+      and Install.web_installed_version(PACK) == nil, tostring(why))
+  web_reset()
+  vim.fn.mkdir(PACK .. "/core/target/release/.fingerprint", "p")
+  need, why = Install.web_needs_install(PACK, VERSION)
+  chk("I1 cargo-built: a tree cargo builds is never downloaded over", need == false
+      and why == "a cargo build of yours builds it", tostring(why))
+  web_reset()
+  need, why = as_uname("Plan9", "mips", function() return Install.web_needs_install(PACK, VERSION) end)
+  chk("I1 a platform with no web prebuilt needs none", need == false and tostring(why):find("no web engine prebuilt", 1, true),
+      tostring(why))
+end)
+
+case("I2 a signed helper", function()
+  local wt = host_wt()
+  local asset = "jupynvim-web-" .. wt.target
+  web_reset(); os.remove(WEB_MARK)
+  stub_release({ served = served_wc, web = served_web })
+  -- the gate: whether signatures can be checked here is asked before
+  -- anything is downloaded
+  local real_ready, asked = Install.sig_ready, {}
+  ---@diagnostic disable-next-line: duplicate-set-field
+  Install.sig_ready = function(...)
+    asked[#asked + 1] = #all_urls
+    return real_ready(...)
+  end
+  local notes, ok, res = capture(function() return Install._fetch_web(TAG, wt, WEBF, VERSION, PACK) end)
+  Install.sig_ready = real_ready
+  chk("I2 it is installed", ok and res == true and same_file(WEBF, served_web) and web_downloads == 1,
+      ("%s %s / %d downloads / %s"):format(tostring(ok), tostring(res), web_downloads, vim.inspect(notes)))
+  chk("I2 the gate comes before the download: signatures were asked about with nothing requested yet",
+      asked[1] == 0, vim.inspect(asked))
+  chk("I2 one download and its signature beside it, one request each", web_downloads == 1 and sig_downloads == 1
+      and vim.deep_equal(all_urls, { NO_RELEASE .. "/" .. TAG .. "/" .. asset, NO_RELEASE .. "/" .. TAG .. "/" .. asset .. ".sig" }),
+      table.concat(all_urls, " "))
+  chk("I2 with mode 755 (it was served without the execute bit)", vim.fn.getfperm(WEBF) == "rwxr-xr-x",
+      vim.fn.getfperm(WEBF))
+  chk("I2 stamped with the version and the file's size and mtime", read_file(WSTAMP) == VERSION .. "\n" .. fp_of(WEBF) .. "\n",
+      tostring(read_file(WSTAMP)))
+  chk("I2 probed: the download was run with --version once", read_file(WEB_MARK) == "--version\n", tostring(read_file(WEB_MARK)))
+  chk("I2 under a name of its own, none left behind", last_web_out == WEBF .. ".download." .. vim.fn.getpid()
+      and no_web_partial(), tostring(last_web_out))
+  chk("I2 the asset is jupynvim-web-<target> of the plugin's tag", vim.deep_equal(web_fetched, { wt.target })
+      and all_urls[1]:sub(-#("/" .. TAG .. "/" .. asset)) == "/" .. TAG .. "/" .. asset, table.concat(all_urls, " "))
+  chk("I2 with no WARN or ERROR", #at_level(notes, vim.log.levels.WARN) == 0 and #at_level(notes, vim.log.levels.ERROR) == 0,
+      vim.inspect(notes))
+  web_reset(); os.remove(WEB_MARK)
+  stub_release({ served = served_wc, web = served_web })
+  local n2, ok2, done2, why2 = capture(function() return Install.run_web(PACK, {}) end)
+  chk("I2 run_web installs it and says so", ok2 and done2 == true and same_file(WEBF, served_web)
+      and noted(n2, vim.log.levels.INFO, "jupynvim: jupynvim-web " .. wt.target .. " installed")
+      and #at_level(n2, vim.log.levels.WARN) == 0 and #at_level(n2, vim.log.levels.ERROR) == 0,
+      tostring(why2) .. vim.inspect(n2))
+  chk("I2 then the helper needs nothing", Install.web_needs_install(PACK, VERSION) == false)
+  web_downloads, sig_downloads = 0, 0
+  capture(function() return Install.run_web(PACK, {}) end)
+  chk("I2 so the next run_web fetches nothing", web_downloads == 0 and sig_downloads == 0,
+      web_downloads .. " downloads, " .. sig_downloads .. " signatures")
+end)
+
+case("I3 a helper whose signature does not verify", function()
+  local wt = host_wt()
+  local asset = "jupynvim-web-" .. wt.target
+  local refused = "signature: " .. asset .. " from " .. TAG .. " failed its signature check ("
+  for _, c in ipairs({ { "other", "signed by a key the plugin does not list" },
+                       { "tampered", "changed after it was signed" },
+                       { "replay", "signed for another release" } }) do
+    local how, label = c[1], "I3 " .. c[2] .. ": "
+    web_reset(); os.remove(WEB_MARK)
+    stub_release({ served = served_wc, web = served_web, web_sig = how })
+    local notes, ok, done, why = capture(function() return Install.run_web(PACK, { force = true }) end)
+    local errors = at_level(notes, vim.log.levels.ERROR)
+    chk(label .. "it is refused and deleted", ok and done == false and starts(why, refused)
+        and web_downloads == 1 and sig_downloads == 1 and not exists(WEBF) and not exists(WSTAMP) and no_web_partial(),
+        tostring(why))
+    chk(label .. "one ERROR notice, in the library's words", #errors == 1
+        and starts(errors[1], "jupynvim: " .. asset .. " from " .. TAG .. " failed its signature check (")
+        and errors[1]:sub(-#"). Refusing it.") == "). Refusing it.", vim.inspect(notes))
+    chk(label .. "and run_web says only the web engine needs it", noted(notes, vim.log.levels.WARN,
+        "jupynvim: jupynvim-web not installed (" .. refused) and noted(notes, vim.log.levels.WARN,
+        "); only the web engine needs it"), vim.inspect(at_level(notes, vim.log.levels.WARN)))
+    chk(label .. "never run", not exists(WEB_MARK), tostring(read_file(WEB_MARK)))
+    chk(label .. "and not remembered", web_bad() == nil and web_kept() == nil, vim.inspect(web_kept()))
+  end
+  -- an installed helper stays as it was
+  web_reset(); os.remove(WEB_MARK)
+  fake_web(WEBF, "0.0.1"); write_web_stamp("0.0.1")
+  local before, stamp0 = read_file(WEBF), read_file(WSTAMP)
+  stub_release({ served = served_wc, web = served_web, web_sig = "other" })
+  local _, ok, done = capture(function() return Install.run_web(PACK, {}) end)
+  chk("I3 a refused update leaves the installed helper and its stamp untouched", ok and done == false
+      and web_downloads == 1 and read_file(WEBF) == before and read_file(WSTAMP) == stamp0 and no_web_partial()
+      and not exists(WEB_MARK))
+  -- the refusal's shorter forms, for a narrow message line
+  chk("I3 the refusal's forms name jupynvim-web, each whole",
+      vim.deep_equal(Install._refused_forms(asset, "bad"), { "jupynvim: jupynvim-web download refused: bad signature",
+        "jupynvim: jupynvim-web download refused", "jupynvim: jupynvim-web refused" })
+      and vim.deep_equal(Install._refused_forms(asset, "missing"), { "jupynvim: jupynvim-web download refused: no signature",
+        "jupynvim: jupynvim-web download refused", "jupynvim: jupynvim-web refused" })
+      and vim.deep_equal(Install._refused_forms(asset, "network"), { "jupynvim: jupynvim-web download refused: could not be checked",
+        "jupynvim: jupynvim-web download refused", "jupynvim: jupynvim-web refused" })
+      and Install._refused_forms(asset, "unchecked")[1] == "jupynvim: jupynvim-web download refused: not checked here",
+      vim.inspect(Install._refused_forms(asset, "bad")))
+  web_reset()
+end)
+
+case("I4 a helper that cannot be checked", function()
+  local wt = host_wt()
+  local asset = "jupynvim-web-" .. wt.target
+  -- the release publishes no signature for it
+  web_reset(); os.remove(WEB_MARK)
+  stub_release({ served = served_wc, web = served_web, web_sig = "missing" })
+  local notes, ok, done, why = capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I4 no .sig published: refused (no signature)", ok and done == false
+      and why == "signature: " .. TAG .. " publishes no signature for " .. asset
+      and web_downloads == 1 and sig_downloads == 1 and not exists(WEBF) and no_web_partial() and not exists(WEB_MARK),
+      tostring(why))
+  chk("I4 with the ERROR notice", noted(notes, vim.log.levels.ERROR,
+      "jupynvim: " .. TAG .. " publishes no signature for " .. asset .. ". Refusing it.")
+      and #at_level(notes, vim.log.levels.ERROR) == 1, vim.inspect(notes))
+  chk("I4 and not remembered", web_bad() == nil and web_kept() == nil, vim.inspect(web_kept()))
+  -- its signature's download fails
+  local CURL6 = "curl: (6) Could not resolve host: mirror.example"
+  web_reset()
+  stub_release({ served = served_wc, web = served_web, web_sig = CURL6 })
+  local n2, ok2, done2, why2 = capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I4 the .sig download failing: refused (could not be checked)", ok2 and done2 == false
+      and why2 == "signature: " .. asset .. ".sig from " .. TAG .. " could not be downloaded (" .. CURL6 .. ")"
+      and not exists(WEBF) and no_web_partial() and not exists(WEB_MARK), tostring(why2))
+  chk("I4 with the ERROR notice", noted(n2, vim.log.levels.ERROR, "jupynvim: the signature of " .. asset .. " from " .. TAG
+      .. " could not be downloaded (" .. CURL6 .. "). Refusing it."), vim.inspect(n2))
+  chk("I4 and not remembered", web_bad() == nil and web_kept() == nil, vim.inspect(web_kept()))
+  -- no ssh-keygen: nothing is downloaded, and the verdict is kept with the
+  -- ssh-keygen and release keys it was found with
+  local NOKEY = "signature: cannot be checked here, ssh-keygen not found; it comes with OpenSSH 8.1 or newer"
+  web_reset()
+  stub_release({ served = served_wc, web = served_web })
+  local n3, ok3, done3, why3 = capture(function()
+    return without_keygen(function() return Install.run_web(PACK, { force = true }) end)
+  end)
+  chk("I4 no ssh-keygen: refused before any download", ok3 and done3 == false and why3 == NOKEY
+      and web_downloads == 0 and sig_downloads == 0 and #all_urls == 0 and not exists(WEBF) and no_web_partial(),
+      tostring(why3) .. " / " .. table.concat(all_urls, " "))
+  chk("I4 with the ERROR notice that downloads cannot be checked here", noted(n3, vim.log.levels.ERROR,
+      "jupynvim: release downloads cannot be checked here (ssh-keygen not found; it comes with OpenSSH 8.1 or newer). Refusing "
+      .. asset .. " from " .. TAG .. "."), vim.inspect(n3))
+  local kept = web_kept()
+  chk("I4 remembered with the ssh-keygen and release keys it was found with", type(kept) == "table"
+      and kept.reason == NOKEY and type(kept.ident) == "string" and starts(kept.ident, "none\n"), vim.inspect(kept))
+  local n4, ok4, done4, why4 = capture(function()
+    return without_keygen(function() return Install.run_web(PACK, {}) end)
+  end)
+  chk("I4 while they stay, run_web does not ask again", ok4 and done4 == false and why4 == NOKEY and #all_urls == 0
+      and #at_level(n4, vim.log.levels.ERROR) == 0, tostring(why4) .. vim.inspect(n4))
+  local _, ok5, done5, why5 = capture(function() return Install.run_web(PACK, {}) end)
+  chk("I4 once the identity changes (an ssh-keygen is there) it is asked again at once, and installed",
+      ok5 and done5 == true and web_downloads == 1 and same_file(WEBF, served_web) and web_kept() == nil,
+      tostring(why5) .. " / " .. vim.inspect(web_kept()))
+  -- a Ctrl-C during the download (what vim.fn.system leaves in
+  -- v:shell_error) is not a release that failed anything: nothing is kept
+  for _, c in ipairs({
+    { "the download", "/" .. asset, "the download of " .. asset .. " was interrupted", false },
+    { "the signature's download", "/" .. asset .. ".sig", "the download of " .. asset .. ".sig was interrupted", true },
+  }) do
+    web_reset(); os.remove(WEB_MARK)
+    stub_release({ served = served_wc, web = served_web })
+    local curl_stub = Install._curl
+    ---@diagnostic disable-next-line: duplicate-set-field
+    Install._curl = function(args)
+      if args[#args]:sub(-#c[2]) == c[2] then return "", false, -2, true end
+      return curl_stub(args)
+    end
+    local ni, oki, donei, whyi = capture(function() return Install.run_web(PACK, { force = true }) end)
+    Install._curl = curl_stub
+    chk("I4 a Ctrl-C during " .. c[1] .. ": interrupted, nothing kept", oki and donei == false and whyi == c[3]
+        and not exists(WEBF) and not exists(WSTAMP) and no_web_partial() and not exists(WEB_MARK)
+        and web_bad() == nil and web_kept() == nil, tostring(whyi))
+    local errs = at_level(ni, vim.log.levels.ERROR)
+    chk("I4 and " .. (c[4] and "the notice says the signature's download was interrupted" or "no ERROR notice: no release failed anything"),
+        (c[4] and #errs == 1 and errs[1] == "jupynvim: the download of " .. asset .. ".sig from " .. TAG
+          .. " was interrupted. Refusing " .. asset .. ".") or (not c[4] and #errs == 0), vim.inspect(ni))
+  end
+  -- a download that fails, and one curl could not store here: said with
+  -- curl's own line, and neither is remembered
+  web_reset()
+  stub_release({ served = served_wc, web = served_web, web_fail = CURL6 .. "\n" .. CURL6 })
+  local _, ok6, done6, why6 = capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I4 a download that fails says curl's last line, and is not remembered", ok6 and done6 == false
+      and why6 == "download failed (" .. CURL6 .. ")" and web_bad() == nil and no_web_partial(), tostring(why6))
+  web_reset()
+  local CURL23 = "curl: (23) Failure writing output to destination"
+  stub_release({ served = served_wc, web = served_web, web_fail = CURL23 })
+  local _, ok7, done7, why7 = capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I4 a download curl could not store here says where, and is not remembered", ok7 and done7 == false
+      and why7 == "could not store " .. asset .. " in " .. vim.fs.dirname(WEBF) .. ": " .. CURL23
+      and web_bad() == nil and no_web_partial(), tostring(why7))
+  web_reset()
+  stub_release({ served = served_wc, web = served_web })
+  local quiet_stub = Install._curl
+  ---@diagnostic disable-next-line: duplicate-set-field
+  Install._curl = function(args)
+    if args[#args]:sub(-#asset - 1) == "/" .. asset then return "", false, 7 end
+    return quiet_stub(args)
+  end
+  local _, ok8, done8, why8 = capture(function() return Install.run_web(PACK, { force = true }) end)
+  Install._curl = quiet_stub
+  chk("I4 a download that fails with nothing printed says curl's exit code", ok8 and done8 == false
+      and why8 == "download failed (curl exit 7)" and web_bad() == nil and no_web_partial(), tostring(why8))
+  -- A verdict kept with an identity belongs to the plugin copy whose keys
+  -- it was found with: run_web for another copy reads it with that copy's
+  -- keys, not with those of the copy this installer file sits in.
+  web_reset()
+  local PACK2 = tmp .. "/pack-other-keys"
+  vim.fn.mkdir(PACK2 .. "/core/target/release", "p")
+  vim.fn.mkdir(PACK2 .. "/keys", "p")
+  write_file(PACK2 .. "/core/Cargo.toml", read_file(PACK .. "/core/Cargo.toml"))
+  write_file(PACK2 .. "/keys/allowed_signers", ALLOWED_HEADER .. "jupynvim-release " .. OTHER_PUB .. " other\n")
+  local ident2 = (Install._sig_identity(PACK2))
+  write_file(FAILED_JSON, vim.json.encode({ [TAG .. "|web-" .. wt.target] = { reason = NOKEY, ident = ident2 } }))
+  stub_release({ served = served_wc, web = served_web })
+  local _, ok9, done9, why9 = capture(function() return Install.run_web(PACK2, {}) end)
+  chk("I4 a verdict kept with another plugin copy's keys holds for that copy: run_web there asks for nothing",
+      ident2 ~= (Install._sig_identity(PACK)) and ok9 and done9 == false and why9 == NOKEY and web_downloads == 0
+      and #all_urls == 0, tostring(why9) .. " / " .. table.concat(all_urls, " "))
+  vim.fn.delete(PACK2, "rf")
+  web_reset()
+end)
+
+case("I5 a helper of another version, or one that does not run", function()
+  local wt = host_wt()
+  web_reset()
+  local other = tmp .. "/served-web-old"
+  fake_web(other, "0.0.1")
+  stub_release({ served = served_wc, web = other })
+  local _, ok, done, why = capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I5 another version is refused", ok and done == false and why == "it is v0.0.1, not v" .. VERSION
+      and not exists(WEBF) and no_web_partial(), tostring(why))
+  chk("I5 and remembered for this tag", web_bad() == "it is v0.0.1, not v" .. VERSION, tostring(web_bad()))
+  web_downloads = 0
+  capture(function() return Install.run_web(PACK, {}) end)
+  chk("I5 so run_web does not fetch it again", web_downloads == 0, web_downloads .. " downloads")
+  capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I5 :JupynvimInstall (force) tries again", web_downloads == 1, web_downloads .. " downloads")
+  web_reset()
+  local broken = tmp .. "/served-web-broken"
+  broken_binary(broken)
+  stub_release({ served = served_wc, web = broken })
+  local _, okb, doneb, whyb = capture(function() return Install.run_web(PACK, { force = true }) end)
+  chk("I5 one that does not run here is refused, naming why", okb and doneb == false
+      and tostring(whyb):find("does not run here", 1, true) ~= nil and tostring(whyb):find("GLIBC", 1, true) ~= nil
+      and not exists(WEBF), tostring(whyb))
+  chk("I5 and remembered", tostring(web_bad()):find("does not run here", 1, true) ~= nil, tostring(web_bad()))
+  -- the release that does not publish it: remembered for a day
+  web_reset()
+  stub_release({ served = served_wc })
+  local nn, okn, donen, whyn = capture(function() return Install.run_web(PACK, {}) end)
+  chk("I5 a release without the helper: not published, remembered for a day", okn and donen == false
+      and whyn == "not published in " .. TAG and web_bad() == "not published in " .. TAG
+      and type(web_kept()) == "table" and web_kept().ttl == 86400 and sig_downloads == 0, tostring(whyn))
+  chk("I5 and that is a WARN, never an ERROR", #at_level(nn, vim.log.levels.ERROR) == 0 and noted(nn, vim.log.levels.WARN,
+      "jupynvim: jupynvim-web not installed (not published in " .. TAG .. "); only the web engine needs it"), vim.inspect(nn))
+  web_reset()
+end)
+
+case("I6 M.run installs the helper with the core and the library", function()
+  local wt = host_wt()
+  local asset = "jupynvim-web-" .. wt.target
+  web_reset(); os.remove(final); os.remove(LIBF); os.remove(LSTAMP)
+  stub_release({ served = served_wc, lib = HOST_LT and REAL_LIB or nil, web = served_web })
+  local _, ok, res = capture(function() return Install.run({ path = PACK }) end)
+  chk("I6 M.run installs the core and the web helper", ok and res == true and vim.fn.executable(final) == 1
+      and same_file(WEBF, served_web) and Install.web_installed_version(PACK) == VERSION, tostring(res))
+  -- the first-use core install (lib_later) leaves the library and the helper to their own first use
+  web_reset(); os.remove(final)
+  stub_release({ served = served_wc, web = served_web })
+  capture(function() return Install.run({ path = PACK }, { no_cargo = true, lib_later = true }) end)
+  chk("I6 the first-use core install (lib_later) fetches no helper", web_downloads == 0 and not exists(WEBF),
+      web_downloads .. " downloads")
+  -- a helper whose install fails, or a run_web that throws, never fails the core's install
+  web_reset(); os.remove(final)
+  stub_release({ served = served_wc, web = served_web, web_sig = "other" })
+  local n2, ok2, res2 = capture(function() return Install.run({ path = PACK }) end)
+  chk("I6 a refused helper leaves the core installed", ok2 and res2 == true and vim.fn.executable(final) == 1
+      and not exists(WEBF) and noted(n2, vim.log.levels.WARN, "jupynvim-web not installed"), tostring(res2) .. vim.inspect(n2))
+  web_reset(); os.remove(final)
+  stub_release({ served = served_wc, web = served_web })
+  local real_run_web, called = Install.run_web, 0
+  Install.run_web = function() called = called + 1; error("a run_web that throws") end
+  local _, ok3, res3 = capture(function() return Install.run({ path = PACK }) end)
+  Install.run_web = real_run_web
+  chk("I6 M.run calls run_web, and survives it throwing", called == 1 and ok3 and res3 == true
+      and vim.fn.executable(final) == 1, ("%d calls, %s"):format(called, tostring(res3)))
+  -- the helper's gate is the run's: a machine that cannot check signatures
+  -- is told so once, for the core, and downloads nothing of the helper
+  web_reset(); os.remove(final)
+  stub_release({ served = served_wc, lib = HOST_LT and REAL_LIB or nil, web = served_web })
+  local n4 = capture(function()
+    return without_keygen(function() return Install.run({ path = PACK }, { no_cargo = true }) end)
+  end)
+  local unchecked = 0
+  for _, e in ipairs(at_level(n4, vim.log.levels.ERROR)) do
+    if e:find("release downloads cannot be checked here", 1, true) then unchecked = unchecked + 1 end
+  end
+  chk("I6 with no ssh-keygen M.run says once that downloads cannot be checked, and asks for no helper",
+      unchecked == 1 and web_downloads == 0 and #all_urls == 0 and not exists(WEBF)
+      and noted(n4, vim.log.levels.WARN, "jupynvim: jupynvim-web not installed (signature: cannot be checked here, "),
+      ("%d notices, %d downloads, %s"):format(unchecked, web_downloads, vim.inspect(n4)))
+  -- a Ctrl-C during the core's download stops the whole install: no helper after it
+  web_reset(); os.remove(final)
+  stub_release({ served = served_wc, lib = HOST_LT and REAL_LIB or nil, web = served_web })
+  local curl_stub = Install._curl
+  ---@diagnostic disable-next-line: duplicate-set-field
+  Install._curl = function(args)
+    if args[#args]:find("/jupynvim%-core%-[%w_%-]+$") then return "", false, -2, true end
+    return curl_stub(args)
+  end
+  local _, ok5, err5 = capture(function() return Install.run({ path = PACK }, { no_cargo = true }) end)
+  Install._curl = curl_stub
+  chk("I6 a Ctrl-C during the core's download: no helper is asked for after it", ok5 == false
+      and tostring(err5):find("interrupted", 1, true) ~= nil and web_downloads == 0 and not exists(WEBF)
+      and not table.concat(all_urls, " "):find(asset, 1, true), tostring(err5) .. " / " .. table.concat(all_urls, " "))
+  -- after a cargo build (no core prebuilt here) the helper cargo built is
+  -- stamped as the installer's, so a later release replaces it
+  local cargo = BIN .. "/cargo"
+  local r = {}
+  local okc, errc = pcall(as_uname, "Darwin", "x86_64", function()
+    web_reset(); os.remove(final); os.remove(LIBF)
+    local rel = PACK .. "/core/target/release"
+    write_file(cargo, "#!/bin/sh\nmkdir -p '" .. rel .. "/.fingerprint'\n" ..
+      "printf '#!/bin/sh\\necho jupynvim-core " .. VERSION .. "\\n' > '" .. rel .. "/jupynvim-core'\n" ..
+      "printf '#!/bin/sh\\necho jupynvim-web " .. VERSION .. "\\n' > '" .. rel .. "/jupynvim-web'\n" ..
+      "chmod +x '" .. rel .. "/jupynvim-core' '" .. rel .. "/jupynvim-web'\n")
+    vim.fn.setfperm(cargo, "rwxr-xr-x")
+    stub_release({ served = served_wc, web = served_web })
+    local notes, ok4 = capture(function() return Install.run({ path = PACK }, { force = true }) end)
+    r = { ok = ok4, downloads = web_downloads, version = Install.web_installed_version(PACK),
+          need = Install.web_needs_install(PACK, VERSION), warned = noted(notes, vim.log.levels.WARN, "jupynvim-web") }
+  end)
+  os.remove(cargo)
+  chk("I6 after a cargo build the helper it built is stamped and kept, nothing downloaded", okc and r.ok
+      and r.downloads == 0 and r.version == VERSION and r.need == false and not r.warned, tostring(errc) .. vim.inspect(r))
+  web_reset(); os.remove(final)
+end)
+
+case("I7 the background install", function()
+  local wt = host_wt()
+  web_reset()
+  local REL = tmp .. "/webrel"
+  vim.fn.mkdir(REL .. "/" .. TAG, "p")
+  local asset = "jupynvim-web-" .. wt.target
+  local served = REL .. "/" .. TAG .. "/" .. asset
+  fake_web(served, VERSION)
+  write_file(served .. ".sig", sign(served))
+  local prev_state = vim.env.XDG_STATE_HOME
+  -- the job, from the release on disk with the real curl and ssh-keygen:
+  -- what it reported and what its last line was
+  local function job()
+    vim.env.JUPYNVIM_RELEASE_BASE = "file://" .. REL
+    vim.env.XDG_STATE_HOME = tmp .. "/child-state-web"
+    local done, dres, dmsg, in_fast
+    local t0 = vim.uv.hrtime()
+    local started, swhy = Install.run_web_background(PACK, function(okd, msg)
+      done, dres, dmsg, in_fast = true, okd, msg, vim.in_fast_event()
+    end)
+    local call_ms = (vim.uv.hrtime() - t0) / 1e6
+    vim.wait(20000, function() return done end, 5)
+    vim.env.JUPYNVIM_RELEASE_BASE = NO_RELEASE
+    vim.env.XDG_STATE_HOME = prev_state
+    return { done = done, ok = dres, msg = tostring(dmsg), in_fast = in_fast, started = started, why = swhy, ms = call_ms }
+  end
+  local j = job()
+  chk(("I7 run_web_background returns at once (%.2f ms)"):format(j.ms), j.started == true and j.ms < 20, tostring(j.why))
+  chk("I7 the job prints jnv-web ok and reports success", j.done and j.ok == true
+      and j.msg:find("jnv-web ok", 1, true) ~= nil, j.msg)
+  chk("I7 the helper and its stamp are in place, no download or signature left", same_file(WEBF, served)
+      and Install.web_installed_version(PACK) == VERSION and no_web_partial(), tostring(read_file(WSTAMP)))
+  chk("I7 its callback runs on the main loop", j.done and j.in_fast == false)
+  local okj, rj = pcall(loadfile(PACK .. "/lua/jupynvim/backend/install_web_job.lua"), "jupynvim.backend.install_web_job")
+  chk("I7 the job script does nothing when required", okj and vim.deep_equal(rj, {}), tostring(rj))
+  -- a release whose helper fails its check: jnv-web fail, the installer's reason
+  web_reset()
+  write_file(served .. ".sig", sign(served, { key = OTHER }))
+  j = job()
+  chk("I7 a helper signed by a key the plugin does not list: jnv-web fail signature: ... failed its signature check",
+      j.done and j.ok == false and j.msg:find("jnv-web fail signature: " .. asset .. " from " .. TAG
+        .. " failed its signature check (", 1, true) ~= nil and not exists(WEBF) and no_web_partial(), j.msg)
+  web_reset()
+  os.remove(served .. ".sig")
+  j = job()
+  chk("I7 a release with no signature for it: jnv-web fail signature: ... publishes no signature",
+      j.done and j.ok == false and j.msg:find("jnv-web fail signature: " .. TAG .. " publishes no signature for " .. asset,
+        1, true) ~= nil and not exists(WEBF) and no_web_partial(), j.msg)
+  -- a release on disk that lacks the helper answers with curl's exit 37, which is not published too
+  web_reset()
+  os.remove(served)
+  j = job()
+  chk("I7 a release on disk without the helper: jnv-web fail not published in " .. TAG, j.done and j.ok == false
+      and j.msg:find("jnv-web fail not published in " .. TAG, 1, true) ~= nil and not exists(WEBF) and no_web_partial(), j.msg)
+  web_reset()
+end)
+
+-- ── headless Chrome: the pinned fetch (lua/jupynvim/web/chrome.lua) ──────
+-- From a file:// base serving zips in the layouts Google publishes, each
+-- holding a script that prints the pinned version. The digest is checked
+-- before anything else touches the file; a logging unzip in front of the
+-- real one and a mark the script writes when run show what ran, and a
+-- shared log (ORDER) the hash tools, the unzip and the script all append
+-- to shows in which order.
+local okC, Chrome = pcall(dofile, PACK .. "/lua/jupynvim/web/chrome.lua")
+chk("I8 web/chrome.lua loads by path", okC and type(Chrome) == "table", tostring(Chrome))
+local function make_zip(zip, entries)
+  vim.fn.mkdir(vim.fn.fnamemodify(zip, ":h"), "p")
+  local r = vim.system({ "python3", "-I", "-c", [[
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
+    for name, text, mode in json.loads(sys.argv[2]):
+        info = zipfile.ZipInfo(name, (2026, 10, 28, 19, 2, 0))
+        info.external_attr = (0o100000 | int(mode, 8)) << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(info, text)
+]], zip, vim.json.encode(entries) }, { text = true }):wait(20000)
+  if r.code ~= 0 then error("make_zip: " .. tostring(r.stderr), 0) end
+end
+local CBASE = tmp .. "/cft"
+local CMARK = tmp .. "/chrome-ran"
+local UNZIP_LOG = tmp .. "/unzip-calls"
+local ORDER = tmp .. "/chrome-order"
+local HOMEMARK = tmp .. "/chrome-home"
+local SHIM = tmp .. "/unzip-shim"
+do
+  local real_unzip = vim.fn.exepath("unzip")
+  write_file(SHIM .. "/unzip", "#!/bin/sh\necho \"$*\" >> '" .. UNZIP_LOG .. "'\necho extract >> '" .. ORDER .. "'\n"
+    .. (real_unzip ~= "" and ("exec '" .. real_unzip .. "' \"$@\"\n") or "exec python3 -I -m zipfile -e \"$2\" \"$4\"\n"))
+  vim.fn.setfperm(SHIM .. "/unzip", "rwxr-xr-x")
+  -- the hash tools, logged; one that is not here stays missing
+  for _, tool in ipairs({ "shasum", "sha256sum" }) do
+    local real = vim.fn.exepath(tool)
+    write_file(SHIM .. "/" .. tool, "#!/bin/sh\necho digest >> '" .. ORDER .. "'\n"
+      .. (real ~= "" and ("exec '" .. real .. "' \"$@\"\n") or "exit 127\n"))
+    vim.fn.setfperm(SHIM .. "/" .. tool, "rwxr-xr-x")
+  end
+end
+-- ORDER as steps: digest, extract, version (the build's --version), start
+-- (the build started as the helper starts it), with repeats of one step
+-- folded (shasum missing, then sha256sum); an unknown line as itself
+local function order_steps()
+  local steps = {}
+  for l in tostring(read_file(ORDER) or ""):gmatch("[^\n]+") do
+    local s = l
+    if l == "run --version" then s = "version"
+    elseif l:find("^run ") and l:find("--dump-dom about:blank", 1, true) then s = "start" end
+    if steps[#steps] ~= s then steps[#steps + 1] = s end
+  end
+  return steps
+end
+-- the start's arguments (the last start in ORDER), or nil
+local function start_args()
+  local last
+  for l in tostring(read_file(ORDER) or ""):gmatch("[^\n]+") do
+    if l:find("^run ") and l:find("--dump-dom about:blank", 1, true) then last = l:sub(5) end
+  end
+  return last
+end
+local function chrome_zip(platform, script, version)
+  local zip = ("%s/%s/%s/chrome-headless-shell-%s.zip"):format(CBASE, version, platform, platform)
+  make_zip(zip, {
+    { "chrome-headless-shell-" .. platform .. "/chrome-headless-shell", script, "644" },
+    { "chrome-headless-shell-" .. platform .. "/headless_lib_data.pak", "pak", "644" },
+    { "chrome-headless-shell-" .. platform .. "/ABOUT", "about", "644" },
+  })
+  return zip, sha256(zip)
+end
+-- A build that prints `version` for --version and, run otherwise, does
+-- what `body` says (shell; by default it starts: about:blank's DOM on
+-- stdout). Each run is noted in CMARK and ORDER, and the home it saw in
+-- HOMEMARK.
+local DOM = "echo '<html><head></head><body></body></html>'; exit 0"
+local function chrome_script(version, body)
+  return "#!/bin/sh\necho \"$*\" >> '" .. CMARK .. "'\necho \"run $*\" >> '" .. ORDER .. "'\n"
+    .. "case \" $* \" in *' --version '*) echo 'Google Chrome for Testing " .. version .. "'; exit 0;; esac\n"
+    .. "echo \"HOME=$HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME\" > '" .. HOMEMARK .. "'\n"
+    .. (body or DOM) .. "\n"
+end
+-- with Chrome's hooks set as given, the base and PATH (the logging unzip)
+-- set for the case; restored after
+local function with_chrome(uname, pins, fn)
+  local prev_u, prev_p, prev_path, prev_base = Chrome._uname, Chrome._pins_override, vim.env.PATH, vim.env.JUPYNVIM_CHROME_BASE
+  Chrome._uname = function() return { sysname = uname[1], machine = uname[2] } end
+  Chrome._pins_override = pins
+  vim.env.PATH = SHIM .. ":" .. prev_path
+  vim.env.JUPYNVIM_CHROME_BASE = "file://" .. CBASE
+  local ok, a, b, c = pcall(fn)
+  Chrome._uname, Chrome._pins_override, vim.env.PATH, vim.env.JUPYNVIM_CHROME_BASE = prev_u, prev_p, prev_path, prev_base
+  if not ok then error(a, 0) end
+  return a, b, c
+end
+local function listing(dir)
+  local ok, l = pcall(vim.fn.readdir, dir)
+  return ok and l or {}
+end
+
+case("I8 web.chrome.install", function()
+  local V = "156.0.8078.80"
+  for _, lay in ipairs({ { "Linux", "x86_64", "linux64" }, { "Darwin", "arm64", "mac-arm64" } }) do
+    local root = tmp .. "/chrome-root-" .. lay[3]
+    os.remove(CMARK); os.remove(UNZIP_LOG); os.remove(ORDER); os.remove(HOMEMARK)
+    local _, digest = chrome_zip(lay[3], chrome_script(V), V)
+    local pins = { version = V, [lay[3]] = { url = "https://unused.example/x.zip", sha256 = digest, bytes = 1000 } }
+    local ok, path, plat, start = with_chrome({ lay[1], lay[2] }, pins, function()
+      local o, p, s = Chrome._install_now(root)
+      return o, p, Chrome.platform(), s
+    end)
+    local where = with_chrome({ lay[1], lay[2] }, pins, function() return Chrome.path(root) end)
+    chk(("I8 %s layout: installed, path() names the binary"):format(lay[3]), ok == true and plat == lay[3]
+        and type(where) == "string" and where == path and vim.fs.basename(where) == "chrome-headless-shell"
+        and vim.fn.executable(where) == 1 and read_file(where) == chrome_script(V), tostring(path) .. " / " .. tostring(where))
+    -- the order, from the shared log the hash tool, the unzip and the
+    -- build append to
+    local steps = order_steps()
+    chk(("I8 %s layout: in this order: the digest, the extract, --version, then one start"):format(lay[3]),
+        exists(UNZIP_LOG) and vim.deep_equal(steps, { "digest", "extract", "version", "start" }),
+        table.concat(steps, ", ") .. " / " .. tostring(read_file(ORDER)))
+    local sa = start_args() or ""
+    chk(("I8 %s layout: the start is the helper's, headless, about:blank's DOM, its sandbox on by default"):format(lay[3]),
+        sa:find("^%-%-headless ") ~= nil and sa:find(" %-%-user%-data%-dir=") ~= nil and not sa:find("--no-sandbox", 1, true)
+        and not sa:find("--remote-debugging", 1, true), sa)
+    -- its own home (macOS: CFFIXED_USER_HOME, where Chrome keeps its crash
+    -- database; Linux: HOME), gone after, as its profile is
+    local hm = tostring(read_file(HOMEMARK))
+    -- (each platform's own variable: no fallback from one to the other)
+    local home
+    if lay[1] == "Darwin" then home = hm:match("CFFIXED_USER_HOME=(%S+)") else home = hm:match("^HOME=(%S+)") end
+    local prof = sa:match("%-%-user%-data%-dir=(%S+)")
+    chk(("I8 %s layout: it started with a home and a profile of its own, removed after"):format(lay[3]),
+        home ~= nil and home ~= vim.env.HOME and not exists(home) and prof ~= nil and not exists(prof), hm .. " / " .. tostring(prof))
+    chk(("I8 %s layout: it started here, so the install has nothing to say about it"):format(lay[3]), ok == true and start == nil,
+        vim.inspect(start))
+    local left = {}
+    for _, n in ipairs(listing(root)) do if n:sub(1, 1) == "." then left[#left + 1] = n end end
+    chk(("I8 %s layout: no download or extract folder left"):format(lay[3]), #left == 0, table.concat(left, " "))
+  end
+  -- the wrong digest: refused before unzip or the script ever ran
+  local root = tmp .. "/chrome-root-bad"
+  os.remove(CMARK); os.remove(UNZIP_LOG)
+  chrome_zip("linux64", chrome_script(V), V)
+  local okb, whyb = with_chrome({ "Linux", "x86_64" }, { version = V, linux64 = { url = "x", sha256 = string.rep("0", 64), bytes = 1 } },
+    function() return Chrome._install_now(root) end)
+  chk("I8 a wrong digest is refused, naming the SHA-256", okb == false and tostring(whyb):find("SHA-256", 1, true) ~= nil,
+      tostring(whyb))
+  chk("I8 and nothing is left in the data folder", #listing(root) == 0, table.concat(listing(root), " "))
+  chk("I8 and neither the extract nor --version ran", not exists(UNZIP_LOG) and not exists(CMARK),
+      tostring(read_file(UNZIP_LOG)) .. tostring(read_file(CMARK)))
+  -- no hash tool: refused
+  local okn, whyn = with_chrome({ "Linux", "x86_64" }, { version = V, linux64 = { url = "x", sha256 = string.rep("0", 64), bytes = 1 } },
+    function() return without_hash_tools(function() return Chrome._install_now(root) end) end)
+  chk("I8 with no shasum or sha256sum it is refused", okn == false and tostring(whyn):find("shasum", 1, true) ~= nil
+      and #listing(root) == 0, tostring(whyn))
+  -- no curl (a minimal Debian server): said in so many words, nothing made
+  local nocurl = tmp .. "/nocurl"
+  vim.fn.mkdir(nocurl, "p")
+  local okc, whyc = with_chrome({ "Linux", "x86_64" }, { version = V, linux64 = { url = "x", sha256 = string.rep("0", 64), bytes = 1 } },
+    function()
+      local prev = vim.env.PATH
+      vim.env.PATH = nocurl
+      local o, w = Chrome._install_now(root)
+      vim.env.PATH = prev
+      return o, w
+    end)
+  chk("I8 with no curl it says curl is not installed, and makes nothing", okc == false
+      and tostring(whyc) == "curl is not installed here; nothing was downloaded" and #listing(root) == 0, tostring(whyc))
+  -- a build that cannot run here: the loader's own words name it
+  os.remove(CMARK)
+  local loader = "#!/bin/sh\necho \"$*\" >> '" .. CMARK .. "'\necho 'chrome-headless-shell: error while loading shared libraries: "
+    .. "libnss3.so: cannot open shared object file: No such file or directory' >&2\nexit 127\n"
+  local _, d127 = chrome_zip("linux64", loader, V)
+  local ok127, why127 = with_chrome({ "Linux", "x86_64" }, { version = V, linux64 = { url = "x", sha256 = d127, bytes = 1 } },
+    function() return Chrome._install_now(root) end)
+  chk("I8 a build exiting 127 with a loader message: the outcome names it", ok127 == false
+      and tostring(why127):find("error while loading shared libraries: libnss3.so", 1, true) ~= nil, tostring(why127))
+  chk("I8 and nothing is left", #listing(root) == 0 and exists(CMARK), table.concat(listing(root), " "))
+  -- another version
+  local _, dold = chrome_zip("linux64", chrome_script("1.0.0.0"), V)
+  local okv, whyv = with_chrome({ "Linux", "x86_64" }, { version = V, linux64 = { url = "x", sha256 = dold, bytes = 1 } },
+    function() return Chrome._install_now(root) end)
+  chk("I8 a build that names another version is refused", okv == false and tostring(whyv):find(V, 1, true) ~= nil
+      and #listing(root) == 0, tostring(whyv))
+  -- Linux riscv64: Google makes no build
+  local plat, okr, whyr = with_chrome({ "Linux", "riscv64" }, nil, function()
+    local o, w = Chrome._install_now(root)
+    return Chrome.platform(), o, w
+  end)
+  chk("I8 Linux riscv64: platform() is nil and the install says there is no build", plat == nil and okr == false
+      and tostring(whyr):find("riscv64", 1, true) ~= nil, tostring(whyr))
+  -- an http base: refused, nothing fetched
+  local prev = Chrome._uname
+  vim.env.JUPYNVIM_CHROME_BASE = "http://127.0.0.1:9"
+  local okh, whyh = Chrome._install_now(root)
+  vim.env.JUPYNVIM_CHROME_BASE = nil
+  Chrome._uname = prev
+  chk("I8 a JUPYNVIM_CHROME_BASE that is not https:// or file:// is refused", okh == false
+      and tostring(whyh):find("https:// or file://", 1, true) ~= nil and #listing(root) == 0, tostring(whyh))
+  -- the background job (the command's path): this machine's real pin and
+  -- a zip that is not Google's, so the digest refuses it in the job
+  local real = Chrome.platform()
+  if real then
+    local jroot = tmp .. "/chrome-root-job"
+    os.remove(CMARK)
+    chrome_zip(real, chrome_script(Chrome.PINS.version), Chrome.PINS.version)
+    vim.env.JUPYNVIM_CHROME_BASE = "file://" .. CBASE
+    local done, jok, jmsg
+    local t0 = vim.uv.hrtime()
+    local started = Chrome.install({ root = jroot, plugin_dir = PACK }, function(o, m) done, jok, jmsg = true, o, m end)
+    local call_ms = (vim.uv.hrtime() - t0) / 1e6
+    vim.wait(30000, function() return done end, 5)
+    vim.env.JUPYNVIM_CHROME_BASE = nil
+    chk(("I8 install() starts a background job and returns at once (%.2f ms)"):format(call_ms), started == true and call_ms < 20)
+    chk("I8 the job refuses a zip whose digest is not the pin's, and says so", done and jok == false
+        and tostring(jmsg):find("SHA-256", 1, true) ~= nil and #listing(jroot) == 0 and not exists(CMARK), tostring(jmsg))
+  end
+end)
+
+-- The one start after an install: on a host whose browser sandbox cannot
+-- start (Ubuntu 23.10 on, where unprivileged user namespaces need an
+-- AppArmor profile, which the data folder's build has not), Chrome's zygote
+-- ends at once with its "No usable sandbox!" line. The install is kept (a
+-- web.sandbox = false setup renders with it) and says so; with
+-- web.sandbox = false it is started without its sandbox.
+local ZYGOTE = "[1102/105829.274955:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on Ubuntu "
+  .. "23.10+ or another Linux distro that has disabled unprivileged user namespaces with AppArmor, see "
+  .. "https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md. Otherwise see "
+  .. "https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox_development.md for more information "
+  .. "on developing with the (older) SUID sandbox. If you want to live dangerously and need an immediate workaround, you "
+  .. "can try using --no-sandbox."
+-- what such a build does when run without --version: with --no-sandbox it
+-- starts; else the zygote's line, a stack frame, exit 1
+local NO_SANDBOX = "case \" $* \" in *' --no-sandbox '*) " .. DOM .. ";; esac\necho '" .. ZYGOTE .. "' >&2\n"
+  .. "echo '#0 0x55d5c2a0b2c2 base::debug::CollectStackTrace()' >&2\nexit 1"
+case("I8 the start after the install", function()
+  local V = "156.0.8078.80"
+  local n = 0
+  -- the install of a build running `body` into a root of its own: ok,
+  -- path, start, path() after, the elapsed ms
+  local function install(body, opts, uname)
+    n = n + 1
+    local root = ("%s/chrome-root-start-%d"):format(tmp, n)
+    os.remove(ORDER); os.remove(HOMEMARK)
+    local _, d = chrome_zip("linux64", chrome_script(V, body), V)
+    local pins = { version = V, linux64 = { url = "x", sha256 = d, bytes = 1 } }
+    local t0 = vim.uv.hrtime()
+    local ok, path, start = with_chrome(uname or { "Linux", "x86_64" }, pins, function()
+      return Chrome._install_now(root, nil, opts)
+    end)
+    local ms = (vim.uv.hrtime() - t0) / 1e6
+    local after = with_chrome(uname or { "Linux", "x86_64" }, pins, function() return Chrome.path(root) end)
+    return ok, path, start, after, ms
+  end
+  -- its sandbox cannot start here, and web.sandbox is true (the default)
+  local ok, path, start, after = install(NO_SANDBOX, { sandbox = true })
+  chk("I8 a build whose sandbox cannot start here (the zygote's No usable sandbox!, exit 1) is installed and kept",
+      ok == true and type(path) == "string" and after == path, tostring(path) .. " / " .. tostring(after))
+  chk("I8 and the install says its sandbox stopped it", type(start) == "table" and start.sandbox == true, vim.inspect(start))
+  chk("I8 in Chrome's own words, with the hint the helper gives",
+      type(start) == "table" and tostring(start.why):find("No usable sandbox!", 1, true) ~= nil
+      and tostring(start.why):find("web.sandbox = false renders without it", 1, true) ~= nil
+      and tostring(start.why):find("CollectStackTrace", 1, true) == nil, vim.inspect(start))
+  chk("I8 it was started once, after --version, with its sandbox", vim.deep_equal(order_steps(), { "digest", "extract", "version", "start" })
+      and not tostring(start_args()):find("--no-sandbox", 1, true), tostring(read_file(ORDER)))
+  -- the same build with web.sandbox = false: started without its sandbox
+  ok, path, start, after = install(NO_SANDBOX, { sandbox = false })
+  chk("I8 with web.sandbox = false it is started with --no-sandbox, and it starts",
+      ok == true and after == path and start == nil and tostring(start_args()):find(" %-%-no%-sandbox ") ~= nil,
+      vim.inspect(start) .. " / " .. tostring(start_args()))
+  -- the zygote's words, then ended by a signal, as Chrome's FATAL ends
+  -- it (SIGKILL here: a trap signal would leave a crash report)
+  ok, path, start = install("echo '" .. ZYGOTE .. "' >&2\nkill -KILL $$", { sandbox = true })
+  chk("I8 a build the zygote's FATAL ends by a signal: the sandbox too", ok == true and type(start) == "table"
+      and start.sandbox == true and tostring(start.why):find("No usable sandbox!", 1, true) ~= nil, vim.inspect(start))
+  -- another reason: kept, and the reason is not the sandbox's
+  ok, path, start, after = install("echo 'early line' >&2\necho '[1:1:FATAL:gpu_init.cc(9)] Check failed: out of memory.' >&2\n"
+    .. "echo 'late line' >&2\nexit 1", { sandbox = true })
+  chk("I8 a build that ends for another reason is kept, and the install names the reason (its FATAL line)",
+      ok == true and after == path and type(start) == "table" and start.sandbox == false
+      and tostring(start.why):find("Check failed: out of memory.", 1, true) ~= nil
+      and tostring(start.why):find("web.sandbox", 1, true) == nil, vim.inspect(start))
+  -- printing nothing of a page and exiting 0 is no start either
+  ok, path, start = install("exit 0", { sandbox = true })
+  chk("I8 a build that exits 0 without about:blank's DOM did not start", ok == true and type(start) == "table"
+      and start.sandbox == false, vim.inspect(start))
+  -- one that never answers: ended at the cap, its whole process group too
+  local pids = tmp .. "/chrome-start-pids"
+  os.remove(pids)
+  local prev_ms = Chrome._start_ms
+  Chrome._start_ms = 1500
+  local okh, hpath, hstart, hafter, hms = install("sleep 30 &\necho $! >> '" .. pids .. "'\necho $$ >> '" .. pids .. "'\nwait",
+    { sandbox = true })
+  Chrome._start_ms = prev_ms
+  chk(("I8 a build that never answers is stopped at the cap (%.0f ms) and kept"):format(hms),
+      okh == true and hafter == hpath and hms < 6000 and type(hstart) == "table" and hstart.sandbox == false
+      and tostring(hstart.why):find("no answer within", 1, true) ~= nil, vim.inspect(hstart))
+  local alive = {}
+  local gone = vim.wait(3000, function()
+    alive = {}
+    for p in tostring(read_file(pids) or ""):gmatch("%d+") do
+      if vim.uv.kill(tonumber(p), 0) == 0 then alive[#alive + 1] = p end
+    end
+    return #alive == 0
+  end, 20)
+  chk("I8 and none of its processes is left (the build and its child)", gone and #(read_file(pids) or "") > 0,
+      table.concat(alive, " ") .. " / " .. tostring(read_file(pids)))
+end)
+
+-- The install's folders. mkdir(dir, "p") stops with an error when another
+-- process makes a parent first (two installs started together on a cold
+-- data folder), and a folder that cannot be made (a file in the way, no
+-- permission) raises too. A lost race still ends with the folder made; a
+-- refusal is that step's own failure, and nothing of the step is left.
+case("I8 the install's folders", function()
+  local V = "156.0.8078.80"
+  local real_mkdir = vim.fn.mkdir
+  local lost = 0
+  -- every mkdir under prefix loses the race one level further: another
+  -- Neovim makes the highest level not there yet, then this one stops
+  local function race_under(prefix)
+    lost = 0
+    ---@diagnostic disable-next-line: duplicate-set-field
+    vim.fn.mkdir = function(dir, ...)
+      if dir:sub(1, #prefix) ~= prefix or vim.fn.isdirectory(dir) == 1 then return real_mkdir(dir, ...) end
+      local level = dir
+      while vim.fn.isdirectory(vim.fs.dirname(level)) ~= 1 do level = vim.fs.dirname(level) end
+      real_mkdir(level)
+      lost = lost + 1
+      error("Vim:E739: Cannot create directory " .. level .. ": File exists", 0)
+    end
+  end
+  -- mkdir refused for every folder whose path holds part, as mkdir(dir,
+  -- "p") is refused at its last level: the levels above it are made first
+  local function refuse(part)
+    ---@diagnostic disable-next-line: duplicate-set-field
+    vim.fn.mkdir = function(dir, ...)
+      if tostring(dir):find(part, 1, true) then
+        real_mkdir(vim.fs.dirname(dir), "p")
+        error("Vim:E739: Cannot create directory " .. dir .. ": Permission denied", 0)
+      end
+      return real_mkdir(dir, ...)
+    end
+  end
+  local function starts(s, p) return type(s) == "string" and s:sub(1, #p) == p end
+  local function ends(s, p) return type(s) == "string" and s:sub(-#p) == p end
+  local _, d = chrome_zip("linux64", chrome_script(V), V)
+  local pins = { version = V, linux64 = { url = "x", sha256 = d, bytes = 1 } }
+  -- each call in a pcall of its own: a raise is a failed check
+  local function install(root)
+    return pcall(with_chrome, { "Linux", "x86_64" }, pins, function() return Chrome._install_now(root) end)
+  end
+  -- (each root is a chrome-root-* folder, as the other I8 cases name
+  -- theirs, so I11 tells them from a browser the plugin's install made)
+  local okall, errall = pcall(function()
+    -- (1) the root's four levels, then the unpack folder, each lost once
+    local root = tmp .. "/chrome-root-i8f-race/a/b/root"
+    race_under(tmp .. "/chrome-root-i8f-race")
+    local okc, ok, path = install(root)
+    vim.fn.mkdir = real_mkdir
+    chk("I8 folders: another Neovim makes each folder first, one level per try, and it installs",
+        okc and ok == true and starts(path, root .. "/") and vim.fn.executable(path) == 1 and lost == 5,
+        ("lost %d; %s %s"):format(lost, tostring(ok), tostring(path)))
+
+    -- (2) a file where the root's parent should be
+    write_file(tmp .. "/chrome-root-i8f-file", "")
+    root = tmp .. "/chrome-root-i8f-file/root"
+    os.remove(CMARK); os.remove(UNZIP_LOG)
+    local why
+    okc, ok, why = install(root)
+    vim.fn.mkdir = real_mkdir
+    chk("I8 folders: a root that cannot be made is refused and said, nothing downloaded",
+        okc and ok == false and starts(why, "could not make " .. root .. " (") and tostring(why):find("E739", 1, true) ~= nil
+        and ends(why, "; nothing was downloaded") and not exists(CMARK) and not exists(UNZIP_LOG),
+        ("%s %s %s"):format(tostring(okc), tostring(ok), tostring(why)))
+
+    -- (3) the unpack folder refused, after the download and its digest
+    root = tmp .. "/chrome-root-i8f-unpack"
+    os.remove(CMARK); os.remove(UNZIP_LOG)
+    refuse("/.extract.")
+    okc, ok, why = install(root)
+    vim.fn.mkdir = real_mkdir
+    local left = {}
+    for _, n in ipairs(listing(root)) do
+      if n:find("^%.download%.") or n:find("^%.extract%.") or n == V .. "-linux64" then left[#left + 1] = n end
+    end
+    chk("I8 folders: the unpack folder refused, said, and nothing of the install left",
+        okc and ok == false and starts(why, "could not make " .. root .. "/.extract.")
+        and tostring(why):find("to unpack it (", 1, true) ~= nil and tostring(why):find("E739", 1, true) ~= nil
+        and ends(why, "; nothing was installed") and #left == 0 and not exists(CMARK) and not exists(UNZIP_LOG),
+        ("%s %s %s / left: %s"):format(tostring(okc), tostring(ok), tostring(why), table.concat(left, " ")))
+
+    -- (4) start_check's own temp folder refused: its verdict, nothing left
+    refuse("-chrome-start/home")
+    local okc4, st = pcall(with_chrome, { "Linux", "x86_64" }, pins, function()
+      return Chrome.start_check(tmp .. "/chrome-root-i8f-no-chrome", true, 1000)
+    end)
+    vim.fn.mkdir = real_mkdir
+    local w = type(st) == "table" and st.why or nil
+    local stale = vim.fn.glob(vim.fs.dirname(vim.fn.tempname()) .. "/*-chrome-start", true, true)
+    chk("I8 folders: start_check's temp folder refused, said as its verdict",
+        okc4 and type(st) == "table" and st.sandbox == false and w == st.words
+        and starts(w, "it could not be started: its temp folder ") and tostring(w):find("E739", 1, true) ~= nil
+        and #stale == 0, ("%s %s / left: %s"):format(tostring(okc4), vim.inspect(st), table.concat(stale, " ")))
+  end)
+  vim.fn.mkdir = real_mkdir
+  assert(okall, errall)
+end)
+
+case("I11 (NV-07) the install fetches no browser", function()
+  web_reset(); os.remove(final)
+  local data = tmp .. "/i11-data"
+  local prev_sp, prev_base = vim.fn.stdpath, vim.env.JUPYNVIM_CHROME_BASE
+  ---@diagnostic disable-next-line: duplicate-set-field
+  vim.fn.stdpath = function(what) if what == "data" then return data end return prev_sp(what) end
+  vim.env.JUPYNVIM_CHROME_BASE = "file://" .. tmp .. "/no-chrome-base"
+  local argvs, real_system = {}, vim.system
+  ---@diagnostic disable-next-line: duplicate-set-field
+  vim.system = function(argv, o, cb)
+    argvs[#argvs + 1] = table.concat(argv, " ")
+    return real_system(argv, o, cb)
+  end
+  stub_release({ served = served_wc, lib = HOST_LT and REAL_LIB or nil, web = served_web })
+  local _, ok, res = capture(function() return Install.run({ path = PACK }, { force = true }) end)
+  vim.wait(500)
+  vim.system = real_system
+  vim.fn.stdpath, vim.env.JUPYNVIM_CHROME_BASE = prev_sp, prev_base
+  local bad = {}
+  for _, u in ipairs(all_urls) do
+    for _, w in ipairs({ "chrome-headless-shell", "chrome-for-testing", "googlechromelabs", "storage.googleapis.com" }) do
+      if u:find(w, 1, true) then bad[#bad + 1] = u end
+    end
+  end
+  for _, a in ipairs(argvs) do
+    if a:find("chrome-headless-shell", 1, true) or a:find("install_web_job.lua", 1, true) and a:find(" chrome", 1, true) then
+      bad[#bad + 1] = a
+    end
+  end
+  chk("I11 M.run installs the core, the library and the helper", ok and res == true and same_file(WEBF, served_web), tostring(res))
+  chk("I11 and requests nothing of Google's or Chrome for Testing, starts no Chrome fetch", #bad == 0, table.concat(bad, "\n"))
+  local folders = vim.fn.globpath(tmp, "**/chrome-headless-shell*", true, true)
+  local mine = {}
+  for _, f in ipairs(folders) do
+    if not f:find(CBASE, 1, true) and not f:find("/chrome-root-", 1, true) then mine[#mine + 1] = f end
+  end
+  chk("I11 and makes no chrome-headless-shell folder", #mine == 0 and not exists(data .. "/jupynvim/chrome-headless-shell"),
+      table.concat(mine, " "))
+  web_reset(); os.remove(final)
+end)
+
+case("I12 (NV-07) the release publishes no browser engine", function()
+  local text = read_file(REPO .. "/.github/workflows/release.yml") or ""
+  local lines = vim.split(text, "\n", { plain = true })
+  local allowed = { "dist/jupynvim-core-*", "dist/libjupynvim-*", "dist/jupynvim-web-*" }
+  local uploads, bad, after_upload = 0, {}, false
+  for _, l in ipairs(lines) do
+    if l:find("actions/upload-artifact", 1, true) then after_upload = true end
+    local p = after_upload and l:match("^%s*path:%s*(%S+)%s*$")
+    if p then
+      uploads = uploads + 1
+      after_upload = false
+      if not vim.tbl_contains(allowed, p) then bad[#bad + 1] = "upload " .. p end
+    end
+    local low = l:lower()
+    for _, w in ipairs({ "chrome-headless-shell", "chromium", "webkit2gtk", "wpewebkit" }) do
+      if low:find(w, 1, true) then bad[#bad + 1] = "names " .. w .. ": " .. l end
+    end
+  end
+  chk("I12 release.yml uploads three kinds of file", uploads == 3, uploads .. " uploads")
+  chk("I12 every upload is jupynvim-core-*, libjupynvim-* or jupynvim-web-*, and no line names a browser engine",
+      #bad == 0, table.concat(bad, "\n"))
+  local function job(name)
+    local out, inside = {}, false
+    for _, l in ipairs(lines) do
+      if l:match("^  [%w_%-]+:%s*$") then inside = (l == "  " .. name .. ":") end
+      if inside and not l:match("^%s*#") then out[#out + 1] = l end
+    end
+    return out
+  end
+  local function has(jl, needle)
+    for _, l in ipairs(jl) do if l:find(needle, 1, true) then return l end end
+  end
+  -- The helper is signed with every other asset: the publish job waits for
+  -- its build, takes every artifact into one folder, the one signing step
+  -- signs each file there, and everything there is uploaded, so each
+  -- jupynvim-web-<target> goes out with its .sig. No step of the workflow
+  -- sums anything itself: SHA256SUMS is the signing script's.
+  local rel = job("release")
+  local needs = has(rel, "needs:") or ""
+  chk("I12 the release waits for build, build-lib and build-web", needs:find("build-web", 1, true) ~= nil
+      and needs:find("build-lib", 1, true) ~= nil, needs)
+  local signs = {}
+  for _, l in ipairs(rel) do
+    if l:find("release_sign.sh", 1, true) then signs[#signs + 1] = vim.trim(l) end
+  end
+  chk("I12 one signing step signs every asset of the artifacts folder, the helper's with the others",
+      #signs == 1 and signs[1] == 'run: sh .github/scripts/release_sign.sh artifacts "$GITHUB_REF_NAME" keys/allowed_signers core/Cargo.toml'
+      and has(rel, "path: artifacts") ~= nil and has(rel, "merge-multiple: true") ~= nil, vim.inspect(signs))
+  chk("I12 and every file there is published, each asset with its .sig", has(rel, "files: artifacts/*") ~= nil
+      and has(rel, "fail_on_unmatched_files: true") ~= nil)
+  local sums = {}
+  for _, l in ipairs(lines) do
+    if not l:match("^%s*#") and (l:find("> SHA256SUMS", 1, true) or l:find("shasum", 1, true) or l:find("sha256sum", 1, true)) then
+      sums[#sums + 1] = vim.trim(l)
+    end
+  end
+  chk("I12 no step of the workflow sums assets itself (SHA256SUMS is the signing script's)", #sums == 0,
+      table.concat(sums, " | "))
+  -- The signing step's script, run here for real over a core, a library
+  -- and a helper: the helper gets its signature like the others, the
+  -- installer takes it from that release, and takes none without it.
+  local wt = host_wt()
+  local asset = "jupynvim-web-" .. wt.target
+  local srel = tmp .. "/rel-signed-web"
+  local dir = srel .. "/" .. TAG
+  vim.fn.mkdir(dir, "p")
+  vim.fn.mkdir(tmp .. "/sign-tmp-web", "p")
+  fake_binary(dir .. "/jupynvim-core-" .. (target or "x86_64-unknown-linux-musl"), VERSION)
+  if HOST_LT then vim.fn.system({ "cp", REAL_LIB, dir .. "/" .. Install._lib_asset(HOST_LT) }) end
+  fake_web(dir .. "/" .. asset, VERSION)
+  local sr = REAL_SYSTEM({ "/bin/sh", REPO .. "/.github/scripts/release_sign.sh", dir, TAG, ALLOWED, PACK .. "/core/Cargo.toml" },
+    { text = true, env = { RELEASE_SIGNING_KEY = read_file(RELEASE), TMPDIR = tmp .. "/sign-tmp-web" } }):wait(60000)
+  local vok, vwhy = false, "not signed"
+  if exists(dir .. "/" .. asset .. ".sig") then vok, vwhy = Install.verify_sig(dir .. "/" .. asset, dir .. "/" .. asset .. ".sig", TAG, PACK) end
+  chk("I12 the signing step's script signs jupynvim-web-<target> with the others, for " .. TAG .. " and the release key",
+      sr.code == 0 and vok == true, ("exit %s: %s / %s"):format(tostring(sr.code), tostring(sr.stderr), tostring(vwhy)))
+  local prev_base, prev_curl = vim.env.JUPYNVIM_RELEASE_BASE, Install._curl
+  local function fetch_from_disk()
+    web_reset()
+    vim.env.JUPYNVIM_RELEASE_BASE = "file://" .. srel
+    Install._curl = REAL_CURL
+    local notes, ok, done, why = capture(function() return Install._fetch_web(TAG, wt, WEBF, VERSION, PACK) end)
+    Install._curl = prev_curl
+    vim.env.JUPYNVIM_RELEASE_BASE = prev_base
+    return notes, ok, done, why
+  end
+  local n1, ok1, done1, why1 = fetch_from_disk()
+  chk("I12 the installer takes the helper from the release that script signed", ok1 and done1 == true
+      and same_file(WEBF, dir .. "/" .. asset) and Install.web_installed_version(PACK) == VERSION and no_web_partial()
+      and #at_level(n1, vim.log.levels.ERROR) == 0, tostring(why1) .. vim.inspect(n1))
+  os.remove(dir .. "/" .. asset .. ".sig")
+  local _, ok2, done2, why2 = fetch_from_disk()
+  chk("I12 and takes none from the same release once its .sig is gone", ok2 and done2 == false
+      and why2 == "signature: " .. TAG .. " publishes no signature for " .. asset and not exists(WEBF) and no_web_partial(),
+      tostring(why2))
+  web_reset()
+  -- the build-web job: the helper the installer fetches, checked
+  local web = job("build-web")
+  chk("I12 release.yml has a build-web job, after the tag check", #web > 0 and has(web, "needs: version") ~= nil)
+  local function third_party(jl)
+    local out = {}
+    for _, l in ipairs(jl) do
+      local who, ref = l:match("uses:%s*([^@%s]+)@(%S+)")
+      if who and not who:find("^actions/") then out[#out + 1] = who .. "@" .. ref end
+    end
+    table.sort(out)
+    return out
+  end
+  local web_pins, lib_pins = third_party(web), third_party(job("build-lib"))
+  local by_commit = #web_pins > 0
+  for _, p in ipairs(web_pins) do by_commit = by_commit and p:match("@(%x+)$") ~= nil and #p:match("@(%x+)$") == 40 end
+  chk("I12 build-web runs the actions build-lib runs, each pinned to the same commit", by_commit
+      and vim.deep_equal(web_pins, lib_pins), table.concat(web_pins, " ") .. " / " .. table.concat(lib_pins, " "))
+  local targets = {}
+  for _, l in ipairs(web) do
+    local t = l:match("^%s*target:%s*(%S+)%s*$")
+    if t then targets[#targets + 1] = t end
+  end
+  local want = {}
+  for _, t in ipairs(type(Install._web_targets_all) == "function" and Install._web_targets_all() or {}) do want[#want + 1] = t.target end
+  table.sort(targets); table.sort(want)
+  chk("I12 build-web builds each helper the installer fetches, and no other", #want == 4 and vim.deep_equal(targets, want),
+      table.concat(targets, ", "))
+  chk("I12 it builds the jupynvim-web package at glibc 2.17 on Linux",
+      has(web, "cargo zigbuild --release -p jupynvim-web --target ${{ matrix.target }}.${{ matrix.glibc }}") ~= nil
+      and has(web, "cargo build --release -p jupynvim-web --target ${{ matrix.target }}") ~= nil)
+  chk("I12 stages it as jupynvim-web-<target>", has(web, 'out="dist/jupynvim-web-${{ matrix.target }}"') ~= nil)
+  chk("I12 checks it with native_artifact.py --exe --max-size 8 and the glibc limit",
+      has(web, 'native_artifact.py "$out" --exe --target ${{ matrix.target }} --max-size 8 ${glibc:+--max-glibc $glibc}') ~= nil)
+  chk("I12 runs its --version, which must name the plugin's version", has(web, '$run "$out" --version') ~= nil
+      and has(web, 'grep -qx "jupynvim-web $version"') ~= nil)
+  chk("I12 uploads it", has(web, "path: dist/jupynvim-web-*") ~= nil)
+  -- A build job left on an older pin fails the release on arm64 Linux alone,
+  -- so one pin for every job, at the version that links there.
+  local pins = {}
+  for _, l in ipairs(lines) do
+    local major, minor = l:match("cargo%-zigbuild==(%d+)%.(%d+)")
+    if major then pins[#pins + 1] = { tonumber(major), tonumber(minor), l:match("cargo%-zigbuild==(%S+)") } end
+  end
+  local one_pin = #pins >= 2
+  for _, p in ipairs(pins) do
+    one_pin = one_pin and p[3] == pins[1][3] and (p[1] > 0 or p[2] >= 23)
+  end
+  chk("I12 every job installs the one cargo-zigbuild pin, 0.23 or newer", one_pin, vim.inspect(pins))
+end)
+
+-- The helper's install has one check of what it downloads, the signature:
+-- the installer and its background job name no checksum function and ask
+-- the release for no SHA256SUMS, in their sources or in any run above.
+case("I13 the helper's install knows no checksum path", function()
+  for _, name in ipairs({ "install.lua", "install_web_job.lua" }) do
+    local src = read_file(REPO .. "/lua/jupynvim/backend/" .. name) or ""
+    local found = {}
+    for _, w in ipairs({ "verify_checksum", "SHA256SUMS" }) do
+      if src:find(w, 1, true) then found[#found + 1] = w end
+    end
+    chk("I13 " .. name .. " names no verify_checksum and no SHA256SUMS", src ~= "" and #found == 0, table.concat(found, ", "))
+  end
+  local sums, webs = {}, 0
+  for _, u in ipairs(ever_urls) do
+    if u:find("SHA256SUMS", 1, true) then sums[#sums + 1] = u end
+    if u:find("/jupynvim-web-", 1, true) then webs = webs + 1 end
+  end
+  chk(("I13 no helper install asked the release for SHA256SUMS (%d helper requests)"):format(webs), webs > 0 and #sums == 0,
+      table.concat(sums, " "))
+end)
+
+-- ── I9: a Chrome the browser sandbox stops, in the note ─────────────────
+-- The helper's no_engine reply names why each engine could not start; when
+-- Chrome ended at start for the sandbox's reason (it carries the
+-- web.sandbox = false hint), web.note() is one short line that says so and
+-- names the setting; the full reason stays in the state (and the log and
+-- :checkhealth).
+case("I9 a no_engine reply with the sandbox hint", function()
+  local Web = require("jupynvim.web")
+  local N = require("jupynvim.native")
+  local why = "Chrome ended at start: [1102/101010.000000:FATAL:zygote_host_impl_linux.cc(132)] No usable sandbox!; "
+    .. "the browser sandbox cannot start here (unprivileged user namespaces are off or restricted); "
+    .. "web.sandbox = false renders without it"
+  local hello = { error = 'no web engine is available for "auto"', code = "no_engine", reasons = {
+    { engine = "webkitgtk", why = "no display here (DISPLAY and WAYLAND_DISPLAY are not set); WPE renders without one" },
+    { engine = "wpe", why = "the WPE WebKit library is not installed" },
+    { engine = "chrome", why = why } } }
+  local ls, ws = N.load_state, N.web_state
+  N.load_state = function() return "ok" end
+  N.web_state = function()
+    return vim.json.encode({ state = "unavailable", reason = "no web engine is available", hello = hello })
+  end
+  local okn, note, st = pcall(function() Web._reset(); return Web.note(), Web.state() end)
+  N.load_state, N.web_state = ls, ws
+  Web._reset()
+  local SB = "no web engine; the browser sandbox cannot start; web.sandbox = false skips it"
+  chk("I9 web.note() is the one-line sandbox note", okn and note == SB, tostring(note))
+  chk("I9 and it fits 80 columns on one line", type(note) == "string" and vim.fn.strdisplaywidth(note) <= 80
+    and not note:find("\n", 1, true), tostring(note))
+  local full
+  for _, r in ipairs(okn and type(st) == "table" and type(st.hello) == "table" and st.hello.reasons or {}) do
+    if r.engine == "chrome" then full = r.why end
+  end
+  chk("I9 and the state keeps the helper's full reason", full == why, vim.inspect(st))
+end)
+-- ── end of the web engine's helper cases ─────────────────────────────────
 
 J._plugin_root, RepoInstall.run, RepoInstall.run_lib_background = real_root, real_run, real_bg
 vim.fn.delete(tmp, "rf")

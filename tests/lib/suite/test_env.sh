@@ -45,19 +45,42 @@
 # tests/lib/suite/run_procs.py reads it). Knobs: JUPYNVIM_TEST_KERNEL_PYTHON (the
 # kernel's python), JUPYNVIM_TEST_TS_SITE (a site dir to copy parsers from,
 # or "none"), JNV_KEEP_RUN=1 (keep the run dir, killed or not: it is marked
-# kept when the run is made, and a kept dir is never swept).
+# kept when the run is made, and a kept dir is never swept), JNV_SEED_LINK
+# (1: hard link the parsers of another run's copy on macOS too, 0: never; see
+# _jnv_seed_parsers), JNV_EXIT_MARK (set by tests/lib/suite/sections.sh for a
+# section's run, never by hand: a file in which the shell that makes the run
+# writes its pid as its exit begins, before its first hook, so that the suite
+# that started the run can tell it is ending; read and unset by that shell,
+# so nothing the run starts gets it), JNV_EXIT_STATUS (set by tests/lib/suite/sections.sh for
+# a section's run and by tests/run_concurrent.sh for a copy's suite, never by
+# hand: a file in which the shell that makes the run writes its exit status,
+# one line, as the very last thing it does, after its hooks and the removal of
+# its run dir, so that a status in the file says the run is over, whatever the
+# process that started it still knows of its child; read and unset by that
+# shell like JNV_EXIT_MARK, so nothing the run starts gets it either).
 #
 # jnv_on_exit CMD adds an exit hook: one line of shell, run when the script
 # exits, the last added first. INT exits 130, TERM 143 and HUP 129, so the
-# hooks run then too, and the script's exit status is kept. bash runs such a
-# trap only once the command it waits for in the foreground has returned: a
-# signal sent to the script's pid alone (not to its process group, as a
-# terminal's Ctrl-C or hangup is) takes effect when that command ends, which
-# in run_all.sh can be minutes. So stop a suite by its process group, or
-# give it that time after a TERM: a KILL that follows too soon leaves the
-# run behind, until the next run's setup sweeps it. Each hook runs in a
-# subshell of its own: exit, return or break in it (or in a helper it calls),
-# a failure under set -e (as in a plain EXIT trap) or an unset variable under
+# hooks run then too, and the script's exit status is kept; so does a write
+# of the script's own to a pipe nobody reads any more (`bash tests/run_all.sh
+# | head`, quitting the `less` it goes through): SIGPIPE exits 141 (bash runs
+# no EXIT trap for a death by SIGPIPE, which would leave the run dir and
+# whatever the script still has running). A write that failed that way leaves
+# nothing behind to come out later, on bash 3.2 too (its builtins keep the
+# bytes of a failed write for the next output, which the exit drains). So
+# does a hook that ignores SIGPIPE to go on after a message to a stream with
+# no reader (the stop of tests/lib/suite/sections.sh): its subshell drains after
+# each command that fails, so its own command substitutions and its stdout
+# get nothing of it; a hook that takes such a write's status in a condition
+# (`|| :`, an if) drains itself (printf '%s' '' >/dev/null right after). bash
+# runs such a trap only once the command it waits for in the foreground has
+# returned: a signal sent to the script's pid alone (not to its process group,
+# as a terminal's Ctrl-C or hangup is) takes effect when that command ends,
+# which in run_all.sh can be minutes. So stop a suite by its process group, or
+# give it that time after a TERM: a KILL that follows too soon leaves the run
+# behind, until the next run's setup sweeps it. Each hook runs in a subshell
+# of its own: exit, return or break in it (or in a helper it calls), a failure
+# under set -e (as in a plain EXIT trap) or an unset variable under
 # set -u ends that hook and nothing else, and it may read the script's stdin.
 # An INT, TERM or HUP while the hooks run does not cut them short. So a hook
 # cannot change the script's variables or working dir, and cannot list
@@ -79,6 +102,8 @@ if [ "${_JNV_HOOKS:-}" != "$$.${BASH_SUBSHELL:-0}" ]; then
   _JNV_EXIT_HOOKS=""
   JNV_OWNS_ROOT=""
   _JNV_OWNED_ROOT=""
+  _JNV_EXIT_MARK=""
+  _JNV_EXIT_STATUS=""
   jnv_on_exit() {
     if [ -z "${1:-}" ]; then
       echo "jnv_on_exit: needs a command (one line of shell)" >&2
@@ -88,14 +113,40 @@ if [ "${_JNV_HOOKS:-}" != "$$.${BASH_SUBSHELL:-0}" ]; then
   }
   _jnv_exit() {
     _jnv_rc=$?
-    # Nothing a hook does cuts the rest short. From here on an INT, TERM or
-    # HUP to this shell runs ':' and the hooks go on (set before the EXIT
-    # trap is cleared, so no signal lands between the two), while the
-    # subshells start with the default actions (a subshell resets a trap
+    # Nothing a hook does cuts the rest short. From here on an INT, TERM,
+    # HUP or QUIT to this shell runs ':' and the hooks go on (set before the
+    # EXIT trap is cleared, so no signal lands between the two; so does a
+    # SIGPIPE from a message of the cleanup to a pipe that has no reader: the
+    # write fails and the cleanup goes on), while the subshells start with
+    # the default actions for INT, TERM and QUIT (a subshell resets a trap
     # that runs a command, but keeps one set to ''), so a Ctrl-C ends only
-    # the hook that is running.
-    trap ':' INT TERM HUP
+    # the hook that is running. HUP is set to '' instead, which the subshells
+    # keep: closing a terminal sends HUP to the whole process group, then the
+    # terminal's shell sends it once more, and a hook that was started
+    # between the two (the stop of a parallel suite, which has to be there
+    # for its runs) must not be ended by the second one in the instant before
+    # its own first command.
+    trap ':' INT TERM QUIT PIPE
+    trap '' HUP
     trap - EXIT
+    # A bash 3.2 builtin whose write fails (a stdout or stderr with no reader:
+    # SIGPIPE ended the script, or its write error) keeps the bytes, and
+    # writes them with the next output of this shell or of a subshell it
+    # forks, wherever that goes: a hook's file, a command substitution of the
+    # cleanup, the exit mark, the other stream. One write to /dev/null drains
+    # them there, as bash 4 and later drop them. It has to flush: `printf ''`
+    # writes nothing and leaves the bytes where they are.
+    printf '%s' '' >/dev/null
+    # The run's exit mark: this shell's pid in the file a parallel suite named
+    # for it (JNV_EXIT_MARK, kept in _JNV_EXIT_MARK by _jnv_setup), written
+    # before a hook or the cleanup starts a process. The suite's stop reads
+    # it to tell a run that is already in its own exit, which it leaves to
+    # finish, from one that is not: a TERM to the cleanup of a run cuts the
+    # removal of its dir short. printf is a builtin, so nothing is forked
+    # before it; stderr is redirected first, since bash reports a failed
+    # redirection on the stderr it has at that point, and a suite whose run
+    # dir is already gone must print nothing here.
+    if [ -n "${_JNV_EXIT_MARK:-}" ] && [ -n "${_JNV_OWNED_ROOT:-}" ]; then printf '%s\n' "$$" 2>/dev/null > "$_JNV_EXIT_MARK"; fi
     # Each hook runs in a subshell, so exit, return, a failure under set -e
     # or an unset variable under set -u ends only that subshell, and the
     # one-pass loop makes break and continue end it too in every bash
@@ -105,27 +156,60 @@ if [ "${_JNV_HOOKS:-}" != "$$.${BASH_SUBSHELL:-0}" ]; then
     # set -e in everything it runs: so under set -e a failed command ends
     # its hook, as it ends a plain EXIT trap. The list comes in on fd 9,
     # which the hooks do not get, so a hook that reads stdin cannot eat the
-    # rest.
+    # rest. A hook that ignores SIGPIPE goes on after a message to a stream
+    # with no reader (the stop of a parallel suite does): under bash 3.2 its
+    # subshell keeps those bytes, and its next command substitution gets
+    # them (the stop's listings: it would wait for nothing and send no KILL),
+    # or its exit flushes them onto its stdout when that still has a reader.
+    # So each subshell drains as above after every command that fails, a
+    # failed write included, in the functions it calls and the command
+    # substitutions it takes too (set -E). Not an EXIT trap: bash 3.2 runs
+    # none in a subshell started while this one is running its own. A write
+    # whose failure a condition takes (`|| :`, an if) is not drained here.
+    # Under bash 3.2 that ERR trap also resets PIPESTATUS after a failing
+    # pipeline, so a hook takes PIPESTATUS in the same command or in a
+    # condition.
     case $- in *e*) _jnv_e=1 ;; *) _jnv_e="" ;; esac
     set +e
     while IFS= read -r _jnv_h <&9; do
       [ -n "$_jnv_h" ] || continue
-      ( [ -z "$_jnv_e" ] || set -e; for _jnv_once in 1; do eval "$_jnv_h"; done ) 9<&-
+      ( set -E; trap 'printf "%s" "" >/dev/null' ERR; [ -z "$_jnv_e" ] || set -e; for _jnv_once in 1; do eval "$_jnv_h"; done ) 9<&-
     done 9<<_JNV_HOOKS_END
 $_JNV_EXIT_HOOKS
 _JNV_HOOKS_END
     # Last, in this shell: the owner stops what is left of its run and
     # removes the run dir (nothing when this shell made no run).
     _jnv_cleanup_root
+    # (a message of the cleanup to a stderr with no reader leaves its bytes
+    # too, and the exit flushes them to stdout: drained as above)
+    printf '%s' '' >/dev/null
+    # The run's exit status, the last thing this shell does, for the suite that
+    # started it (JNV_EXIT_STATUS, kept in _JNV_EXIT_STATUS by _jnv_setup):
+    # one line, written by one builtin once the hooks have run and the run dir
+    # is removed, so a status in the file says the run is over. A run that is
+    # killed outright, or whose shell is replaced by another program, writes
+    # none, and its starter asks bash for the status instead. stderr is
+    # redirected first, as for the exit mark.
+    if [ -n "${_JNV_EXIT_STATUS:-}" ] && [ -n "${_JNV_OWNED_ROOT:-}" ]; then printf '%s\n' "$_jnv_rc" 2>/dev/null > "$_JNV_EXIT_STATUS"; fi
     exit "$_jnv_rc"
   }
   trap _jnv_exit EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  # QUIT (Ctrl-\ at the terminal) like INT and TERM: untrapped, bash 3.2 dies
+  # of it at once with no EXIT trap (the hooks never run, a parallel suite's
+  # runs in flight go on with no suite), and a newer bash ignores it.
+  trap 'exit 131' QUIT
   # HUP like TERM: untrapped, bash would run the exit hooks at once while
   # the command in the foreground keeps running, and remove the run dir
   # under a test that is still running.
   trap 'exit 129' HUP
+  # (a hook is a subshell: it starts with SIGPIPE at its default, and one
+  # that writes to a closed stderr sets `trap '' PIPE` itself. The trap
+  # ignores SIGPIPE before it exits: bash flushes its output once more as it
+  # exits, which fails again, and a second SIGPIPE at that point ends the
+  # shell before it runs its EXIT trap.)
+  trap 'trap "" PIPE; exit 141' PIPE
 fi
 
 # ── setup ───────────────────────────────────────────────
@@ -178,8 +262,12 @@ _jnv_remove_root() {
 _jnv_cleanup_root() {
   local r="${_JNV_OWNED_ROOT:-}" rc=0
   [ -n "$r" ] || return 0
+  # (stdin from /dev/null: it reads none, and the terminal this shell was
+  # started on may have been hung up since, when macOS makes the inherited
+  # descriptor unusable and python refuses to start, status 1, which would
+  # read as "nothing is left")
   JNV_RUN_ROOT="$r" JNV_RUN_ID="${r##*/jnv.}" \
-    python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" cleanup >/dev/null 2>&1 || rc=$?
+    python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" cleanup >/dev/null 2>&1 </dev/null || rc=$?
   if [ "$rc" = 3 ] && [ "${JNV_KEEP_RUN:-}" != 1 ] && [ -d "$r" ]; then
     echo "test env: left the run dir $r in place: a process this run started still runs; the next run made in ${r%/*} removes it once that process has ended" >&2
     return 0
@@ -275,7 +363,7 @@ _jnv_sweep() {
     if kill -0 "$pid" 2>/dev/null && [ "$(_jnv_owner_line "$pid")" = "$pid$tab$ls" ]; then
       continue  # its owner still runs
     fi
-    python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" sweep || true
+    python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" sweep </dev/null || true
     return 0
   done
   return 0
@@ -400,15 +488,62 @@ _jnv_seed_mpl() {
   return 0
 }
 
+# _jnv_run_data DIR: DIR is <run>/xdg/data of a run made by this env: the
+# run dir's name is jnv.<id> and its owner file holds what _jnv_write_owner
+# writes, a pid and a start with a tab between. A user's own data dir that
+# happens to end in /xdg/data next to a file called owner is not one.
+_jnv_run_data() {
+  local run line tab=$'\t'
+  case "$1" in */xdg/data) ;; *) return 1 ;; esac
+  run="${1%/xdg/data}"
+  case "${run##*/}" in jnv.?*) ;; *) return 1 ;; esac
+  IFS= read -r line < "$run/owner" 2>/dev/null || return 1
+  case "${line%%"$tab"*}" in ''|*[!0-9]*) return 1 ;; esac
+  case "$line" in *"$tab"?*) return 0 ;; esac
+  return 1
+}
+
 # _jnv_seed_parsers: copy the treesitter parsers and queries nvim would load
 # (links dereferenced, dead links skipped; clones where the file system can).
+# The site is the user's (JUPYNVIM_TEST_TS_SITE, or <data dir>/nvim/site; none
+# means no parsers), except when the data dir is that of another run of this
+# env (a section's run seeds from the suite's, a nested run from its parent's):
+# then it is that run's copy, whatever JUPYNVIM_TEST_TS_SITE says, since the
+# run that made it has applied the knob already (none included: its copy has
+# no parser dir and this run gets none), and the files are hard linked
+# instead of copied, on Linux: that copy sits on the same file system,
+# nothing writes to a parser or a query file, and a copy per run costs the
+# whole set on a file system that cannot clone (ext4, a tmpfs /tmp: 34 MB
+# here, 16 runs at once, several hundred MB with a large nvim-treesitter
+# set). Only Linux links: there the open files of a process are read from
+# /proc/<pid>/fd, by the path the process opened. Elsewhere lsof names an
+# open file by any one of its links, so a process of one run that maps a
+# linked parser file shows up as holding a file in every other run's dir
+# ("refers to the run but the run did not start it" in every section's
+# leftover check, seen on macOS, where a clone costs nothing anyway).
+# JNV_SEED_LINK=1 links on any host (the sections spec checks the link branch
+# with it), 0 never links. The user's own site is never linked, only copied:
+# a link shares the file's mode, and a run's cleanup makes what it removes
+# writable. A link that cannot be made (another file system) falls back to the
+# copy; what a link pass that failed part way made is removed first, since a
+# copy onto an existing file rewrites that file's inode in place, and a link
+# shares it with the suite's copy and every run that linked it.
 _jnv_seed_parsers() {
-  local site="${JUPYNVIM_TEST_TS_SITE:-$orig_data/nvim/site}" d e dst
+  local site="${JUPYNVIM_TEST_TS_SITE:-$orig_data/nvim/site}" d e dst run_copy="" link=""
   JNV_TS_SITE=""
   export JNV_TS_SITE
+  if _jnv_run_data "$orig_data"; then
+    site="$orig_data/nvim/site"
+    run_copy=1
+  fi
   if [ "$site" = none ] || [ ! -d "$site/parser" ]; then
     return 0
   fi
+  case "${JNV_SEED_LINK:-}" in
+    0) ;;
+    1) link="$run_copy" ;;
+    *) case "${OSTYPE:-}" in linux*) link="$run_copy" ;; esac ;;
+  esac
   for d in parser parser-info queries; do
     dst="$XDG_DATA_HOME/nvim/site/$d"
     mkdir -p "$dst" || return 1
@@ -417,10 +552,17 @@ _jnv_seed_parsers() {
       [ -e "$e" ] && set -- "$@" "$e"
     done
     [ "$#" -gt 0 ] || continue
-    if _jnv_darwin; then
-      cp -cRL "$@" "$dst/" 2>/dev/null || cp -RL "$@" "$dst/"
+    if [ -n "$link" ] && cp -RLl "$@" "$dst/" 2>/dev/null; then
+      :
     else
-      cp -RL --reflink=auto "$@" "$dst/" 2>/dev/null || cp -RL "$@" "$dst/"
+      if [ -n "$link" ]; then
+        for e in "$@"; do rm -rf "$dst/${e##*/}"; done
+      fi
+      if _jnv_darwin; then
+        cp -cRL "$@" "$dst/" 2>/dev/null || cp -RL "$@" "$dst/"
+      else
+        cp -RL --reflink=auto "$@" "$dst/" 2>/dev/null || cp -RL "$@" "$dst/"
+      fi
     fi || echo "test env: some of $site/$d could not be copied" >&2
   done
   JNV_TS_SITE="$site"
@@ -505,8 +647,18 @@ _jnv_fill_run() {
   _jnv_provision_kernel || return 1
   _jnv_seed_mpl || return 1
   _jnv_seed_parsers || return 1
-  printf '%s\n' 'set -g default-shell /bin/sh' 'set -g default-command /bin/sh' \
+  # default-terminal is set because its default is the build's own choice (Homebrew's
+  # tmux gives the panes tmux-256color, conda-forge's screen, which has no italics), and
+  # the screen tests read what a Neovim draws under one terminal on every machine
+  # default-command is run as `default-shell -c COMMAND`. A /bin/sh that does not
+  # exec a plain -c command (Debian's and Ubuntu's dash) would leave `sh -c /bin/sh`
+  # as the pane's process, the interactive shell its child, and a test that takes
+  # the pane's pid for the shell (which nvim's parent is, which owns the terminal's
+  # foreground group) would look at the wrong process: `exec` makes the pane's pid
+  # the interactive shell under every /bin/sh.
+  printf '%s\n' 'set -g default-shell /bin/sh' 'set -g default-command "exec /bin/sh"' \
     'set -g status off' 'set -g allow-passthrough on' 'set -g history-limit 5000' \
+    'set -g default-terminal tmux-256color' \
     > "$R/tmux.conf" || return 1
   # a server takes its environment from the client that starts it, which
   # tests/lib/screen/tmux.sh gives the caller's socket dir; the panes get the run's
@@ -552,6 +704,18 @@ _jnv_setup() {
   JNV_OWNS_ROOT=1
   _JNV_OWNED_ROOT="$JNV_RUN_ROOT"
   export -n JNV_OWNS_ROOT _JNV_OWNED_ROOT 2>/dev/null
+  # The exit mark a parallel suite gave this run (JNV_EXIT_MARK, see
+  # _jnv_exit): kept here, not exported, and dropped from the environment, so
+  # that nothing this run starts gets it (a program that makes a run of its
+  # own would write its pid into the file this shell's exit is to write).
+  _JNV_EXIT_MARK="${JNV_EXIT_MARK:-}"
+  unset JNV_EXIT_MARK
+  export -n _JNV_EXIT_MARK 2>/dev/null
+  # The exit status file a suite gave this run (JNV_EXIT_STATUS, see _jnv_exit):
+  # kept and dropped from the environment the same way.
+  _JNV_EXIT_STATUS="${JNV_EXIT_STATUS:-}"
+  unset JNV_EXIT_STATUS
+  export -n _JNV_EXIT_STATUS 2>/dev/null
 
   # A kept run is marked now, so even a run that is killed is never swept.
   if [ "${JNV_KEEP_RUN:-}" = 1 ]; then

@@ -13,7 +13,7 @@
 //!   process that maps a library page whose code signature fails;
 //! - `hang`: `jnv_abi_version` never returns (it sleeps), as a library
 //!   whose load deadlocks would;
-//! - anything else (`ok`): the correct answers, ABI 1.3, the package
+//! - anything else (`ok`): the correct answers, ABI 1.5, the package
 //!   version, 16 and 24.
 //!
 //! `jnv_open` always fails with "fake library: no worker pool" (a buffer of
@@ -23,7 +23,8 @@
 //! cancel `JNV_ENOJOB` (7), poll 0, no frame reader (`jnv_frames_new` NULL,
 //! `jnv_frames_push` and `jnv_frames_next` -1, `jnv_frames_free` nothing),
 //! no text store (`jnv_text_new` NULL, `jnv_text_append` -1, `jnv_text_len` 0,
-//! `jnv_text_free` nothing).
+//! `jnv_text_free` nothing), and the web functions `JNV_EINVAL` (frame and
+//! state set their out pointer to NULL first).
 
 use std::ffi::c_char;
 use std::ptr::null_mut;
@@ -104,7 +105,7 @@ pub extern "C" fn jnv_abi_version() -> u32 {
     if mode_is("abi_major") {
         2 << 16
     } else {
-        (1 << 16) | 3
+        (1 << 16) | 5
     }
 }
 
@@ -225,6 +226,59 @@ pub unsafe extern "C" fn jnv_cancel(_ctx: *mut FakeCtx, _job: u64) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn jnv_poll(_ctx: *mut FakeCtx, _out: *mut FakeDone, _cap: usize) -> usize {
     0
+}
+
+/// # Safety
+/// Never reads its pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_web_config(_ctx: *mut FakeCtx, _text: *const c_char, _len: usize) -> i32 {
+    EINVAL
+}
+
+/// # Safety
+/// Never reads its pointers.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_web_send(
+    _ctx: *mut FakeCtx,
+    _op: u32,
+    _view: u64,
+    _flags: u32,
+    _head: *const c_char,
+    _head_len: usize,
+    _body: *const c_char,
+    _body_len: usize,
+    _job: *mut u64,
+) -> i32 {
+    EINVAL
+}
+
+/// # Safety
+/// `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_web_frame(_ctx: *mut FakeCtx, _frame: u64, out: *mut *mut FakeBuf) -> i32 {
+    if !out.is_null() {
+        // SAFETY: valid for a write (the caller's contract).
+        unsafe { *out = null_mut() };
+    }
+    EINVAL
+}
+
+/// # Safety
+/// `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_web_state(_ctx: *mut FakeCtx, out: *mut *mut FakeBuf) -> i32 {
+    if !out.is_null() {
+        // SAFETY: valid for a write (the caller's contract).
+        unsafe { *out = null_mut() };
+    }
+    EINVAL
+}
+
+/// # Safety
+/// Never reads `ctx`.
+#[no_mangle]
+pub unsafe extern "C" fn jnv_web_stop(_ctx: *mut FakeCtx) -> i32 {
+    EINVAL
 }
 
 #[no_mangle]

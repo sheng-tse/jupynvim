@@ -21,7 +21,7 @@
 # although nothing changed, or when the gif stopped playing in view or did not
 # resume when it came back.
 #
-# Needs Neovim 0.12+ (nvim_ui_send), tmux and ImageMagick 7 (gif playback).
+# Needs Neovim 0.12+ (nvim_ui_send), tmux and a python3 with Pillow (make_gif.py makes the gifs).
 # JNV_STREAM_NVIM=/path/to/nvim runs another Neovim; JNV_STREAM_MEASURE=1
 # only prints the counts (for Neovim 0.11, which has no in-order write);
 # JNV_STREAM_HOLD=S sets the scroll and typing windows (S/2 seconds each,
@@ -32,32 +32,48 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_order: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
+source "$(dirname "$0")/../../lib/vkitty/python.sh"
+GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_order: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
 MEASURE="${JNV_STREAM_MEASURE:-}"
 HOLD="${JNV_STREAM_HOLD:-20}"
 case "$HOLD" in ''|*[!0-9]*) HOLD=0 ;; esac
 HOLD=$((10#$HOLD))
 [ "$HOLD" -ge 2 ] || { echo "stream_order: JNV_STREAM_HOLD=${JNV_STREAM_HOLD:-} is not a whole number of 2 or more; using 20"; HOLD=20; }
-command -v magick >/dev/null || { echo "SKIP stream_order: no ImageMagick 7 (magick)"; exit 0; }
 UI_SEND=""
 "$NVIM_BIN" --headless -u NONE -c 'lua io.stdout:write(vim.api.nvim_ui_send and "y" or "n")' -c 'qa!' 2>/dev/null \
   | grep -q y && UI_SEND=1
 [ -n "$UI_SEND" ] || [ -n "$MEASURE" ] || { echo "SKIP stream_order: $NVIM_BIN has no nvim_ui_send (Neovim 0.12+)"; exit 0; }
 WORK="$(mktemp -d "$TMPDIR/jupynvim_stream.XXXXXX")"
 S="jupy_stream_$$"
-cleanup() { jnv_tmux_stop; rm -rf "$WORK"; }
+# A stop of the suite (INT, TERM, HUP) can land after the :detach: the editor then runs on as a server of its own, in a
+# session of its own, with no parent, and stopping the tmux server does not reach it. cleanup() stops every editor
+# whose pid the test recorded (a file named pid under $WORK) while its command line still names $WORK, and waits for it:
+# its exit writes state under $WORK, which must not come back after the removal.
+stop_editors() {
+  local f ep n
+  for f in $(find "$WORK" -name pid -type f 2>/dev/null); do
+    ep="$(cat "$f" 2>/dev/null)"
+    case "$ep" in ''|*[!0-9]*) continue ;; esac
+    ps -p "$ep" -o command= 2>/dev/null | grep -qF "$WORK" || continue
+    kill "$ep" 2>/dev/null
+    for n in $(seq 1 20); do ps -p "$ep" -o command= 2>/dev/null | grep -qF "$WORK" || break; sleep 0.1; done
+    ps -p "$ep" -o command= 2>/dev/null | grep -qF "$WORK" && kill -KILL "$ep" 2>/dev/null
+  done
+}
+cleanup() { stop_editors; jnv_tmux_stop; rm -rf "$WORK"; }
 jnv_on_exit cleanup
 mkdir -p "$WORK/state"
 
 # 16 frames at 80 ms, and a static plot
-( cd "$WORK" && for i in $(seq 0 15); do
-    magick -size 480x320 gradient:'#1e3050-#402060' -fill "rgb($((i * 15)),200,$((240 - i * 15)))" \
-      -draw "circle $((40 + i * 25)),160 $((40 + i * 25)),110" "f_$(printf %02d "$i").png" || exit 1
-  done \
-  && magick -delay 8 -loop 0 f_*.png anim.gif \
-  && magick -size 640x400 xc:white -stroke '#3070c0' -strokewidth 3 -fill none \
-       -draw 'polyline 20,380 180,320 340,240 500,160 620,40' plot.png ) \
-  || { echo "FAIL stream_order: ImageMagick could not make the images"; exit 1; }
+"$GIFPY" -I -B "$ROOT/tests/lib/outputs/make_gif.py" "$WORK/anim.gif" 480 320 16 8 \
+  && "$GIFPY" -I -B -c '
+import sys
+from PIL import Image, ImageDraw
+im = Image.new("RGB", (640, 400), "white")
+ImageDraw.Draw(im).line([(20, 380), (180, 320), (340, 240), (500, 160), (620, 40)], fill=(0x30, 0x70, 0xc0), width=3)
+im.save(sys.argv[1])' "$WORK/plot.png" \
+  || { echo "FAIL stream_order: make_gif.py could not make the images"; exit 1; }
 
 # the gif cell, a 28-line cell, the plot cell
 python3 - "$WORK" <<'PY'
@@ -85,7 +101,9 @@ vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
 vim.o.termguicolors = true
 vim.o.number = true
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
+-- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
+require("jupynvim.notebook.image")._anim_mode = "replace"
 local I = require("jupynvim.notebook.image")
 function _G.__stats(tag)
   local f = io.open("$WORK/stats", "a")

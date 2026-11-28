@@ -31,8 +31,13 @@ local CM     = require("jupynvim.notebook.cellmode")
 local Image  = require("jupynvim.notebook.image")
 local Render = require("jupynvim.notebook.render")
 local K      = require("jupynvim.notebook.keymaps")
-J.setup({ log_level = "warn", image_renderer = "placeholder" })
-local ROWS = J.config.image_rows or 16
+-- (one CSS pixel is one device pixel here: the rows below are worked out at
+-- scale 1, and the machine may have a 2x display)
+J.setup({ log_level = "warn", image_renderer = "placeholder", image_scale = 1 })
+-- the library draws the images; a 120 x 90 plot is as many rows as its pixels
+-- take at the cell height (no fixed box)
+require("jupynvim.native").load()
+local ROWS = Image.fit({ w = 120, h = 90 }, nil, Image.cell_px(), 76, 1, {}).rows
 
 local notes = {}
 vim.notify = function(msg) notes[#notes + 1] = tostring(msg) end

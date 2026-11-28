@@ -27,15 +27,16 @@
 # got a terminal answer as input or shows one on its screen after the quit,
 # or when an escape sequence was cut (tests/lib/stream/escape_scan.py).
 #
-# Needs Neovim 0.12+ (nvim_ui_send), tmux and ImageMagick 7 (gif playback).
+# Needs Neovim 0.12+ (nvim_ui_send), tmux and a python3 with Pillow (make_gif.py makes the gifs).
 # JNV_STREAM_NVIM=/path/to/nvim runs another Neovim.
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_nomark: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
+source "$(dirname "$0")/../../lib/vkitty/python.sh"
+GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_nomark: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
-command -v magick >/dev/null || { echo "SKIP stream_nomark: no ImageMagick 7 (magick)"; exit 0; }
 "$NVIM_BIN" --headless -u NONE -c 'lua io.stdout:write(vim.api.nvim_ui_send and "y" or "n")' -c 'qa!' 2>/dev/null \
   | grep -q y || { echo "SKIP stream_nomark: $NVIM_BIN has no nvim_ui_send (Neovim 0.12+)"; exit 0; }
 WORK="$(mktemp -d "$TMPDIR/jupynvim_nomark.XXXXXX")"
@@ -45,11 +46,8 @@ jnv_on_exit cleanup
 mkdir -p "$WORK/state"
 
 # 16 frames at 80 ms
-( cd "$WORK" && for i in $(seq 0 15); do
-    magick -size 480x320 gradient:'#1e3050-#402060' -fill "rgb($((i * 15)),200,$((240 - i * 15)))" \
-      -draw "circle $((40 + i * 25)),160 $((40 + i * 25)),110" "f_$(printf %02d "$i").png" || exit 1
-  done && magick -delay 8 -loop 0 f_*.png light.gif ) \
-  || { echo "FAIL stream_nomark: ImageMagick could not make the gif"; exit 1; }
+"$GIFPY" -I -B "$ROOT/tests/lib/outputs/make_gif.py" "$WORK/light.gif" 480 320 16 8 \
+  || { echo "FAIL stream_nomark: make_gif.py could not make the gif"; exit 1; }
 
 python3 -I - "$WORK" <<'PY'
 import base64, json, os, sys
@@ -93,7 +91,9 @@ vim.o.termguicolors = true
 -- the editor's environment only (the UI process started before this)
 vim.env.TMUX = "$WORK/fake-tmux-socket,1,0"
 vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH = "1"
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
+-- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
+require("jupynvim.notebook.image")._anim_mode = "replace"
 local I = require("jupynvim.notebook.image")
 -- inside tmux, and what the editor runs to learn the version (before the
 -- backend is attached): the running server's answer

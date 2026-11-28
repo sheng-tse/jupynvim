@@ -7,20 +7,22 @@
  *
  * Every export is type-checked against the header's prototype at compile
  * time, so a header that drifts from this program fails to build. At run
- * time it checks the ABI major, the version (when given), the struct sizes,
- * a call on the calling thread, the output text kinds' docs (the full one and
- * the window of a request that points at the text), a caught panic,
- * the frame reader (frames cut inside a header and a payload, NULL answers),
- * the text store and the window kind over it (appends, a borrowed text, a
- * length below the store's, NULL answers),
- * a worker round trip through the wake fd, that jnv_close ends the wake fd
- * and frees the descriptors a context holds, every NULL-handle answer, that
- * no buffer is left, and that the library stays mapped after dlclose (it
- * must never be unloaded while its worker threads may run). Prints
- * "ok <check>" or "FAIL <check>" per check, then "ALL ABI CHECKS PASSED"
- * (exit 0) or "<n> ABI CHECKS FAILED" (exit 1). C99 plus POSIX and
- * RTLD_NOLOAD (an extension every target's libc has; on Linux it needs
- * _GNU_SOURCE, defined below).
+ * time it checks the ABI major and minor, the version (when given), the
+ * struct sizes, a call on the calling thread, the image kinds, the output
+ * text kinds' docs
+ * (the full one and the window of a request that points at the text), a
+ * caught panic, the frame reader (frames cut inside a header and a
+ * payload, NULL answers), the text store and the window kind over it
+ * (appends, a borrowed text, a length below the store's, NULL answers), a
+ * worker round trip through the wake fd, that jnv_close ends the wake fd
+ * and frees the descriptors a context holds, that a fresh context's web
+ * client is unconfigured and refuses a send until it has a config, every
+ * NULL-handle answer, that no buffer is left, and that the library stays
+ * mapped after dlclose (it must never be unloaded while its worker threads
+ * may run). Prints "ok <check>" or "FAIL <check>" per check, then "ALL ABI
+ * CHECKS PASSED" (exit 0) or "<n> ABI CHECKS FAILED" (exit 1). C99 plus
+ * POSIX and RTLD_NOLOAD (an extension every target's libc has; on Linux it
+ * needs _GNU_SOURCE, defined below).
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
@@ -59,6 +61,12 @@ static jnv_text *(*p_text_new)(const char *borrowed, size_t len);
 static int32_t (*p_text_append)(jnv_text *t, const char *data, size_t len);
 static uint64_t (*p_text_len)(const jnv_text *t);
 static void (*p_text_free)(jnv_text *t);
+static int32_t (*p_web_config)(jnv_ctx *ctx, const char *text, size_t len);
+static int32_t (*p_web_send)(jnv_ctx *ctx, uint32_t op, uint64_t view, uint32_t flags, const char *head,
+                             size_t head_len, const char *body, size_t body_len, uint64_t *job);
+static int32_t (*p_web_frame)(jnv_ctx *ctx, uint64_t frame, jnv_buf **out);
+static int32_t (*p_web_state)(jnv_ctx *ctx, jnv_buf **out);
+static int32_t (*p_web_stop)(jnv_ctx *ctx);
 
 /* Each pointer above has exactly the type of the header's prototype: the
  * assignments only type-check (sizeof never evaluates its operand, so no
@@ -92,6 +100,11 @@ static void typecheck(void) {
     (void)sizeof(p_text_append = jnv_text_append);
     (void)sizeof(p_text_len = jnv_text_len);
     (void)sizeof(p_text_free = jnv_text_free);
+    (void)sizeof(p_web_config = jnv_web_config);
+    (void)sizeof(p_web_send = jnv_web_send);
+    (void)sizeof(p_web_frame = jnv_web_frame);
+    (void)sizeof(p_web_state = jnv_web_state);
+    (void)sizeof(p_web_stop = jnv_web_stop);
 }
 #ifdef __clang__
 #pragma clang diagnostic pop
@@ -209,11 +222,18 @@ int main(int argc, char **argv) {
     LOAD(p_text_append, "jnv_text_append");
     LOAD(p_text_len, "jnv_text_len");
     LOAD(p_text_free, "jnv_text_free");
+    LOAD(p_web_config, "jnv_web_config");
+    LOAD(p_web_send, "jnv_web_send");
+    LOAD(p_web_frame, "jnv_web_frame");
+    LOAD(p_web_state, "jnv_web_state");
+    LOAD(p_web_stop, "jnv_web_stop");
     if (missing > 0) return finish();
 
     uint32_t abi = p_abi_version();
     snprintf(what, sizeof what, "ABI major 1 (library 0x%08x)", (unsigned)abi);
     check(abi >> 16 == 1, what);
+    snprintf(what, sizeof what, "ABI minor at least 5, the web functions and the image kinds (library 0x%08x)", (unsigned)abi);
+    check((abi & 0xffff) >= 5, what);
 
     const char *version = p_version();
     if (want_version != NULL) {
@@ -232,9 +252,17 @@ int main(int argc, char **argv) {
 
     check(p_kind_supported(JNV_KIND_ECHO) == 1, "jnv_kind_supported(ECHO) == 1");
     check(p_kind_supported(0) == 0, "jnv_kind_supported(0) == 0");
+    check(p_kind_supported(JNV_KIND_IMAGE_PROBE) == 1 && p_kind_supported(JNV_KIND_IMAGE_PREPARE) == 1 &&
+              p_kind_supported(JNV_KIND_IMAGE_UNLINK) == 1 && p_kind_supported(JNV_KIND_IMAGE_QUERY) == 1 &&
+              p_kind_supported(JNV_KIND_TMUX_WRAP) == 1 && p_kind_supported(JNV_KIND_TTY_SIZE) == 1 &&
+              p_kind_supported(JNV_KIND_B64_ENCODE) == 1 && p_kind_supported(JNV_KIND_IMAGE_SHM_STAT) == 1 &&
+              p_kind_supported(JNV_KIND_DISPLAY_SCALE) == 1 && p_kind_supported(JNV_KIND_FONT_DIR) == 1,
+          "jnv_kind_supported is 1 for the ten image kinds");
     check(p_kind_supported(JNV_KIND_OUTTEXT) == 1, "jnv_kind_supported(OUTTEXT) == 1");
     check(p_kind_supported(JNV_KIND_OUTTEXT_WINDOW) == 1, "jnv_kind_supported(OUTTEXT_WINDOW) == 1");
     check(sizeof(jnv_outtext_req) == 24, "sizeof(jnv_outtext_req) == 24");
+    check(p_kind_supported(JNV_KIND_WEB) == 0 && p_kind_supported(JNV_KIND_WEB_EVENT) == 0,
+          "jnv_kind_supported(JNV_KIND_WEB, JNV_KIND_WEB_EVENT) == 0 (completion kinds, not pool jobs)");
 
     jnv_buf *err = NULL;
     jnv_ctx *ctx = p_open(1, &err);
@@ -253,6 +281,16 @@ int main(int argc, char **argv) {
         jnv_buf *out = NULL;
         int32_t st = p_call(ctx, JNV_KIND_ECHO, "abc", 3, &out);
         check(st == JNV_OK && buf_is(out, "abc", 3), "jnv_call ECHO \"abc\"");
+        p_buf_free(out);
+
+        out = NULL;
+        st = p_call(ctx, JNV_KIND_TMUX_WRAP, "a\033b", 3, &out);
+        check(st == JNV_OK && buf_is(out, "\033Ptmux;a\033\033b\033\\", 13), "jnv_call TMUX_WRAP doubles the ESC");
+        p_buf_free(out);
+
+        out = NULL;
+        st = p_call(ctx, JNV_KIND_B64_ENCODE, "abcd", 4, &out);
+        check(st == JNV_OK && buf_is(out, "YWJjZA==", 8), "jnv_call B64_ENCODE \"abcd\"");
         p_buf_free(out);
 
         out = NULL;
@@ -370,6 +408,24 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < wn && i < 4; i++) p_buf_free(wdone[i].result);
             }
         }
+        /* The web client of a fresh context: unconfigured, and a send
+         * before a config is refused without a job id. */
+        jnv_buf *ws = NULL;
+        st = p_web_state(ctx, &ws);
+        snprintf(what, sizeof what, "jnv_web_state on a fresh context is unconfigured (status %d, %.*s)", (int)st,
+                 ws ? (int)(ws->len > 160 ? 160 : ws->len) : 0, ws ? (const char *)ws->ptr : "");
+        check(st == JNV_OK && buf_contains(ws, "\"state\":\"unconfigured\""), what);
+        p_buf_free(ws);
+        const char *wh = "{\"width\":10}";
+        uint64_t wjob = 0;
+        st = p_web_send(ctx, JNV_WEB_RENDER, 0, JNV_WEB_CACHE, wh, strlen(wh), "x", 1, &wjob);
+        check(st == JNV_EINVAL && wjob == 0, "jnv_web_send before a config == JNV_EINVAL");
+        jnv_buf *wf = (jnv_buf *)1;
+        check(p_web_frame(ctx, 1, &wf) == JNV_ENOJOB && wf == NULL, "jnv_web_frame of an unknown frame == JNV_ENOJOB");
+        check(p_web_stop(ctx) == JNV_OK, "jnv_web_stop with nothing running == JNV_OK");
+        const char *bad = "hello={}\n";
+        check(p_web_config(ctx, bad, strlen(bad)) == JNV_EINVAL, "jnv_web_config without a helper == JNV_EINVAL");
+
         /* jnv_close closes the wake socket's write end: the read end the
          * caller took reaches end of file. */
         p_close(ctx);
@@ -533,6 +589,15 @@ int main(int argc, char **argv) {
     check(p_cancel(NULL, 1) == JNV_EINVAL, "jnv_cancel(NULL) == JNV_EINVAL");
     jnv_done nd[1];
     check(p_poll(NULL, nd, 1) == 0, "jnv_poll(NULL) == 0");
+    check(p_web_config(NULL, "a=b", 3) == JNV_EINVAL, "jnv_web_config(NULL) == JNV_EINVAL");
+    uint64_t nwjob = 0;
+    check(p_web_send(NULL, JNV_WEB_RENDER, 0, 0, "{}", 2, NULL, 0, &nwjob) == JNV_EINVAL && nwjob == 0,
+          "jnv_web_send(NULL) == JNV_EINVAL");
+    jnv_buf *nwb = (jnv_buf *)1;
+    check(p_web_frame(NULL, 1, &nwb) == JNV_EINVAL && nwb == NULL, "jnv_web_frame(NULL) == JNV_EINVAL");
+    nwb = (jnv_buf *)1;
+    check(p_web_state(NULL, &nwb) == JNV_EINVAL && nwb == NULL, "jnv_web_state(NULL) == JNV_EINVAL");
+    check(p_web_stop(NULL) == JNV_EINVAL, "jnv_web_stop(NULL) == JNV_EINVAL");
 
     /* The library is never unloaded: still mapped after dlclose. */
     dlclose(lib);

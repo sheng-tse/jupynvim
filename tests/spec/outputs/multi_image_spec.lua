@@ -29,14 +29,20 @@ local J      = require("jupynvim")
 local NB     = require("jupynvim.notebook")
 local Image  = require("jupynvim.notebook.image")
 local Render = require("jupynvim.notebook.render")
-J.setup({ log_level = "warn", image_renderer = "placeholder" })
+-- (one CSS pixel is one device pixel here: the rows below are worked out at
+-- scale 1, and the machine may have a 2x display)
+J.setup({ log_level = "warn", image_renderer = "placeholder", image_scale = 1 })
 vim.notify = function() end
 
 local png = require("png_fixture")
 local A = vim.base64.encode(png(120, 90, 1))
 local B = vim.base64.encode(png(120, 90, 2))
 local C = vim.base64.encode(png(120, 90, 3))
-local ROWS = J.config.image_rows or 16
+-- the library draws the images (a real session's path)
+chk("the library is loaded for this spec", require("jupynvim.native").load())
+-- an image takes the size of its pixels (no cap by default): a 120 x 90 plot
+-- is as many rows as the cell height says, not a fixed box
+local ROWS = Image.fit({ w = 120, h = 90 }, nil, Image.cell_px(), 76, 1, {}).rows
 
 local function display(b64, display_id)
   return { output_type = "display_data", metadata = vim.empty_dict(),
@@ -72,7 +78,14 @@ end
 local function key(i)
   return Image.output_key(Image.output_owner(vim.api.nvim_get_current_buf(), "c1"), i)
 end
-local function shown(i) local p = Image._placements[key(i)]; return p and p.b64 end
+-- the base64 of the image a key shows once it is in the terminal (the model
+-- holds the image bytes; the check compares what each plot was)
+local function shown_key(k)
+  local p = Image._placements[k]
+  local e = Image._registry.entries[k]
+  return p and e and p.state == "up" and Image.b64_of(e.src) or nil
+end
+local function shown(i) return shown_key(key(i)) end
 
 local function settle(want)
   vim.wait(3000, function()
@@ -102,10 +115,15 @@ local transmits = 0
 local function count_transmits()
   local cl = J.client
   if cl and not cl.__counted then
-    local orig = cl.call_sync
-    cl.call_sync = function(self, method, ...)
-      if method == "kitty_transmit_virtual" then transmits = transmits + 1 end
-      return orig(self, method, ...)
+    -- an upload is one write to the backend (kitty_write) that starts with the
+    -- transmit (a=t); the placements and deletes that follow are other writes
+    local orig = cl.call
+    cl.call = function(self, method, params, ...)
+      if method == "kitty_write" and type(params) == "table" and type(params.data) == "string"
+         and params.data:find("\27_Ga=t", 1, true) == 1 then
+        transmits = transmits + 1
+      end
+      return orig(self, method, params, ...)
     end
     cl.__counted = true
   end
@@ -204,59 +222,47 @@ do
   close(buf, p)
 end
 
--- ── an output that goes away while its image is being sent ──────────────
--- A local transmit waits in call_sync, and a render nested in that wait can
--- find the output gone. The image then landed for a key nothing would ever
--- clear again, and a gif kept animating for the rest of the session.
+-- ── an output that goes away while its image is being prepared ──────────
+-- The library prepares an image on a worker, so a render can find the output
+-- gone before the answer comes. The image must not land for a key nothing
+-- would ever clear again (a gif kept animating for the rest of the session),
+-- and what the worker made (a shared-memory object) must go at once.
 do
   local buf, p = open({})
   local nb = NB.get(buf)
-  local cl = J.client
-  local before = cl.call_sync
-  local fired = false
-  cl.call_sync = function(self, method, ...)
-    if method == "kitty_transmit_virtual" and not fired then
-      fired = true
-      nb.cells[1].outputs = {}
-      Render.refresh_sync(nb, vim.fn.bufwinid(buf))
-    end
-    return before(self, method, ...)
-  end
   event(buf, { kind = "execute_input", execution_count = 1 })
   event(buf, { kind = "display_data", data = { ["image/png"] = A }, metadata = {} })
-  vim.wait(2000, function() return fired end, 20)
-  vim.wait(400)
-  cl.call_sync = before
-  chk("an image whose output vanished while it was sent is freed", fired and Image._placements[key(1)] == nil,
-      fired and "still placed" or "the transmit never ran")
+  vim.wait(1000, function() return Image._registry.entries[key(1)] ~= nil end, 5)
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))   -- the image is asked for and its PREPARE starts
+  local img = Image._placements[key(1)]
+  local started = img ~= nil and (img.state == "queued" or img.state == "up")
+  nb.cells[1].outputs = {}                        -- the output goes
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))
+  vim.wait(1500)
+  chk("an image whose output vanished while it was prepared is freed",
+      started and Image._placements[key(1)] == nil and Image._registry.entries[key(1)] == nil
+        and Image._registry.names_n == 0,
+      started and "still placed" or "the image was never asked for")
   close(buf, p)
 end
 
 -- ── a newer frame overtakes an older one on the way ──────────────────────
 do
-  local buf, p = open({})
-  local cl = J.client
-  local before_sync, before_async = cl.call_sync, cl.call
-  local cleared = {}
-  cl.call = function(self, method, params, cb)
-    if method == "kitty_clear_image" then cleared[#cleared + 1] = params.image_id end
-    return before_async(self, method, params, cb)
-  end
-  local nested = false
-  cl.call_sync = function(self, method, params, ...)
-    if method == "kitty_transmit_virtual" and not nested then
-      nested = true
-      Image.ensure_transmitted(key(1), B, function() end, { renderer = "placeholder", mime = "image/png" })
-    end
-    return before_sync(self, method, params, ...)
-  end
-  local older
-  Image.ensure_transmitted(key(1), A, function(id) older = id end, { renderer = "placeholder", mime = "image/png" })
-  vim.wait(500)
-  cl.call_sync, cl.call = before_sync, before_async
+  -- (the cell's own output is the newer frame B, so a render in between keeps it)
+  local buf, p = open({ display(B) })
+  settle({ B })
+  local base = Image._placements[key(1)]
+  Image.ensure_transmitted(key(1), A, function() end, { renderer = "placeholder", mime = "image/png" })
+  local old = Image._placements[key(1)]
+  local old_id = old and old.image_id
+  -- the newer frame is asked for while the older one is still being prepared
+  Image.ensure_transmitted(key(1), B, function() end, { renderer = "placeholder", mime = "image/png" })
+  vim.wait(2000, function() return shown(1) == B end, 10)
+  vim.wait(300)
   chk("a newer frame is not covered by the older one landing after it", shown(1) == B,
       shown(1) == A and "the older frame is showing" or "nothing is showing")
-  chk("and the older frame's image is freed", #cleared >= 1, vim.inspect(cleared))
+  chk("and the older frame's image is freed", old_id ~= nil and old ~= base and Image._registry.by_id[old_id] == nil
+      and old.dead == true, tostring(old_id))
   close(buf, p)
 end
 
@@ -303,10 +309,66 @@ do
   require("jupynvim").clear_cell_output(ba)
   vim.wait(300)
   local p = Image._placements[b_key]
-  chk("clearing the plot in one copy keeps the other copy's", p ~= nil and p.b64 == B)
+  chk("clearing the plot in one copy keeps the other copy's", p ~= nil and shown_key(b_key) == B)
   pcall(vim.api.nvim_buf_delete, bb, { force = true })
   os.remove(pb)
   close(ba, pa)
+end
+
+-- ── a markdown cell's embedded images: every type the pipeline reads shows as itself ─────────────
+-- (the old pipeline converted a JPEG, a GIF, a WebP, a BMP or an SVG with an external program and fell back to
+-- character art without it; now the library reads each as it is, so each is up in the terminal and a still one
+-- is one PREPARE)
+do
+  local function slurp(name)
+    local f = assert(io.open("tests/fixtures/images/" .. name, "rb"))
+    local d = f:read("*a")
+    f:close()
+    return d
+  end
+  local types = {
+    { "image/png", slurp("plot.png") },
+    { "image/jpeg", slurp("photo.jpg") },
+    { "image/gif", slurp("anim.gif") },
+    { "image/webp", slurp("still.webp") },
+    { "image/bmp", slurp("bmp24.bmp") },
+    { "image/svg+xml", slurp("shapes.svg") },
+  }
+  local src = { "# every type" }
+  for i, t in ipairs(types) do
+    src[#src + 1] = ("\n![t%d](data:%s;base64,%s)"):format(i, t[1], vim.base64.encode(t[2]))
+  end
+  local p = tmp .. "/embedded_types.ipynb"
+  local f = io.open(p, "w")
+  f:write(vim.json.encode({
+    cells = { { cell_type = "markdown", id = "m1", metadata = vim.empty_dict(), source = table.concat(src, "\n") } },
+    metadata = { kernelspec = { name = "python3", display_name = "P", language = "python" } },
+    nbformat = 4, nbformat_minor = 5,
+  }))
+  f:close()
+  local buf = J.open(p)
+  vim.wait(3000, function() return NB.get(buf) ~= nil end, 20)
+  vim.api.nvim_set_current_buf(buf)
+  local nb = NB.get(buf)
+  local win = vim.fn.bufwinid(buf)
+  local function up(i)
+    local pl = Image._placements["m1_md_" .. i]
+    return pl ~= nil and pl.state == "up"
+  end
+  vim.wait(5000, function()
+    Render.refresh_sync(nb, win)
+    for i = 1, #types do if not up(i) then return false end end
+    return true
+  end, 20)
+  local bad = {}
+  for i, t in ipairs(types) do
+    local e = Image._registry.entries["m1_md_" .. i]
+    if not up(i) then bad[#bad + 1] = t[1] .. " is not up"
+    elseif not e or e.mime ~= t[1] then bad[#bad + 1] = t[1] .. " is held as " .. tostring(e and e.mime) end
+  end
+  chk("M1 a markdown cell shows a PNG, JPEG, GIF, WebP, BMP and SVG embedded as data URIs, each as itself",
+      #bad == 0, table.concat(bad, "; "))
+  close(buf, p)
 end
 
 vim.fn.delete(tmp, "rf")

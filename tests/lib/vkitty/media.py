@@ -45,10 +45,14 @@ class DirectMedia:
     fixed_roots are the prefixes a temporary file may always have (Ghostty: the temp root and
     the shared memory directory).
     unlink=False keeps temporary files and shared memory objects, and so does the fault keep_temp.
+    refuse names media this terminal does not read ("s", "f", "t"): a transmission or a query of one
+    of them is invalid data, as a terminal that shares neither this machine's memory (s) nor its
+    files (f and t) answers, and nothing is opened or removed for it, so the object stays.
     """
 
-    def __init__(self, tmpdir=None, fixed_roots=None, unlink=True):
+    def __init__(self, tmpdir=None, fixed_roots=None, unlink=True, refuse=()):
         self.tmpdir = tmpdir
+        self.refuse = frozenset(refuse)
         if fixed_roots is None:
             fixed_roots = (_TMP_ROOT, _SHM_DIR)
         self.fixed_roots = tuple(fixed_roots)
@@ -95,6 +99,8 @@ class DirectMedia:
         width * height * bytes-per-pixel otherwise). key identifies the APC for a recording; a
         live medium ignores it. Raises MediaError with the response text.
         """
+        if medium in self.refuse:
+            raise MediaError("EINVAL: invalid data")
         if b"\x00" in name or not name:
             # an empty name is refused here: Python's realpath("") is the working directory, while
             # the libc realpath Ghostty calls fails with ENOENT

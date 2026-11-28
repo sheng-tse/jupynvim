@@ -588,11 +588,12 @@ local function a2_run()
         .. ") live " .. tostring(e and e.live)
   end)
 
-  -- V7: W.load of an Output model whose image has line breaks holds the normalized value
-  check("V7: W.load of an Output model whose image/png has line breaks gives the normalized value", function()
+  -- V7: W.load of an Output model whose image holds the bytes as they came: line breaks
+  -- and spaces inside raw image bytes are part of the image, so none is cleaned off
+  check("V7: W.load of an Output model whose image/png has line breaks in its bytes keeps them", function()
     baseline()
     local t0 = vim.api.nvim_buf_get_changedtick(nbuf)
-    local raw = "iVBO\nRw0K\r\n"
+    local raw = "\137PNG\r\n\26\n a\nb\r\n"
     W.load(DEPSID, { { model_id = OUTM, model_name = "OutputModel", model_module = "@jupyter-widgets/output",
       model_module_version = "1.0.0", live = false, buffers = {},
       state = { msg_id = "", outputs = { { output_type = "display_data", metadata = vim.empty_dict(),
@@ -601,7 +602,7 @@ local function a2_run()
     local want = { ["image/png"] = raw }
     NB.normalize_output_data(want)
     local got = W.get(DEPSID, OUTM).state.outputs[1].data["image/png"]
-    return got == want["image/png"] and got == "iVBORw0K", "got " .. vim.inspect(got)
+    return got == want["image/png"] and got == raw, "got " .. vim.inspect(got)
       .. " want " .. vim.inspect(want["image/png"])
   end)
 
@@ -1081,7 +1082,7 @@ local function c_run()
   if #imgs == 1 then
     chk("E: its key ends with the Output model id and output 2", imgs[1].key:sub(-#want_key) == want_key,
       "key " .. tostring(imgs[1].key))
-    chk("E: it is a png", imgs[1].mime == "image/png" and #imgs[1].b64 > 0,
+    chk("E: it is a png", imgs[1].mime == "image/png" and #imgs[1].src > 0,
       "mime " .. tostring(imgs[1].mime))
   end
   local inter = gn.cells[by_tag.interact]

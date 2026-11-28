@@ -43,10 +43,10 @@ bash -c 'source tests/lib/suite/test_env.sh; nvim --headless -u NONE -c "luafile
 
 | folder | holds |
 |---|---|
-| `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `module_names_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
+| `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `module_names_audit.py`, `image_docs_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
 | `spec/<area>/` | headless specs: `*_spec.lua` in headless Neovim, `*_spec.py`, `*_spec.sh` without tmux, and suite runners that `run_all.sh` runs as sections, such as `web_engines.sh` |
 | `screen/<area>/` | real-screen tests through a private tmux server: `*_screen.sh`, `frame_layout.sh` |
-| `e2e/` | end-to-end drivers of the real backend and kernel: `*_e2e.lua`, `backend_integration.py`, `widget_protocol.py`, `stream_batches.py`, `kernel_stall.py`, `connfiles_spec.py`, `isolation_spec.py` |
+| `e2e/` | end-to-end drivers of the real backend and kernel: `*_e2e.lua`, `backend_integration.py`, `widget_protocol.py`, `stream_batches.py`, `kernel_stall.py`, `connfiles_spec.py`, `reserved_execute_e2e.py`, `isolation_spec.py` |
 | `lib/<area>/` | helpers tests source, import or run, and the packages `lib/vkitty/` and `lib/mathgrammar/` |
 | `fixtures/<topic>/` | data |
 | `ci/` | the CI's own scripts |
@@ -67,6 +67,7 @@ A folder that holds folders holds no files: once a kind folder is split by area,
 | `cells` | editing cells, moving between them, keymaps, frames, queued cells |
 | `ci` | the CI setup |
 | `install` | installing the binary and the library, version checks |
+| `jit` | LuaJIT behavior the plugin depends on: the machine-code guard, and the helper that starves a process of machine code |
 | `lsp` | language servers on a notebook |
 | `markdown` | Markdown rendering and the math grammar |
 | `native` | the in-process library libjupynvim |
@@ -132,11 +133,11 @@ Never put a test, a `section` line or a loop of tests above the `case "${1:-}" i
 
 Either way, say what the test covers in the header comment of `run_all.sh`.
 
-A restart spec (`spec/restart/`, one that starts real backends and kernels) joins the restart loop of `run_all.sh` (`jnv_restart_run`) instead of the loop of specs, and builds its `case` with `H.part()` of `lib/restart/restart_helpers.lua`, so every case and the run say their time and the load. A spec that needs an editor that has entered (a write during startup interrupts nothing, so `spec/restart/write_chain_spec.lua` cannot show a chain stopping from `-c luafile`) runs itself again under `nvim -l` and passes the output and the verdict on, so the runner and `restart_parts_spec.sh` start it like the others.
+A restart spec (`spec/restart/`, one that starts real backends and kernels) gets its lines in the table of `run_all.sh` (a `jnv_restart_part` line, named as `jnv_restart_label` names it) instead of an `exit_spec` line, and builds its `case` with `H.part()` of `lib/restart/restart_helpers.lua`, so every case and the run say their time and the load. A spec that needs an editor that has entered (a write during startup interrupts nothing, so `spec/restart/write_chain_spec.lua` cannot show a chain stopping from `-c luafile`) runs itself again under `nvim -l` and passes the output and the verdict on, so the runner and `restart_parts_spec.sh` start it like the others.
 
-A restart spec that runs long gets boundary words in `jnv_restart_bounds` of `lib/restart/restart_parts.sh` (the first word of the case a new part starts at): each part is a section of its own with the whole hang guard, and one more section checks that the parts ran every case the spec lists. A case too long for a part becomes one case per round; no case moves to another file for its time.
+A restart spec that runs long gets boundary words in `jnv_restart_bounds` of `lib/restart/restart_parts.sh` (the first word of the case a new part starts at): each part is a line of the table and a section of its own with the whole hang guard, which also checks that it ran as many cases as it lists, and one more line (`jnv_restart_count`) checks that the parts' lists take every case the spec lists once. A new word needs its line in the table. A case too long for a part becomes one case per round; no case moves to another file for its time.
 
-`spec/restart/restart_parts_spec.sh` checks the words and the wiring: the parts of each spec take every case once, in order, a word no case has fails its part, every restart spec says each case's time and its part line, a case of `restart_spec` that raises fails and the next one starts clean (I3's one-round cases too), `run_all.sh` runs every restart spec through `jnv_restart_run`, and the runner gives each part its words and its section.
+`spec/restart/restart_parts_spec.sh` checks the words and the wiring: the parts of each spec take every case once, in order, a word no case has fails its part, every restart spec says each case's time and its part line, a case of `restart_spec` that raises fails and the next one starts clean (I3's one-round cases too), `run_all.sh`'s table holds exactly one line per part of every restart spec and one count line per spec in parts, and the commands give each part its words, its label and its count.
 
 A test under `container/` needs a Linux container, so rule R7 does not ask `run_all.sh` to run it, and rule R4 does not ask it to source the per-run env. Such a test is a release check, run by hand: `bash tests/container/remote/remote_container.sh` drives the remote save and the exit names of a remote backend against a real sshd in a container (it says `REMOTE CONTAINER: ALL OK`, or what failed, and needs docker and a backend cross-built for the container's architecture). Its headless spec, `spec/remote/remote_container_spec.lua`, cannot run without the container, so `run_all.sh` only checks that the script and the spec parse.
 
@@ -154,9 +155,24 @@ From `tests/spec/<area>/` or `tests/screen/<area>/` that is two folders up:
 source "$(dirname "$0")/../../lib/suite/test_env.sh"
 ```
 
+## The image tests
+
+The image pipeline is proved at four levels, each its own section of `run_all.sh`:
+
+| where | what |
+|---|---|
+| `core/native/tests/image_*.rs` and the unit tests of `core/native/src/image/` (`cargo test` section) | the engine: probe, fit, decode, resize, the three media, SVG limits and faces, large rasters, the budgets of `image_perf.rs` |
+| `tests/spec/outputs/image_*_spec.lua` | the editor on the real library with a simulated terminal: size, medium, storage, groups, animations, the open's stand-ins |
+| `tests/screen/outputs/image_*_screen.sh` | real Neovim in tmux, under the pixel harness (`tests/lib/vkitty/`) for the graphics ones, with the screen read back |
+| `tests/spec/outputs/image_measure.sh` | the measured budgets (chunking, tmux wrapping, a 5 MB PNG's UI-thread time and time to the screen, an off-screen GIF, the open of 40 and 160 plots, typing over a slow link, scrolling beside a GIF on 0.11) |
+
+`image_measure.sh` decides each figure by `tests/lib/vkitty/perfclock.py` (a run the host disturbed is undecided and runs again, a limit is never relaxed). Its `open_time` case also decides on what the CPU was doing: `image_measure.py open-rule-check` runs the rule on made-up sessions first, and each real session prints a line with the efficiency-core time and the performance-core clock of its windows, so a figure is judged only on the sessions the CPU's state left clean. A check whose verdict is a duration never decides beside other sections: `tests/lib/outputs/timed_beside.lua` writes it to `JNV_SECTION_QUIET` and the runner runs the section again alone; `image_measure.sh` asks at once. `tests/spec/suite/image_beside_spec.sh` proves that, with `JNV_IMAGE_FORCE_OVER=1` (which only it sets) making every timed check read as over its limit.
+
 ## Helpers and data
 
 A helper that tests source, import or run goes to `lib/<area>/`. Data goes to `fixtures/<topic>/`. Neither is wired into `run_all.sh`: the tests that use them are.
+
+The pinned LazyVim config (`fixtures/lazyvim/`) is installed once by `lib/open/lazyvim.sh` and then used read-only and offline. A test sources the script and calls `jnv_lazyvim_home`, which installs it into `${JNV_LAZYVIM_DIR:-tests/.tmp/lazyvim}/<hash of the fixture>` on the first call (the network is used then) and sets `JNV_LAZYVIM_HOME`; a later call takes the home at once only when it is whole where it is (its `.complete` names the path it was made at, every plugin has its `.git`, every mason tool resolves, blink.cmp has its library), so a home copied or moved from another place, or missing a part, is installed again; a test points `XDG_CONFIG_HOME` at its `config` and `XDG_DATA_HOME` at its `data`. `bash tests/lib/open/lazyvim.sh check` installs it if needed and starts a real Neovim on it. `tests/.tmp/` is git-ignored scratch: delete it to reclaim the space.
 
 ## Rust tests
 
@@ -185,4 +201,12 @@ The audit first runs its rules on made-up trees, so it cannot pass by going blin
 
 ```bash
 python3 -I tests/audit/module_names_audit.py
+```
+
+## The image docs audit
+
+`tests/audit/image_docs_audit.py` runs as the suite's `image docs audit` section. It ties the README's sentences about images to the code they describe, so a change on either side fails it: D1 nothing names the tools the image pipeline replaced (an image converter, a character-art program) but the old name of the text renderer (one line of the README and the lines of the Lua that map it) and the tests that prove no such process starts; D2 each image option of the README's configuration block shows the default `init.lua` gives it, and the `:JupynvimImageMode` row lists the modes the command takes; D3 every `:Jupynvim` command the README names is created by the plugin; D4 each claim (a type, a number, a medium, a font, a limit) is stated in the README and true of a line of the code; D5 the sentences the old pipeline made true are gone; D6 the README has no em or en dash; D7 the backend's `kitty_*` methods and the Lua frontend's calls of them are the same set; D8 a string the README quotes exactly is the one the code makes, computed from the code: the line shown in place of an image without libjupynvim for the type each quote names, the names of the shared-memory objects and files with their numbers in hex, every `stdpath()` path (or a folder of one), written `stdpath("k")/a/b` or as Lua, built by the plugin's Lua in one expression or in steps (a folder kept in a local or a field, or returned by a function of the same or another module, and joined later; `vim.fs.joinpath`; `string.format`), and every `JUPYNVIM_` variable, read by a file of code (any crate, script or Lua file; a comment or a doc does not count). Like the layout audit it reads the root `.gitignore`'s folders as not part of the tree, and it runs its rules on made-up trees first (`--self-test` stops there):
+
+```bash
+python3 -I tests/audit/image_docs_audit.py
 ```

@@ -36,7 +36,7 @@
 # It also fails when an escape sequence was cut (Neovim 0.12+;
 # tests/lib/stream/escape_scan.py).
 #
-# Needs tmux and ImageMagick 7 (the gif). JNV_STREAM_NVIM=/path/to/nvim runs
+# Needs tmux and a python3 with Pillow (make_gif.py makes the gif). JNV_STREAM_NVIM=/path/to/nvim runs
 # another Neovim (0.11 has no in-order writer: there the cut count is only
 # printed).
 set -u
@@ -44,8 +44,9 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_edge: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
+source "$(dirname "$0")/../../lib/vkitty/python.sh"
+GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_edge: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
-command -v magick >/dev/null || { echo "SKIP stream_edge: no ImageMagick 7 (magick)"; exit 0; }
 UI_SEND=""
 "$NVIM_BIN" --headless -u NONE -c 'lua io.stdout:write(vim.api.nvim_ui_send and "y" or "n")' -c 'qa!' 2>/dev/null \
   | grep -q y && UI_SEND=1
@@ -56,11 +57,8 @@ jnv_on_exit cleanup
 mkdir -p "$WORK/state"
 
 # 16 frames at 80 ms
-( cd "$WORK" && for i in $(seq 0 15); do
-    magick -size 480x320 gradient:'#1e3050-#402060' -fill "rgb($((i * 15)),200,$((240 - i * 15)))" \
-      -draw "circle $((40 + i * 25)),160 $((40 + i * 25)),110" "f_$(printf %02d "$i").png" || exit 1
-  done && magick -delay 8 -loop 0 f_*.png anim.gif ) \
-  || { echo "FAIL stream_edge: ImageMagick could not make the gif"; exit 1; }
+"$GIFPY" -I -B "$ROOT/tests/lib/outputs/make_gif.py" "$WORK/anim.gif" 480 320 16 8 \
+  || { echo "FAIL stream_edge: make_gif.py could not make the gif"; exit 1; }
 
 python3 -I - "$WORK" <<'PY'
 import base64, json, os, sys
@@ -85,7 +83,9 @@ cat > "$WORK/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
 vim.o.termguicolors = true
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
+-- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
+require("jupynvim.notebook.image")._anim_mode = "replace"
 local I = require("jupynvim.notebook.image")
 local function put(name, v) local f = io.open("$WORK/" .. name, "w"); f:write(v); f:close() end
 -- __float(): the notebook in a floating window with a rounded border, the

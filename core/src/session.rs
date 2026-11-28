@@ -9,6 +9,7 @@ use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock as AsyncRwLock;
 
@@ -65,13 +66,40 @@ impl From<&Cell> for CellSnapshot {
     }
 }
 
+/// Where the output of one script run goes (`execute_code`): the run's id
+/// on the frontend and what is known of its end. See `Session::exec_event`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecRoute {
+    pub exec_id: String,
+    /// The execution count, from execute_input, execute_result or the reply.
+    pub count: Option<u64>,
+    /// The status of the shell reply (`ok`, `error`, `aborted`) once it came.
+    pub reply: Option<String>,
+    /// iopub `status: idle` of the request came.
+    pub idle: bool,
+}
+
 pub struct Session {
     pub id: String,
+    /// The notebook's file, or for a kernel-only session the directory its
+    /// kernel runs in (see `dir`).
     pub path: PathBuf,
+    /// A session that is only a kernel: no notebook file to read or save, no
+    /// cell ever runs on it. Its runs are routed by `msg_to_exec`.
+    pub kernel_only: bool,
     pub notebook: RwLock<Notebook>,
     pub kernel: AsyncRwLock<Option<Kernel>>,
     /// Map msg_id → cell_id, so iopub events route to a cell
     pub msg_to_cell: DashMap<String, String>,
+    /// Map msg_id → script run (`execute_code`): the events of such a request
+    /// reach the frontend as `code_event`s and never touch the notebook. An
+    /// entry goes when its run is done and when the kernel is retired.
+    pub msg_to_exec: DashMap<String, ExecRoute>,
+    /// What the kernel is doing as the frontend was last told (`busy`,
+    /// `idle`), or `none` while the session has no kernel. Changed only under
+    /// the `kernel_gen` lock or the kernel slot's write lock, so the notes
+    /// of a change reach the frontend in the order of the changes.
+    pub kernel_state: parking_lot::Mutex<String>,
     /// Cells with a clear_output(wait=True) not applied yet. Per the Jupyter
     /// messaging spec the clear happens when the next output arrives, which
     /// is what lets a live-updating loop replace its frame instead of
@@ -79,6 +107,13 @@ pub struct Session {
     pub clear_pending: DashMap<String, ()>,
     /// The widget models of the current kernel (see widgets.rs).
     pub widgets: crate::widgets::Widgets,
+    /// Set by `close` before it takes the kernel: a kernel start still in
+    /// flight stops its kernel instead of installing it (see launch_into).
+    pub closed: AtomicBool,
+    /// The number of the newest kernel start of this session. A start whose
+    /// number is no longer the newest stops its kernel instead of installing
+    /// it, so two starts in flight leave one kernel, never an orphan.
+    pub start_gen: AtomicU64,
     /// The generation of the session's kernel: one more for every kernel
     /// that goes in and for every stop. An event pump sends cell events only
     /// while its kernel's generation is the current one, checked and sent
@@ -92,7 +127,8 @@ pub struct Session {
     /// reply and waits for nothing but the call ahead of it, so a save never
     /// waits behind a run. See `Server::turn_of`.
     pub doc_line: Line,
-    /// The line of the calls that run code: execute and execute_silent. Each
+    /// The line of the calls that run code: execute, execute_silent and
+    /// execute_code (a script's run on the session's kernel). Each
     /// is done when its message is handed to the shell channel and the reply
     /// is queued; it may wait on `kernel` while a kernel is replaced (up to
     /// 5 s in Kernel::kill), which is why runs are a line apart from the
@@ -149,11 +185,16 @@ impl Session {
         Arc::new(Self {
             id,
             path,
+            kernel_only: false,
             notebook: RwLock::new(nb),
             kernel: AsyncRwLock::new(None),
             msg_to_cell: DashMap::new(),
+            msg_to_exec: DashMap::new(),
+            kernel_state: parking_lot::Mutex::new("none".into()),
             clear_pending: DashMap::new(),
             widgets,
+            closed: AtomicBool::new(false),
+            start_gen: AtomicU64::new(0),
             kernel_gen: parking_lot::Mutex::new(0),
             doc_line: Line::default(),
             run_line: Line::default(),
@@ -166,6 +207,14 @@ impl Session {
         } else {
             Notebook::empty()
         };
+        Self::open_with(id, path, nb)
+    }
+
+    /// A session of the notebook `nb`, which `path` holds (or will): what
+    /// `open` does once the notebook is read. The open that skims the file
+    /// (`Notebook::read_lazy`) comes here with a model whose stand-in images
+    /// are tokens; nothing here reads those.
+    pub fn open_with(id: String, path: PathBuf, nb: Notebook) -> Result<Arc<Self>> {
         Ok(Self::build(id, path, nb))
     }
 
@@ -175,13 +224,68 @@ impl Session {
         Self::build(id, path, nb)
     }
 
+    /// A session that is only a kernel, for scripts: it runs code in `dir`
+    /// and has no notebook file. The notebook it holds is empty and has no
+    /// metadata, so the kernel's language and name come from the start
+    /// request, never from a notebook's.
+    pub fn kernel_only(id: String, dir: PathBuf) -> Arc<Self> {
+        let mut nb = Notebook::empty();
+        nb.metadata = json!({});
+        Arc::new(Self {
+            id,
+            path: dir,
+            kernel_only: true,
+            notebook: RwLock::new(nb),
+            kernel: AsyncRwLock::new(None),
+            msg_to_cell: DashMap::new(),
+            msg_to_exec: DashMap::new(),
+            kernel_state: parking_lot::Mutex::new("none".into()),
+            clear_pending: DashMap::new(),
+            widgets: Widgets::default(),
+            closed: AtomicBool::new(false),
+            start_gen: AtomicU64::new(0),
+            kernel_gen: parking_lot::Mutex::new(0),
+            doc_line: Line::default(),
+            run_line: Line::default(),
+        })
+    }
+
+    /// The directory the session's kernel runs in and its project is looked
+    /// up from: a notebook's own directory, or the one a kernel-only session
+    /// was opened on.
+    pub fn dir(&self) -> Option<&Path> {
+        if self.kernel_only {
+            Some(&self.path)
+        } else {
+            self.path.parent()
+        }
+    }
+
+    /// Begins a kernel start: its number, which is the newest from now on.
+    pub fn next_start(&self) -> u64 {
+        self.start_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The number of the newest kernel start (0: none began).
+    pub fn current_start(&self) -> u64 {
+        self.start_gen.load(Ordering::SeqCst)
+    }
+
     /// Moves the kernel generation on (see `kernel_gen`) and returns the new
     /// one: the kernel being stopped, replaced or found dead sends no more
     /// cell events.
     pub fn retire_kernel(&self) -> u64 {
         let mut g = self.kernel_gen.lock();
-        *g += 1;
+        self.retire_locked(&mut g);
         *g
+    }
+
+    /// `retire_kernel`'s step for a caller that holds the generation lock
+    /// already. The script runs of the kernel go with it: its late events are
+    /// not routed to a run any more.
+    pub fn retire_locked(&self, generation: &mut u64) {
+        *generation += 1;
+        self.msg_to_exec.clear();
     }
 
     /// The event pump's widget step, run before the cell path for every kernel
@@ -241,6 +345,58 @@ impl Session {
             nbformat_minor: nb.nbformat_minor,
             widgets,
         }
+    }
+
+    /// The snapshot an `open` with stand-ins answers (D31): `snapshot`'s
+    /// members in its order, as JSON built here by reference, with each image
+    /// member of an output as its stand-in (notebook/lazy.rs). No image
+    /// string is copied; every other string once. Returns the number of
+    /// stand-ins too. The open itself takes the model's lock first and calls
+    /// `snapshot_lazy_of`; this one, over a model that holds no token, is what
+    /// the tests compare it with.
+    #[cfg(test)]
+    pub fn snapshot_lazy(&self) -> (Value, usize) {
+        // The store is read and released before the notebook is taken.
+        let widgets = self.widgets.store.lock().models_json();
+        let nb = self.notebook.read();
+        self.snapshot_lazy_of(&nb, widgets, None)
+    }
+
+    /// `snapshot_lazy` of the notebook `nb` (the session's, held by the
+    /// caller) and the store's `widgets`. `pending`: the model's tokens of an
+    /// open that skimmed the file, each made a stand-in from its head.
+    pub fn snapshot_lazy_of(&self, nb: &Notebook, widgets: Vec<Value>, pending: Option<&crate::notebook::Pending>) -> (Value, usize) {
+        let mut n = 0;
+        let cells = nb
+            .cells
+            .iter()
+            .map(|c| {
+                let mut m = serde_json::Map::new();
+                m.insert("id".into(), Value::String(c.id.clone()));
+                m.insert("cell_type".into(), Value::String(c.cell_type.as_str().to_string()));
+                m.insert("source".into(), Value::String(c.source.clone()));
+                m.insert("execution_count".into(), c.execution_count.map_or(Value::Null, Value::from));
+                let outputs = crate::notebook::lazy::lazy_outputs_with(&c.id, &c.outputs, pending);
+                n += crate::notebook::lazy::count_stand_ins(&outputs);
+                m.insert("outputs".into(), Value::Array(outputs));
+                m.insert("metadata".into(), c.metadata.clone());
+                // as CellSnapshot: the fields the editor did not name, only when there are some
+                if !c.extra.is_empty() {
+                    m.insert("extra".into(), Value::Object(c.extra.clone()));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        let mut snap = serde_json::Map::new();
+        snap.insert("id".into(), Value::String(self.id.clone()));
+        snap.insert("path".into(), Value::String(self.path.to_string_lossy().to_string()));
+        snap.insert("cells".into(), Value::Array(cells));
+        snap.insert("kernel_name".into(), nb.kernel_name().map_or(Value::Null, Value::String));
+        snap.insert("metadata".into(), nb.metadata.clone());
+        snap.insert("nbformat".into(), Value::from(nb.nbformat));
+        snap.insert("nbformat_minor".into(), Value::from(nb.nbformat_minor));
+        snap.insert("widgets".into(), Value::Array(widgets));
+        (Value::Object(snap), n)
     }
 
     pub fn cell_index(&self, cell_id: &str) -> Option<usize> {
@@ -337,6 +493,9 @@ impl Session {
     /// The written metadata is a copy: the notebook keeps what it loaded, and
     /// the store stays the only copy of the widget state.
     fn write_to(&self, path: &Path) -> Result<()> {
+        if self.kernel_only {
+            return Err(anyhow!("a kernel session has no notebook file"));
+        }
         const ROUNDS: usize = 3;
         let mut round = 0;
         loop {
@@ -442,6 +601,102 @@ impl Session {
 
     pub fn save_to(&self, path: &PathBuf) -> Result<()> {
         self.write_to(path)
+    }
+
+    /// The kernel event of a script run (see `msg_to_exec`): None unless its
+    /// parent request is routed to a run, else the run's id and what the
+    /// frontend is told, in order. Shaped as `apply_event`'s payloads:
+    /// stream, display_data, execute_result, error, clear_output and
+    /// update_display_data. execute_input, a status and the reply tell
+    /// nothing by themselves; they build up the run's end. With the reply in
+    /// and the iopub idle too (in either order), or an aborted reply (no idle
+    /// is waited for), the run is over: its route goes and a `done` payload
+    /// (`status` of the reply, `execution_count`) comes last. The notebook is
+    /// never touched, and neither is a cell's run (those parents are not
+    /// routed here). A routed event always gives Some, so the caller knows
+    /// the run took it even when nothing is to be sent.
+    pub fn exec_event(&self, ev: &KernelEvent) -> Option<(String, Vec<Value>)> {
+        let parent = match ev {
+            // Widget comm traffic belongs to the widget store, and the exit
+            // marker to the event pump.
+            KernelEvent::CommOpen { .. } | KernelEvent::CommMsg { .. } | KernelEvent::CommClose { .. } | KernelEvent::Exited => {
+                return None
+            }
+            KernelEvent::Stream { parent_msg_id, .. }
+            | KernelEvent::DisplayData { parent_msg_id, .. }
+            | KernelEvent::ExecuteResult { parent_msg_id, .. }
+            | KernelEvent::Error { parent_msg_id, .. }
+            | KernelEvent::Status { parent_msg_id, .. }
+            | KernelEvent::ExecuteInput { parent_msg_id, .. }
+            | KernelEvent::ExecuteReply { parent_msg_id, .. }
+            | KernelEvent::UpdateDisplayData { parent_msg_id, .. }
+            | KernelEvent::ClearOutput { parent_msg_id, .. }
+            | KernelEvent::KernelInfo { parent_msg_id, .. } => parent_msg_id.as_deref()?,
+        };
+        let mut route = self.msg_to_exec.get_mut(parent)?;
+        let mut out = Vec::new();
+        match ev {
+            KernelEvent::Stream { name, text, .. } => {
+                out.push(json!({ "kind": "stream", "name": name, "text": text }));
+            }
+            KernelEvent::DisplayData { data, metadata, transient, .. } => {
+                out.push(json!({ "kind": "display_data", "data": data, "metadata": metadata,
+                                 "transient": transient }));
+            }
+            KernelEvent::ExecuteResult { execution_count, data, metadata, .. } => {
+                route.count = Some(*execution_count);
+                out.push(json!({ "kind": "execute_result", "execution_count": execution_count,
+                                 "data": data, "metadata": metadata }));
+            }
+            KernelEvent::Error { ename, evalue, traceback, .. } => {
+                out.push(json!({ "kind": "error", "ename": ename, "evalue": evalue,
+                                 "traceback": traceback }));
+            }
+            KernelEvent::ClearOutput { wait, .. } => {
+                out.push(json!({ "kind": "clear_output", "wait": wait }));
+            }
+            KernelEvent::UpdateDisplayData { data, metadata, transient, .. } => {
+                // An update with no display id can reach no output (as in
+                // apply_event): nothing is told.
+                if let Some(display_id) = transient.get("display_id").and_then(|v| v.as_str()) {
+                    out.push(json!({ "kind": "update_display_data", "display_id": display_id,
+                                     "data": data, "metadata": metadata }));
+                }
+            }
+            KernelEvent::ExecuteInput { execution_count, .. } => {
+                route.count = Some(*execution_count);
+            }
+            KernelEvent::Status { execution_state, .. } => {
+                if execution_state == "idle" {
+                    route.idle = true;
+                }
+            }
+            KernelEvent::ExecuteReply { status, execution_count, .. } => {
+                // Older kernels say `abort` where the protocol says `aborted`.
+                route.reply = Some(if status == "abort" { "aborted".to_string() } else { status.clone() });
+                if *execution_count > 0 {
+                    route.count = Some(*execution_count);
+                }
+            }
+            // never sent with an execute request as its parent; taken, not told
+            KernelEvent::KernelInfo { .. } => {}
+            KernelEvent::CommOpen { .. } | KernelEvent::CommMsg { .. } | KernelEvent::CommClose { .. } | KernelEvent::Exited => {
+                return None
+            }
+        }
+        let exec_id = route.exec_id.clone();
+        let finished = match route.reply.as_deref() {
+            Some("aborted") => true,
+            Some(_) => route.idle,
+            None => false,
+        };
+        if finished {
+            let done = json!({ "kind": "done", "status": route.reply, "execution_count": route.count });
+            drop(route);
+            self.msg_to_exec.remove(parent);
+            out.push(done);
+        }
+        Some((exec_id, out))
     }
 
     /// Apply a kernel event to notebook state (mutate cell outputs, exec count).
@@ -808,17 +1063,34 @@ mod tests {
         let s = Session {
             id: "s1".into(),
             path: std::env::temp_dir().join("jupynvim-test.ipynb"),
+            kernel_only: false,
             notebook: RwLock::new(nb),
             kernel: AsyncRwLock::new(None),
             msg_to_cell: DashMap::new(),
+            msg_to_exec: DashMap::new(),
+            kernel_state: parking_lot::Mutex::new("none".into()),
             clear_pending: DashMap::new(),
             widgets: Default::default(),
+            closed: AtomicBool::new(false),
+            start_gen: AtomicU64::new(0),
             kernel_gen: parking_lot::Mutex::new(0),
             doc_line: Line::default(),
             run_line: Line::default(),
         };
         s.msg_to_cell.insert("msg1".into(), cell_id.clone());
         (s, cell_id)
+    }
+
+    #[test]
+    fn kernel_starts_are_numbered_and_only_the_newest_is_current() {
+        let (s, _) = session_with_one_code_cell();
+        assert_eq!(s.current_start(), 0);
+        let first = s.next_start();
+        assert_eq!((first, s.current_start()), (1, 1));
+        let second = s.next_start();
+        assert_eq!((second, s.current_start()), (2, 2));
+        assert_ne!(first, s.current_start(), "the first start is no longer the newest");
+        assert!(!s.closed.load(Ordering::SeqCst));
     }
 
     fn execution(s: &Session, cell_id: &str) -> Value {
@@ -1907,5 +2179,318 @@ mod tests {
         let outs = outputs(&s, &cid);
         assert_eq!(outs.len(), 1, "{outs:?}");
         assert_eq!(outs[0]["text"], json!("z"));
+    }
+
+    // ---- kernel-only sessions and script runs (exec_event) ----
+
+    /// A fresh run routed from "r1" to the frontend's "e1" on a session with a
+    /// cell run of its own ("msg1").
+    fn session_with_a_run() -> (Session, String) {
+        let (s, cell_id) = session_with_one_code_cell();
+        s.msg_to_exec.insert(
+            "r1".into(),
+            ExecRoute { exec_id: "e1".into(), count: None, reply: None, idle: false },
+        );
+        (s, cell_id)
+    }
+
+    fn route_of(s: &Session, parent: &str) -> Option<ExecRoute> {
+        s.msg_to_exec.get(parent).map(|r| r.clone())
+    }
+
+    fn run_stream(text: &str) -> KernelEvent {
+        stream_event("r1", text)
+    }
+
+    fn run_status(state: &str) -> KernelEvent {
+        KernelEvent::Status { parent_msg_id: Some("r1".into()), execution_state: state.into() }
+    }
+
+    fn run_reply(status: &str, count: u64) -> KernelEvent {
+        KernelEvent::ExecuteReply {
+            parent_msg_id: Some("r1".into()),
+            status: status.into(),
+            execution_count: count,
+        }
+    }
+
+    fn run_input(count: u64) -> KernelEvent {
+        KernelEvent::ExecuteInput { parent_msg_id: Some("r1".into()), execution_count: count, code: "x".into() }
+    }
+
+    #[test]
+    fn dir_is_the_notebooks_directory_or_the_kernel_sessions_own() {
+        let nb = Session::open("n".into(), PathBuf::from("/proj/sub/a.ipynb")).unwrap();
+        assert_eq!(nb.dir(), Some(Path::new("/proj/sub")), "a notebook runs next to its file");
+        assert!(!nb.kernel_only);
+        let k = Session::kernel_only("k".into(), PathBuf::from("/proj/sub"));
+        assert_eq!(k.dir(), Some(Path::new("/proj/sub")), "a kernel session runs in its directory");
+        assert!(k.kernel_only);
+        assert_eq!(k.path, Path::new("/proj/sub"));
+        assert_eq!(k.kernel_state.lock().as_str(), "none", "no kernel is in yet");
+        assert_eq!(nb.kernel_state.lock().as_str(), "none");
+    }
+
+    #[test]
+    fn a_kernel_session_holds_no_notebook_metadata() {
+        // so the language of a start request, not a notebook's python, picks the kernel
+        let k = Session::kernel_only("k".into(), PathBuf::from("/proj"));
+        let nb = k.notebook.read();
+        assert_eq!(nb.kernel_language(), None);
+        assert_eq!(nb.kernel_name(), None);
+    }
+
+    #[test]
+    fn a_kernel_session_has_no_notebook_file_to_save() {
+        let dir = std::env::temp_dir().join(format!("jupynvim-kernel-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let k = Session::kernel_only("k".into(), dir.clone());
+        let err = k.save().expect_err("save of a kernel session must refuse").to_string();
+        assert_eq!(err, "a kernel session has no notebook file");
+        let target = dir.join("x.ipynb");
+        let err = k.save_to(&target).expect_err("save_to of a kernel session must refuse").to_string();
+        assert_eq!(err, "a kernel session has no notebook file");
+        assert!(!target.exists(), "save_to wrote a file");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "something was written into the directory");
+        assert!(dir.is_dir(), "the directory itself was replaced by a file");
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn retire_kernel_ends_the_script_runs() {
+        let (s, _) = session_with_a_run();
+        s.msg_to_exec.insert(
+            "r2".into(),
+            ExecRoute { exec_id: "e2".into(), count: None, reply: None, idle: false },
+        );
+        let before = *s.kernel_gen.lock();
+        let gen = s.retire_kernel();
+        assert_eq!(gen, before + 1);
+        assert!(s.msg_to_exec.is_empty(), "a run of the retired kernel is still routed");
+        assert!(s.exec_event(&run_stream("late\n")).is_none(), "a late event of a retired kernel found its run");
+        assert!(s.msg_to_cell.contains_key("msg1"), "a cell's route is not the runs' to clear");
+    }
+
+    /// F1: what each kind of kernel event does on a run's route: the payloads
+    /// the frontend is told and what the route keeps.
+    #[test]
+    fn exec_event_tells_each_kind_of_event_of_a_run() {
+        let route = |count: Option<u64>, reply: Option<&str>, idle: bool| {
+            Some(ExecRoute { exec_id: "e1".into(), count, reply: reply.map(String::from), idle })
+        };
+        let mime = json!({ "text/plain": "<Fig>", "image/png": "AAAA" });
+        let transient = json!({ "display_id": "d1" });
+        let cases: Vec<(&str, KernelEvent, Vec<Value>, Option<ExecRoute>)> = vec![
+            ("stream", run_stream("hi\n"),
+             vec![json!({"kind": "stream", "name": "stdout", "text": "hi\n"})],
+             route(None, None, false)),
+            ("display_data", KernelEvent::DisplayData {
+                msg_id: "d".into(), parent_msg_id: Some("r1".into()),
+                data: mime.clone(), metadata: json!({"a": 1}), transient: transient.clone(),
+            }, vec![json!({"kind": "display_data", "data": mime, "metadata": {"a": 1}, "transient": transient})],
+             route(None, None, false)),
+            ("display_data without a handle", KernelEvent::DisplayData {
+                msg_id: "d".into(), parent_msg_id: Some("r1".into()),
+                data: json!({"text/plain": "x"}), metadata: json!({}), transient: json!({}),
+            }, vec![json!({"kind": "display_data", "data": {"text/plain": "x"}, "metadata": {}, "transient": {}})],
+             route(None, None, false)),
+            ("execute_result", KernelEvent::ExecuteResult {
+                msg_id: "x".into(), parent_msg_id: Some("r1".into()), execution_count: 7,
+                data: json!({"text/plain": "2"}), metadata: json!({}),
+            }, vec![json!({"kind": "execute_result", "execution_count": 7,
+                           "data": {"text/plain": "2"}, "metadata": {}})],
+             route(Some(7), None, false)),
+            ("error", KernelEvent::Error {
+                msg_id: "x".into(), parent_msg_id: Some("r1".into()), ename: "ZeroDivisionError".into(),
+                evalue: "division by zero".into(), traceback: vec!["tb1".into(), "tb2".into()],
+            }, vec![json!({"kind": "error", "ename": "ZeroDivisionError", "evalue": "division by zero",
+                           "traceback": ["tb1", "tb2"]})],
+             route(None, None, false)),
+            ("clear_output wait true", KernelEvent::ClearOutput { parent_msg_id: Some("r1".into()), wait: true },
+             vec![json!({"kind": "clear_output", "wait": true})], route(None, None, false)),
+            ("clear_output wait false", KernelEvent::ClearOutput { parent_msg_id: Some("r1".into()), wait: false },
+             vec![json!({"kind": "clear_output", "wait": false})], route(None, None, false)),
+            ("update_display_data", KernelEvent::UpdateDisplayData {
+                msg_id: "u".into(), parent_msg_id: Some("r1".into()),
+                data: json!({"text/plain": "new"}), metadata: json!({"m": 2}), transient: json!({"display_id": "d1"}),
+            }, vec![json!({"kind": "update_display_data", "display_id": "d1",
+                           "data": {"text/plain": "new"}, "metadata": {"m": 2}})],
+             route(None, None, false)),
+            ("update_display_data without an id", KernelEvent::UpdateDisplayData {
+                msg_id: "u".into(), parent_msg_id: Some("r1".into()),
+                data: json!({}), metadata: json!({}), transient: json!({}),
+            }, vec![], route(None, None, false)),
+            ("execute_input", run_input(3), vec![], route(Some(3), None, false)),
+            ("status busy", run_status("busy"), vec![], route(None, None, false)),
+            ("status starting", run_status("starting"), vec![], route(None, None, false)),
+            ("status idle", run_status("idle"), vec![], route(None, None, true)),
+            ("reply ok", run_reply("ok", 3), vec![], route(Some(3), Some("ok"), false)),
+            ("reply error", run_reply("error", 3), vec![], route(Some(3), Some("error"), false)),
+            ("reply ok without a count", run_reply("ok", 0), vec![], route(None, Some("ok"), false)),
+            ("kernel_info", KernelEvent::KernelInfo { parent_msg_id: Some("r1".into()), info: json!({}) },
+             vec![], route(None, None, false)),
+        ];
+        for (name, ev, want, after) in cases {
+            let (s, _) = session_with_a_run();
+            let got = s.exec_event(&ev).unwrap_or_else(|| panic!("{name}: the run did not take its event"));
+            assert_eq!(got.0, "e1", "{name}: wrong run");
+            assert_eq!(got.1, want, "{name}: wrong payloads");
+            assert_eq!(route_of(&s, "r1"), after, "{name}: wrong route afterwards");
+        }
+    }
+
+    /// F1: the replies that end a run by themselves, and the comm and
+    /// unrouted events a run never takes.
+    #[test]
+    fn exec_event_ends_a_run_at_an_aborted_reply_and_ignores_what_is_not_its_own() {
+        for status in ["aborted", "abort"] {
+            let (s, _) = session_with_a_run();
+            let (id, out) = s.exec_event(&run_reply(status, 0)).expect("the run takes its reply");
+            assert_eq!(id, "e1");
+            assert_eq!(
+                out,
+                vec![json!({"kind": "done", "status": "aborted", "execution_count": null})],
+                "{status}: an aborted run is done at its reply, with no idle and no count"
+            );
+            assert!(route_of(&s, "r1").is_none(), "{status}: the route outlived the run");
+        }
+        // an aborted reply after the idle, and after an input
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_status("idle")).unwrap();
+        let (_, out) = s.exec_event(&run_reply("aborted", 0)).unwrap();
+        assert_eq!(out, vec![json!({"kind": "done", "status": "aborted", "execution_count": null})]);
+
+        let (s, _) = session_with_a_run();
+        let comm = [
+            KernelEvent::CommOpen {
+                msg_id: "c".into(), parent_msg_id: Some("r1".into()), comm_id: "w".into(),
+                target_name: "jupyter.widget".into(), data: json!({}), metadata: json!({}), buffers: vec![],
+            },
+            KernelEvent::CommMsg {
+                msg_id: "c".into(), parent_msg_id: Some("r1".into()), comm_id: "w".into(),
+                data: json!({}), buffers: vec![],
+            },
+            KernelEvent::CommClose { parent_msg_id: Some("r1".into()), comm_id: "w".into(), data: json!({}) },
+        ];
+        for ev in &comm {
+            assert!(s.exec_event(ev).is_none(), "a comm event belongs to the widget store, not a run");
+        }
+        assert_eq!(route_of(&s, "r1").unwrap().reply, None, "a comm event changed the run");
+        // an event of another parent, and one with no parent at all
+        assert!(s.exec_event(&stream_event("unrouted", "x")).is_none());
+        let orphan = KernelEvent::Stream { msg_id: "o".into(), parent_msg_id: None, name: "stdout".into(), text: "x".into() };
+        assert!(s.exec_event(&orphan).is_none());
+        let status = KernelEvent::Status { parent_msg_id: None, execution_state: "idle".into() };
+        assert!(s.exec_event(&status).is_none());
+        assert_eq!(route_of(&s, "r1"), Some(ExecRoute { exec_id: "e1".into(), count: None, reply: None, idle: false }));
+    }
+
+    /// F1: the Jupyter completion rule, in both orders of the two messages
+    /// that end a request, and where the count comes from.
+    #[test]
+    fn a_run_is_done_when_both_its_reply_and_its_idle_came() {
+        let done = |status: &str, count: Value| json!({"kind": "done", "status": status, "execution_count": count});
+        // reply, then idle: done at the idle
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_status("busy")).unwrap();
+        s.exec_event(&run_input(4)).unwrap();
+        s.exec_event(&run_stream("a\n")).unwrap();
+        let (_, out) = s.exec_event(&run_reply("ok", 4)).unwrap();
+        assert!(out.is_empty(), "done before the idle came: {out:?}");
+        assert!(route_of(&s, "r1").is_some());
+        let (id, out) = s.exec_event(&run_status("idle")).unwrap();
+        assert_eq!((id.as_str(), out), ("e1", vec![done("ok", json!(4))]), "reply then idle");
+        assert!(route_of(&s, "r1").is_none(), "the route outlived the run");
+        assert!(s.exec_event(&run_stream("late\n")).is_none(), "an event after done found the run");
+        assert!(s.exec_event(&run_status("idle")).is_none(), "a second idle found the run");
+
+        // idle, then reply: done at the reply
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_input(5)).unwrap();
+        let (_, out) = s.exec_event(&run_status("idle")).unwrap();
+        assert!(out.is_empty(), "done before the reply came: {out:?}");
+        let (_, out) = s.exec_event(&run_reply("ok", 5)).unwrap();
+        assert_eq!(out, vec![done("ok", json!(5))], "idle then reply");
+        assert!(route_of(&s, "r1").is_none());
+
+        // the count: from the reply alone (no input), from the result alone,
+        // from the input when the reply has none, and none at all
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_status("idle")).unwrap();
+        let (_, out) = s.exec_event(&run_reply("ok", 9)).unwrap();
+        assert_eq!(out, vec![done("ok", json!(9))], "count from the reply");
+
+        let (s, _) = session_with_a_run();
+        s.exec_event(&KernelEvent::ExecuteResult {
+            msg_id: "x".into(), parent_msg_id: Some("r1".into()), execution_count: 12,
+            data: json!({}), metadata: json!({}),
+        }).unwrap();
+        s.exec_event(&run_status("idle")).unwrap();
+        let (_, out) = s.exec_event(&run_reply("ok", 0)).unwrap();
+        assert_eq!(out, vec![done("ok", json!(12))], "count from the result");
+
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_input(6)).unwrap();
+        s.exec_event(&run_status("idle")).unwrap();
+        let (_, out) = s.exec_event(&run_reply("error", 0)).unwrap();
+        assert_eq!(out, vec![done("error", json!(6))], "an error reply keeps the input's count");
+
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_status("idle")).unwrap();
+        let (_, out) = s.exec_event(&run_reply("ok", 0)).unwrap();
+        assert_eq!(out, vec![done("ok", Value::Null)], "a silent run has no count");
+
+        // a run whose last output comes with the idle's batch: the output is
+        // told before done, since done is always last
+        let (s, _) = session_with_a_run();
+        s.exec_event(&run_reply("ok", 2)).unwrap();
+        s.exec_event(&run_stream("last\n")).unwrap();
+        let (_, out) = s.exec_event(&run_status("idle")).unwrap();
+        assert_eq!(out, vec![done("ok", json!(2))]);
+    }
+
+    #[test]
+    fn the_runs_are_independent_and_never_touch_the_notebook() {
+        let (s, cell_id) = session_with_a_run();
+        s.msg_to_exec.insert(
+            "r2".into(),
+            ExecRoute { exec_id: "e2".into(), count: None, reply: None, idle: false },
+        );
+        let before = serde_json::to_value(s.snapshot()).unwrap();
+        let events = [
+            run_input(1), run_stream("a\n"), run_status("busy"),
+            KernelEvent::DisplayData {
+                msg_id: "d".into(), parent_msg_id: Some("r1".into()), data: json!({"image/png": "AAAA"}),
+                metadata: json!({}), transient: json!({"display_id": "d1"}),
+            },
+            KernelEvent::UpdateDisplayData {
+                msg_id: "u".into(), parent_msg_id: Some("r1".into()), data: json!({"image/png": "BBBB"}),
+                metadata: json!({}), transient: json!({"display_id": "d1"}),
+            },
+            KernelEvent::ClearOutput { parent_msg_id: Some("r1".into()), wait: false },
+            KernelEvent::ClearOutput { parent_msg_id: Some("r1".into()), wait: true },
+            run_reply("ok", 1), run_status("idle"),
+        ];
+        for ev in &events {
+            assert!(s.exec_event(ev).is_some(), "a routed event was not taken: {ev:?}");
+            assert!(s.apply_event(ev).is_none(), "a run's event reached the notebook path: {ev:?}");
+        }
+        assert_eq!(serde_json::to_value(s.snapshot()).unwrap(), before, "a run changed the notebook");
+        assert!(s.clear_pending.is_empty(), "a run's clear_output(wait) set a cell's pending clear");
+        assert_eq!(route_of(&s, "r2").unwrap().exec_id, "e2", "another run's route changed");
+        assert!(route_of(&s, "r1").is_none());
+        let _ = cell_id;
+    }
+
+    #[test]
+    fn a_cells_request_is_the_notebooks_and_not_a_runs() {
+        let (s, cell_id) = session_with_a_run();
+        let ev = stream_event("msg1", "cell out\n");
+        assert!(s.exec_event(&ev).is_none(), "a cell's output was taken by the run path");
+        let (id, payload) = s.apply_event(&ev).expect("the cell takes its own output");
+        assert_eq!(id, cell_id);
+        assert_eq!(payload["kind"], "stream");
+        assert_eq!(outputs(&s, &cell_id)[0]["text"], "cell out\n");
+        assert_eq!(route_of(&s, "r1"), Some(ExecRoute { exec_id: "e1".into(), count: None, reply: None, idle: false }));
     }
 }

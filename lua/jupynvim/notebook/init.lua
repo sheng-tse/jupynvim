@@ -16,6 +16,8 @@ local M = {}
 -- The widget mirror (notebook/widgets.lua). That module requires this one only
 -- when it is called, so this require at load time is safe.
 local Widgets = require("jupynvim.notebook.widgets")
+-- The image types an output can carry, and what holds them (notebook/image.lua).
+local Image = require("jupynvim.notebook.image")
 
 -- The rows of an output's text and their colors (notebook/outtext.lua).
 local OT = require("jupynvim.notebook.outtext")
@@ -112,7 +114,7 @@ local function _out_key(cell)
       local tp, th = d["text/plain"], d["text/html"]
       p[#p + 1] = (type(tp) == "string" and #tp) or (type(tp) == "table" and #tp) or 0
       p[#p + 1] = (type(th) == "string" and #th) or (type(th) == "table" and #th) or 0
-      p[#p + 1] = (d["image/png"] or d["image/gif"] or d["image/jpeg"]) and 1 or 0
+      p[#p + 1] = Image.first_image(d) and 1 or 0
     end
     if o.traceback then p[#p + 1] = "t" .. #o.traceback end
   end
@@ -147,7 +149,7 @@ end
 local function result_text(o)
   local data = o.data or {}
   local text = _as_str(data["text/plain"])
-  if (data["image/png"] or data["image/gif"] or data["image/jpeg"])
+  if Image.first_image(data)
       and (text == "" or text:match("^<[Ff]igure ")
            or text:match("^<[%w._]+ object>$")
            or text:match("^<[%w._]+ object at 0x[%x]+>$")) then
@@ -168,6 +170,7 @@ M._result_text = result_text
 -- The rows of a text, joined: the Lua builder's, for code with no output to hang a record
 -- on. The cell builder and the widget views read records and never call this.
 M._strip_ansi = function(s) return table.concat(OT.rows(s), "\n") end
+M._out_key = _out_key
 
 -- A row of output text that holds a data URI shows a marker in its place: base64 in
 -- the buffer lags the editor even off screen. Returns the row and
@@ -508,7 +511,7 @@ local function stand_in(cell)
   local imgs = 0
   for _, o in ipairs(cell.outputs or {}) do
     local d = (o.output_type == "execute_result" or o.output_type == "display_data") and o.data
-    if d and (d["image/png"] or d["image/gif"] or d["image/jpeg"]) then imgs = imgs + 1 end
+    if d and Image.first_image(d) then imgs = imgs + 1 end
   end
   local what = {}
   if imgs > 0 then what[#what + 1] = imgs .. (imgs == 1 and " image" or " images") end
@@ -793,33 +796,41 @@ function M.language_label(nb)
   return M.language_name(nb.kernel_language) or (type(meta) == "table" and meta.label) or "Python"
 end
 
--- Clean base64 image data once, when an output enters the model, so render
--- (which runs per keystroke) never rescans or rejoins it. The backend keeps
--- its own copy of every output for saving, so the .ipynb is untouched.
-local B64_IMAGE = { "image/png", "image/jpeg", "image/gif" }
--- The same three types are listed twice more: B64_IMAGE in ipynb.lua (a set;
--- the Lua writer keeps the file's form of these values) and in
--- core/src/notebook/fileform.rs (the backend's restore). A test keeps the lists equal.
-M._B64_IMAGE = B64_IMAGE
--- Whether v is a list of strings (and nothing else in it).
-local function string_list(v)
-  local n = 0
-  for k, x in pairs(v) do
-    if type(k) ~= "number" or type(x) ~= "string" then return false end
-    n = n + 1
-  end
-  return n == #v
-end
-
--- Only a string or a list of strings is image data this can clean. Any other
--- value (a number, a list that holds one) is left as it is: it is neither
--- joined into a string nor dropped.
+-- An image value is made once, when an output enters the model: a list of
+-- lines (nbformat's multiline form, which the backend leaves as a list for an
+-- SVG) is joined, so render (which runs per keystroke) never rejoins it. The
+-- bytes of a raster image are the backend's msgpack bin as it came, and are
+-- never cleaned: white space is part of the image. The backend keeps its own
+-- copy of every output for saving, so the .ipynb is untouched.
+-- A stand-in of the open's answer (Image.is_lazy) stays as it is: its bytes
+-- take its place when it nears a window (image_fetch.lua). One that carries
+-- a small image's bytes (inline) gives them to the model at once, as an open
+-- without stand-ins did, and its box to the layout until they are read.
+-- Nothing of a member is lost on the way back to a file (Image.b64_of gives
+-- the file's text for every value): a list whose text starts like image
+-- bytes (text such as GIF89a..., which the backend sends as a list for that
+-- reason) stays the list it is, and a value that is no text (an object, a
+-- list with anything but strings in it) is no image and stays as it is.
 function M.normalize_output_data(data)
   if type(data) ~= "table" then return end
-  local clean = require("jupynvim.notebook.image").clean_b64
-  for _, mime in ipairs(B64_IMAGE) do
+  local MIMES = Image.MIMES
+  for i = 1, #MIMES do
+    local mime = MIMES[i]
     local v = data[mime]
-    if type(v) == "string" or (type(v) == "table" and string_list(v)) then data[mime] = clean(v) end
+    if type(v) == "table" then
+      if type(v.jnv_ref) == "table" then
+        local inline = v.inline
+        if type(inline) == "string" or type(inline) == "table" then
+          data[mime] = inline
+          Image.note_hint(data, mime, v)
+          v = inline
+        end
+      end
+      if type(v) == "table" and next(v) ~= nil and vim.islist(v) then
+        local t = Image.text_of(v)
+        if t ~= nil and not Image.raster_magic(t) then data[mime] = t end
+      end
+    end
   end
 end
 
@@ -1128,6 +1139,12 @@ function Notebook:to_model()
         for k, v in pairs(o) do
           if not (type(k) == "string" and k:sub(1, 1) == "_") then copy[k] = v end
         end
+        -- A stream's text in the notebook's form: the editor keeps a text in the pieces
+        -- it arrived in, or joined into one for its store (notebook/outtext.lua), a list
+        -- no file or backend has, which goes as one string. A file whose list of lines
+        -- that string equals keeps it (the Text rule of core/src/notebook/fileform.rs
+        -- and of ipynb.lua).
+        if o.output_type == "stream" then copy.text = OT.model_text(o) end
         outputs[j] = copy
       end
     end
@@ -1175,7 +1192,12 @@ function Notebook:to_model()
     md.widgets = w
     model.metadata = md
   end
-  return model
+  -- The editor holds image data as bytes (the backend sends a raster member of
+  -- every map named data as bin): the model leaves in the file's form, every
+  -- such member as its base64 text, once and for the whole model (outputs,
+  -- the widget block, cell and notebook metadata); the editor's own tables
+  -- are never changed (Image.file_form).
+  return Image.file_form(model)
 end
 
 -- The end stamp the backend wrote on a cell (shell.execute_reply, once the

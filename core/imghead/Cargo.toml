@@ -1,0 +1,13 @@
+[package]
+name = "jupynvim-imghead"
+version = "0.5.0-beta.1"
+edition = "2021"
+description = "The size of an image from its first bytes, for the jupynvim backend and its library alike"
+license = "MIT"
+publish = false
+
+# No dependencies: the backend's open and the library's PROBE read a header
+# with the same code, so the box an open announces is the box PROBE gives.
+[lib]
+name = "imghead"
+path = "src/lib.rs"

@@ -2,7 +2,7 @@
 name = "jupynvim-core"
 version = "0.5.0-beta.1"
 edition = "2021"
-description = "Native backend for jupynvim — Jupyter notebooks in Neovim with VSCode-style UX"
+description = "Native backend for jupynvim: Jupyter notebooks in Neovim with VSCode-style UX"
 license = "MIT"
 
 [[bin]]
@@ -15,7 +15,7 @@ tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "io-std", "
 tokio-stream = "0.1"
 futures = "0.3"
 
-# ZMQ — pure-rust impl, no libzmq C dep
+# ZMQ: pure-rust impl, no libzmq C dep
 zeromq = { version = "0.4", default-features = false, features = ["tokio-runtime", "all-transport"] }
 
 # Serialization
@@ -52,8 +52,15 @@ dashmap = "6"
 once_cell = "1"
 base64 = "0.22"
 
+# The open's stand-ins (src/notebook/lazy.rs): the box from an image's header,
+# read as the library reads it, and the checksum of its text.
+jupynvim-imghead = { path = "imghead" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# The open's skim (src/notebook/skim.rs): the image keys found with memmem, the bodies with memchr2.
+memchr = "2"
+
 # Pseudo-terminal allocation (Phase 3: remote terminals). Lets the spawned
-# shell behave like a real terminal — colors, line editing, $TERM etc. —
+# shell behave like a real terminal (colors, line editing, $TERM etc.)
 # rather than line-buffered piped stdio.
 portable-pty = "0.8"
 
@@ -83,6 +90,17 @@ strip = true
 opt-level = 1
 
 [workspace]
-members = [".", "native", "web"]
-default-members = [".", "native", "web"]
+members = [".", "native", "web", "imghead"]
+default-members = [".", "native", "web", "imghead"]
+# the vendored SVG and CSS parsers are patches, not members
+exclude = ["native/vendor"]
 resolver = "2"
+
+# usvg 0.48.1 with a bound on its recursion, simplecss 0.2.2 reading real CSS
+# values, fontdb 0.24.0 and fontconfig-parser 0.5.8 taking the environment from
+# the caller (see native/vendor/README.md)
+[patch.crates-io]
+usvg = { path = "native/vendor/usvg" }
+simplecss = { path = "native/vendor/simplecss" }
+fontdb = { path = "native/vendor/fontdb" }
+fontconfig-parser = { path = "native/vendor/fontconfig-parser" }

@@ -1,0 +1,52 @@
+{
+ "about": "Where the backend sends an image as bytes and where it does not. core/src/rpc/mod.rs json_to_mp sends a raster member (image/png, image/jpeg, image/gif, image/webp, image/bmp) of every map named data, at any depth, as msgpack bin when its text is the canonical base64 of an image; the editor's Image.file_form (lua/jupynvim/notebook/image.lua) gives exactly those places back as base64 text when the editor's copy of a notebook leaves it (a restore, a file the editor writes itself). Both are held to this list: cargo the_places_sent_as_bin_are_the_shared_list, and image_model_spec section 'every place the transport converts comes back'. In value the string @PNG stands for the base64 of the file named by image. bin lists the paths (map keys, 0-based array indexes) whose value goes as bin, list the paths whose value goes as a list of its one string; every other value goes as it is.",
+ "image": "pal.png",
+ "value": {
+  "an output": {
+   "output_type": "display_data",
+   "data": { "image/png": "@PNG", "image/svg+xml": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "text/plain": "<Figure>" },
+   "metadata": { "image/png": { "width": 7 }, "data": { "image/png": "@PNG" } }
+  },
+  "an update of a display": {
+   "data": { "image/webp": "@PNG", "text/plain": "x" },
+   "metadata": {},
+   "transient": { "display_id": "d1" }
+  },
+  "an Output widget": {
+   "model_name": "OutputModel",
+   "state": {
+    "outputs": [
+     { "output_type": "display_data", "metadata": {}, "data": { "image/png": "@PNG", "image/gif": "aGVsbG8=", "text/plain": "<Figure>" } }
+    ]
+   },
+   "buffers": [ { "encoding": "base64", "path": [ "value" ], "data": "@PNG" } ]
+  },
+  "an extension's own map": {
+   "data": { "image/jpeg": "@PNG", "data": { "image/bmp": "@PNG" }, "application/json": "@PNG" }
+  },
+  "text that starts like image bytes": {
+   "data": { "image/gif": "GIF89a, not base64" }
+  },
+  "an image member that is an object": {
+   "data": { "image/png": { "data": { "image/png": "@PNG" } } }
+  },
+  "a map named data in a list": {
+   "data": [ { "image/png": "@PNG" } ]
+  },
+  "an image type outside data": {
+   "image/png": "@PNG",
+   "other": { "image/png": "@PNG" }
+  }
+ },
+ "bin": [
+  [ "an output", "data", "image/png" ],
+  [ "an output", "metadata", "data", "image/png" ],
+  [ "an update of a display", "data", "image/webp" ],
+  [ "an Output widget", "state", "outputs", 0, "data", "image/png" ],
+  [ "an extension's own map", "data", "image/jpeg" ],
+  [ "an extension's own map", "data", "data", "image/bmp" ]
+ ],
+ "list": [
+  [ "text that starts like image bytes", "data", "image/gif" ]
+ ]
+}

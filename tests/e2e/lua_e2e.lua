@@ -468,37 +468,33 @@ test_pcall("kitty placeholder builder uses all 297 kitty diacritics", function()
                        #row, distinct, col[117] or 0, col[121] or 0, col[297] or 0))
 end)
 
--- The builder the notebook draws with (placeholder_virt_lines): one row of 297 cells, and 297
--- rows of one cell. Each cell is U+10EEEE, its row diacritic and its column diacritic; the
--- diacritic of index i is the i-th of the 297 (index 116 is U+081F, 120 is U+0822).
+-- The builder the notebook draws with (Image.rows, from Image._placeholder_rows): one row of 297
+-- cells, and 297 rows of one cell. A row is written as the terminal reads it: the first cell is
+-- U+10EEEE, its row diacritic and the first column's, and the cells after it are the bare
+-- U+10EEEE, each the next column of the same row (the protocol's rule for a placeholder with no
+-- diacritics, which Ghostty and kitty follow), so 297 columns need no 297 diacritics. The row
+-- diacritic of every one of 297 rows is the i-th of the 297 (index 116 is U+081F, 120 is U+0822).
+-- (This replaces the check that every cell of a row carried its own column diacritic.)
 test_pcall("notebook placeholder builder uses all 297 kitty diacritics", function()
   local img = require("jupynvim.notebook.image")
-  img._placements["e2e-wide"] = { renderer = "placeholder", image_id = 7, rows = 1, cols = 297 }
-  img._placements["e2e-tall"] = { renderer = "placeholder", image_id = 7, rows = 297, cols = 1 }
-  local wide = img.placeholder_virt_lines("e2e-wide")
-  local tall = img.placeholder_virt_lines("e2e-tall")
-  img._placements["e2e-wide"], img._placements["e2e-tall"] = nil, nil
-  local cols, rowsd, seen_c, seen_r, nc, nr, shape = {}, {}, {}, {}, 0, 0, true
-  local cps = vim.fn.str2list(wide[1][1][1])
-  for i = 1, #cps, 3 do
-    shape = shape and cps[i] == 0x10EEEE and cps[i + 1] == 0x0305
-    cols[#cols + 1] = cps[i + 2]
-    if not seen_c[cps[i + 2]] then seen_c[cps[i + 2]] = true; nc = nc + 1 end
-  end
+  local wide = img._placeholder_rows(7, { cols = 297, rows = 1 }, "")
+  local tall = img._placeholder_rows(7, { cols = 1, rows = 297 }, "")
+  local cps = vim.fn.str2list(wide[1][2][1])
+  local shape = #cps == 3 + 296 and cps[1] == 0x10EEEE and cps[2] == 0x0305 and cps[3] == 0x0305
+  for i = 4, #cps do shape = shape and cps[i] == 0x10EEEE end
+  local rowsd, seen_r, nr = {}, {}, 0
   for r = 1, #tall do
-    local t = vim.fn.str2list(tall[r][1][1])
+    local t = vim.fn.str2list(tall[r][2][1])
     shape = shape and #t == 3 and t[1] == 0x10EEEE and t[3] == 0x0305
     rowsd[r] = t[2]
     if not seen_r[t[2]] then seen_r[t[2]] = true; nr = nr + 1 end
   end
-  local ok = #wide == 1 and #cols == 297 and #tall == 297 and shape and nc == 297 and nr == 297
-    and cols[116] == 0x081E and cols[117] == 0x081F and cols[120] == 0x0822
-    and cols[121] == 0x0823 and cols[297] == 0x1D244
+  local ok = #wide == 1 and #tall == 297 and shape and nr == 297
     and rowsd[117] == 0x081F and rowsd[121] == 0x0823 and rowsd[297] == 0x1D244
+    and rowsd[116] == 0x081E and rowsd[120] == 0x0822
   report("notebook placeholder builder uses all 297 kitty diacritics", ok,
-         string.format("cols=%d/%d distinct=%d/%d col117=U+%04X col121=U+%04X row117=U+%04X row297=U+%04X",
-                       #cols, #tall, nc, nr, cols[117] or 0, cols[121] or 0, rowsd[117] or 0,
-                       rowsd[297] or 0))
+         string.format("wide chars=%d tall=%d distinct rows=%d row116=U+%04X row117=U+%04X row297=U+%04X",
+                       #cps, #tall, nr, rowsd[116] or 0, rowsd[117] or 0, rowsd[297] or 0))
 end)
 
 -- T11.62: User's exact workflow: open, run, save, :e same path again, no dup

@@ -72,8 +72,13 @@ ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
 MACHO_CPU = {"x86_64": 0x01000007, "aarch64": 0x0100000C}
 ELF_DEPS = {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
             "libgcc_s.so.1", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"}
+# (the display scale of image.display asks the window server: ApplicationServices, and the
+# CoreFoundation and CoreGraphics it stands on, system frameworks present on every macOS)
+_FW = "/System/Library/Frameworks/%s.framework/Versions/A/%s"
 MACHO_DEPS = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib",
-              "/usr/lib/libresolv.9.dylib"}
+              "/usr/lib/libresolv.9.dylib",
+              _FW % ("ApplicationServices", "ApplicationServices"), _FW % ("CoreFoundation", "CoreFoundation"),
+              _FW % ("CoreGraphics", "CoreGraphics")}
 ELF_SONAME = "libjupynvim.so"
 MACHO_ID = "@rpath/libjupynvim.dylib"
 # The helper (--exe): the system libraries and frameworks it may link.

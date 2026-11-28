@@ -37,7 +37,7 @@ vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
 vim.o.cursorline = true
 vim.g.mapleader = " "
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
 -- a user's own mapping to a scroll key, the way scroll plugins map one
 vim.keymap.set("n", "<leader>d", "<C-d>")
 -- what the cursor is on and which mode cell mode is in, one line per call

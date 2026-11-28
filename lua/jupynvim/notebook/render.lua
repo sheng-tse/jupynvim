@@ -163,12 +163,15 @@ end
 -- under the input editor (VSCode's output gutter).
 local OUT_INDENT = "  "
 
--- Every image output of a code cell, in output order. Each has its own
--- registry key, so its own kitty image id, placement and rows: two
--- plt.show() calls in one cell are two images (#34). They used to share one
--- slot keyed by the cell, so the render kept only the first while the live
--- path kept overwriting it with the latest. gif > png > jpeg within one
--- output, so a bundle carrying both animates.
+-- Every image output of a code cell, in output order, each as { key, src,
+-- mime, meta }: src is the value as the model holds it (raw image bytes, an
+-- SVG's text), meta the output's own metadata for that type (its width and
+-- height; nil when it has none). Each has its own registry key, so
+-- its own kitty image id, placement and rows: two plt.show() calls in one cell
+-- are two images (#34). They used to share one slot keyed by the cell, so the
+-- render kept only the first while the live path kept overwriting it with the
+-- latest. Image.first_image picks the type within one output (gif, svg, png,
+-- jpeg, webp, bmp), so a bundle carrying both animates.
 local function image_outputs(nb, cell)
   local list = {}
   -- a hidden output shows no image and holds none in the terminal, where a
@@ -176,21 +179,18 @@ local function image_outputs(nb, cell)
   if cell._output_hidden then return list end
   for i, o in ipairs(cell.outputs or {}) do
     if o.output_type == "execute_result" or o.output_type == "display_data" then
-      local data = o.data or {}
-      for _, m in ipairs({ "image/gif", "image/png", "image/jpeg" }) do
-        local v = data[m]
-        if type(v) == "table" then v = table.concat(v, "") end
-        if type(v) == "string" and v ~= "" then
-          list[#list + 1] = { key = image.output_key(image.output_owner(nb.buf, cell.id), i),
-                              b64 = v, mime = m }
-          break
-        end
+      local m, v = image.first_image(o.data)
+      if m then
+        local meta = type(o.metadata) == "table" and o.metadata[m] or nil
+        list[#list + 1] = { key = image.output_key(image.output_owner(nb.buf, cell.id), i),
+                            src = v, mime = m, meta = type(meta) == "table" and meta or nil,
+                            hint = image.hint_of(o.data, m) }
       end
       -- the images of an Output widget this output shows, after its own; each
       -- keeps its own key (the output and the widget's model and output index)
       for _, img in ipairs(Widgets.view_images(nb, cell, o)) do
         list[#list + 1] = { key = image.output_key(image.output_owner(nb.buf, cell.id), i .. "w" .. img.suffix),
-                            b64 = img.b64, mime = img.mime }
+                            src = img.src, mime = img.mime, meta = img.meta }
       end
     end
   end
@@ -198,35 +198,99 @@ local function image_outputs(nb, cell)
 end
 M._image_outputs = image_outputs
 
+-- The registry hooks of one key: what the image module asks to know whether
+-- the image is in view (view) and to draw the cell again when the image is
+-- ready (refresh). One pair per key, made once, so a render allocates none.
+local function image_hooks(nb, cell_id, key, markdown)
+  nb.image_hooks = nb.image_hooks or {}
+  local h = nb.image_hooks[key]
+  if h then return h end
+  h = {
+    view = function()
+      if markdown then return M.md_image_view(cell_id, key) end
+      return M.output_view(nb, cell_id, nil, key)
+    end,
+    -- (`up`: the picture has just gone up to the terminal, and its rows are drawn in
+    -- the next tick: Frame.request's `now`)
+    refresh = function(_, up)
+      if not vim.api.nvim_buf_is_valid(nb.buf) then return end
+      if up then
+        require("jupynvim.notebook.frame").request(nb, { render = true, win = vim.fn.bufwinid(nb.buf), now = true })
+      else
+        M.refresh(nb, vim.fn.bufwinid(nb.buf))
+      end
+    end,
+  }
+  nb.image_hooks[key] = h
+  return h
+end
+
+-- Does this terminal or setup show images at all: a terminal that speaks the
+-- Kitty protocol, or the text mode (every terminal).
+local function images_shown()
+  return image.supported() or image.renderer() == "text"
+end
+
+-- Ask the registry for one output's image; its box (nil while not known).
+-- `max_cols` is the room the rows have beside their lead.
+-- A stand-in (an image the open sent as its box) is fetched from this
+-- notebook's backend when it nears a window: `fetch` names the notebook and
+-- the reference, made once for each.
+local function request_output(nb, cell, img, max_cols)
+  local h = image_hooks(nb, cell.id, img.key, false)
+  local fetch
+  if image.is_lazy(img.src) then
+    fetch = h.fetch
+    if not fetch or fetch.ref ~= img.src.jnv_ref then
+      fetch = { buf = nb.buf, ref = img.src.jnv_ref }
+      h.fetch = fetch
+    end
+  end
+  return image.request(img.key, img.src, {
+    mime = img.mime, meta = img.meta, max_cols = max_cols, view = h.view, refresh = h.refresh,
+    group = "notebook", cell = cell.id, fetch = fetch, hint = img.hint,
+  })
+end
+
+-- The pictures of a cell's outputs asked for at once, with the width the
+-- frame's render gives them: an output with a picture that has just arrived
+-- (the cell event's handler) has its header read and its picture made while
+-- the frame clock waits, so the frame that draws the output finds it up, and
+-- one that goes up after that frame is drawn in the next tick (the refresh
+-- hook's `up`, Frame.request's `now`). Nothing is drawn here.
+function M.request_images(nb, cell)
+  if not (cell and cell.cell_type == "code" and images_shown()) then return end
+  local win = vim.fn.bufwinid(nb.buf)
+  local info = win ~= -1 and vim.fn.getwininfo(win)[1]
+  if not info then return end
+  local width = math.max(info.width - require("jupynvim.notebook.cellmode").GUTTER, 30)
+  for _, img in ipairs(image_outputs(nb, cell)) do
+    request_output(nb, cell, img, math.max(width - #OUT_INDENT, 1))
+  end
+end
+
 -- Output IMAGES as virt rows. Text outputs are REAL buffer lines now (the
--- OUT_SEP region emitted by Notebook:to_lines), so only kitty/ascii image
--- rows remain virtual. `lead` prefixes every row (these rows render with
+-- OUT_SEP region emitted by Notebook:to_lines), so only the image rows
+-- remain virtual. `lead` prefixes every row (these rows render with
 -- virt_lines_leftcol). Images stack in output order with a blank row
 -- between them. With `spans`, each image key gets { off, rows }: the index of
--- its first row among the rows returned (0-based) and how many it has.
+-- its first row among the rows returned (0-based) and how many it has. The
+-- rows are the registry's: blank while the image is not in the terminal, the
+-- placeholder cells (or the half blocks of text mode) once it is.
 local function build_image_virt_lines(cell, width, nb, lead, spans)
   lead = (lead or "") .. OUT_INDENT
   local rows = {}
+  local shown = images_shown()
   for n, img in ipairs(image_outputs(nb, cell)) do
-    if n > 1 then table.insert(rows, { { lead, HL_OUTPUT } }) end
     local first = #rows
-    local ph = image.placeholder_virt_lines(img.key)
-    if ph then
-      for _, line in ipairs(ph) do
-        table.insert(rows, { { lead }, { line[1][1], line[1][2] } })
-      end
-    else
-      local ascii = image.ascii_lines_for(img.key)
-      if ascii then
-        for _, line in ipairs(ascii) do
-          table.insert(rows, { { lead .. line } })
-        end
-      elseif image.supported() then
-        local rrows = (require("jupynvim").config or {}).image_rows or 16
-        for _ = 1, rrows do
-          table.insert(rows, { { lead, HL_OUTPUT } })
-        end
-      end
+    local irows
+    if shown then
+      request_output(nb, cell, img, math.max(width - #OUT_INDENT, 1))
+      irows = image.rows(img.key, lead, HL_OUTPUT)
+    end
+    if irows and #irows > 0 then
+      if n > 1 then table.insert(rows, { { lead, HL_OUTPUT } }); first = #rows end
+      for _, row in ipairs(irows) do table.insert(rows, row) end
     end
     if spans then spans[img.key] = { off = first, rows = #rows - first } end
   end
@@ -237,15 +301,19 @@ M._build_image_virt_lines = build_image_virt_lines
 -- Where the rows of a cell's images are among the virtual lines hanging under
 -- its last source line: nb.image_spans[cell_id] = { keys = { key -> { off,
 -- rows } }, off, rows } (off counted from the first virtual line under the
--- line, the blank spacer row, which is a mark of its own and row 0, not from
+-- line among this cell's own marks, the blank spacer row of a code cell,
+-- which is a mark of its own and row 0, included: `lead` names that mark, not
 -- the first row of the mark that holds the images; `rows` of the image, and
 -- `off`/`rows` of the whole span covering every image of the cell), with the
 -- number of virtual lines in all (n). Recorded where those lines are built,
 -- so a layout change moves the offsets with no second rule; output_on_screen
--- and the kitty placement read them. `spans` holds offsets counted from the
--- first row an image builder returned; base moves them to the first row
--- under the line.
-local function note_image_spans(nb, cell_id, spans, base, total)
+-- and the kitty placement read them. `mark` is the id of the extmark (in the
+-- notebook's border namespace) that holds the lines, which tells where other
+-- extmarks' virtual lines on the anchor line fall (other_rows: the marks
+-- other than `mark` and `lead`). `spans` holds offsets counted from the first
+-- row an image builder returned; base moves them to the first row under the
+-- line.
+local function note_image_spans(nb, cell_id, spans, base, total, mark, lead)
   nb.image_spans = nb.image_spans or {}
   local keys, lo, hi = {}, nil, nil
   for key, sp in pairs(spans or {}) do
@@ -255,7 +323,7 @@ local function note_image_spans(nb, cell_id, spans, base, total)
       hi = math.max(hi or 0, base + sp.off + sp.rows)
     end
   end
-  nb.image_spans[cell_id] = lo and { keys = keys, off = lo, rows = hi - lo, n = total } or nil
+  nb.image_spans[cell_id] = lo and { keys = keys, off = lo, rows = hi - lo, n = total, mark = mark, lead = lead } or nil
 end
 
 -- VSCode's execution bar: "[1] ✓ 0.1s" under the input box. Live elapsed
@@ -328,6 +396,15 @@ local function footer_chunks(total_w, gut, bc, label, cell, st, border_hl)
 end
 M._footer_chunks = footer_chunks
 
+-- What can wait for the end of the pass (an image's transmission is a request
+-- to the backend whose answer Neovim waits for, where it cannot encode the
+-- escape itself) is queued in geom.after and runs once every cell has its
+-- frames. A wait inside the pass would let queued callbacks run and paint,
+-- and a paint must show the finished frames, never half of them.
+local function after_pass(geom, fn)
+  if geom.after then geom.after[#geom.after + 1] = fn else fn() end
+end
+
 -- Render a single cell. `geom` = { gut, width, total_w, text_w }: statuscolumn
 -- width, text-area width for the layout math, full window width, and the
 -- text area Neovim really gives (where a non-leftcol row ends). `editing` = this cell is the
@@ -358,18 +435,13 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
         if src:find("jupynvim%-img:" .. img.idx .. "%)") then
           local key = cell.id .. "_md_" .. img.idx
           local first = #lines_below
-          local ph = image.placeholder_virt_lines(key)
-          if ph then
-            for _, line in ipairs(ph) do
-              table.insert(lines_below, { { md_lead }, { line[1][1], line[1][2] } })
-            end
-          else
-            local ascii = image.ascii_lines_for(key)
-            if ascii then
-              for _, line in ipairs(ascii) do
-                table.insert(lines_below, { { md_lead .. line } })
-              end
-            end
+          if images_shown() then
+            local h = image_hooks(nb, cell.id, key, true)
+            image.request(key, img.b64, {
+              mime = img.mime, enc = "base64", max_cols = width, view = h.view, refresh = h.refresh,
+              group = "notebook", cell = cell.id,
+            })
+            for _, row in ipairs(image.rows(key, md_lead) or {}) do table.insert(lines_below, row) end
           end
           md_spans[key] = { off = first, rows = #lines_below - first }
         end
@@ -377,15 +449,16 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
     end
     -- breathing room between a markdown cell and whatever follows
     table.insert(lines_below, { { " " } })
-    note_image_spans(nb, cell.id, md_spans, 0, #lines_below)
     local last = math.max(range.stop - 1, range.start)
     if last >= total then last = total - 1 end
+    local mark
     if last >= 0 then
-      MD.put_strict(nb, cell.id, last, 0, {
+      mark = MD.put_strict(nb, cell.id, last, 0, {
         virt_lines = lines_below,
         virt_lines_leftcol = true,
       })
     end
+    note_image_spans(nb, cell.id, md_spans, 0, #lines_below, mark)
     if cell.cell_type == "markdown" then
       -- the markdown module's marks go through the pass too (owner: this cell), whatever raises
       local Markdown = require("jupynvim.notebook.markdown")
@@ -394,27 +467,19 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
         range.start, math.min(range.stop - 1, total - 1), width)
       Markdown._put = nil
       if not okm then error(errm, 0) end
+      -- a deleted image keeps its data for undo; the registry holds only the
+      -- ones the source still shows
       local Embedded = require("jupynvim.notebook.embedded")
-      local imgs = Embedded.list_images(cell.id)
-      if imgs and #imgs > 0 then
-        nb.image_ids = nb.image_ids or {}
-        local src = cell.source or ""
-        local md_cell_id = cell.id
-        for _, img in ipairs(imgs) do
-          local key = cell.id .. "_md_" .. img.idx
-          if not image.has_visible_probe(key) then
-            image.set_visible_probe(key, function() return M.md_image_on_screen(md_cell_id, key) end)
-          end
-          local renderer = (require("jupynvim").config.image_renderer) or "chafa"
-          -- a deleted image keeps its data for undo; send it only while shown
-          if not nb.image_ids[key] and src:find("jupynvim%-img:" .. img.idx .. "%)") then
-            image.ensure_transmitted(key, img.b64, function(id)
-              if id then
-                nb.image_ids[key] = id
-                vim.schedule(function() M.refresh(nb, win) end)
-              end
-            end, { renderer = renderer, mime = img.mime })
-          end
+      local src = cell.source or ""
+      local live = {}
+      for _, img in ipairs(Embedded.list_images(cell.id) or {}) do
+        if src:find("jupynvim%-img:" .. img.idx .. "%)") then live[cell.id .. "_md_" .. img.idx] = true end
+      end
+      for _, img in ipairs(Embedded.list_images(cell.id) or {}) do
+        local key = cell.id .. "_md_" .. img.idx
+        if not live[key] then
+          image.clear_for_cell(key)
+          if nb.image_hooks then nb.image_hooks[key] = nil end
         end
       end
     end
@@ -472,14 +537,12 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
   else
     table.insert(lines_below, { { " " } })
   end
-  -- Offsets are counted from the first row under the last line, the spacer
-  -- row included (it is row 0), so output_on_screen, span_in_topfill and the
-  -- kitty placement read the same numbers wherever the rows are built.
-  note_image_spans(nb, cell.id, img_spans, img_base + 1, #lines_below + 1)
-
   local last = math.max(range.stop - 1, range.start)
   if last >= total then last = total - 1 end
-  if last < 0 then return end
+  if last < 0 then
+    note_image_spans(nb, cell.id, img_spans, img_base + 1, #lines_below + 1)
+    return
+  end
   -- The blank row between the last source line and the bottom border, inside
   -- the frame. Not leftcol: the statuscolumn draws its gutter, so the cell's
   -- far-left bar and left border are live there (cellmode _statuscol_for,
@@ -494,14 +557,18 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
   -- Left gravity keeps it first: marks at one position are drawn left
   -- gravity first, whatever the order they were made in. Busy cells run
   -- the whole frame in the busy color, this row included.
-  MD.put_strict(nb, cell.id, last, 0, {
+  local lead_mark = MD.put_strict(nb, cell.id, last, 0, {
     virt_lines = { { { repeat_char(" ", math.max(geom.text_w - 1, 0)) }, { bc.v, border_hl } } },
     right_gravity = false,
   })
-  MD.put_strict(nb, cell.id, last, 0, {
+  local mark = MD.put_strict(nb, cell.id, last, 0, {
     virt_lines = lines_below,
     virt_lines_leftcol = true,
   })
+  -- Offsets are counted from the first row under the last line, the spacer
+  -- row included (it is row 0), so output_on_screen, span_in_topfill and the
+  -- kitty placement read the same numbers wherever the rows are built.
+  note_image_spans(nb, cell.id, img_spans, img_base + 1, #lines_below + 1, mark, lead_mark)
 
   -- RIGHT border: no mark per source line. The color of this cell's border
   -- is recorded for the decoration provider below, which draws one border
@@ -575,11 +642,10 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
     end
   end
 
-  -- Schedule image placements for image outputs
-  local chafa_available = (require("jupynvim").config or {}).image_renderer == "chafa"
-    and vim.fn.executable("chafa") == 1
-  if cell.cell_type == "code" and (image.supported() or chafa_available) then
-    M.place_images(nb, cell, range, win, gut)
+  -- the kitty renderer's direct placements and the images of outputs that are
+  -- gone, once every cell has its frames
+  if cell.cell_type == "code" and images_shown() then
+    after_pass(geom, function() M.place_images(nb, cell, range, win, gut) end)
   end
 end
 
@@ -677,10 +743,115 @@ end
 -- border), so what is left of the anchor's own lines is tf less the top
 -- line's own filler. Extmarks of other plugins on the anchor line only push
 -- these rows down, which makes this err toward on screen.
-local function span_in_topfill(buf, top, tf, span)
+local function span_in_topfill(buf, top, tf, span, before, after)
   local shown = tf - fill_above(buf, top)
   if shown <= 0 then return false end
-  return span.off + span.rows > span.n - shown
+  before, after = before or 0, after or 0
+  return span.off + before + span.rows > span.n + before + after - shown
+end
+
+-- The virtual lines other extmarks hang under line `lnum` (1-based) of `buf`,
+-- split by where they are drawn against our extmark `mark` of namespace `ns`:
+-- before (above our lines, so they push them down) and after. Marks come in a
+-- listing in the order the screen draws them (checked on Neovim 0.11 and 0.12
+-- with two namespaces and several marks on one line), whatever their
+-- namespace, priority or age. Lines above the anchor line are not under it.
+-- Asked for every image in view on every sync_view and gif tick, so the rows
+-- of our own mark (the image's rows, tens of them) are never listed: the
+-- marks are counted first, and only a line that holds another namespace's
+-- lines is listed with their details. A line with our marks alone (our mark,
+-- and in a cell of one line the header above it) asks each of the others by
+-- its id, in the listing's order, which is the order of the full listing.
+-- `lead`, when given, is another of our marks whose rows the offsets already
+-- count (a code cell's blank spacer row, see note_image_spans): it is no
+-- other mark.
+local function other_rows(buf, lnum, ns, mark, lead)
+  if mark == nil then return 0, 0 end
+  local from, to = { lnum - 1, 0 }, { lnum - 1, -1 }
+  local ok, all = pcall(vim.api.nvim_buf_get_extmarks, buf, -1, from, to, { type = "virt_lines" })
+  if not ok or #all < 2 then return 0, 0 end
+  local oko, own = pcall(vim.api.nvim_buf_get_extmarks, buf, ns, from, to, { type = "virt_lines" })
+  if oko and #own == #all then
+    local before, after, seen = 0, 0, false
+    for _, m in ipairs(own) do
+      if m[1] == mark then
+        seen = true
+      elseif m[1] ~= lead then
+        local okd, got = pcall(vim.api.nvim_buf_get_extmark_by_id, buf, ns, m[1], { details = true })
+        local d = okd and type(got) == "table" and got[3] or nil
+        if type(d) == "table" and not d.virt_lines_above and type(d.virt_lines) == "table" then
+          if seen then after = after + #d.virt_lines else before = before + #d.virt_lines end
+        end
+      end
+    end
+    if not seen then return 0, 0 end
+    return before, after
+  end
+  local marks
+  ok, marks = pcall(vim.api.nvim_buf_get_extmarks, buf, -1, from, to, { details = true, type = "virt_lines" })
+  if not ok or #marks < 2 then return 0, 0 end
+  local before, after, seen = 0, 0, false
+  for _, m in ipairs(marks) do
+    local d = m[4]
+    if type(d) == "table" then
+      if m[1] == mark and d.ns_id == ns then
+        seen = true
+      elseif not (m[1] == lead and d.ns_id == ns) and not d.virt_lines_above and type(d.virt_lines) == "table" then
+        if seen then after = after + #d.virt_lines else before = before + #d.virt_lines end
+      end
+    end
+  end
+  if not seen then return 0, 0 end
+  return before, after
+end
+
+-- Where a cell is in its notebook's list of cells. Asked for every image on
+-- every scroll (Image.sync_view), so the list is not searched each time: one
+-- map per notebook, cell id to index. An index is taken only when the cell at
+-- it is the one asked for; else the map is made again. A cell missing from a
+-- map made while sync_view asks the views is not in the notebook (nothing
+-- changes the cells during that pass), so a notebook is walked at most once a
+-- pass, however many images ask.
+local function cell_index(nb, cell_id)
+  local map = nb._cell_index
+  local pass = image._view_pass
+  if map then
+    local i = map[cell_id]
+    local c = i and nb.cells[i]
+    if c and c.id == cell_id then return i end
+    if pass and nb._cell_index_pass == pass then return nil end
+  end
+  map = {}
+  for i, c in ipairs(nb.cells) do
+    local id = c.id
+    if id ~= nil and map[id] == nil then map[id] = i end
+  end
+  nb._cell_index, nb._cell_index_pass = map, pass
+  return map[cell_id]
+end
+M._cell_index = cell_index
+
+-- The windows of the current tab page that show `buf`, each with its first
+-- and last line and its height. While Image.sync_view asks the views (one
+-- pass: nothing scrolls or resizes meanwhile) they are found once for a
+-- notebook, not once for every image; at any other time, on each call.
+local win_cache = {}
+local function wins_of(buf)
+  local pass = image._view_pass
+  if pass then
+    if win_cache.pass ~= pass then win_cache = { pass = pass } end
+    local hit = win_cache[buf]
+    if hit ~= nil then return hit or nil end
+  end
+  local list
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_buf(w) == buf then
+      list = list or {}
+      list[#list + 1] = { w = w, top = vim.fn.line("w0", w), bot = vim.fn.line("w$", w), h = vim.api.nvim_win_get_height(w) }
+    end
+  end
+  if pass then win_cache[buf] = list or false end
+  return list
 end
 
 -- Are the image rows of `cell_id` on screen in a window of the current tab
@@ -702,18 +873,9 @@ end
 function M.output_on_screen(nb, cell_id, markdown, key)
   local buf = nb.buf
   if not vim.api.nvim_buf_is_valid(buf) then return false end
-  local wins
-  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.api.nvim_win_get_buf(w) == buf then
-      wins = wins or {}
-      wins[#wins + 1] = w
-    end
-  end
+  local wins = wins_of(buf)
   if not wins then return false end
-  local idx
-  for i, c in ipairs(nb.cells) do
-    if c.id == cell_id then idx = i; break end
-  end
+  local idx = cell_index(nb, cell_id)
   if not idx then return false end
   local CellMode = require("jupynvim.notebook.cellmode")
   -- the same test do_render uses to draw a cell as the boxed editor
@@ -725,15 +887,29 @@ function M.output_on_screen(nb, cell_id, markdown, key)
   local anchor = math.max(r.stop, r.start + 1)  -- 1-based last source line
   local cell_spans = nb.image_spans and nb.image_spans[cell_id]
   local span = cell_spans and ((key and cell_spans.keys[key]) or (not key and cell_spans))
-  for _, w in ipairs(wins) do
-    local top, bot = vim.fn.line("w0", w), vim.fn.line("w$", w)
+  -- other plugins' virtual lines on the anchor line (diagnostics, git blame
+  -- blocks) are drawn in the order the marks come in a listing: those before
+  -- our mark push our rows down by their count, those after it only add to
+  -- what the cell's last lines need. Listed only for a cell whose anchor is
+  -- in a window or just above it (the others are off screen whatever they are).
+  local before, after
+  local function others()
+    if before == nil then before, after = other_rows(buf, anchor, nb.border_ns, cell_spans.mark, cell_spans.lead) end
+  end
+  for _, wi in ipairs(wins) do
+    local w, top, bot = wi.w, wi.top, wi.bot
     if anchor >= top and anchor <= bot then
       if not span then return true end
+      others()
       local left = rows_below(w, anchor)
-      if left == nil or span.off < left then return true end
+      if left == nil or span.off + before < left then return true end
     elseif anchor == top - 1 then
       local tf = vim.api.nvim_win_call(w, function() return vim.fn.winsaveview().topfill end)
-      if tf > 0 and (not span or span_in_topfill(buf, top, tf, span)) then return true end
+      if tf > 0 then
+        if not span then return true end
+        others()
+        if span_in_topfill(buf, top, tf, span, before, after) then return true end
+      end
     end
   end
   return false
@@ -749,79 +925,153 @@ function M.md_image_on_screen(cell_id, key)
   return false
 end
 
--- For each image in a cell's outputs, register the image_id and place it
--- directly at the correct screen row using Kitty's a=T (transmit-and-place).
+-- Is the anchor line of this cell within a window height of the lines a window
+-- of the current tab page shows? An image there is prepared before it is
+-- scrolled to, so it is up when it arrives. Counted in buffer lines, not
+-- screen rows: Neovim scrolls by lines, and one CTRL-E or wheel step onto the
+-- line below an anchor shows the end of the anchor's virtual lines at once
+-- (the filler at the top is held to the window height), so an image a few
+-- lines away can show after one step however many rows lie before it.
+-- Returns that, and how many lines the anchor is from the lines of the
+-- nearest such window (0 among them; nil when no window shows the notebook).
+local function anchor_near(nb, cell_id, markdown)
+  local buf = nb.buf
+  if not vim.api.nvim_buf_is_valid(buf) then return false end
+  local idx = cell_index(nb, cell_id)
+  if not idx then return false end
+  local CellMode = require("jupynvim.notebook.cellmode")
+  if markdown and not CellMode.is_command(buf) and CellMode.selected_idx(buf) == idx then return false end
+  local r = CellMode.ranges(buf)[idx]
+  if not r then return false end
+  local anchor = math.max(r.stop, r.start + 1)
+  local near, dist = false, nil
+  for _, wi in ipairs(wins_of(buf) or {}) do
+    local d = (anchor < wi.top and wi.top - anchor) or (anchor > wi.bot and anchor - wi.bot) or 0
+    if d <= wi.h then near = true end
+    if not dist or d < dist then dist = d end
+  end
+  return near, dist
+end
+
+-- Where an image's rows are against the window: "visible" (some row shows),
+-- "near" (within a window height of the shown lines) or "far", and how many
+-- lines its anchor is from the shown lines. The image module prepares the
+-- first two, the nearest first, and keeps the terminal's storage by the
+-- third, the farthest going first (Image.sync_view).
+function M.output_view(nb, cell_id, markdown, key)
+  if M.output_on_screen(nb, cell_id, markdown, key) then return "visible", 0 end
+  local near, dist = anchor_near(nb, cell_id, markdown)
+  return near and "near" or "far", dist
+end
+
+-- The cells of the notebooks in the windows of this tab page whose images could show or be near: every cell whose
+-- anchor line is within a window height of the lines a window shows (anchor_near's rule; output_on_screen needs the
+-- anchor in view or just above it, which is inside it). Image.sync_view asks the views of these cells' images only
+-- (group "notebook", the cell id: an output's and a markdown image's alike) and takes the others as far. The anchors
+-- grow with the cell's index (the cells are the buffer's regions in order), so each window costs a binary search and
+-- the cells it shows or nears, not the notebook.
+local function cells_near()
+  local near = {}
+  local CellMode = require("jupynvim.notebook.cellmode")
+  for _, nb in pairs(Notebook.all()) do
+    local buf = nb.buf
+    local wins = vim.api.nvim_buf_is_valid(buf) and wins_of(buf) or nil
+    if wins then
+      local ranges = CellMode.ranges(buf)
+      for _, wi in ipairs(wins) do
+        local lo, hi = wi.top - wi.h, wi.bot + wi.h
+        local a, b = 1, #ranges + 1
+        while a < b do
+          local m = math.floor((a + b) / 2)
+          local r = ranges[m]
+          if math.max(r.stop, r.start + 1) < lo then a = m + 1 else b = m end
+        end
+        for i = a, #ranges do
+          local r = ranges[i]
+          if math.max(r.stop, r.start + 1) > hi then break end
+          local c = nb.cells[i]
+          if c and c.id ~= nil then near[c.id] = true end
+        end
+      end
+    end
+  end
+  return near
+end
+M._cells_near = cells_near
+image.set_view_group("notebook", cells_near)
+
+-- A markdown image's view: the best of every open notebook that holds the cell.
+function M.md_image_view(cell_id, key)
+  local best, dist = "far", nil
+  for _, onb in pairs(Notebook.all()) do
+    local v, d = M.output_view(onb, cell_id, true, key)
+    if v == "visible" then return v, 0 end
+    if v == "near" and best ~= "near" then
+      best, dist = v, d
+    elseif v == best and d and (not dist or d < dist) then
+      dist = d
+    end
+  end
+  return best, dist
+end
+
+-- The images of a cell's outputs that are gone (a re-run with fewer plots, a
+-- clear) are freed, with the hooks of their keys; with the kitty renderer
+-- each image is placed directly once it is in the terminal, at its own box
+-- (the picture is drawn 1:1 on a canvas of cols x rows cells) over the blank
+-- rows reserved for it (the placeholder renderer needs nothing here: its rows
+-- are text, see build_image_virt_lines).
 function M.place_images(nb, cell, range, win, gut)
   nb.image_ids = nb.image_ids or {}
   local imgs = image_outputs(nb, cell)
   local keep = {}
   for _, img in ipairs(imgs) do keep[img.key] = true end
-  -- outputs that are gone (a re-run with fewer plots, a clear) free theirs
   for _, key in ipairs(image.clear_outputs_for_cell(image.output_owner(nb.buf, cell.id), keep)) do
     nb.image_ids[key] = nil
+    if nb.image_hooks then nb.image_hooks[key] = nil end
   end
   if #imgs == 0 then return end
-  local renderer = (require("jupynvim").config.image_renderer) or "chafa"
   local cfg = require("jupynvim").config or {}
+  if (cfg.image_renderer or "placeholder") ~= "kitty" then return end
   local cell_id = cell.id
   for _, img in ipairs(imgs) do
-    if not image.has_visible_probe(img.key) then
-      image.set_visible_probe(img.key, function() return M.output_on_screen(nb, cell_id, nil, img.key) end)
-    end
-    -- Only a fresh transmit needs the follow-up refresh. Deciding that from
-    -- the stored renderer looped forever when a jpeg fell back to chafa:
-    -- the stored renderer never matched the one asked for.
-    local was_cached = image.is_cached(img.key, img.b64, renderer)
-    image.ensure_transmitted(img.key, img.b64, function(id)
-      if not id then return end
-      -- the output went away while its image was being sent: free it now,
-      -- nothing would ever clear it later, and a gif would animate forever
-      if not image.is_output_key_live(img.key) then
-        image.clear_for_cell(img.key)
-        return
-      end
+    local id = image.image_id_of(img.key)
+    if id then
       nb.image_ids[img.key] = id
-      if renderer == "kitty" then
-        vim.schedule(function()
-          if not win or not vim.api.nvim_win_is_valid(win) then
-            win = vim.fn.bufwinid(nb.buf)
-          end
-          if not win or win == -1 then return end
-          if not vim.api.nvim_buf_is_valid(nb.buf) then return end
-          -- The anchor line (the cell's last source line) and the span are
-          -- both read now, not when the transmit began: a line typed into
-          -- the cell, or a render, since then has moved them, and a placed
-          -- image stays where it was put. No range or no span (no image
-          -- rows) means nothing to place.
-          local idx
-          for i, c in ipairs(nb.cells) do
-            if c.id == cell_id then idx = i; break end
-          end
-          local r = idx and require("jupynvim.notebook.cellmode").ranges(nb.buf)[idx]
-          if not r then return end
-          local anchor_lnum = math.min(math.max(r.stop, r.start + 1), vim.api.nvim_buf_line_count(nb.buf))
-          local pos = vim.fn.screenpos(win, anchor_lnum, 1)
-          -- The recorded span says which virtual line under the anchor line
-          -- the image starts at (note_image_spans: counted from the first
-          -- row under the line). The virtual lines start under the anchor
-          -- line's last screen row, so a line that wraps counts all its
-          -- rows.
-          local sp = nb.image_spans and nb.image_spans[cell_id] and nb.image_spans[cell_id].keys[img.key]
-          if sp and pos and pos.row and pos.row > 0 then
-            local rows = cfg.image_rows or 10
-            local ok, th = pcall(vim.api.nvim_win_text_height, win,
-              { start_row = anchor_lnum - 1, end_row = anchor_lnum - 1 })
-            local text_rows = ok and type(th) == "table" and th.all and math.max(th.all - (th.fill or 0), 1) or 1
-            local img_row = pos.row + text_rows + sp.off
-            local img_col = (gut or 7) + 3
-            image.place_at_screen_row(img.key, img_row, img_col, rows, cfg.image_cols or 44)
-          end
-        end)
-      end
-      if not was_cached then
-        vim.schedule(function() M.refresh(nb, win) end)
-      end
-    end, { renderer = renderer, mime = img.mime })
+      vim.schedule(function()
+        -- (the notebook may be gone by now)
+        if not vim.api.nvim_buf_is_valid(nb.buf) then return end
+        if not win or not vim.api.nvim_win_is_valid(win) then
+          win = vim.fn.bufwinid(nb.buf)
+        end
+        if not win or win == -1 then return end
+        -- The anchor line (the cell's last source line) and the span are
+        -- both read now, not when the render asked: a line typed into the
+        -- cell, or a render, since then has moved them, and a placed image
+        -- stays where it was put. No range or no span (no image rows) means
+        -- nothing to place.
+        local idx = cell_index(nb, cell_id)
+        local r = idx and require("jupynvim.notebook.cellmode").ranges(nb.buf)[idx]
+        if not r then return end
+        local anchor_lnum = math.min(math.max(r.stop, r.start + 1), vim.api.nvim_buf_line_count(nb.buf))
+        local box = image.box(img.key)
+        local spans = nb.image_spans and nb.image_spans[cell_id]
+        local sp = spans and spans.keys[img.key]
+        if not (box and sp) then return end
+        local pos = vim.fn.screenpos(win, anchor_lnum, 1)
+        if pos and pos.row and pos.row > 0 then
+          -- the image's first row: after the anchor line's own rows (a line
+          -- that wraps counts all its rows), the lines other extmarks draw
+          -- before ours, and its offset under the line (note_image_spans)
+          local ok, th = pcall(vim.api.nvim_win_text_height, win, { start_row = anchor_lnum - 1, end_row = anchor_lnum - 1 })
+          local text_rows = (ok and type(th) == "table" and th.all) and math.max(th.all - (th.fill or 0), 1) or 1
+          local before = other_rows(nb.buf, anchor_lnum, nb.border_ns, spans.mark, spans.lead)
+          local img_row = pos.row + text_rows + before + sp.off
+          local img_col = (gut or 7) + 3
+          image.place_at_screen_row(img.key, img_row, img_col, box.rows, box.cols)
+        end
+      end)
+    end
   end
 end
 
@@ -3373,7 +3623,8 @@ local function manage_busy_ticker(nb)
   if any_busy and not nb._tick_timer then
     nb._tick_timer = vim.uv.new_timer()
     nb._tick_timer:start(500, 500, vim.schedule_wrap(function()
-      if not vim.api.nvim_buf_is_valid(nb.buf) then
+      -- closed: nothing draws it, and a render that does not run cannot stop this
+      if not vim.api.nvim_buf_is_loaded(nb.buf) then
         if nb._tick_timer then nb._tick_timer:stop(); nb._tick_timer:close(); nb._tick_timer = nil end
         return
       end
@@ -3457,7 +3708,9 @@ function M._md_stats(nb) return nb._md and nb._md.stats end
 -- redraw (no flash). Idempotent: it always reads live geometry.
 local function do_render(nb, win, opts)
   local buf = nb.buf
-  if not vim.api.nvim_buf_is_valid(buf) then return end
+  -- Closed, or being read again, or replaced: the buffer does not hold this
+  -- notebook.
+  if not vim.api.nvim_buf_is_loaded(buf) or nb.reloading then return end
   M._render_n = (M._render_n or 0) + 1
   BF.attach(buf)
   local fill_before, tops = fill_above(buf, 1), views_at_top(buf)
@@ -3510,6 +3763,8 @@ local function do_render(nb, win, opts)
 
   -- One synchronous pass so no half-state is ever shown: every mark is put, and only the ones that differ from the
   -- last pass are written (markdiff.lua); the rest stay where they are, and Neovim draws what a write changed.
+  -- Nothing in the pass waits: what does (the images' requests) runs after it.
+  geom.after = {}
   MD.begin(nb)
   nb._rborder = {}   -- the right border's color per boxed cell, set below
   for i, r in ipairs(ranges) do
@@ -3530,10 +3785,41 @@ local function do_render(nb, win, opts)
   local sig = boxed .. ":" .. tostring(edited and edited.cell_type == "markdown" and edited.id or nil)
   local sig_changed = nb._rborder_sig ~= sig
   nb._rborder_sig = sig
-  redraw_changed(nb, ranges, sel_idx, edit_idx, sig_changed)
+  -- The view follows the rows above line 1 before anything is drawn: the
+  -- gutter's redraw below paints at once (nvim__redraw of a range flushes), and
+  -- a paint at the old topfill showed an open without the first cell's top
+  -- border, which came with the next paint and moved the notebook down a row.
   local fill_after = fill_above(buf, 1)
   if fill_after ~= fill_before then follow_fill(tops, fill_before, fill_after) end
+  redraw_changed(nb, ranges, sel_idx, edit_idx, sig_changed)
   manage_busy_ticker(nb)
+  local after = geom.after
+  geom.after = nil
+  local function send_images()
+    for _, fn in ipairs(after) do
+      local ok, err = pcall(fn)
+      if not ok then
+        require("jupynvim.log").warn("render: an image request failed: " .. tostring(err))
+      end
+    end
+  end
+  if ((opts and opts.defer_images) or nb._images_deferred) and #after > 0 then
+    -- The first frame of an open is painted before any picture is sent: the
+    -- requests wait for their answers (or run a converter) and nothing needs
+    -- them to be answered before the first paint. A render made before those
+    -- requests went out (a split in the same turn as the open, whose layout
+    -- handler renders at once) defers its own too: a request's wait inside it
+    -- would run the main loop in the middle of the command that split, and
+    -- what that runs (the duplicate window check of the notebook's buffer)
+    -- would find the half-done layout.
+    nb._images_deferred = true
+    vim.schedule(function()
+      nb._images_deferred = nil
+      if vim.api.nvim_buf_is_valid(buf) and Notebook.get(buf) == nb then send_images() end
+    end)
+  else
+    send_images()
+  end
   -- re-assert image placements: only those whose placement generation moved
   -- (image.invalidate_placements), plus, without nvim_ui_send (Neovim
   -- 0.11), a heal of the images on screen at most once per second. Skipped
@@ -3541,6 +3827,16 @@ local function do_render(nb, win, opts)
   -- "[*] 0.3s" timer.
   if not (opts and (opts.exec_tick or opts.no_image)) then
     pcall(image.reassert_virtual_placements)
+    -- what the render asked for that is in view or near it is prepared now;
+    -- the first frame of an open (defer_images) is painted first, and its
+    -- pictures are asked for in the next tick, with the requests above
+    if opts and opts.defer_images then
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(buf) and Notebook.get(buf) == nb then pcall(image.sync_view) end
+      end)
+    else
+      pcall(image.sync_view)
+    end
   end
 end
 
@@ -3556,6 +3852,16 @@ end
 -- The render a frame makes (notebook/frame.lua): do_render, with its errors raised.
 function M.frame_render(nb, win, opts)
   do_render(nb, win, opts)
+end
+
+-- Renders at once. A render the frame clock waits to make would show the
+-- same state, so the frame on its way makes none (the rest of its work
+-- stays); one requested after it renders as usual. The open uses it so the
+-- frames exist before anything can paint, and the pictures' requests follow
+-- in the next tick, after the first paint.
+function M.render_now(nb, win)
+  require("jupynvim.notebook.frame").take_render(nb.buf)
+  pcall(do_render, nb, win, { defer_images = true })
 end
 
 -- SYNCHRONOUS refresh: rebuilds frames right now. Use when the layout has

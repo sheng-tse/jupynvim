@@ -182,6 +182,8 @@ local J      = require("jupynvim")
 local NB     = require("jupynvim.notebook")
 local CM     = require("jupynvim.notebook.cellmode")
 local Image  = require("jupynvim.notebook.image")
+-- the images are the library's, as in a real session
+require("jupynvim.native").load()
 local Render = require("jupynvim.notebook.render")
 J.setup({
   core_path = CORE, auto_install = false, auto_venv = false, log_level = "warn",
@@ -310,6 +312,23 @@ local function started_by(side, nb)
     + got(other, "start_kernel", 0, { session_id = nb.session_id })
   return mine >= 1 and theirs == 0 and asked == 0,
     ("%s opens that carried the start %d, opens by %s %d, start_kernel requests %d"):format(side, mine, other, theirs, asked)
+end
+
+-- the image of a key once it is in the terminal, as base64 (the model holds the bytes)
+local function shown(key)
+  local p, e = Image._placements[key], Image._registry.entries[key]
+  return p and e and p.state == "up" and Image.b64_of(e.src) or nil
+end
+-- uploads `side` was asked to write since `from`: a kitty_write whose data starts with
+-- a transmit (a=t); the backend writes the escapes the library made
+local function uploads(side, from)
+  local n = 0
+  for i = (from or 0) + 1, #calls do
+    local c = calls[i]
+    if c.side == side and c.method == "kitty_write" and type(c.params.data) == "string"
+       and c.params.data:find("\27_Ga=t", 1, true) == 1 then n = n + 1 end
+  end
+  return n
 end
 -- graphics requests (other than kitty_attach) `side` got since `from`
 local function kitty_calls(side, from)
@@ -518,8 +537,8 @@ section("a remote notebook opened first, the way the explorer opens it", functio
   chk("the remote backend is never asked to write to a terminal", tty_asks == 0, tty_asks .. " kitty_attach with a tty")
   chk("starting it waited on no graphics round trip", sync_asks == 0, sync_asks .. " synchronous kitty_attach")
   local key = Image.output_key(Image.output_owner(bufR, "c3"), 1)
-  wait(5000, function() local p = Image._placements[key]; return p ~= nil and p.b64 == PNG_R end)
-  chk("its plot is shown", (Image._placements[key] or {}).b64 == PNG_R)
+  wait(5000, function() return shown(key) == PNG_R end)
+  chk("its plot is shown", shown(key) == PNG_R)
   chk("written by this editor, never sent to the remote backend",
       (Image._tty_n or 0) > tty0 and kitty_calls("remote") == 0,
       ("tty writes %d -> %d, remote graphics requests %d"):format(tty0, Image._tty_n or 0, kitty_calls("remote")))
@@ -546,15 +565,10 @@ section("then a local notebook opened with :e", function()
   chk("it knows it is local", nb ~= nil and nb.alias == nil, nb and tostring(nb.alias))
   chk("the shared client is the local backend", side_of(J.client) == "local", side_of(J.client))
   local key = Image.output_key(Image.output_owner(bufL, "c3"), 1)
-  wait(5000, function()
-    local p = Image._placements[key]
-    return p ~= nil and p.b64 == PNG_L and got("local", "kitty_transmit_virtual", m) > 0
-  end)
+  wait(5000, function() return shown(key) == PNG_L and uploads("local", m) > 0 end)
   chk("its plot goes to the terminal through the local backend",
-      (Image._placements[key] or {}).b64 == PNG_L and got("local", "kitty_transmit_virtual", m) > 0
-        and kitty_calls("remote") == 0,
-      ("local transmits %d, remote graphics requests %d"):format(got("local", "kitty_transmit_virtual", m),
-        kitty_calls("remote")))
+      shown(key) == PNG_L and uploads("local", m) > 0 and kitty_calls("remote") == 0,
+      ("local transmits %d, remote graphics requests %d"):format(uploads("local", m), kitty_calls("remote")))
 end)
 
 section("each notebook runs on its own kernel", function()
@@ -3014,9 +3028,9 @@ section("a remote that stops leaves this editor's images alone", function()
   local m = mark()
   focus(bufL)
   Render.refresh_sync(nb, vim.fn.bufwinid(bufL))
-  wait(5000, function() return got("local", "kitty_transmit_virtual", m) > 0 end)
+  wait(5000, function() return uploads("local", m) > 0 end)
   chk("a local plot is sent again through the local backend",
-      got("local", "kitty_transmit_virtual", m) > 0 and kitty_calls("remote", m) == 0)
+      uploads("local", m) > 0 and kitty_calls("remote", m) == 0)
 end)
 
 section("routing costs nothing measurable", function()
@@ -3092,14 +3106,20 @@ section("a remote notebook's plots keep showing when the local backend is gone",
   focus(bufR3)
   Render.refresh_sync(nb, vim.fn.bufwinid(bufR3))
   local key = Image.output_key(Image.output_owner(bufR3, "c3"), 1)
-  wait(5000, function() return (Image._tty_n or 0) > n0 and (Image._placements[key] or {}).b64 == PNG_R end)
+  wait(5000, function() return (Image._tty_n or 0) > n0 and shown(key) == PNG_R end)
   chk("a remote notebook's plot is still written to the terminal",
-      (Image._tty_n or 0) > n0 and (Image._placements[key] or {}).b64 == PNG_R,
+      (Image._tty_n or 0) > n0 and shown(key) == PNG_R,
       ("tty writes %d -> %d"):format(n0, Image._tty_n or 0))
   chk("by this editor, starting no backend and asking none",
       spawned["local"] == sp and kitty_calls("local", m) == 0 and kitty_calls("remote", m) == 0,
-      ("local spawns %d -> %d, graphics requests %d/%d"):format(sp, spawned["local"], kitty_calls("local", m),
-        kitty_calls("remote", m)))
+      ("local spawns %d -> %d, graphics requests %d/%d: %s"):format(sp, spawned["local"], kitty_calls("local", m),
+        kitty_calls("remote", m), (function()
+          local t = {}
+          for i = m + 1, #calls do
+            if calls[i].method:sub(1, 6) == "kitty_" then t[#t + 1] = calls[i].side .. ":" .. calls[i].method end
+          end
+          return table.concat(t, " ")
+        end)()))
 end)
 
 section("a local notebook opened while no local backend runs", function()

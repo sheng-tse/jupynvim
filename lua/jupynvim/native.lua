@@ -6,15 +6,16 @@
 -- thread; a finished batch writes one byte to a pipe that Neovim's event
 -- loop watches, and one scheduled pump hands the results to their callbacks
 -- on the main loop. Documents are passed by pointer and results are read in
--- place. Everything works without it: available() is false and callers
--- keep their own code path.
+-- place. The editor works without it: available() is false and callers
+-- keep their own code path (of the images only PNG shows).
 --
 -- A job is submitted (submit, or submit_ptr for a request that points at
 -- the caller's text) and its callback runs on the main loop. await(ids,
 -- budget_ms) waits a bounded time on the main thread for chosen jobs:
 -- callbacks of jobs submitted with opts.inline that the wait polls or
--- waits for run inside it, every other completion it polls is stashed for
--- the pump, which hands it over in poll order. Synchronous calls are
+-- waits for run inside it, every other completion it polls, a web engine
+-- event included, is stashed for the pump, which hands it over in poll
+-- order. Synchronous calls are
 -- counted by kind (ctx.stats.calls), so a caller can show that none ran on
 -- a hot path.
 --
@@ -40,6 +41,22 @@
 -- second copy or starts a second worker pool, and no loaded library is ever
 -- released: a worker thread may still be running its code. One context per
 -- process (the default one); tests open private ones.
+--
+-- The web engine (jupynvim.web) reaches the library through the web_*
+-- methods: a request is copied by the library and answered through the
+-- same pump, and records that belong to no job (job 0: the engine's
+-- events) go to the handler on_event registered for their kind. The pump
+-- (and an await, for the batches it polls) reads every web record of a
+-- batch and fetches the frame it names before
+-- any callback of that batch runs: the library keeps a reply's frame only
+-- until the next jnv_poll, and a callback that runs the event loop starts
+-- a nested pump whose poll would end that hold for the rest of the batch.
+-- That frame is lent to the record's callback (or handler) only while it
+-- runs: the pump frees it when the callback returns, unless the callback
+-- took it with keep(buf) (then it is the caller's, to free with free(buf))
+-- or freed it itself. A frame is a mapping of megabytes behind a cdata the
+-- size of a pointer, which the garbage collector cannot weigh, so none is
+-- ever left to it.
 
 local M = {}
 
@@ -47,28 +64,45 @@ local REG = debug.getregistry()
 REG.jupynvim_native = REG.jupynvim_native
   or { state = "unloaded", clibs = {}, graveyard = {}, cdefs = {}, notified = false }
 local S = REG.jupynvim_native
+-- handlers of job-0 records by kind, for the default context (on_event)
+S.event_handlers = S.event_handlers or {}
+-- the frames lent to callbacks that are running now, innermost last (a
+-- nested pump lends on top): { frame = jnv_buf*, kept = bool }
+S.lent = S.lent or {}
 
 local has_ffi, ffi = pcall(require, "ffi")
 if not has_ffi then ffi = nil end
 
-M.ABI_MAJOR, M.ABI_MINOR = 1, 3
+M.ABI_MAJOR, M.ABI_MINOR = 1, 5
+-- WEB and WEB_EVENT are the web engine's completion kinds (never submitted).
 M.KIND = {
   NOP = 1, ECHO = 2, BYTESUM = 3, PTR = 4, SLEEP = 5, PANIC = 6, FILL = 7,
+  IMAGE_PROBE = 1280, IMAGE_PREPARE = 1281, IMAGE_UNLINK = 1282, IMAGE_QUERY = 1283,
+  TMUX_WRAP = 1284, TTY_SIZE = 1285, B64_ENCODE = 1286, IMAGE_SHM_STAT = 1287, DISPLAY_SCALE = 1288, FONT_DIR = 1289,
   OUTTEXT = 1536, OUTTEXT_WINDOW = 1537, OUTTEXT_STORE_WINDOW = 1538,
   PALETTE = 2048, PALETTE_SCHEMA = 2049, PALETTE_READABLE = 2050,
+  WEB = 2304, WEB_EVENT = 2305,
 }
 M.STATUS = { OK = 0, ERR = 1, PANIC = 2, CANCELLED = 3, EINVAL = 4, EKIND = 5, ESHUTDOWN = 6, ENOJOB = 7 }
 M.PRIO = { visible = 0, normal = 1, background = 2 }
 M.FLAG_COPY = 256
 -- Kinds whose input is a request holding the address of the caller's memory
--- (kind 1537, a jnv_outtext_req, and kind 1538, a jnv_outtext_store_req whose
--- text is a jnv_text store): the library reads that memory. Only
+-- (1280 and 1281, an image PROBE and PREPARE whose request names the source
+-- by address and length; kind 1537, a jnv_outtext_req, and kind 1538, a
+-- jnv_outtext_store_req whose text is a jnv_text store): the library reads
+-- that memory. Only
 -- call_raw_ptr and submit_ptr send one, from a cdata request; call,
 -- call_raw and submit refuse them without calling the library, so text that
 -- came from a kernel (a Lua string) can never be read as a request. A
 -- submitted one is read by a worker, so submit_ptr keeps the text the
 -- request points at (its anchor) until the completion is dispatched.
-M.PTR_KINDS = { [1537] = true, [1538] = true }
+M.PTR_KINDS = { [1280] = true, [1281] = true, [1537] = true, [1538] = true }
+-- jnv_web_send's ops, and CACHE, its one flag (a render the library may
+-- answer from its frame cache).
+M.WEB = {
+  RENDER = 2, VIEW_OPEN = 3, VIEW_LOAD = 4, VIEW_RESIZE = 5, VIEW_INPUT = 6, VIEW_POST = 7,
+  VIEW_EVAL = 8, VIEW_CAPTURE = 9, VIEW_VISIBLE = 10, VIEW_CLOSE = 11, PING = 13, DEBUG = 15, CACHE = 4,
+}
 -- The most worker threads the library takes (MAX_WORKERS in pool.rs).
 M.MAX_WORKERS = 64
 
@@ -88,6 +122,12 @@ enum { JNV_PRIO_VISIBLE = 0, JNV_PRIO_NORMAL = 1, JNV_PRIO_BACKGROUND = 2, JNV_F
 enum {
   JNV_KIND_NOP = 1, JNV_KIND_ECHO = 2, JNV_KIND_BYTESUM = 3, JNV_KIND_PTR = 4,
   JNV_KIND_SLEEP = 5, JNV_KIND_PANIC = 6, JNV_KIND_FILL = 7
+};
+enum {
+  JNV_KIND_IMAGE_PROBE = 1280, JNV_KIND_IMAGE_PREPARE = 1281, JNV_KIND_IMAGE_UNLINK = 1282,
+  JNV_KIND_IMAGE_QUERY = 1283, JNV_KIND_TMUX_WRAP = 1284, JNV_KIND_TTY_SIZE = 1285,
+  JNV_KIND_B64_ENCODE = 1286, JNV_KIND_IMAGE_SHM_STAT = 1287, JNV_KIND_DISPLAY_SCALE = 1288,
+  JNV_KIND_FONT_DIR = 1289
 };
 enum { JNV_KIND_OUTTEXT = 1536, JNV_KIND_OUTTEXT_WINDOW = 1537, JNV_KIND_OUTTEXT_STORE_WINDOW = 1538 };
 typedef struct jnv_outtext_req { uint64_t text; uint64_t len; uint32_t head; uint32_t tail; } jnv_outtext_req;
@@ -116,25 +156,56 @@ jnv_text *jnv_text_new(const char *borrowed, size_t len);
 int32_t jnv_text_append(jnv_text *t, const char *data, size_t len);
 uint64_t jnv_text_len(const jnv_text *t);
 void jnv_text_free(jnv_text *t);
+enum { JNV_KIND_WEB = 2304, JNV_KIND_WEB_EVENT = 2305 };
+enum {
+  JNV_WEB_RENDER = 2, JNV_WEB_VIEW_OPEN = 3, JNV_WEB_VIEW_LOAD = 4, JNV_WEB_VIEW_RESIZE = 5,
+  JNV_WEB_VIEW_INPUT = 6, JNV_WEB_VIEW_POST = 7, JNV_WEB_VIEW_EVAL = 8, JNV_WEB_VIEW_CAPTURE = 9,
+  JNV_WEB_VIEW_VISIBLE = 10, JNV_WEB_VIEW_CLOSE = 11, JNV_WEB_PING = 13, JNV_WEB_DEBUG = 15
+};
+enum { JNV_WEB_CACHE = 4 };
+int32_t jnv_web_config(jnv_ctx *ctx, const char *text, size_t len);
+int32_t jnv_web_send(jnv_ctx *ctx, uint32_t op, uint64_t view, uint32_t flags, const char *head, size_t head_len, const char *body, size_t body_len, uint64_t *job);
+int32_t jnv_web_frame(jnv_ctx *ctx, uint64_t frame, jnv_buf **out);
+int32_t jnv_web_state(jnv_ctx *ctx, jnv_buf **out);
+int32_t jnv_web_stop(jnv_ctx *ctx);
 ]]
 
--- Every export, in the order a stale or foreign build is checked for them.
+-- Every export, in the order a stale or foreign build is checked for them
+-- (header order), so a library without one is refused at load, naming it.
 local SYMBOLS = {
   "jnv_abi_version", "jnv_version", "jnv_sizeof", "jnv_kind_supported", "jnv_live_buffers",
   "jnv_buf_free", "jnv_open", "jnv_wake_fd", "jnv_workers", "jnv_close", "jnv_call",
   "jnv_submit", "jnv_cancel", "jnv_poll",
   "jnv_frames_new", "jnv_frames_push", "jnv_frames_next", "jnv_frames_free",
   "jnv_text_new", "jnv_text_append", "jnv_text_len", "jnv_text_free",
+  "jnv_web_config", "jnv_web_send", "jnv_web_frame", "jnv_web_state", "jnv_web_stop",
 }
+M._SYMBOLS = SYMBOLS -- read only by the specs
 
 local STATUS_NAME = {}
 for name, code in pairs(M.STATUS) do STATUS_NAME[code] = name end
+-- The result buffers handed out raw (call_raw, call_raw_ptr, opts.raw) and
+-- the web engine's frames (web_frame, and a frame lent to a callback until
+-- the pump gives it back): a weak-keyed set of the ones still to free.
+-- M.free and M.tostring free a listed buffer once and leave any other alone,
+-- so freeing twice, or freeing what the library did not hand out raw, never
+-- reaches jnv_buf_free again (malloc aborts the process on a double free);
+-- M.view of an unlisted one raises instead of reading freed memory.
+local RAW = setmetatable({}, { __mode = "k" })
+local function hand_out(buf)
+  RAW[buf] = true
+  return buf
+end
+
 local function status_name(code) return STATUS_NAME[code] or ("status " .. tostring(code)) end
 
 local BATCH = 64            -- completions per jnv_poll
 local TICK_NS = 2e6         -- a pump tick hands over the main loop after 2 ms
 local NO_LUAJIT = "needs LuaJIT, and this Neovim was built without it"
 local function noop() end
+-- Specs only: fn(n, depth) after each jnv_poll of a pump, n the records it
+-- returned, depth 1 for the outermost pump and more for a nested one.
+M._on_batch = nil
 
 -- ── helpers ──────────────────────────────────────────────────────────────
 
@@ -618,6 +689,7 @@ function Ctx.new(lib, workers)
     frame_buf = {},
     frame_n = {},
     frame_await = {},
+    frame_pre = {},
     out1 = ffi.new("jnv_buf*[1]"),
     id1 = ffi.new("uint64_t[1]"),
   }, Ctx)
@@ -648,22 +720,59 @@ function Ctx:_schedule()
 end
 
 -- The batches being dispatched (frames), innermost last: the jnv_done
--- array of one polled batch, its length and whether an await (not a pump)
--- polled it. A callback may await, and the completions it waits for may
--- already be off the library's queue in a batch below it, so Ctx:await
--- looks there first (Ctx:_take_held). A record taken out of its batch is
--- marked with job 0 (the library numbers jobs from 1), and its batch skips
--- it.
-local function push_frame(self, buf, n, by_await)
+-- array of one polled batch, its length, whether an await (not a pump)
+-- polled it, and what the pre-pass read of its web records (its side
+-- table by record index, or nil). A callback may await, and the
+-- completions it waits for may already be off the library's queue in a
+-- batch below it, so Ctx:await looks there first (Ctx:_take_held). A
+-- record taken out of its batch is marked with kind 0 (the library gives
+-- every record a kind, and job 0 alone is a web engine event, a record of
+-- no job), and its batch skips it.
+local function push_frame(self, buf, n, by_await, pre)
   local k = self.nframes + 1
   self.nframes = k
-  self.frame_buf[k], self.frame_n[k], self.frame_await[k] = buf, n, by_await
+  self.frame_buf[k], self.frame_n[k], self.frame_await[k], self.frame_pre[k] = buf, n, by_await, pre
   return k
 end
 
 local function pop_frames(self, base)
-  for k = self.nframes, base + 1, -1 do self.frame_buf[k] = nil end
+  for k = self.nframes, base + 1, -1 do self.frame_buf[k], self.frame_pre[k] = nil, nil end
   self.nframes = base
+end
+
+-- Mark a record taken out of its batch (see push_frame).
+local function take(rec)
+  rec.job, rec.kind, rec.result = 0, 0, nil
+end
+
+-- One record (a jnv_done of a polled batch, or a stash entry, which has
+-- the same fields) handed over: to its job's callback or, for a record of
+-- no job, to its kind's handler, with the frame the pre-pass fetched for it
+-- lent while that runs (Ctx:_give_back frees it after, unless it was kept
+-- or freed). Under a pcall of its own: an error there (ffi.string failing
+-- to allocate) loses that one completion, never the rest of its batch,
+-- which the library has already handed over.
+local function hand(self, rec, p, who)
+  local lend = p ~= nil and p.frame ~= nil
+  if lend then S.lent[#S.lent + 1] = p end
+  local okf, ferr = pcall(self._finish, self, rec, p)
+  if not okf then log("error", "libjupynvim " .. who .. ": " .. tostring(ferr)) end
+  if lend then self:_give_back(p) end
+end
+
+-- A stashed record that will never be dispatched (the context closed
+-- first): the frame the pre-pass fetched for it is freed now, never left
+-- to the garbage collector, which cannot weigh its mapping; its result
+-- buffer is the collector's (see stash_record).
+local function drop_stashed(self, r)
+  local p = r and r.pre
+  local b = p and p.frame
+  if b ~= nil then
+    p.frame = nil
+    RAW[b] = nil
+    ffi.gc(b, nil)
+    self.lib.jnv_buf_free(b)
+  end
 end
 
 -- Hand finished jobs to their callbacks in the order they were polled, for
@@ -672,13 +781,13 @@ end
 -- here (the stash) were polled before anything the library still holds,
 -- so the stash goes first, and again after any batch whose callbacks
 -- stashed more, before the next poll. The library's own completions come
--- BATCH at a time. A callback may run the event loop (vim.wait), which
--- can start a nested pump: that one polls into its own array, so the
--- records the outer pump has not dispatched yet stay intact (they follow
--- what the nested pump handed over), and no pump polls once a callback
--- closed the context. Each record is finished under a pcall of its own: an
--- error there (ffi.string failing to allocate) loses that one completion,
--- never the rest of its batch, which the library has already handed over.
+-- BATCH at a time, and the pre-pass reads each batch's web records before
+-- any of its callbacks runs. A callback may run the event loop (vim.wait),
+-- which can start a nested pump: that one polls into its own array (and
+-- pre-reads into its own side table), so the records the outer pump has
+-- not dispatched yet stay intact (they follow what the nested pump handed
+-- over), and no pump polls once a callback closed the context. Each record
+-- is handed over under a pcall of its own (see hand).
 function Ctx:_pump()
   self.scheduled = false
   if self.closed then return end
@@ -693,14 +802,15 @@ function Ctx:_pump()
     while not self.closed do
       if #self.stash > 0 and not self:_drain_stash(t0) then return end
       local n = tonumber(self.lib.jnv_poll(self.ptr, buf, BATCH))
+      local hook = M._on_batch
+      if hook then pcall(hook, n, self.depth) end
       if n > 0 then
-        local k = push_frame(self, buf, n, false)
+        local pre = self:_prefetch(buf, n)
+        local k = push_frame(self, buf, n, false, pre)
         for i = 0, n - 1 do
           local rec = buf[i]
-          local job = rec.job
-          if job ~= 0 then
-            local okf, ferr = pcall(self._finish, self, job, rec.status, rec.result)
-            if not okf then log("error", "libjupynvim pump: " .. tostring(ferr)) end
+          if rec.kind ~= 0 then
+            hand(self, rec, pre and pre[i], "pump")
           end
         end
         pop_frames(self, k - 1)
@@ -719,7 +829,8 @@ end
 -- Dispatch the stash in order, within the tick that started at t0: true
 -- once it is empty, false when the tick ran out first (the rest stays at
 -- the front of the stash, ahead of what callbacks stashed since, and the
--- pump is scheduled) or a callback closed the context.
+-- pump is scheduled) or a callback closed the context (the rest is
+-- dropped, its frames freed).
 function Ctx:_drain_stash(t0)
   while #self.stash > 0 do
     local st = self.stash
@@ -728,9 +839,11 @@ function Ctx:_drain_stash(t0)
     for i = 1, n do
       local r = st[i]
       st[i] = false
-      local okf, ferr = pcall(self._finish, self, r.job, r.status, r.result)
-      if not okf then log("error", "libjupynvim pump: " .. tostring(ferr)) end
-      if self.closed then return false end
+      hand(self, r, r.pre, "pump")
+      if self.closed then
+        for j = i + 1, n do drop_stashed(self, st[j]) end
+        return false
+      end
       if (i < n or #self.stash > 0) and vim.uv.hrtime() - t0 > TICK_NS then
         local rest = {}
         for j = i + 1, n do rest[#rest + 1] = st[j] end
@@ -744,35 +857,127 @@ function Ctx:_drain_stash(t0)
   return true
 end
 
--- One completion, from the pump, an await or the stash. The record's
--- fields were read first: a callback may run a nested pump or close the
--- context.
-function Ctx:_finish(job, status, result)
+local KIND_WEB, KIND_WEB_EVENT, OK = M.KIND.WEB, M.KIND.WEB_EVENT, M.STATUS.OK
+
+-- One web record of a batch, before any callback of it runs: its text,
+-- read once (the result buffer is freed at once), and the frame it names,
+-- fetched now while the library still holds it, when something will get
+-- it (a reply whose job waits for it, an event while its kind has a
+-- handler). The frame id is the library's own splice at the end of the
+-- text: `"frame":<id>,"cached":<bool>}` on a reply, `"frame":<id>}` on an
+-- event; only the tail is searched, so a large reply costs no more.
+local function prefetch_one(self, rec)
+  local r = rec.result
+  if r == nil then return { text = nil } end
+  local text = ffi.string(r.ptr, tonumber(r.len))
+  rec.result = nil
+  self.lib.jnv_buf_free(r)
+  local p = { text = text }
+  local tail = #text > 64 and text:sub(-64) or text
+  local id
+  if rec.kind == KIND_WEB then
+    if self.pending[tonumber(rec.job)] ~= nil then id = tail:match('"frame":(%d+),"cached":%a+}$') end
+  elseif not self.closed and self:_handler(KIND_WEB_EVENT) ~= nil then
+    id = tail:match('"frame":(%d+)}$')
+  end
+  if id then p.frame = self:web_frame(tonumber(id)) end
+  return p
+end
+
+-- The pre-pass over a batch of n records, a pump's or an await's (the
+-- library holds a reply's frame only until the next jnv_poll): a side
+-- table by record index for the web replies that succeeded and the web
+-- events, or nil when the batch has none (nothing is done for other
+-- kinds).
+function Ctx:_prefetch(buf, n)
+  local side
+  for i = 0, n - 1 do
+    local rec = buf[i]
+    local kind = rec.kind
+    if (kind == KIND_WEB and rec.status == OK) or kind == KIND_WEB_EVENT then
+      local okp, p = pcall(prefetch_one, self, rec)
+      if okp then
+        side = side or {}
+        side[i] = p
+      else
+        log("error", "libjupynvim pump: " .. tostring(p))
+      end
+    end
+  end
+  return side
+end
+
+-- The frame lent to a record's callback, once that returned: off the lent
+-- list and freed, unless the callback kept it (keep) or freed it (free).
+function Ctx:_give_back(p)
+  local lent = S.lent
+  for k = #lent, 1, -1 do
+    if lent[k] == p then
+      table.remove(lent, k)
+      break
+    end
+  end
+  local b = p.frame
+  p.frame = nil
+  if b ~= nil and not p.kept then
+    RAW[b] = nil
+    ffi.gc(b, nil)
+    self.lib.jnv_buf_free(b)
+  end
+end
+
+-- The handler for a record of `kind` that belongs to no job: this context's
+-- own, then, for the default context, the one on_event registered.
+function Ctx:_handler(kind)
+  local own = self.event_handlers
+  local h = own and own[kind]
+  if h == nil and self == S.ctx then h = S.event_handlers[kind] end
+  return h
+end
+
+-- One completion, from the pump, an await or the stash: rec is a record
+-- of a polled batch or a stash entry (the same fields). Its fields are
+-- read first: a callback may run a nested pump or close the context. pre
+-- is what the pre-pass read of a web record (its text and frame); its
+-- result buffer is gone then.
+function Ctx:_finish(rec, pre)
+  local job, status, result, kind = rec.job, rec.status, rec.result, rec.kind
   local lib = self.lib
   local id = tonumber(job)
   local buf = result ~= nil and ffi.gc(result, lib.jnv_buf_free) or nil
   local e = self.pending[id]
   self.pending[id] = nil -- releases the input's anchor
   if not e then
-    -- closed by an earlier callback (the entry was dropped or is in the graveyard)
+    -- an event (job 0), or a job closed by an earlier callback (the entry
+    -- was dropped or is in the graveyard): its kind's handler, if any,
+    -- while open
+    local h = not self.closed and self:_handler(tonumber(kind)) or nil
+    local text = pre and pre.text
     if buf then
+      if h then text = ffi.string(buf.ptr, tonumber(buf.len)) end
       ffi.gc(buf, nil)
       lib.jnv_buf_free(buf)
+    end
+    if h then
+      local ok, err = xpcall(h, debug.traceback, status, text, pre and pre.frame)
+      if not ok then log("error", "libjupynvim event handler: " .. tostring(err)) end
     end
     return
   end
   self.stats.done = self.stats.done + 1
   local ok, err
-  if status == M.STATUS.OK and e.raw then
-    ok, err = xpcall(e.cb, debug.traceback, true, buf)
+  if status == OK and e.raw then
+    ok, err = xpcall(e.cb, debug.traceback, true, hand_out(buf))
   else
-    local text
+    local text = pre and pre.text
     if buf then
       text = ffi.string(buf.ptr, tonumber(buf.len))
       ffi.gc(buf, nil)
       lib.jnv_buf_free(buf)
     end
-    if status == M.STATUS.OK then
+    if status == OK and e.web then
+      ok, err = xpcall(e.cb, debug.traceback, true, text, pre and pre.frame)
+    elseif status == OK then
       ok, err = xpcall(e.cb, debug.traceback, true, text)
     else
       ok, err = xpcall(e.cb, debug.traceback, false, text or status_name(status), status)
@@ -783,12 +988,15 @@ end
 
 local usleep_ready
 
--- Copy a polled record to the stash and mark its entry: a result that is
--- never dispatched (the context closed first) is freed by the collector.
-local function stash_record(self, e, job, status, result)
-  e.stashed = true
+-- Copy a polled record to the stash and mark its entry (a web engine event
+-- has none), with what the pre-pass read of it: a result that is never
+-- dispatched (the context closed first) is freed by the collector, a
+-- frame by drop_stashed.
+local function stash_record(self, e, job, kind, status, result, pre)
+  if e then e.stashed = true end
   self.stash[#self.stash + 1] = {
-    job = job, status = status, result = result ~= nil and ffi.gc(result, self.lib.jnv_buf_free) or nil,
+    job = job, kind = kind, status = status, pre = pre,
+    result = result ~= nil and ffi.gc(result, self.lib.jnv_buf_free) or nil,
   }
 end
 
@@ -811,17 +1019,26 @@ end
 -- wanted inline one is finished now; a wanted plain one counts as arrived
 -- (its batch dispatches it next). A plain record that an await's batch has
 -- not reached yet would be stashed after what this await stashes, so it
--- moves to the stash now, keeping the poll order. Returns how many of want
+-- moves to the stash now, keeping the poll order, and so does a web engine
+-- event, with what the pre-pass read of either. Returns how many of want
 -- still wait.
 function Ctx:_take_held(want, n, top)
   local pending = self.pending
   for k = 1, top do
-    local fb, by_await = self.frame_buf[k], self.frame_await[k]
+    local fb, by_await, pre = self.frame_buf[k], self.frame_await[k], self.frame_pre[k]
     for i = 0, self.frame_n[k] - 1 do
       if self.closed then return n end
       local rec = fb[i]
-      local job = rec.job
-      if job ~= 0 then
+      local job, kind = rec.job, rec.kind
+      -- kind 0: taken already
+      if kind ~= 0 and job == 0 then
+        -- an event its batch has not reached: an await's batch moves it
+        if by_await then
+          local status = rec.status
+          take(rec)
+          stash_record(self, nil, job, kind, status, nil, pre and pre[i])
+        end
+      elseif kind ~= 0 then
         local id = tonumber(job)
         local e = pending[id]
         -- an entry still there and not stashed: a record its batch has not reached
@@ -833,15 +1050,14 @@ function Ctx:_take_held(want, n, top)
           end
           if e.inline then
             if wanted then
-              local status, result = rec.status, rec.result
-              rec.job, rec.result = 0, nil
-              local okf, ferr = pcall(self._finish, self, job, status, result)
-              if not okf then log("error", "libjupynvim await: " .. tostring(ferr)) end
+              local snap = { job = job, kind = kind, status = rec.status, result = rec.result }
+              take(rec)
+              hand(self, snap, pre and pre[i], "await")
             end
           elseif by_await then
             local status, result = rec.status, rec.result
-            rec.job, rec.result = 0, nil
-            stash_record(self, e, job, status, result)
+            take(rec)
+            stash_record(self, e, job, kind, status, result, pre and pre[i])
           end
         end
       end
@@ -862,9 +1078,12 @@ end
 -- completion is met, a wanted one that a batch below holds runs at once,
 -- and the other inline completions that a batch below holds run when that
 -- batch reaches them, so after this await's own. Every other completion,
--- an awaited plain job's included, is copied to the stash, which the pump
--- (scheduled by await) dispatches in the order the completions were
--- polled. Between empty polls it sleeps 100 microseconds, so a wait costs
+-- an awaited plain job's and a web engine event included, is copied to
+-- the stash, which the pump (scheduled by await) dispatches in the order
+-- the completions were polled. The pre-pass reads each batch it polls
+-- first, as the pump's does: the frame a web record names is held by the
+-- library only until the next poll, so it travels in the stash with its
+-- record. Between empty polls it sleeps 100 microseconds, so a wait costs
 -- the library's threads nothing (stats.polls counts the polls an await
 -- makes).
 function Ctx:await(ids, budget_ms)
@@ -893,18 +1112,22 @@ function Ctx:await(ids, budget_ms)
       self.stats.polls = self.stats.polls + 1
       local got = tonumber(lib.jnv_poll(self.ptr, buf, BATCH))
       if got > 0 then
-        local k = push_frame(self, buf, got, true)
+        local pre = self:_prefetch(buf, got)
+        local k = push_frame(self, buf, got, true, pre)
         for i = 0, got - 1 do
           local rec = buf[i]
-          local job = rec.job
-          if job ~= 0 then
-            local status, result = rec.status, rec.result
-            local e = self.pending[tonumber(job)]
-            if e and not e.inline then
-              stash_record(self, e, job, status, result)
+          local job, kind = rec.job, rec.kind
+          if kind ~= 0 then
+            local p = pre and pre[i]
+            local e = job ~= 0 and self.pending[tonumber(job)] or nil
+            if (job == 0 and not self.closed) or (e and not e.inline) then
+              local status, result = rec.status, rec.result
+              take(rec)
+              stash_record(self, e, job, kind, status, result, p)
             else
-              local okf, ferr = pcall(self._finish, self, job, status, result)
-              if not okf then log("error", "libjupynvim await: " .. tostring(ferr)) end
+              -- an inline job's (or a closed one's): its entry goes in
+              -- _finish, so an await nested in its callback skips it
+              hand(self, rec, p, "await")
             end
           end
         end
@@ -1028,6 +1251,80 @@ function Ctx:cancel(id)
   return self.lib.jnv_cancel(self.ptr, id) == 0
 end
 
+-- ── the web engine (jupynvim.web is its consumer) ────────────────────────
+
+-- jnv_web_config: the library side's key=value text. Its status (0 ok).
+function Ctx:web_config(text)
+  if self.closed then return M.STATUS.ESHUTDOWN end
+  if type(text) ~= "string" then error("libjupynvim web_config: text must be a string", 2) end
+  return tonumber(self.lib.jnv_web_config(self.ptr, text, #text))
+end
+
+-- Queue a web request. head (JSON) and body are read in place by the
+-- library until its completion is polled (jnv_web_send never copies), so
+-- both strings stay anchored in the job's pending entry: _finish drops the
+-- entry, and close's graveyard keeps it for the rest of the process.
+-- cb(true, json_text, frame_buf) on success, where frame_buf is the frame
+-- the reply names, already fetched (a jnv_buf* read in place), or nil;
+-- cb(false, json_text, status) otherwise. frame_buf is lent: the pump frees
+-- it when cb returns, unless cb takes it with M.keep. Main loop only.
+-- Returns the job id, or nil, why, status.
+function Ctx:web_send(op, view, flags, head, body, cb)
+  if self.closed then return nil, "closed", M.STATUS.ESHUTDOWN end
+  head, body = head or "{}", body or ""
+  if type(head) ~= "string" or type(body) ~= "string" then
+    error("libjupynvim web_send: head and body must be strings", 2)
+  end
+  local st = self.lib.jnv_web_send(self.ptr, op, view or 0, flags or 0, head, #head, body, #body, self.id1)
+  if st ~= 0 then return nil, status_name(st), st end
+  local id = tonumber(self.id1[0])
+  self.pending[id] = { cb = cb or noop, web = true, head = head, body = body }
+  return id
+end
+
+-- A frame by id: a jnv_buf* over its pixels, the caller's (free it with
+-- M.free once done: the garbage collector cannot weigh the mapping behind
+-- it, so it frees a forgotten one only eventually), or nil and the status
+-- when it is unknown or was evicted.
+function Ctx:web_frame(id)
+  if self.closed then return nil, M.STATUS.ESHUTDOWN end
+  local out = self.out1
+  local st = self.lib.jnv_web_frame(self.ptr, id, out)
+  local b = out[0]
+  out[0] = nil
+  if b == nil then return nil, st end
+  b = ffi.gc(b, self.lib.jnv_buf_free)
+  if st ~= 0 then return nil, st end
+  return hand_out(b)
+end
+
+-- The web client's state as JSON text, or nil.
+function Ctx:web_state()
+  if self.closed then return nil end
+  local out = self.out1
+  local st = self.lib.jnv_web_state(self.ptr, out)
+  local b = out[0]
+  out[0] = nil
+  if b == nil then return nil end
+  local text = ffi.string(b.ptr, tonumber(b.len))
+  self.lib.jnv_buf_free(b)
+  if st ~= 0 then return nil end
+  return text
+end
+
+-- Stop the helper now (never waits); its status.
+function Ctx:web_stop()
+  if self.closed then return M.STATUS.ESHUTDOWN end
+  return tonumber(self.lib.jnv_web_stop(self.ptr))
+end
+
+-- fn(status, text, frame_buf) for this context's records of `kind` that
+-- belong to no job (frame_buf lent as web_send's); nil removes it.
+function Ctx:on_event(kind, fn)
+  self.event_handlers = self.event_handlers or {}
+  self.event_handlers[kind] = fn
+end
+
 local function call_input(data)
   data = data or ""
   if type(data) ~= "string" then error("libjupynvim call: data must be a string or nil", 3) end
@@ -1066,14 +1363,14 @@ function Ctx:call_raw(kind, data)
   local b = out[0]
   out[0] = nil
   if b == nil then return st, nil end
-  return st, ffi.gc(b, self.lib.jnv_buf_free)
+  return st, hand_out(ffi.gc(b, self.lib.jnv_buf_free))
 end
 
 -- As call_raw for a request that lives in memory the caller owns: ptr is a
 -- cdata pointer (anything else raises) to len bytes, which stay alive and
 -- unchanged until this returns. With submit_ptr, the only way to send a
--- kind of PTR_KINDS (1537, 1538): the library reads the memory the request
--- points at.
+-- kind of PTR_KINDS (1280, 1281, 1537, 1538): the library reads the memory
+-- the request points at.
 function Ctx:call_raw_ptr(kind, ptr, len)
   ptr_input(ptr, len)
   if self.closed then return nil, "closed" end
@@ -1083,7 +1380,7 @@ function Ctx:call_raw_ptr(kind, ptr, len)
   local b = out[0]
   out[0] = nil
   if b == nil then return st, nil end
-  return st, ffi.gc(b, self.lib.jnv_buf_free)
+  return st, hand_out(ffi.gc(b, self.lib.jnv_buf_free))
 end
 
 function Ctx:pending_count()
@@ -1112,7 +1409,9 @@ function Ctx:close()
   end
   if next(pending) ~= nil then S.graveyard[#S.graveyard + 1] = pending end
   self.pending = {}
-  self.stash = {} -- the results in it are freed by the collector
+  -- the results in the stash are freed by the collector, its frames now
+  for _, r in ipairs(self.stash) do drop_stashed(self, r) end
+  self.stash = {}
   -- jnv_close closed the write end under its lock: no wake can follow
   local p = self.pipe
   if p and not p:is_closing() then
@@ -1320,21 +1619,97 @@ function M.call_raw_ptr(kind, ptr, len)
   return S.ctx:call_raw_ptr(kind, ptr, len)
 end
 
--- Free a result buffer (raw callbacks, call_raw).
+
+-- The web engine on the default context (see the Ctx methods).
+function M.web_config(text)
+  if not M.load() then return nil, unavailable() end
+  return S.ctx:web_config(text)
+end
+
+function M.web_send(op, view, flags, head, body, cb)
+  if not M.load() then return nil, unavailable() end
+  return S.ctx:web_send(op, view, flags, head, body, cb)
+end
+
+function M.web_frame(id)
+  if not M.load() then return nil end
+  return S.ctx:web_frame(id)
+end
+
+function M.web_state()
+  if not M.load() then return nil end
+  return S.ctx:web_state()
+end
+
+function M.web_stop()
+  if not M.load() then return nil, unavailable() end
+  return S.ctx:web_stop()
+end
+
+-- fn(status, text, frame_buf), on the main loop under xpcall, for each
+-- record of `kind` of the default context that belongs to no job (the
+-- web engine's events); frame_buf is lent as web_send's. nil removes it.
+-- Registering loads nothing.
+function M.on_event(kind, fn)
+  S.event_handlers[kind] = fn
+end
+
+-- The loader's state (status().state) without loading anything.
+function M.load_state() return S.state end
+
+-- The plugin's directory, its version (core/Cargo.toml) and a path made
+-- absolute as the loader makes the library's: for jupynvim.web.
+function M._root() return plugin_root() end
+function M._version() return plugin_version(plugin_root()) end
+M._absolute = absolute
+
+-- The lent entry of buf (a frame a running callback got), or nil.
+local function lent_entry(buf)
+  local lent = S.lent
+  for k = #lent, 1, -1 do
+    local p = lent[k]
+    if p.frame ~= nil and p.frame == buf then return p end
+  end
+  return nil
+end
+
+-- Free a result buffer (raw callbacks, call_raw, web_frame, keep). A frame
+-- lent to the running callback may be freed too: the pump then does not
+-- free it again.
 function M.free(buf)
   if buf == nil then return end
+  local p = type(buf) == "cdata" and lent_entry(buf) or nil
+  if p then
+    buf = p.frame
+    p.frame = nil
+  end
+  if buf == nil or not RAW[buf] then return end
+  RAW[buf] = nil
   ffi.gc(buf, nil)
   S.lib.jnv_buf_free(buf)
 end
 
--- Read a result in place: its pointer and length.
+-- Keep a frame lent to the running callback (a web reply's or event's
+-- frame_buf) past its return: the buffer, now the caller's, to free with
+-- M.free; nil when buf is not lent now (that callback already returned).
+function M.keep(buf)
+  if type(buf) ~= "cdata" then return nil end
+  local p = lent_entry(buf)
+  if not p then return nil end
+  p.kept = true
+  return p.frame
+end
+
+-- Read a result in place: its pointer and length. A buffer already freed
+-- (or one that is no raw result) raises.
 function M.view(buf)
+  if buf == nil or not RAW[buf] then error("libjupynvim view: the buffer was freed or is not a raw result", 2) end
   return buf.ptr, tonumber(buf.len)
 end
 
 -- Copy a result into a Lua string, then free it.
 function M.tostring(buf)
-  if buf == nil then return nil end
+  if buf == nil or not RAW[buf] then return nil end
   local s = ffi.string(buf.ptr, tonumber(buf.len))
   M.free(buf)
   return s

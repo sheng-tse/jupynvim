@@ -5077,6 +5077,101 @@ def _media_shm_ok_and_small():
             _SPEC_CREATED.discard(("shm", name))
 
 
+@case("media", "refuse_shm")
+def _media_refuse_shm():
+    # a terminal that does not share this machine's memory (the editor over ssh, or in a container
+    # with its own /dev/shm): DirectMedia(refuse=("s",)) answers invalid data to a shared memory
+    # transmission and to a query before it opens anything, so the object is still there for its
+    # owner to remove, while a file and a temporary file still load
+    from vkitty.media import DirectMedia, MediaError
+    from vkitty.vt import Terminal
+    tmp = _spec_tempdir()
+    pid = os.getpid()
+    name_tx = "/vk%d_7" % pid
+    name_q = "/vk%d_8" % pid
+    for name in (name_tx, name_q):
+        _SPEC_CREATED.add(("shm", name))
+    try:
+        _shm_make(name_tx, bytes(range(64)), 64)
+        _shm_make(name_q, bytes(3), 3)
+        path = os.path.join(tmp, "tty-graphics-protocol-r.rgba")
+        _spec_path(tmp, "tty-graphics-protocol-r.rgba", bytes(range(64)))
+        plain = _spec_path(tmp, "plain.rgba", bytes(range(64)))
+        t = Terminal(10, 2, media=DirectMedia(tmpdir=tmp, refuse=("s",)))
+        t.feed(_apc(b"a=t,t=s,f=32,s=4,v=4,i=61;" + _b64(name_tx)))
+        eq(t.responses[-1], _err(61, "EINVAL: invalid data"),
+           "a shared memory transmission is refused")
+        check(_shm_exists(name_tx), "and its object is left where it was")
+        t.feed(_apc(b"a=q,t=s,f=24,s=1,v=1,i=62;" + _b64(name_q)))
+        eq(t.responses[-1], _err(62, "EINVAL: invalid data"), "a shared memory query is refused")
+        check(_shm_exists(name_q), "and its object is left where it was")
+        check(61 not in t._kitty(t.active).images, "nothing was stored for the refused one")
+        eq(t.stats["media"]["s"], 1, "a refused transmission is still counted by its medium")
+        t.feed(_apc(b"a=t,t=t,f=32,s=4,v=4,i=63;" + _b64(path)))
+        eq(t.responses[-1], _ok(63), "a temporary file still loads")
+        check(not os.path.exists(path), "and is removed after the read")
+        t.feed(_apc(b"a=t,t=f,f=32,s=4,v=4,i=64;" + _b64(plain)))
+        eq(t.responses[-1], _ok(64), "so does a plain file")
+        # the default terminal reads shared memory: the same object loads, and is removed
+        t = Terminal(10, 2, media=DirectMedia(tmpdir=tmp))
+        t.feed(_apc(b"a=t,t=s,f=32,s=4,v=4,i=65;" + _b64(name_tx)))
+        eq(t.responses[-1], _ok(65), "without refuse the same object loads")
+        check(not _shm_exists(name_tx), "and is unlinked")
+        m = DirectMedia(refuse=("s",))
+        err = _raises(MediaError, m.load, "s", name_q.encode(), 0, 0, "rgba", 1, 1)
+        eq(err.message, "EINVAL: invalid data", "load itself refuses it")
+        eq(DirectMedia().refuse, frozenset(), "nothing is refused by default")
+    finally:
+        for name in (name_tx, name_q):
+            _remove_spec_file("shm", name)
+            _SPEC_CREATED.discard(("shm", name))
+        _drop_spec_dir(tmp)
+
+
+@case("media", "refuse_file")
+def _media_refuse_file():
+    # a terminal that reads no file of this machine (the editor over ssh): refuse=("f", "t")
+    # answers invalid data to a file, a temporary file and a query of either, and both files stay,
+    # while shared memory still loads
+    from vkitty.media import DirectMedia
+    from vkitty.vt import Terminal
+    tmp = _spec_tempdir()
+    pid = os.getpid()
+    name = "/vk%d_9" % pid
+    _SPEC_CREATED.add(("shm", name))
+    try:
+        path = os.path.join(tmp, "tty-graphics-protocol-r.rgba")
+        _spec_path(tmp, "tty-graphics-protocol-r.rgba", bytes(range(64)))
+        plain = _spec_path(tmp, "plain.rgba", bytes(range(64)))
+        probe = os.path.join(tmp, "tty-graphics-protocol-q.rgb")
+        _spec_path(tmp, "tty-graphics-protocol-q.rgb", bytes(3))
+        t = Terminal(10, 2, media=DirectMedia(tmpdir=tmp, refuse=("f", "t")))
+        t.feed(_apc(b"a=t,t=t,f=32,s=4,v=4,i=71;" + _b64(path)))
+        eq(t.responses[-1], _err(71, "EINVAL: invalid data"), "a temporary file is refused")
+        check(os.path.exists(path), "and stays where it was, not removed")
+        t.feed(_apc(b"a=t,t=f,f=32,s=4,v=4,i=72;" + _b64(plain)))
+        eq(t.responses[-1], _err(72, "EINVAL: invalid data"), "a plain file is refused")
+        check(os.path.exists(plain), "and stays")
+        t.feed(_apc(b"a=q,t=t,f=24,s=1,v=1,i=73;" + _b64(probe)))
+        eq(t.responses[-1], _err(73, "EINVAL: invalid data"),
+           "a query of a temporary file is refused")
+        check(os.path.exists(probe), "and its file stays")
+        check(not t._kitty(t.active).images, "nothing was stored")
+        _shm_make(name, bytes(range(64)), 64)
+        t.feed(_apc(b"a=t,t=s,f=32,s=4,v=4,i=74;" + _b64(name)))
+        eq(t.responses[-1], _ok(74), "shared memory still loads")
+        check(not _shm_exists(name), "and is unlinked")
+        # the default terminal reads the same file, and removes it
+        t = Terminal(10, 2, media=DirectMedia(tmpdir=tmp))
+        t.feed(_apc(b"a=t,t=t,f=32,s=4,v=4,i=75;" + _b64(path)))
+        eq(t.responses[-1], _ok(75), "without refuse the same temporary file loads")
+        check(not os.path.exists(path), "and is removed")
+    finally:
+        _remove_spec_file("shm", name)
+        _SPEC_CREATED.discard(("shm", name))
+        _drop_spec_dir(tmp)
+
+
 @case("media", "empty_name")
 def _media_empty_name():
     # an empty name is invalid data before any path check: Python's realpath("", strict=True) is
@@ -8706,9 +8801,13 @@ def _relay_reattach():
         again_send = (_apc(b"a=t,f=32,s=1,v=1,i=22;" + _b64(bytes(range(8, 12))))
                       + _apc(b"a=p,i=22,U=1,c=1,r=1") + _at(4, 1, _fg_rgb(22) + _ph(0, 0)))
         go1 = os.path.join(tmp, "go1")
+        go2 = os.path.join(tmp, "go2")
+        # the program stays until the last mark is acknowledged (go2): one that ended right after
+        # its second upload would end the relay while the test was on its way to send the mark
         steps = [{"write_b64": _b64(upload + show).decode("ascii")},
                  {"wait_file": go1, "timeout": 60},
-                 {"write_b64": _b64(again_send).decode("ascii")}, {"sleep": 0.1}]
+                 {"write_b64": _b64(again_send).decode("ascii")},
+                 {"wait_file": go2, "timeout": 60}]
         run = _relay_start(tmp, steps, ["--hop", "none", "--respond", "ghostty"])
         try:
             tui = os.path.join(run["rec"], "tui.bin")
@@ -8719,6 +8818,7 @@ def _relay_reattach():
             _spec_path(tmp, "go1", b"")
             _wait_for(lambda: again_send in _read_bytes(tui), "the second upload", run=run)
             _mark(run, "again")
+            _spec_path(tmp, "go2", b"")
             _relay_end(run)
         finally:
             _relay_stop(run)
@@ -12186,11 +12286,417 @@ def _g140_variation_selectors():
        "1.4.0: a narrow base in the second last column: the cursor on the last one")
 
 
+@case("vt", "xtversion")
+def _vt_xtversion():
+    """XTVERSION (CSI > q, CSI > 0 q): without a hop through tmux the terminal answers
+    ESC P > | name ESC \\ (Ghostty `ghostty VERSION`, kitty `kitty(VERSION)`), as it answers DSR and
+    DA; behind tmux, which answers it itself, the model answers none; another parameter is no
+    XTVERSION. It counts as a VT query. (closes: without tmux the model answered DSR but not
+    XTVERSION)"""
+    from vkitty.vt import HOP_NONE, HOP_TMUX, Terminal
+
+    def asked(profile, hop, data=b"\x1b[>q"):
+        got = []
+        t = Terminal(20, 3, hop=hop, profile=profile, respond=got.append)
+        t.feed(data)
+        return got, t.stats["vt_queries"]
+    for profile, text in (("ghostty-1.4.0", b"ghostty 1.4.0"), ("ghostty-1.3.1", b"ghostty 1.3.1"),
+                          ("kitty", b"kitty(0.42.2)")):
+        want = [b"\x1bP>|" + text + b"\x1b\\"]
+        eq(asked(profile, HOP_NONE), (want, 1), "%s: CSI > q" % profile)
+        eq(asked(profile, HOP_NONE, b"\x1b[>0q"), (want, 1), "%s: CSI > 0 q" % profile)
+        eq(asked(profile, HOP_NONE, b"\x1b[>1q"), ([], 1),
+           "%s: CSI > 1 q is not XTVERSION" % profile)
+        eq(asked(profile, HOP_TMUX), ([], 1), "%s: behind tmux, tmux answers" % profile)
+    got, n = asked("ghostty-1.4.0", HOP_NONE, b"\x1b[5n\x1b[>q\x1b[c")
+    eq(got, [b"\x1b[0n", b"\x1bP>|ghostty 1.4.0\x1b\\", b"\x1b[?62;22;52c"],
+       "the answers come in the order of the questions")
+
+
+@case("vt", "answer_modes")
+def _vt_answer_modes():
+    """What the terminal answers (Terminal(answers=), relay.py --respond): ghostty everything;
+    ghostty-noxtv the same but XTVERSION; plain DSR and DA1 only and no Kitty graphics at all (an
+    APC is counted and dropped: no image, no answer to a=q). Anything else is refused."""
+    from vkitty.vt import HOP_NONE, Terminal
+    query = _apc(b"a=q,i=31,s=1,v=1,f=24,t=d;AAAA")
+    stream = b"\x1b[>q\x1b[5n\x1b[c\x1b[>c" + query + _apc(b"a=t,i=7,s=1,v=1,f=24;AAAA")
+
+    def run(answers):
+        got = []
+        t = Terminal(20, 3, hop=HOP_NONE, respond=got.append, answers=answers)
+        t.feed(stream)
+        return got, t
+    got, t = run("ghostty")
+    eq([g[:4] for g in got],
+       [b"\x1bP>|", b"\x1b[0n", b"\x1b[?6", b"\x1b[>1", b"\x1b_Gi", b"\x1b_Gi"],
+       "ghostty: XTVERSION, DSR, DA1, DA2 and the answers to a=q and a=t")
+    eq(sorted(t._kitty(t.active).images), [7], "ghostty: the transmission is stored")
+    got, t = run("ghostty-noxtv")
+    eq([g[:4] for g in got], [b"\x1b[0n", b"\x1b[?6", b"\x1b[>1", b"\x1b_Gi", b"\x1b_Gi"],
+       "ghostty-noxtv: no XTVERSION, all the rest")
+    got, t = run("plain")
+    eq(got, [b"\x1b[0n", b"\x1b[?62;22;52c"], "plain: DSR and DA1 only")
+    eq((t.stats["apc"], t.active.kitty), (2, None), "plain: both APCs counted, nothing stored")
+    try:
+        Terminal(20, 3, answers="loud")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown answer mode is refused")
+
+
+@case("relay", "respond_modes_leftover")
+def _relay_respond_modes_leftover():
+    """relay.py --respond ghostty-noxtv and plain run a live terminal that answers as the mode says
+    (without tmux: --hop none), the start event names the mode and the replay answers as the run
+    did; --leftover X,Y puts cells times the cell size plus X and Y in the pixel size the child
+    reads (twice --pad without it)."""
+    from vkitty.recording import Recording
+    tmp = _spec_tempdir()
+    try:
+        steps = [{"winsize": "ws"},
+                 {"write_b64": _b64(b"\x1b[>q\x1b[5n\x1b[c"
+                                    + _apc(b"a=q,i=31,s=1,v=1,f=24,t=d;AAAA")).decode("ascii")},
+                 {"sleep": 0.5}]
+        runs = {}
+        for mode in ("ghostty", "ghostty-noxtv", "plain"):
+            run = _relay_once(tmp, steps, ["--hop", "none", "--respond", mode, "--size", "20x4"])
+            eq(run["rc"], 0, "%s: relay exit status (stderr: %s)" % (mode, run["err"][-300:]))
+            rec = _recording(run)
+            eq(rec.meta["respond"], mode, "%s: the start event names the mode" % mode)
+            resp = [__import__("base64").b64decode(e["b64"]) for e in rec.events
+                    if e.get("e") == "resp"]
+            runs[mode] = [r[:4] for r in resp]
+            eq(rec.snapshot().responses, resp, "%s: the replay answers as the run did" % mode)
+            check(not any("responses differ" in w for w in rec.snapshot().warnings),
+                  "%s: no difference warning: %r" % (mode, rec.snapshot().warnings))
+        eq(runs["ghostty"], [b"\x1bP>|", b"\x1b[0n", b"\x1b[?6", b"\x1b_Gi"], "ghostty answers")
+        eq(runs["ghostty-noxtv"], [b"\x1b[0n", b"\x1b[?6", b"\x1b_Gi"], "no XTVERSION answer")
+        eq(runs["plain"], [b"\x1b[0n", b"\x1b[?6"], "plain: DSR and DA1 and no APC answer")
+        run = _relay_once(tmp, steps[:1], ["--hop", "none", "--size", "20x4"])
+        eq(run["res"]["winsizes"]["ws"], [4, 20, 20 * 13 + 8, 4 * 33 + 8], "the default is 2 * pad")
+        run = _relay_once(tmp, steps[:1], ["--hop", "none", "--size", "20x4", "--leftover", "9,30"])
+        eq(run["res"]["winsizes"]["ws"], [4, 20, 20 * 13 + 9, 4 * 33 + 30], "--leftover 9,30")
+        run = _relay_once(tmp, steps[:1], ["--hop", "none", "--size", "20x4", "--leftover", "9"])
+        eq(run["rc"], 2, "a malformed --leftover is a usage error")
+    finally:
+        _drop_spec_dir(tmp)
+
+
+def _checks_run(*args):
+    import subprocess
+    proc = subprocess.run([sys.executable, "-I", "-B", os.path.join(LIB, "vkitty", "checks.py")]
+                          + list(args), capture_output=True, text=True, timeout=120)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def _canvas_stream(image_id, cols, rows, picture, x=0, y=0, width=None, height=None):
+    """The bytes that show a cols x rows cell picture the way the image pipeline does: a canvas
+    of cols*13 x rows*33 pixels, the picture (an RGB bytes of width x height pixels) at its top
+    left, the rest transparent, a virtual placement and the placeholder cells."""
+    import zlib
+    from vkitty.unicode_place import DIACRITICS
+    cw, ch = 13, 33
+    width, height = width or cols * cw, height or rows * ch
+    canvas = bytearray(cols * cw * rows * ch * 4)
+    for py in range(height):
+        for px in range(width):
+            o = (py * cols * cw + px) * 4
+            at = (py * width + px) * 3
+            canvas[o:o + 4] = bytes(picture[at:at + 3]) + b"\xff"
+    out = _apc(b"a=t,f=32,s=%d,v=%d,i=%d,o=z,q=2;" % (cols * cw, rows * ch, image_id)
+               + _b64(zlib.compress(bytes(canvas))))
+    out += _apc(b"a=p,i=%d,U=1,c=%d,r=%d,q=2" % (image_id, cols, rows))
+    for r in range(rows):
+        cells = "".join("\U0010EEEE" + chr(DIACRITICS[r]) + chr(DIACRITICS[c]) for c in range(cols))
+        out += _at(x, y + r, _fg_rgb(image_id) + cells)
+    return out
+
+
+@case("relay", "checks_place")
+def _relay_checks_place():
+    """`checks.py place`: the picture on the screen is the size and box the rule of the fit gives
+    (the intended size from the metadata or the pixels, times the scale, scaled down and never
+    up to the columns the output has, the box in whole cells at 13 x 33), its stored canvas is
+    the box in pixels, the picture region is the source resized (SSIM) and the padding of the
+    canvas is the cell background. It fails a box of the wrong size, a picture that is not the
+    source, a coloured padding and a box that is not whole; --nth picks a picture; --scale and
+    --meta change the intended size."""
+    from PIL import Image
+    from vkitty.recording import RecordingWriter
+    tmp = _spec_tempdir()
+    try:
+        # the source: 30 x 40 pixels of a two-colour split; at scale 1, 3 columns by 2 rows
+        src = Image.new("RGB", (30, 40), (200, 30, 60))
+        for px in range(15, 30):
+            for py in range(40):
+                src.putpixel((px, py), (20, 120, 220))
+        src_path = os.path.join(tmp, "src.png")
+        src.save(src_path)
+        raw = src.tobytes()
+
+        def make(name, stream, cols=20, rows=12):
+            rec_dir = os.path.join(tmp, name)
+            writer = RecordingWriter(rec_dir, _synthetic_meta(tmp, cols=cols, rows=rows))
+            writer.data("tui", stream, 0.1)
+            writer.event({"e": "mark", "name": "shown", "t": 0.2})
+            writer.close(0, 0.3)
+            return rec_dir
+        good = make("good", _canvas_stream(5, 3, 2, raw, x=2, y=1, width=30, height=40))
+        code, out = _checks_run("place", good, "shown", "--source", src_path, "--max-cols", "40")
+        eq(code, 0, "a picture as the rule says passes (%s)" % out)
+        check("3x2 cells" in out and "ok place" in out, "the box is printed: %r" % out)
+        # the same source with a metadata size of 15 x 20 (CSS) at scale 2 is 30 x 40 again
+        code, out = _checks_run("place", good, "shown", "--source", src_path, "--max-cols", "40",
+                                "--meta", "15,20", "--scale", "2")
+        eq(code, 0, "metadata and scale give the same size (%s)" % out)
+        # a scale that makes the box another size fails the check on the box
+        code, out = _checks_run("place", good, "shown", "--source", src_path, "--max-cols", "40",
+                                "--scale", "2")
+        eq(code, 1, "scale 2 asks for another box (%s)" % out)
+        check("the rule gives" in out, "the failure names the rule: %r" % out)
+        # a window of 2 columns scales the picture down: the box differs
+        code, out = _checks_run("place", good, "shown", "--source", src_path, "--max-cols", "2")
+        eq(code, 1, "a narrower output asks for a narrower box (%s)" % out)
+        # another picture in the box
+        other = Image.new("RGB", (30, 40), (10, 200, 10))
+        other_path = os.path.join(tmp, "other.png")
+        other.save(other_path)
+        code, out = _checks_run("place", good, "shown", "--source", other_path, "--max-cols", "40")
+        eq(code, 1, "another picture fails (%s)" % out)
+        check("SSIM" in out or "padding" in out, "the failure is the picture: %r" % out)
+        # padding that is not the cell background: the canvas is filled all over
+        # (an opaque white padding: the picture on a canvas that is white everywhere else)
+        import zlib
+        canvas = bytearray(b"\xff" * (39 * 66 * 4))
+        for py in range(40):
+            for px in range(30):
+                o = (py * 39 + px) * 4
+                canvas[o:o + 4] = bytes(raw[(py * 30 + px) * 3:(py * 30 + px) * 3 + 3]) + b"\xff"
+        stream = _apc(b"a=t,f=32,s=39,v=66,i=5,o=z,q=2;" + _b64(zlib.compress(bytes(canvas))))
+        stream += _apc(b"a=p,i=5,U=1,c=3,r=2,q=2")
+        from vkitty.unicode_place import DIACRITICS
+        for r in range(2):
+            stream += _at(2, 1 + r, _fg_rgb(5) + "".join(
+                "\U0010EEEE" + chr(DIACRITICS[r]) + chr(DIACRITICS[c]) for c in range(3)))
+        white = make("white", stream)
+        code, out = _checks_run("place", white, "shown", "--source", src_path, "--max-cols", "40")
+        eq(code, 1, "an opaque white padding fails (%s)" % out)
+        check("padding" in out, "the failure names the padding: %r" % out)
+        # a box with a column missing (the placeholder row is one cell short)
+        short = make("short", _canvas_stream(5, 3, 2, raw, x=2, y=1, width=30, height=40)
+                     .replace("\U0010EEEE".encode("utf-8") + chr(DIACRITICS[0]).encode("utf-8")
+                              + chr(DIACRITICS[2]).encode("utf-8"), b"", 1))
+        code, out = _checks_run("place", short, "shown", "--source", src_path, "--max-cols", "40")
+        eq(code, 1, "a box with a cell missing fails (%s)" % out)
+        # two pictures: --nth picks them top down
+        two = make("two", _canvas_stream(5, 3, 2, raw, x=2, y=1, width=30, height=40)
+                   + _canvas_stream(6, 3, 2, bytes(other.tobytes()), x=2, y=5, width=30, height=40))
+        code, out = _checks_run("place", two, "shown", "--source", other_path, "--max-cols", "40",
+                                "--nth", "1")
+        eq(code, 0, "the second picture is the other one (%s)" % out)
+        code, out = _checks_run("place", two, "shown", "--source", src_path, "--max-cols", "40",
+                                "--nth", "-2")
+        eq(code, 0, "a negative index counts from the bottom (%s)" % out)
+        code, out = _checks_run("place", two, "shown", "--source", src_path, "--max-cols", "40",
+                                "--nth", "2")
+        eq(code, 1, "a third picture is not there (%s)" % out)
+        # the same picture twice on the screen is two placements
+        same = make("same", _canvas_stream(5, 3, 2, raw, x=2, y=1, width=30, height=40)
+                    + _at(10, 8, _fg_rgb(5) + "".join(
+                        "\U0010EEEE" + chr(DIACRITICS[r]) + chr(DIACRITICS[c]) for r in range(1)
+                        for c in range(3))))
+        code, out = _checks_run("place", same, "shown", "--source", src_path, "--max-cols", "40",
+                                "--nth", "1")
+        eq(code, 1, "a second box of the same image that is not whole fails (%s)" % out)
+        check("the rule gives" in out, "the second box is a placement of its own: %r" % out)
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_anim")
+def _relay_checks_anim():
+    """`checks.py anim`: between two marks the APC bytes the terminal received, the settled frame
+    changes of the placeholder cells (a recolour that comes in two writes is one change; half a
+    synchronized update is no change), the distinct ids and the time of the first change; each
+    bound fails when it is broken; --shown-at compares the frame on screen with the clock the
+    editor reported."""
+    from vkitty.recording import RecordingWriter
+    from vkitty.unicode_place import DIACRITICS
+    tmp = _spec_tempdir()
+    try:
+        ids = [101, 102, 103, 104]
+
+        def cells(image_id, y=0):
+            return _at(0, y, _fg_rgb(image_id) + "".join(
+                "\U0010EEEE" + chr(DIACRITICS[0]) + chr(DIACRITICS[c]) for c in range(3)))
+        uploads = b"".join(_rgba_img(i, 1, 1) for i in ids) + b"".join(
+            _apc(b"a=p,i=%d,U=1,c=3,r=1,q=2" % i) for i in ids[:1])
+        rec_dir = os.path.join(tmp, "anim")
+        writer = RecordingWriter(rec_dir, _synthetic_meta(tmp, cols=20, rows=4,
+                                                          profile="ghostty-1.4.0"))
+        writer.data("tui", uploads + cells(ids[0]), 0.1)
+        writer.event({"e": "mark", "name": "a0", "t": 1.0})
+        t = 1.08
+        for k in range(1, 9):                     # eight frames, 80 ms apart
+            image_id = ids[k % 4]
+            if k == 3:                            # one frame comes in two writes
+                writer.data("tui", cells(image_id, 0)[:30], t)
+                writer.data("tui", cells(image_id, 0)[30:], t + 0.001)
+            elif k == 5:                          # one inside a synchronized update, in two writes
+                writer.data("tui", b"\x1b[?2026h" + cells(image_id, 0)[:30], t)
+                writer.data("tui", cells(image_id, 0)[30:] + b"\x1b[?2026l", t + 0.001)
+            else:
+                writer.data("tui", cells(image_id), t)
+            t += 0.08
+        writer.event({"e": "mark", "name": "a1", "t": t})
+        writer.data("tui", _apc(b"a=d,d=I,i=104,q=2"), t + 0.1)
+        writer.event({"e": "mark", "name": "a2", "t": t + 0.2})
+        writer.close(0, t + 0.3)
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a1",
+                                "--apc-bytes-max", "0", "--changes-min", "8", "--changes-max", "8",
+                                "--ids-min", "4", "--first-change-max-ms", "100")
+        eq(code, 0, "eight frames, no APC, four ids, the first within 100 ms (%s)" % out)
+        check("changes=8 ids=4" in out and "apc_bytes=0" in out, "the counts: %r" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a2",
+                                "--apc-bytes-max", "0")
+        eq(code, 1, "an APC between the marks fails --apc-bytes-max 0 (%s)" % out)
+        check("APC bytes" in out, "the failure names the bytes: %r" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a1", "--changes-min", "9")
+        eq(code, 1, "too few changes fail (%s)" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a1", "--changes-max", "7")
+        eq(code, 1, "too many changes fail (%s)" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a1",
+                                "--first-change-max-ms", "50")
+        eq(code, 1, "a first change that comes late fails (%s)" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a2", "--to", "a2", "--changes-max", "0",
+                                "--apc-bytes-max", "0")
+        eq(code, 0, "an empty stretch has no change and no byte (%s)" % out)
+        check("apc_bytes=0 changes=0" in out, "the counts of the empty stretch: %r" % out)
+        # the frame at a mark against the editor's clock: at a1 frame 1 (ids[0]) is shown
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a1", "--shown-at", "a1",
+                                "--ids", ",".join(str(i) for i in ids), "--clock", "2")
+        eq(code, 0, "one frame of difference is within the tolerance (%s)" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a0", "--to", "a1", "--shown-at", "a1",
+                                "--ids", ",".join(str(i) for i in ids), "--clock", "3")
+        eq(code, 1, "two frames of difference are not (%s)" % out)
+        code, out = _checks_run("anim", rec_dir, "--from", "a1", "--to", "a0")
+        eq(code, 2, "marks in the wrong order are an input error (%s)" % out)
+    finally:
+        _drop_spec_dir(tmp)
+
+
+@case("relay", "checks_uploads")
+def _relay_checks_uploads():
+    """`checks.py uploads`: the media of the transmissions, the payload sizes, once, counts,
+    images and pictures at a mark, deletes, the keys, the path a file transmission names, the two
+    questions, the time to the first transmit, the status request after each direct transmission
+    and --since. Each bound fails when it is broken."""
+    import base64
+    from vkitty.recording import RecordingWriter
+    tmp = _spec_tempdir()
+    try:
+        d1 = lambda i, rest=b"": _apc(b"a=t,f=24,s=1,v=1,i=%d,q=2,m=1;AAAA" % i)   # noqa: E731
+        end = lambda: _apc(b"m=0;")                                         # noqa: E731
+        path = os.path.join(tmp, "tty-graphics-protocol-jnv_12_ab")
+        pay = _b64(path.encode("utf-8"))
+        shm = _b64(b"/jnv_1_aa")
+
+        def make(name, parts, marks=()):
+            rec_dir = os.path.join(tmp, name)
+            writer = RecordingWriter(rec_dir, _synthetic_meta(tmp, cols=20, rows=4))
+            t = 0.1
+            for part in parts:
+                if isinstance(part, str):
+                    writer.event({"e": "mark", "name": part, "t": t})
+                elif isinstance(part, float):
+                    t = part
+                else:
+                    writer.data("tui", part, t)
+                    t += 0.1
+            writer.close(0, t)
+            return rec_dir
+        queries = [_apc(b"a=q,i=31,s=1,v=1,f=24,t=s;" + shm),
+                   _apc(b"a=q,i=32,s=1,v=1,f=24,t=t;" + pay)]
+        files = make("files", queries + [1.0, _apc(b"a=t,f=24,s=1,v=1,i=1,t=t,q=2;" + pay),
+                                         _apc(b"a=t,f=24,s=1,v=1,i=2,t=t,q=2;" + pay), "m1"])
+        code, out = _checks_run("uploads", files, "--medium", "t", "--transmissions", "2",
+                                "--max-wire", "199", "--key-absent", "S",
+                                "--key-absent", "O", "--paths-under", tmp,
+                                "--send-within-ms", "1200")
+        eq(code, 0, "two files, as asked (%s)" % out)
+        code, out = _checks_run("uploads", files, "--medium", "s")
+        eq(code, 1, "the wrong medium fails (%s)" % out)
+        code, out = _checks_run("uploads", files, "--max-wire", "5")
+        eq(code, 1, "a payload over the bound fails (%s)" % out)
+        code, out = _checks_run("uploads", files, "--key-present", "S")
+        eq(code, 1, "a key that is not there fails (%s)" % out)
+        code, out = _checks_run("uploads", files, "--paths-under", os.path.join(tmp, "elsewhere"))
+        eq(code, 1, "a path outside the folder fails (%s)" % out)
+        code, out = _checks_run("uploads", files, "--send-within-ms", "500")
+        eq(code, 1, "a transmit later than the bound fails (%s)" % out)
+        code, out = _checks_run("uploads", files, "--count", "3")
+        eq(code, 1, "the wrong count fails (%s)" % out)
+        code, out = _checks_run("uploads", files, "--deletes-min", "1")
+        eq(code, 1, "no delete fails --deletes-min 1 (%s)" % out)
+        # the questions of a file medium: the first refused, the second read (no blobs here: the
+        # case checks the failure, the live runs of image_screen.sh check the pass)
+        code, out = _checks_run("uploads", files, "--file-medium")
+        eq(code, 1, "no recorded reads fail --file-medium (%s)" % out)
+        # direct transmissions with and without a status request after each, and --since
+        dsr = b"\x1b[5n"
+        direct = make("direct", [d1(1), end(), dsr, d1(2), end(), dsr, "m1", d1(3), end(), dsr,
+                                 d1(4), end(), dsr, "m2"])
+        code, out = _checks_run("uploads", direct, "--medium", "d", "--dsr-after-each", "--once",
+                                "--count", "4", "--commands-min", "4", "--commands-max", "4")
+        eq(code, 0, "four direct transmissions each followed by a status request (%s)" % out)
+        check("4 of 4 direct" in out, "the count: %r" % out)
+        code, out = _checks_run("uploads", direct, "m1", "--dsr-after-each", "--commands-min", "2",
+                                "--commands-max", "2")
+        eq(code, 0, "up to the mark the first two transmissions only (%s)" % out)
+        code, out = _checks_run("uploads", direct, "m2", "--since", "m1", "--dsr-after-each",
+                                "--commands-min", "2", "--commands-max", "2")
+        eq(code, 0, "since m1 the last two (%s)" % out)
+        bare = make("bare", [d1(1), end(), d1(2), end(), b"\x1b[5n"])
+        code, out = _checks_run("uploads", bare, "--dsr-after-each")
+        eq(code, 1, "a transmission followed by another and no status request fails (%s)" % out)
+        code, out = _checks_run("uploads", direct, "--medium", "t")
+        eq(code, 1, "direct transmissions are not files (%s)" % out)
+        # the images the terminal holds and the pictures on the screen at a mark
+        from vkitty.unicode_place import DIACRITICS
+        shown = make("shown", [_rgba_img(5, 1, 1) + _apc(b"a=p,i=5,U=1,c=2,r=1,q=2")
+                               + _at(1, 1, _fg_rgb(5) + "".join(
+                                   "\U0010EEEE" + chr(DIACRITICS[0]) + chr(DIACRITICS[c])
+                                   for c in range(2))), "m1", _apc(b"a=d,d=I,i=5,q=2"), "m2"])
+        code, out = _checks_run("uploads", shown, "m1", "--images", "1", "--placements", "1")
+        eq(code, 0, "one image and one picture at m1 (%s)" % out)
+        code, out = _checks_run("uploads", shown, "m2", "--images", "0", "--deletes-min", "1")
+        eq(code, 0, "no image after the delete (%s)" % out)
+        code, out = _checks_run("uploads", shown, "m1", "--images", "2")
+        eq(code, 1, "the wrong number of images fails (%s)" % out)
+        code, out = _checks_run("uploads", shown, "m1", "--placements", "2")
+        eq(code, 1, "the wrong number of pictures fails (%s)" % out)
+        # a file left behind, and one that is not
+        left_dir = os.path.join(tmp, "left")
+        os.makedirs(left_dir)
+        code, out = _checks_run("uploads", files, "--left-tmpdir", left_dir)
+        eq(code, 0, "an empty folder is clean (%s)" % out)
+        with open(os.path.join(left_dir, "tty-graphics-protocol-jnv_1_ab"), "wb") as fh:
+            fh.write(b"x")
+        code, out = _checks_run("uploads", files, "--left-tmpdir", left_dir)
+        eq(code, 1, "a file left in the folder fails (%s)" % out)
+        del base64
+    finally:
+        _drop_spec_dir(tmp)
+
+
 @case("meta", "no_bytecode")
 def _meta_no_bytecode():
     """python -I ignores PYTHONDONTWRITEBYTECODE, so every program of the harness sets
-    sys.dont_write_bytecode itself, before its first import of the package; and every
-    interpreter that vkitty_screen.sh starts is either told -B or runs one of those programs."""
+    sys.dont_write_bytecode itself, before its first import of the package; and every interpreter
+    that the screen tests start (vkitty_screen.sh, vk_screen.sh, image_screen.sh) is either told
+    -B or runs one of those programs."""
     import re
     flag = re.compile(r"^sys\.dont_write_bytecode = True\b")
     imports_pkg = re.compile(r"^\s*(from|import)\s+vkitty\b")
@@ -12206,23 +12712,29 @@ def _meta_no_bytecode():
             problems.append("%s imports vkitty (line %d) before it sets the flag (line %d)"
                             % (name, pkg_at + 1, flag_at + 1))
     entry_names = set(os.path.basename(p) for p in ENTRY_POINTS)
-    shell = _read_source(os.path.join(HERE, "..", "..", "screen", "vkitty", "vkitty_screen.sh"))
     started = 0
-    for number, line in enumerate(shell, 1):
-        if "VKPY" not in line or line.lstrip().startswith("#") or line.startswith("VKPY="):
-            continue
-        for m in re.finditer(r'"?\$VKPY"?((?:\s+-[A-Za-z]+)*)\s*(\S*)', line):
-            started += 1
-            options = m.group(1).split()
-            program = m.group(2).strip('"')
-            if "-B" in options:
+    # the screen tests that start the harness: vkitty_screen.sh, the helpers both share
+    # (vk_screen.sh) and image_screen.sh
+    for script in (os.path.join("screen", "vkitty", "vkitty_screen.sh"),
+                   os.path.join("lib", "screen", "vk_screen.sh"),
+                   os.path.join("screen", "outputs", "image_screen.sh")):
+        shell = _read_source(os.path.join(HERE, "..", "..", script))
+        for number, line in enumerate(shell, 1):
+            if "VKPY" not in line or line.lstrip().startswith("#") or line.startswith("VKPY="):
                 continue
-            base = os.path.basename(program.replace('"', ""))
-            if base in entry_names:
-                continue
-            problems.append("vkitty_screen.sh line %d starts python without -B and not on a "
-                            "program that sets the flag: %s" % (number, line.strip()[:100]))
-    check(started >= 10, "the scan found only %d interpreter starts in vkitty_screen.sh" % started)
+            for m in re.finditer(r'"?\$VKPY"?((?:\s+-[A-Za-z]+)*)\s*(\S*)', line):
+                started += 1
+                options = m.group(1).split()
+                program = m.group(2).strip('"')
+                if "-B" in options:
+                    continue
+                base = os.path.basename(program.replace('"', ""))
+                if base in entry_names:
+                    continue
+                problems.append("%s line %d starts python without -B and not on a program that "
+                                "sets the flag: %s"
+                                % (os.path.basename(script), number, line.strip()[:100]))
+    check(started >= 10, "the scan found only %d interpreter starts in the screen tests" % started)
     # the interpreters the spec and the library start themselves: -B, or one of the programs above
     entry_vars = ("RELAY_PY", "TESTCHILD_PY", "REPLAY_PY", "LIVE_PY", "checks_py",
                   "os.path.abspath(__file__)")

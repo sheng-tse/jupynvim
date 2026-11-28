@@ -1,0 +1,180 @@
+{
+ "about": "Byte strings and whether each starts with the signature of a raster image. The backend's lazy::is_raster (core/src/notebook/lazy.rs, imghead::sniff) and the editor's Image.raster_magic (lua/jupynvim/notebook/image.lua) must both give `raster` for every case: the backend sends an image member as bytes only when they pass, and the editor turns exactly such bytes back into base64.",
+ "cases": [
+  {
+   "name": "png signature",
+   "hex": "89504e470d0a1a0a",
+   "raster": true
+  },
+  {
+   "name": "png with more",
+   "hex": "89504e470d0a1a0a0000000d49484452",
+   "raster": true
+  },
+  {
+   "name": "png cut at 7 bytes",
+   "hex": "89504e470d0a1a",
+   "raster": false
+  },
+  {
+   "name": "png with a wrong last byte",
+   "hex": "89504e470d0a1a0b",
+   "raster": false
+  },
+  {
+   "name": "jpeg",
+   "hex": "ffd8ff",
+   "raster": true
+  },
+  {
+   "name": "jpeg jfif",
+   "hex": "ffd8ffe000104a46494600",
+   "raster": true
+  },
+  {
+   "name": "jpeg cut at 2 bytes",
+   "hex": "ffd8",
+   "raster": false
+  },
+  {
+   "name": "jpeg with a wrong third byte",
+   "hex": "ffd8fe",
+   "raster": false
+  },
+  {
+   "name": "gif87a",
+   "hex": "474946383761",
+   "raster": true
+  },
+  {
+   "name": "gif89a",
+   "hex": "47494638396104000400",
+   "raster": true
+  },
+  {
+   "name": "gif90a",
+   "hex": "474946393061",
+   "raster": false
+  },
+  {
+   "name": "gif cut at 5 bytes",
+   "hex": "4749463839",
+   "raster": false
+  },
+  {
+   "name": "webp",
+   "hex": "52494646240000005745425056503820",
+   "raster": true
+  },
+  {
+   "name": "webp, 12 bytes",
+   "hex": "524946460000000057454250",
+   "raster": true
+  },
+  {
+   "name": "riff wave",
+   "hex": "524946460000000057415645",
+   "raster": false
+  },
+  {
+   "name": "webp cut at 11 bytes",
+   "hex": "5249464600000057454250",
+   "raster": false
+  },
+  {
+   "name": "riff that is base64 text",
+   "hex": "524946464141414157454250",
+   "raster": true
+  },
+  {
+   "name": "bmp core header (12)",
+   "hex": "424d1a000000000000001a0000000c000000",
+   "raster": true
+  },
+  {
+   "name": "bmp info header (40)",
+   "hex": "424d1a000000000000001a00000028000000",
+   "raster": true
+  },
+  {
+   "name": "bmp v2 (52)",
+   "hex": "424d1a000000000000001a00000034000000",
+   "raster": true
+  },
+  {
+   "name": "bmp v3 (56)",
+   "hex": "424d1a000000000000001a00000038000000",
+   "raster": true
+  },
+  {
+   "name": "bmp os/2 v2 (64)",
+   "hex": "424d1a000000000000001a00000040000000",
+   "raster": true
+  },
+  {
+   "name": "bmp v4 (108)",
+   "hex": "424d1a000000000000001a0000006c000000",
+   "raster": true
+  },
+  {
+   "name": "bmp v5 (124)",
+   "hex": "424d1a000000000000001a0000007c000000",
+   "raster": true
+  },
+  {
+   "name": "bmp with an unknown header size (41)",
+   "hex": "424d1a000000000000001a00000029000000",
+   "raster": false
+  },
+  {
+   "name": "bmp with a reserved field set",
+   "hex": "424d1a000000000001001a00000028000000",
+   "raster": false
+  },
+  {
+   "name": "bmp cut at 17 bytes",
+   "hex": "424d1a000000000000001a000000280000",
+   "raster": false
+  },
+  {
+   "name": "BM then base64 text",
+   "hex": "424d78797a4142434445464748494a4b4c4d4e4f50",
+   "raster": false
+  },
+  {
+   "name": "empty",
+   "hex": "",
+   "raster": false
+  },
+  {
+   "name": "svg text",
+   "hex": "3c73766720786d6c6e733d22687474703a2f2f7777772e77332e6f72672f323030302f737667222f3e",
+   "raster": false
+  },
+  {
+   "name": "xml text",
+   "hex": "3c3f786d6c2076657273696f6e3d22312e30223f3e3c7376672f3e",
+   "raster": false
+  },
+  {
+   "name": "hello",
+   "hex": "68656c6c6f",
+   "raster": false
+  },
+  {
+   "name": "bytes that are no image",
+   "hex": "000102ff",
+   "raster": false
+  },
+  {
+   "name": "base64 of a png signature, as text",
+   "hex": "6956424f5277304b47676f3d",
+   "raster": false
+  },
+  {
+   "name": "base64 of a gif, as text",
+   "hex": "52306c474f446c6841514142414141414143773d",
+   "raster": false
+  }
+ ]
+}

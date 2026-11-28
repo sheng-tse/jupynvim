@@ -140,18 +140,20 @@ function Commands.install(M, Image)
 
   vim.api.nvim_create_user_command("JupynvimImageMode", function(o)
     local mode = o.args:match("^%s*(%S+)%s*$") or ""
-    if mode ~= "chafa" and mode ~= "kitty" and mode ~= "placeholder" then
-      vim.notify("Usage: :JupynvimImageMode chafa|kitty|placeholder", vim.log.levels.WARN)
+    if mode == "chafa" then mode = "text" end  -- the old name of the text mode
+    if mode ~= "text" and mode ~= "kitty" and mode ~= "placeholder" then
+      vim.notify("Usage: :JupynvimImageMode placeholder|kitty|text", vim.log.levels.WARN)
       return
     end
     M.config.image_renderer = mode
-    pcall(function() require("jupynvim.notebook.image").clear_all() end)
+    -- (every image goes by its own delete: nothing of what is on the screen but ours is touched)
+    pcall(function() require("jupynvim.notebook.image").reset_renderer() end)
     for buf, nb in pairs(Notebook.all()) do
       nb.image_ids = {}
       Render.refresh(nb, vim.fn.bufwinid(buf))
     end
     vim.notify("jupynvim image_renderer = " .. mode, vim.log.levels.INFO)
-  end, { nargs = 1, complete = function() return { "chafa", "kitty", "placeholder" } end })
+  end, { nargs = 1, complete = function() return { "placeholder", "kitty", "text" } end })
 
   vim.api.nvim_create_user_command("JupynvimSaveImage", function(o)
     M.save_image(vim.api.nvim_get_current_buf(), o.args)
@@ -523,6 +525,7 @@ function Commands.install(M, Image)
   vim.api.nvim_create_user_command("JupynvimRenderStats", function()
     local img = require("jupynvim.notebook.image")
     local rnd = require("jupynvim.notebook.render")
+    local st = img.stats()
     local msg = string.format(
       "jupynvim render since last reset (now reset):\n    renders:   %d\n    tty writes: %d  (%d KB)"
         .. "\n      through nvim_ui_send: %d  (%d KB)"
@@ -530,17 +533,24 @@ function Commands.install(M, Image)
         .. "\n      terminal answers: %d of %d asked, %d given up"
         .. "\n      markers: %d of %d answered, %d given up"
         .. "\n    placement re-asserts: %d"
-        .. "\n    held while no terminal showed the editor: %d writes (%d KB), %d images sent again",
+        .. "\n    held while no terminal showed the editor: %d writes (%d KB), %d images sent again"
+        .. "\n    images: %d uploaded (%d KB to the terminal), %d in the terminal (%d MB of a budget of %d MB, limit %d MB), %d evicted"
+        .. "\n      medium: %s, cell: %dx%d px (%s), scale: %s, scheme: %s",
       rnd._render_n or 0, img._tty_n or 0, math.floor((img._tty_bytes or 0) / 1024),
       img._ui_send_n or 0, math.floor((img._ui_send_bytes or 0) / 1024),
       img._frames_sent or 0, img._frames_skipped or 0, img._frames_held or 0, img._frames_quiet or 0,
       img._acks_got or 0, img._acks_sent or 0, img._ack_timeouts or 0,
       img._marks_got or 0, img._marks_sent or 0, img._marks_lost or 0,
       img._place_writes or 0,
-      img._held_n or 0, math.floor((img._held_bytes or 0) / 1024), img._resent_n or 0)
+      img._held_n or 0, math.floor((img._held_bytes or 0) / 1024), img._resent_n or 0,
+      st.uploads, math.floor(st.terminal_bytes / 1024), st.images, math.floor(st.storage / 1048576),
+      math.floor(st.budget / 1048576), math.floor(st.storage_limit / 1048576), st.evictions,
+      tostring(st.medium), st.cell_w, st.cell_h, st.cell_exact and "exact" or "estimated",
+      tostring(st.scale), st.scheme)
     rnd._render_n = 0
     -- what is still on its way counts in the next period (image.lua)
     img.reset_stats()
+    img.reset_image_stats()
     vim.notify(msg, vim.log.levels.INFO)
   end, {})
 
@@ -719,7 +729,7 @@ function Commands.install(M, Image)
     end
     print(string.format("image.supported: %s", tostring(Image.supported())))
     print(string.format("image_ids: %s", vim.inspect(nb.image_ids or {})))
-    print(string.format("placements: %s", vim.inspect(Image._placements or {})))
+    print(string.format("images: %s", vim.inspect(Image.stats())))
   end, {})
 end
 

@@ -63,7 +63,7 @@ vim.o.number = true
 vim.o.termguicolors = true
 vim.o.swapfile = false
 vim.g.mapleader = " "
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
 LUA
 
 S="jupy_frame_$$"

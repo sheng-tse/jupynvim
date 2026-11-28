@@ -55,12 +55,31 @@ non-interactive command that started the suite, such as a shell script that
 runs `bash tests/run_all.sh & tail -F <run dir>/... &`) that refers to the
 run and whose parent has since exited looks like an orphan of the run. And
 the other way: a process of the run that is orphaned after its session
-leader has also exited (a pane whose shell is gone), or that put itself in
-a new group or session, is not provably the run's, except the session
-leaders of rule 3e (a kernel or the backend's guard, which name a backend
-dir under the run dir). It is reported, not stopped. tests/lib/screen/tmux.sh
-still stops what a session or server stop orphans, from the snapshot it
-takes first.
+leader has also exited, or that put itself in a new group or session, is not
+provably the run's, except the session leaders of rule 3e (a kernel or the
+backend's guard, which name a backend dir under the run dir), and unless a stop
+of panes ties it to its pane by the pane's terminal (snapshot --tty): that takes what a pane's program leaves once it
+is killed (an nvim's server whose TUI is gone) as long as the pane's own
+process runs. It takes no process of a pane whose shell has ended first
+(the terminal is closed, there is no pane left to tie it to) and none that
+closed or moved its fd 0 to 2 (a daemon). Such a process is reported, not
+stopped. tests/lib/screen/tmux.sh still stops what a session or server stop
+orphans, from the snapshot it takes first.
+
+A listing of snapshot outlives the process that took it. A process of a
+session or server stop can lose its parent and its session at once, and the
+reap that would have stopped it can be cut short with the shell that ran it
+(a TERM from the run's own cleanup, the stop of a parallel suite). So snapshot
+also appends pid and start to $JNV_RUN_ROOT/snapshots, before its caller stops
+anything, and a process listed there that still runs as the same process is
+the run's, under rule 1 and rule 3, whatever it names and whatever its parent,
+group, session or environment is now: scan lists it, and the run's cleanup
+stops it. The cleanup is a stop too, and it can be the one that orphans such a
+process: it can run beside a stop whose listing is not written yet (the last
+section's exit beside its lane's tmux stop). So before it stops anything it
+takes every process under one it stops, from the same reading of the process
+table (as snapshot lists what runs under the pids it is given), keeps that
+listing in the same file, and stops them all.
 
 A process is identified by its pid and its start: the start time ps prints
 on macOS (fixed when the process starts), and on Linux the start in clock
@@ -78,26 +97,77 @@ Run it with python3 -I (standard library only):
       what it found: TERM, up to 3 s, then KILL. A process that refers to
       the run but was not started by it is named on stderr (not with
       --quiet), and is neither listed nor stopped.
-  run_procs.py snapshot PID...
+  run_procs.py snapshot [--tty TTY]... PID...
       Print pid<TAB>start<TAB>command for each PID that is the run's (rule
       2 and 3; a PID that is not is skipped, with a line on stderr) and
       every process under it (the start is the identity reap checks).
+      Each one's pid and start also go in $JNV_RUN_ROOT/snapshots.
+      A stop of panes also gives each pane's terminal (--tty, the pane_tty
+      of tmux, any number, before the PIDs): a process that started after
+      the run dir, is none of the checker's own and holds one of those
+      terminals on fd 0, 1 or 2, while a PID of the run holds that terminal
+      too, is the run's as well, with everything under it, listed and kept
+      as the rest. It is what is left of a pane's program once that is
+      killed: an nvim's server has lost its parent when its TUI is gone and
+      leads a session of its own, and the pane's terminal is all that still
+      says which pane it came from. A terminal that no PID of the run holds
+      ties nothing (a pane of someone else's server, a PID that is not the
+      run's), and a process that holds the terminal on another fd, or only
+      has its name, is not tied by it.
   run_procs.py reap --timeout SECS --label TEXT
       Read a snapshot on stdin and wait until every process in it (same pid,
       same start) is gone: exit 0. At the timeout stop the rest that are
       still provably the run's (TERM, 3 s, KILL; an orphan the snapshot
       itself lists counts as the run's under rule 3), append
       label<TAB>pid<TAB>command for each one left to JNV_LEAKS_FILE
-      (default $JNV_RUN_ROOT/leaks), print LEAK lines and exit 1.
+      (default $JNV_RUN_ROOT/leaks), print LEAK lines and exit 1. Before it
+      stops anything it takes the stack of each such process whose command
+      starts with nvim (the first word's basename), so a leaked nvim says
+      where it hung, and prints a LEAK-STACK line for each after the LEAK
+      lines:
+        LEAK-STACK LABEL PID nvim: FRAMES
+      FRAMES are those of proc_wait, proc_teardown, preserve_exit, os_exit
+      and getout that the main thread is in, outer first, comma separated,
+      or "none of proc_wait/proc_teardown/preserve_exit/os_exit/getout"
+      with the innermost frame of the heaviest path (the one most samples
+      were in; an nvim in a normal exit, or one that is simply idle). An nvim
+      that hangs in proc_wait and then preserve_exit or os_exit got a deadly
+      signal inside vim.fn.system. On macOS the stack comes from
+      `sample PID 1 10` (stopped after 15 s; the line says "no stack" when
+      that fails); elsewhere there is no sampler and the line has the process
+      state and wchan from /proc:
+        LEAK-STACK LABEL PID nvim: no stack sampler here (state S, wchan W)
+      Nothing else is sampled, and only a process that is provably the run's.
+  run_procs.py stack PID...
+      Print one line for each PID that runs and is provably the run's (rule 2
+      and 3, as snapshot decides; any other PID is named on stderr and left
+      alone), in the order given:
+        stack PID COMMAND: FRAMES
+      COMMAND is the process's command line in one line, whole when it has at
+      most 100 characters; a longer one loses its program's directory first,
+      so the program's name stays, and is cut to 100. FRAMES is what follows
+      `nvim: ` in a LEAK-STACK line, for any command: the frames of
+      proc_wait, proc_teardown, preserve_exit, os_exit and getout that the
+      main thread is in, or "none of ..." with the innermost frame of its
+      heaviest path, or, where there is no sampler, the state and wchan. It
+      sends no signal and changes nothing. The stacks are taken at once, so
+      the whole costs one sample, at most 15 s (SAMPLE_SECS), and the exit is
+      0. A failed barrier of a screen test (tests/lib/screen/screen_lib.sh
+      sync_evidence) asks for the stack of each nvim of its pane and of each
+      process an nvim started that is not one, so a red run says from its log
+      alone where an nvim is: idle, in a synchronous command (and which one
+      is running), or in its exit.
   run_procs.py cleanup
       What the shell that made the run does when it exits: stop every run
-      process (as scan --kill) and remove the run's tmux socket files that
-      no server answers on (tmux leaves its socket behind when it is
-      killed). Prints nothing. Exit 0, or 1 when a process had to be
-      stopped, or 3 when a process under the run's owner still runs
-      afterwards (one that does not refer to the run, so it was not
-      stopped): the run dir should then stay, for a later sweep to remove
-      once that process has ended.
+      process (as scan --kill) and every process under one (a process in a
+      pane that the stop of its tmux server orphans), each one's pid and
+      start first kept in $JNV_RUN_ROOT/snapshots as snapshot keeps them,
+      and remove the run's tmux socket files that no server answers on
+      (tmux leaves its socket behind when it is killed). Prints nothing.
+      Exit 0, or 1 when a process had to be stopped, or 3 when a process
+      under the run's owner still runs afterwards (one that does not refer
+      to the run, so it was not stopped): the run dir should then stay, for
+      a later sweep to remove once that process has ended.
   run_procs.py sweep
       For every other run dir next to this one (a jnv.* dir in the same dir,
       owned by this user) whose owner is gone and that was not kept
@@ -114,6 +184,17 @@ Run it with python3 -I (standard library only):
       owner's process group), and a dir with no owner file
       is never touched (a run being made right now, or one from before owner
       files). The sweep that removes a dir prints a line on stderr for it.
+      A sweep decides nothing about a run on a reading of the process table
+      that may be wrong. The table is taken only from a ps that exits 0 and lists
+      the checker itself and its parent; a bad reading is taken once more after
+      0.1 s, and a second bad one ends the checker with status 2 and "ps failed"
+      (nothing decided: no process stopped, no dir removed). A run's owner counts
+      as gone only on proof: the table does not show the recorded process and
+      kill(pid, 0) fails with ESRCH, or the start read for that pid alone (ps -o
+      lstart= -p PID, on Linux /proc/PID/stat) differs from the recorded one; the
+      same start means the table missed a live owner, which is said on stderr. A
+      dir that a sweep claimed is left to it while that sweep's pid is in the
+      table or kill(pid, 0) does not fail with ESRCH.
 
 Exit 2 on a usage error, or when JNV_RUN_ROOT is not a run dir made by
 test_env.sh (an absolute path whose last part starts with jnv.).
@@ -134,12 +215,20 @@ import time
 PS_ENV = dict(os.environ, LC_ALL="C", TZ="UTC0")
 SPAWNED = set()  # pids of the processes this checker started
 STOP_WAIT = 3.0  # seconds between TERM and KILL
+SNAPSHOTS = "snapshots"  # in the run dir: pid<TAB>start of what snapshot listed
 LINUX = sys.platform.startswith("linux")
 # removed last, in this order, so a run dir is never left without its owner
 # file while anything else of it is still there
 OWNER_FILES = ("owner.info", "owner")
 # a sweep claims a dead run's dir by renaming it to <dir>.removing-<pid>
 CLAIM = ".removing-"
+# What a leaked nvim's main thread is in that explains a hang: its wait for a
+# command (proc_wait, in vim.fn.system) and its exit (preserve_exit, getout,
+# os_exit, proc_teardown). nvim 0.12 exports these names, so a stack sample
+# shows them.
+STACK_FRAMES = ("proc_wait", "proc_teardown", "preserve_exit", "os_exit", "getout")
+SAMPLE_SECS = 15  # the longest a stack sample may take
+STACK_CMD_CHARS = 100  # how much of a command line a stack line shows
 
 
 def die(msg):
@@ -151,22 +240,24 @@ def warn(msg):
     print("run_procs: " + msg, file=sys.stderr)
 
 
-def run(cmd, timeout=None):
-    """stdout of cmd (stderr dropped), or None when it cannot run or times out."""
+def run(cmd, timeout=None, status=False):
+    """stdout of cmd (stderr dropped), or None when it cannot run or times out;
+    with status, (stdout, exit status), and (None, None) in those cases."""
+    none = (None, None) if status else None
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, env=PS_ENV, text=True,
                              errors="replace")
     except OSError:
-        return None
+        return none
     SPAWNED.add(p.pid)
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         p.kill()
         p.communicate()
-        return None
-    return out
+        return none
+    return (out, p.returncode) if status else out
 
 
 def norm(text):
@@ -344,6 +435,36 @@ def birth_time(path):
     return born
 
 
+def listing_complete(out):
+    """A ps listing that holds this process and its parent: a table that ps cut
+    off or filled in part does not. (A parent that is no process of this pid
+    space, as in a container, is not looked for.)"""
+    seen = set()
+    for row in out.splitlines():
+        f = row.split(None, 1)
+        if f and f[0].isdigit():
+            seen.add(int(f[0]))
+    parent = os.getppid()
+    return os.getpid() in seen and (parent < 1 or parent in seen)
+
+
+def read_table():
+    """(text, time) of one complete reading of the process table, taken only
+    from a ps that exits 0 and lists this process and its parent. A bad reading
+    is taken once more after 0.1 s; a second bad one ends the checker with
+    status 2 ("ps failed"): nothing is decided from a table that cannot be
+    trusted."""
+    for attempt in (0, 1):
+        if attempt:
+            time.sleep(0.1)
+        out, rc = run(["ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,etime=,lstart=,command="],
+                      status=True)
+        now = time.time()
+        if rc == 0 and out is not None and listing_complete(out):
+            return out, now
+    die("ps failed")
+
+
 def etime_secs(text):
     """Seconds in a ps etime value, [[dd-]hh:]mm:ss."""
     days, _, hms = text.rpartition("-")
@@ -358,17 +479,18 @@ def etime_secs(text):
 class Procs:
     """One reading of the process table: parent, process group, state, start
     estimate (for the age test where no ticks are known), lstart and command
-    of every process; on Linux the start in ticks is read from /proc when
-    asked for.
+    of every process; on Linux also the start in ticks of each, read from
+    /proc right after ps, as part of the same reading. So the start that
+    identifies a process is the one it had when the table was read, as the
+    lstart ps prints is: a process that ends afterwards (a tmux server a stop
+    in flight kills) is still the process the table shows, and what the
+    table shows under it still has its line of descent.
 
     The start estimate is the time read after ps returns minus the elapsed
     time ps gives: whole seconds, so up to one second early and never more."""
 
     def __init__(self):
-        out = run(["ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,etime=,lstart=,command="])
-        now = time.time()
-        if out is None:
-            die("ps failed")
+        out, now = read_table()
         self.ppid, self.pgid, self.state, self.start, self.lstart, self.cmd = {}, {}, {}, {}, {}, {}
         self._stat = {}
         for row in out.splitlines():
@@ -385,17 +507,19 @@ class Procs:
                 self.start[pid] = now - etime_secs(f[4])
             except ValueError:
                 pass  # no start, so never provably the run's
+        if LINUX:
+            for pid in self.ppid:
+                self._stat[pid] = proc_stat(pid)
         self.kids = {}
         for p, pp in self.ppid.items():
             self.kids.setdefault(pp, []).append(p)
 
     def ticks(self, pid):
-        """Linux: the start of pid in clock ticks since boot, or None."""
-        if not LINUX or pid not in self.ppid:
+        """Linux: the start of pid in clock ticks since boot, as the table
+        read it (None when it had ended by then)."""
+        if not LINUX:
             return None
-        if pid not in self._stat:
-            self._stat[pid] = proc_stat(pid)
-        st = self._stat[pid]
+        st = self._stat.get(pid)
         return st[3] if st else None
 
     def ident(self, pid):
@@ -463,12 +587,20 @@ class Lineage:
     """Rule 3: which processes the run started.
 
     orphans are pids that count as the run's when their parent is pid 1
-    whatever their group or session (reap: the pids of the run's own
-    snapshot, taken while they were provably the run's)."""
+    whatever their group or session (reap: the pids of the snapshot on its
+    stdin, taken while they were provably the run's). kept are pids of the
+    run's kept listings that still run as the same process (find): each is
+    the run's in its own right, whatever its parent, group, session or
+    environment, as the listing in the run dir says (an orphan adopted by a
+    subreaper, one started with an empty environment). The two stay apart:
+    a line on reap's stdin is its caller's word, which reap takes only for a
+    process that has lost its parent; the kept listing is the run's own
+    record, written by snapshot alone."""
 
-    def __init__(self, run_, procs, orphans=()):
+    def __init__(self, run_, procs, orphans=(), kept=()):
         self.run, self.p = run_, procs
         self.orphans = set(orphans)
+        self.kept = set(kept)
         o = run_.owner()
         self.owner = o[0] if o and procs.same(o[0], o[1]) else None
         # the recorded tmux servers that are still the same process
@@ -484,6 +616,8 @@ class Lineage:
             return True
         if not young(self.run, self.p, q):
             return False
+        if q in self.kept:
+            return True
         if q in self.servers or self.unrecorded_server(q):
             return True
         if self.runtime_leader(q):
@@ -553,18 +687,26 @@ def by_argv(run_, procs):
     return {p for p, cmd in procs.cmd.items() if run_.named_in(cmd)}
 
 
-def by_files(run_):
+def by_files(run_, pids):
+    """The pids among pids that have their working dir or an open file inside
+    the run dir. Only the given pids are read, never every process and never
+    the run dir (lsof -p, or their /proc entries): the caller gives the ones
+    that can be the run's, so the cost follows the run's own processes. No
+    pids, no read."""
+    pids = sorted(set(pids))
+    if not pids:
+        return set()
     if LINUX:
-        return by_files_proc(run_)
-    return by_files_lsof(run_)
+        return by_files_proc(run_, pids)
+    return by_files_lsof(run_, pids)
 
 
-def by_files_lsof(run_):
+def by_files_lsof(run_, pids):
     lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if os.access("/usr/sbin/lsof", os.X_OK) else "")
     if not lsof:
         warn("no lsof, open files not checked")
         return set()
-    out = run([lsof, "-n", "-P", "-w", "-F", "pn", "+D", run_.real], timeout=20)
+    out = run([lsof, "-n", "-P", "-w", "-F", "pn", "-p", ",".join(str(p) for p in pids)], timeout=20)
     if out is None:
         warn("lsof did not finish within 20s, open files not checked")
         return set()
@@ -577,15 +719,10 @@ def by_files_lsof(run_):
     return found
 
 
-def by_files_proc(run_):
+def by_files_proc(run_, pids):
     found = set()
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return found
-    for name in names:
-        if not name.isdigit():
-            continue
+    for pid in pids:
+        name = str(pid)
         base = "/proc/" + name
         links = [base + "/cwd"]
         try:
@@ -602,6 +739,47 @@ def by_files_proc(run_):
             if run_.inside(target):
                 found.add(int(name))
                 break
+    return found
+
+
+def by_tty(ttys, pids):
+    """{pid: the set of ttys it holds on fd 0, 1 or 2} for the pids that
+    hold any of the terminals ttys (device paths, compared after realpath).
+    Only the given pids and only their fd 0 to 2 are read: macOS one lsof
+    (-a -d 0,1,2 -p), Linux the links /proc/<pid>/fd/0 to 2. No terminals
+    or no pids, no read."""
+    want = {os.path.realpath(t) for t in ttys if t}
+    pids = sorted(set(pids))
+    if not want or not pids:
+        return {}
+    found = {}
+    if LINUX:
+        for pid in pids:
+            for fd in (0, 1, 2):
+                try:
+                    target = os.readlink("/proc/%d/fd/%d" % (pid, fd))
+                except OSError:
+                    continue  # not ours to read, not open, or gone
+                if target in want:
+                    found.setdefault(pid, set()).add(target)
+        return found
+    lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if os.access("/usr/sbin/lsof", os.X_OK) else "")
+    if not lsof:
+        warn("no lsof, terminals not checked")
+        return {}
+    out = run([lsof, "-n", "-P", "-w", "-a", "-d", "0,1,2", "-F", "pfn",
+               "-p", ",".join(str(p) for p in pids)], timeout=20)
+    if out is None:
+        warn("lsof did not finish within 20s, terminals not checked")
+        return {}
+    pid = None
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n/") and pid is not None:
+            name = os.path.realpath(line[1:])
+            if name in want:
+                found.setdefault(pid, set()).add(name)
     return found
 
 
@@ -663,22 +841,78 @@ def stop(ids):
     return how
 
 
+def kept_snapshots(run_):
+    """{pid: start} of what snapshot listed in this run, each pid at its latest
+    line. Only a process that still runs with that start counts (Procs.same),
+    so a line whose pid was used again matches nothing."""
+    out = {}
+    try:
+        with open(os.path.join(run_.real, SNAPSHOTS), errors="replace") as f:
+            for line in f:
+                pid, sep, start = line.rstrip("\n").partition("\t")
+                if sep and pid.isdigit() and start.strip():
+                    out[int(pid)] = start
+    except OSError:
+        pass
+    return out
+
+
 def find(run_, full):
     """({pid: command} of the run's processes, {pid: command} of those that
     refer to the run and started after it but were not started by it);
-    full adds the open-file check.
+    full adds the open-file check."""
+    mine, others, _ = find_in(run_, full)
+    return mine, others
 
-    The open files are read first and the process table after, so every pid
-    lsof saw is in the table, and lsof itself is not."""
-    files = by_files(run_) if full else set()
+
+def find_in(run_, full):
+    """find(), and the reading of the process table it was made from.
+
+    The process table is read first, and the open files of only its young,
+    non-excluded processes after it: a process older than the run dir can
+    never be the run's (rule 2), and neither can the checker, its ancestors
+    or what it started (the same tests as the candidates below), so nothing
+    of theirs is read, and the cost is one lsof of that short list (on Linux
+    one /proc read of each), never a walk of the run dir or of every process.
+    Every pid reported is in the table, and lsof is not (it started after
+    the table, and is not in the list it reads). A pid that ended and was
+    used again between the table and that read is the window every pid read
+    from the table has before a stop. The kept listings are
+    read after the table (its Linux starts included): a stop lists a process
+    before it stops that process's tmux server or session, so one the table
+    shows with its parent gone is already in the file, and one whose server
+    still ran has its line of descent in the table, the server's start as the
+    table read it.
+
+    A kept process counts as one that refers to the run (rule 1) and as one
+    the run started (rule 3), whatever its parent or environment."""
     procs = Procs()
-    refer = by_argv(run_, procs) | (files & set(procs.ppid))
     excl = excluded(procs)
+    files = by_files(run_, [p for p in procs.ppid if p not in excl and young(run_, procs, p)]) if full else set()
+    kept = {p for p, st in kept_snapshots(run_).items() if procs.same(p, st)}
+    refer = by_argv(run_, procs) | (files & set(procs.ppid)) | kept
     cands = {p for p in refer if p not in excl and young(run_, procs, p)}
-    lin = Lineage(run_, procs)
+    lin = Lineage(run_, procs, kept=kept)
     mine = {p for p in cands if lin.started(p)}
     return ({p: procs.cmd[p] for p in mine},
-            {p: procs.cmd[p] for p in cands - mine})
+            {p: procs.cmd[p] for p in cands - mine}, procs)
+
+
+def descent(run_, procs, roots, excl):
+    """roots and every process under one of them in the table procs, down
+    only through processes that started after the run dir and are not in
+    excl, each once, breadth first (what snapshot lists for its roots)."""
+    order, seen = [], set()
+    queue = list(roots)
+    while queue:
+        p = queue.pop(0)
+        if p in seen:
+            continue
+        seen.add(p)
+        order.append(p)
+        queue += [c for c in sorted(procs.kids.get(p, []))
+                  if c not in excl and young(run_, procs, c)]
+    return order
 
 
 def holders(run_, under_owner=False):
@@ -766,11 +1000,36 @@ def started_set(run_, procs, pids, orphans=()):
     return ok, excl
 
 
-def cmd_snapshot(args):
+def keep_listing(run_, ids, who):
+    """Append pid<TAB>start of each process of {pid: start} to the run's kept
+    listings, in one write, so what lanes of one run append at once never
+    mixes; who names the caller in the warning when it cannot."""
+    if not ids:
+        return
     try:
-        want = [int(a) for a in args]
-    except ValueError:
-        die("snapshot: PIDs must be numbers")
+        fd = os.open(os.path.join(run_.real, SNAPSHOTS),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, "".join("%d\t%s\n" % (p, ids[p]) for p in ids).encode())
+        finally:
+            os.close(fd)
+    except OSError as e:
+        warn("%s: cannot keep it in the run dir: %s" % (who, e))
+
+
+def cmd_snapshot(args):
+    ttys, want, it = [], [], iter(args)
+    for a in it:
+        if a == "--tty":
+            try:
+                ttys.append(next(it))
+            except StopIteration:
+                die("snapshot: --tty needs a terminal")
+        else:
+            try:
+                want.append(int(a))
+            except ValueError:
+                die("snapshot: PIDs must be numbers")
     run_ = Run()
     procs = Procs()
     roots = [p for p in want if p in procs.ppid]
@@ -779,22 +1038,181 @@ def cmd_snapshot(args):
         if p not in ok:
             warn("snapshot: %d is not provably this run's; it and what runs under it are"
                  " not listed" % p)
-    # Down from the roots the run started, only through processes that
-    # started after the run dir (all of them, below such a root).
-    order, seen = [], set()
-    queue = [p for p in roots if p in ok]
-    while queue:
-        p = queue.pop(0)
-        if p in seen:
-            continue
-        seen.add(p)
-        order.append(p)
-        queue += [c for c in sorted(procs.kids.get(p, []))
-                  if c not in excl and young(run_, procs, c)]
+    # What a pane's killed program left (see the header): a process that
+    # could be the run's (started after the run dir, none of the checker's
+    # own) and holds, on fd 0 to 2, a terminal that a PID of the run holds
+    # as well. Such a process holds the terminal of a pane whose process the
+    # run started, so the run started it; a terminal no PID of the run holds
+    # (a pane of someone else's server) binds nothing.
+    held = by_tty(ttys, [p for p in procs.ppid if p not in excl and young(run_, procs, p)])
+    bound = set()
+    for p in ok:
+        bound |= held.get(p, set())
+    tied = sorted(p for p, tt in held.items() if p not in ok and tt & bound)
+    # Down from the roots the run started and the processes tied to them,
+    # only through processes that started after the run dir (all of them,
+    # below such a root).
+    order = descent(run_, procs, [p for p in roots if p in ok] + tied, excl)
+    rows, kept = [], {}
     for p in order:
         ident = procs.ident(p)
         if ident and not procs.state.get(p, "").startswith("Z"):
-            print("%d\t%s\t%s" % (p, ident, procs.cmd[p]))
+            rows.append("%d\t%s\t%s" % (p, ident, procs.cmd[p]))
+            kept[p] = ident
+    keep_listing(run_, kept, "snapshot")
+    for r in rows:
+        print(r)
+    return 0
+
+
+def is_nvim(cmd):
+    """The first word of cmd is nvim (by its basename)."""
+    words = cmd.split(None, 1)
+    return bool(words) and os.path.basename(words[0]) == "nvim"
+
+
+def main_thread_frames(report):
+    """(names, leaf) for the main thread in a macOS `sample` report: the frame
+    names, outer first in the order the graph lists them, and the innermost
+    frame of its heaviest path (None when the report has no main thread). The
+    call graph lists each thread as a line with a count, then its frames
+    indented further, and a frame's branches heaviest first: the last frame
+    listed is the lightest branch's, a frame seen once, not where the thread
+    spent its time; the heaviest path is the first branch at each frame."""
+    lines = report.splitlines()
+    try:
+        i = lines.index("Call graph:") + 1
+    except ValueError:
+        return None, None
+    names, top, inside, last, leaf = [], None, False, None, None
+    for line in lines[i:]:
+        if not line.strip():
+            if inside:
+                break
+            continue
+        # a thread that branches draws its tree in the indent with + ! : |
+        m = re.match(r"^([ +!:|]*?)\d+ +(\S.*)$", line)
+        if not m:
+            break  # "Total number in stack ...": the graph is over
+        indent = len(m.group(1))
+        if top is None:
+            top = indent
+        if indent <= top:
+            if inside:
+                break
+            inside = "com.apple.main-thread" in m.group(2)
+        elif inside:
+            if leaf is None and indent <= last:  # the first branch ended
+                leaf = names[-1]
+            names.append(m.group(2).split()[0])
+        last = indent
+    return names, leaf or (names[-1] if names else None)
+
+
+def stack_text(pid):
+    """What follows `nvim: ` in a LEAK-STACK line for pid."""
+    if sys.platform == "darwin":
+        sampler = "/usr/bin/sample" if os.path.exists("/usr/bin/sample") else shutil.which("sample")
+        if not sampler:
+            return "no stack (there is no sample command)"
+        import tempfile  # only here: every other call of this checker skips the cost
+        fd, path = tempfile.mkstemp(prefix="jnv-sample.", suffix=".txt")
+        os.close(fd)
+        try:
+            run([sampler, str(pid), "1", "10", "-file", path], timeout=SAMPLE_SECS)
+            try:
+                with open(path, errors="replace") as f:
+                    names, leaf = main_thread_frames(f.read())
+            except OSError:
+                names, leaf = None, None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if not names:
+            return "no stack (sample PID 1 10 gave no main thread)"
+        found = []
+        for n in names:
+            if n in STACK_FRAMES and n not in found:
+                found.append(n)
+        if found:
+            return ",".join(found)
+        return "none of %s (innermost frame %s)" % ("/".join(STACK_FRAMES), leaf)
+    state, wchan = "?", "?"
+    if LINUX:
+        st = proc_stat(pid)
+        if st:
+            state = st[0]
+        try:
+            with open("/proc/%d/wchan" % pid) as f:
+                wchan = f.read().strip() or "0"
+        except OSError:
+            pass
+    else:
+        now = idents([pid]).get(pid)
+        if now:
+            state = now[0]
+    return "no stack sampler here (state %s, wchan %s)" % (state, wchan)
+
+
+def stacks_of(pids):
+    """{pid: stack_text(pid)} for each of pids. The stacks are taken at once,
+    one thread each, so the whole costs one sample, at most SAMPLE_SECS."""
+    out = {}
+    if not pids:
+        return out
+    import threading
+
+    def one(p):
+        try:
+            out[p] = stack_text(p)
+        except Exception as e:  # a missing stack must never cost the LEAK lines
+            out[p] = "no stack (%s)" % e
+
+    threads = [threading.Thread(target=one, args=(p,), daemon=True) for p in pids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
+
+
+def leak_stacks(pids, cmds):
+    """{pid: text after `nvim: `} for each of pids whose command (cmds[pid])
+    starts with nvim; any other process is left alone."""
+    return stacks_of([p for p in pids if is_nvim(cmds.get(p, ""))])
+
+
+def stack_command(cmd):
+    """cmd as a stack line shows it: in one line; when longer than
+    STACK_CMD_CHARS, without the directory of its program (the name tells
+    which process it is, the path only that it is long), then cut."""
+    cmd = " ".join(cmd.split())
+    if len(cmd) > STACK_CMD_CHARS:
+        prog, sep, rest = cmd.partition(" ")
+        cmd = os.path.basename(prog) + sep + rest
+    return cmd[:STACK_CMD_CHARS]
+
+
+def cmd_stack(args):
+    try:
+        want = [int(a) for a in args]
+    except ValueError:
+        die("stack: PIDs must be numbers")
+    run_ = Run()
+    procs = Procs()
+    live = [p for p in dict.fromkeys(want)
+            if p in procs.ppid and not procs.state.get(p, "").startswith("Z")]
+    ok, _ = started_set(run_, procs, live)
+    for p in live:
+        if p not in ok:
+            warn("stack: %d is not provably this run's; it is not sampled" % p)
+    todo = [p for p in live if p in ok]
+    stacks = stacks_of(todo)
+    for p in todo:
+        print("stack %d %s: %s" % (p, stack_command(procs.cmd[p]), stacks[p]))
+    sys.stdout.flush()
     return 0
 
 
@@ -840,6 +1258,8 @@ def cmd_reap(args):
     for p in left:
         if p not in ok:
             warn("reap: not signalling %d, not provably this run's" % p)
+    # before anything is stopped: a leaked nvim says where it hangs
+    stacks = leak_stacks([p for p in sorted(left) if p in ok], cmds)
     stop({p: ids[p] for p in left if p in ok})
     leaks = os.environ.get("JNV_LEAKS_FILE") or os.path.join(run_.root, "leaks")
     try:
@@ -850,6 +1270,8 @@ def cmd_reap(args):
         warn("reap: cannot write %s: %s" % (leaks, e))
     for p in sorted(left):
         print("LEAK %s %d %s" % (label, p, cmds[p][:200]))
+    for p in sorted(stacks):
+        print("LEAK-STACK %s %d nvim: %s" % (label, p, stacks[p]))
     sys.stdout.flush()
     return 1
 
@@ -920,12 +1342,26 @@ def remove_dead_sockets(run_):
 
 
 def cleanup(run_):
-    """Stop every run process, then remove the run's dead tmux sockets.
-    Returns (processes stopped, sockets removed)."""
-    found, _ = find(run_, full=True)
-    stop_found(found)
+    """Stop every run process and every process under one, then remove the
+    run's dead tmux sockets. Returns (processes stopped, sockets removed).
+
+    What runs under a process this stop ends can lose its parent and its
+    session with it (a pane's process when its tmux server is stopped), and
+    nothing may tie it to the run then: a stop beside this one (a lane's
+    tmux stop at the same exit) may not have kept its listing yet, or this
+    stop may end the snapshot that would have. So the processes under the
+    run's are taken from the same table, as snapshot takes them, kept in the
+    run's listings first (a sweep's cleanup finds there what this one
+    orphaned, should it be cut short), and each is stopped as the process
+    the table showed (a pid used again since is left alone)."""
+    found, _, procs = find_in(run_, full=True)
+    tree = descent(run_, procs, sorted(found), excluded(procs))
+    ids = {p: procs.ident(p) for p in tree}
+    ids = {p: v for p, v in ids.items() if v}
+    keep_listing(run_, ids, "cleanup")
+    stop(ids)
     removed, _ = remove_dead_sockets(run_)
-    return found, removed
+    return {p: procs.cmd[p] for p in tree}, removed
 
 
 def cmd_cleanup(args):
@@ -1007,13 +1443,66 @@ def remove_run_dir(d):
     return False
 
 
+def pid_gone(pid):
+    """kill(pid, 0) fails with ESRCH: no process has that pid (a process of
+    another user answers EPERM: it is there)."""
+    if pid < 1:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OverflowError, ValueError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def start_of(pid, ticks=LINUX):
+    """The start that identifies pid, read for that pid alone: its start in
+    ticks since boot from /proc/<pid>/stat (ticks), else the start time ps
+    prints for it (the C locale, UTC), as the owner file records it. None when
+    it cannot be read: no such process, or a ps that failed."""
+    if ticks:
+        st = proc_stat(pid)
+        return st[3] if st else None
+    out, rc = run(["ps", "-o", "lstart=", "-p", str(pid)], timeout=10, status=True)
+    if out is None or rc != 0:
+        return None
+    rows = [r for r in out.splitlines() if r.strip()]
+    return norm(rows[0]) if len(rows) == 1 else None
+
+
+def owner_gone(procs, pid, recorded):
+    """True only on proof that the run's owner (pid, started as recorded) is
+    gone: the table shows no such process and kill(pid, 0) fails with ESRCH, or
+    the start read for that pid alone differs from the recorded one. A table
+    that lacks a live owner (a listing that missed it) proves nothing: the
+    start read for the pid says it is the same process, and it is left alone."""
+    if procs.same(pid, recorded):
+        return False
+    if pid_gone(pid):
+        return True
+    now = start_of(pid, ticks=LINUX and recorded.isdigit())
+    if now is not None:
+        if same_start(now, recorded):
+            warn("the process table does not list %d, the owner of a run, but it runs as the process recorded;"
+                 " left alone" % pid)
+            return False
+        return True
+    return pid_gone(pid)
+
+
 def claimed_by_live(d, procs):
     """d is a run dir that a sweep claimed (renamed) and is still removing:
-    the sweep named in it still runs."""
+    the sweep named in it still runs (it is in the table, or its pid exists)."""
     base = os.path.basename(d)
     i = base.rfind(CLAIM)
     pid = base[i + len(CLAIM):] if i >= 0 else ""
-    return pid.isdigit() and int(pid) in procs.ppid
+    if not pid.isdigit():
+        return False
+    return int(pid) in procs.ppid or not pid_gone(int(pid))
 
 
 def empty_run_dir(d):
@@ -1107,7 +1596,7 @@ def cmd_sweep(args):
         return 0
     procs = Procs()
     for d, (pid, ident) in cands:
-        if procs.same(pid, ident) or claimed_by_live(d, procs):
+        if not owner_gone(procs, pid, ident) or claimed_by_live(d, procs):
             continue  # its owner still runs (a live run), or a sweep removes it now
         try:
             run_ = Run(d)
@@ -1133,10 +1622,10 @@ def cmd_sweep(args):
 
 def main(argv):
     cmds = {"scan": cmd_scan, "snapshot": cmd_snapshot, "reap": cmd_reap,
-            "cleanup": cmd_cleanup, "sweep": cmd_sweep}
+            "stack": cmd_stack, "cleanup": cmd_cleanup, "sweep": cmd_sweep}
     if not argv or argv[0] not in cmds:
         die("usage: run_procs.py scan [--grace SECS] [--kill] [--quiet] | "
-            "snapshot PID... | reap --timeout SECS --label TEXT | cleanup | sweep")
+            "snapshot [--tty TTY]... PID... | reap --timeout SECS --label TEXT | stack PID... | cleanup | sweep")
     return cmds[argv[0]](argv[1:])
 
 

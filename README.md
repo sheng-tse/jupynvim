@@ -27,17 +27,28 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   only the code lines.
 - Real Jupyter kernels via the wire protocol over ZMQ with HMAC-SHA256.
   Pick any installed kernelspec. Outputs render inside the cell, including
-  text, errors, PNGs, and animated GIFs. Notebooks pinned to a specific
-  kernel version still open when only a related version is installed, via
-  prefix and language fallback.
+  text, errors, plots and other images, and animated GIFs. Notebooks pinned
+  to a specific kernel version still open when only a related version is
+  installed, via prefix and language fallback.
 - Outputs show their terminal colors: the 16 colors from your terminal's own
   palette, 256 colors, truecolor, bold, dim, italic, underline styles,
   strikethrough, and reverse, in results, displayed text, streams, errors, and
   tracebacks. Other escape sequences are removed. The cell footer names the
   kernel's language (Julia, R, Python, and so on).
-- Inline images using the Kitty graphics protocol. Native PNG placement, not
-  ASCII art, unless you ask for it. Animated GIFs loop at native speed via
-  ImageMagick frame extraction.
+- Inline images using the Kitty graphics protocol, decoded, resized and
+  encoded in Rust inside Neovim, with no converter program. PNG, JPEG, GIF,
+  WebP, BMP and SVG show at their natural size at the display's scale, scaled
+  down to fit the window, and drawn at the terminal's own pixels, so a plot is
+  as sharp as the screen. A terminal on the same machine reads an image from
+  shared memory (or a temporary file), so what goes through the terminal is
+  one short escape however big the plot is. Animated GIFs, APNGs and animated
+  WebPs play at their own speed: every frame goes to the terminal once, and
+  the animation is a colour change per frame, so nothing is sent while it
+  plays and nothing at all while it is out of view. A notebook with a hundred
+  plots opens about as fast as one without: its cells are laid out at once
+  from each image's size, and an image's bytes are fetched when its cell nears
+  a window. Any terminal other than kitty and Ghostty gets the same images as
+  half blocks in colour (see Images).
 - Markdown cells render with their own highlight overlay. Embedded
   `data:image/...;base64,...` URIs get rewritten to short placeholders so the
   buffer stays small while images still display.
@@ -86,6 +97,11 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
 - Signed releases: every prebuilt binary is signed, and the installer and
   the remote deploy check each signature with `ssh-keygen` before the binary
   is used.
+- Streaming output stays smooth: the backend batches stream text into 16 ms
+  windows, a notebook is drawn at most about 30 times a second, and reading
+  the backend's messages costs time linear in their size, as does building a
+  stream output with `libjupynvim`, so a multi-megabyte image or a training
+  log of tens of megabytes does not stall the editor.
 - One Rust binary, one Lua plugin. No `pynvim`, no `jupyter_client`, no
   `image.nvim`, no Node-based notebook server.
 
@@ -96,8 +112,10 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
 - A terminal that implements the Kitty graphics protocol with Unicode
   placeholders: kitty or Ghostty 1.3+. WezTerm is not yet supported for inline
   images (its Kitty-graphics support lacks the Unicode placeholders jupynvim
-  uses), so plots and gifs won't render there; the rest of the editor works,
-  and `image_renderer = "chafa"` gives a static ASCII fallback.
+  uses), and neither is mosh or a plain xterm. On a terminal jupynvim does
+  not know to speak the protocol it draws every image as half blocks in the
+  terminal's colours instead, with nothing to install (`image_renderer =
+  "text"` asks for that anywhere); the rest of the editor works the same.
 - Rust toolchain (`cargo`) only where no prebuilt binary runs. Prebuilt
   `jupynvim-core` binaries are made for macOS arm64, Linux x86_64 and Linux
   arm64; the install hook, or the first notebook you open, downloads the one
@@ -120,11 +138,11 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   `jupynvim-core` itself has no prebuilt and is built with cargo. Its
   signature is checked the same way. `cargo build --release` in `core/`
   builds it next to `jupynvim-core`. Neovim loads it through LuaJIT's FFI and
-  runs heavy work on its worker threads, never on the UI thread. Without it,
-  or on a Neovim built without LuaJIT, everything works as before.
+  runs heavy work on its worker threads, never on the UI thread. It decodes,
+  resizes and draws every image. Without it, or on a Neovim built without
+  LuaJIT, everything else works as before, and of the images only PNG shows
+  (see Images).
 - A Jupyter kernel installed for the language you intend to use. See below.
-- ImageMagick 7 (`magick`) is required for animated GIF playback. Static
-  images work without it.
 - For tmux users: enable Kitty-graphics passthrough in your tmux config:
 
   ```tmux
@@ -139,8 +157,9 @@ https://github.com/user-attachments/assets/2a3fbd17-561d-4c37-b856-a912944f88f8
   inside tmux because direct placement places at fixed screen coords and
   doesn't auto-clean. Set `JUPYNVIM_FORCE_KITTY_IN_TMUX=1` to override.
 
-`chafa` is optional. Install it if you want an ASCII-art fallback for
-terminals without graphics support.
+Nothing else is needed for images: no image converter and no character-art
+program. A terminal other than kitty and Ghostty gets the built-in half-block
+renderer (see Images).
 
 ### Kernels
 
@@ -196,7 +215,7 @@ With [`lazy.nvim`](https://github.com/folke/lazy.nvim):
   config = function()
     require("jupynvim").setup({
       log_level = "info",
-      image_renderer = "placeholder",  -- "placeholder", "kitty", or "chafa"
+      image_renderer = "placeholder",  -- "placeholder", "kitty", or "text"
     })
   end,
 }
@@ -265,6 +284,14 @@ first needs it, it is fetched in the background while you keep working,
 unless `auto_install` is off, the library is turned off, `native.path` or
 `JUPYNVIM_NATIVE` names a library of your own, or the plugin's directory is
 not writable. `:checkhealth jupynvim` shows whether it loaded and from where.
+
+The web engine's helper, `jupynvim-web`, comes the same way: the installer
+fetches the prebuilt for macOS arm64 and x86_64 and for Linux x86_64 and
+arm64 (a cargo build in `core/` makes it too), and when it is missing, the
+web engine's first use fetches it in the background. Only the web engine
+needs it; without it everything else works. It holds no browser
+engine: it drives the system's WebKit or an installed Chrome (see
+[Rich outputs and the web engine](#rich-outputs-and-the-web-engine)).
 
 `JUPYNVIM_RELEASE_BASE` points every download, the installer's and the
 remote deploy's, at a mirror laid out like the GitHub release downloads
@@ -378,11 +405,21 @@ says so once:
 `jupynvim: libjupynvim not checked here; build it, or native = false`.
 There are two ways on: build the library yourself with
 `cargo build --release` in `core/`, or turn it off with `native = false` in
-`setup()`; everything works without it. The verdict is kept with the
-`ssh-keygen` and the `keys/allowed_signers` it was found with, so later
-sessions say nothing, and the first notebook after either of them changes
-(an OpenSSH upgrade, for example) checks again. `:JupynvimInstall` asks
-again whatever is kept.
+`setup()`; the editor works without it, with PNG images only. The verdict
+is kept with the `ssh-keygen` and the `keys/allowed_signers` it was found
+with, so later sessions say nothing, and the first notebook after either of
+them changes (an OpenSSH upgrade, for example) checks again.
+`:JupynvimInstall` asks again whatever is kept.
+
+The web engine's helper prebuilt, `jupynvim-web`, is checked the same way:
+its signature must verify against `keys/allowed_signers` and it must report
+the plugin's version before it is moved into place; one that fails is never
+installed, and only the web engine goes without it. A refusal by the
+background install is shown in a one-line notice, and on a machine that
+cannot check signatures the web engine's first use says so once:
+`jupynvim: jupynvim-web not checked here; build it or disable web`
+(build it with `cargo build --release -p jupynvim-web` in `core/`, or set
+`web = { enabled = false }` in `setup()`).
 
 ## Quick start
 
@@ -513,7 +550,8 @@ For a profile with no `setup_cmd` or `slurm`, the notice takes the place
 of the backend's exit and adds `no backend started`, its cause first: where
 that does not fit the message line, the notice alone shows there (at 80
 columns `jupynvim: <alias>: v<version> backend refused: bad signature`, at
-50 `jupynvim: <alias>: backend refused`) and `:messages` has the whole line;
+50 `jupynvim: <alias>: backend refused`, or `jupynvim: backend refused`
+where the alias does not fit) and `:messages` has the whole line;
 with one, the exit is said and `:messages` keeps the notice; `auto_install = false` says no
 notice before it, so there the exit's line names it.
 A command that needed that backend, an open or a search, leaves the notice
@@ -583,9 +621,12 @@ message such as `-- INSERT --` and another plugin's echo keep the message
 line below it.
 A key typed within two seconds of the newest leaves it, so a key already on
 its way does not end it unseen; `:messages` has each once. A notice longer
-than the message line shows a short form there, and its whole line is in
-`:messages`, right before the short one, and in the log; nothing waits for
-Enter.
+than the message line shows a short form there: the first of its forms that
+fits, whole, never one cut short; where the alias does not fit (a 50 column
+window, a long profile name) the form leaves it out, for example
+`jupynvim: unsupported arch ppc64le`, `jupynvim: backend refused`,
+`jupynvim: now on job 34567890`. Its whole line is in `:messages`, right
+before the short one, and in the log; nothing waits for Enter.
 At `cmdheight` 0, where the next repaint wipes the message line, a progress
 or success line (`downloading ...`, `backend ... updated`) shows where a held
 line does, below any held ones, until the next notice or a key.
@@ -697,6 +738,114 @@ Once connected:
   so. After `:bwipeout`, `:edit`, a file explorer and `:JupynvimOpen` open the
   path from this machine.
 
+## Rich outputs and the web engine
+
+Some content only looks right in a real browser: HTML with arbitrary CSS,
+diagrams drawn by JavaScript, widgets whose look is their own code. For
+that jupynvim has an offscreen web engine. It renders a page to pixels, and
+it keeps live views of a page that take the mouse and keys and send a new
+frame only when the page changes. A select in a live view opens its list of
+options inside the page, where the view shows it. An output that is drawn
+this way says so where that output is described; this section is about the
+engine itself.
+
+The engine runs in a small helper process, `jupynvim-web`, next to
+`jupynvim-core`. Nothing starts with Neovim: the helper starts on the first
+render that needs it, serves every render and live view of the session
+from that one process, sends nothing while nothing changes, and stops after
+`web.idle_exit` seconds with nothing to do. The same render again is
+answered from the frame cache without the helper. Typing never waits for
+it.
+
+Which engine draws, by platform:
+
+- macOS: the system WebKit (WKWebView); nothing to download. The helper
+  runs in the background only: no window, no Dock icon, no menu on your
+  screen, and it never takes focus.
+- Linux with a display: WebKitGTK (`libwebkit2gtk-4.1`, or 4.0). It draws
+  through X11, or on a Wayland session without XWayland on a display of
+  its own (it never connects to your compositor). An X display forwarded
+  over ssh (`ssh -X`, `DISPLAY=localhost:10.0`) is not used either: there
+  WebKitGTK draws on a display of its own too, so no frame crosses the ssh
+  connection.
+- Linux without a display (ssh, containers): WPE WebKit 2.36 or newer
+  (`libwpewebkit-2.0`, 1.1 or 1.0) with WPEBackend-fdo 1.8 or newer, as on
+  Debian 12 and 13 and Ubuntu 22.04.
+- Anywhere: Chrome, Chromium, Edge or Brave when installed, headless.
+- Where none of these runs (Linux or macOS), `:JupynvimWeb install` fetches
+  Google's headless Chrome (`chrome-headless-shell`, a pinned version, a
+  download of about 100 to 130 MB with `curl`) into
+  `stdpath("data")/jupynvim` and checks its SHA-256 before anything unpacks
+  or runs it. Until then a render fails at once instead of waiting,
+  `:JupynvimWeb status` and `:checkhealth jupynvim` say why, and the first
+  render of a session says it once in the message line, naming
+  `:JupynvimWeb install`.
+
+jupynvim bundles no browser engine, and nothing downloads one unless you
+run `:JupynvimWeb install`.
+
+Pages see the terminal's real device pixel ratio, so canvases and text stay
+sharp on HiDPI screens and a page's `devicePixelRatio` is the one you see.
+Static renders have no network access; set `web.network = true` to allow
+it. A page without the network (every static render) makes no request and
+no DNS lookup, on every engine. Live views may load what their page needs,
+unless they are opened without the network. Chrome (Google Chrome,
+Chromium or the headless shell) runs with its own network features off
+(sign-in, component downloads, form autofill queries, Safe Browsing
+lookups, network time, preloading): only the pages' own requests use the
+network. It downloads no spelling dictionary either, so where Chrome
+brings its own spelling checker (Linux), text boxes are not spell-checked.
+Google's update server (update.googleapis.com), which Google Chrome
+reports to as it ends, resolves to nothing in the engine's Chrome, so no
+page reaches that server either.
+
+On Linux, before the helper first uses WebKitGTK or WPE, it starts that
+engine once in a child process to check that it runs on this host, its
+browser sandbox included, and keeps the verdict while it runs. An engine
+that cannot run here is then a reason in `:checkhealth jupynvim`, never a
+crash, and the next engine is tried.
+
+Pages render inside the browser's sandbox on Linux. Some hosts forbid it
+(containers without user namespaces, some cluster nodes); there the reason
+says the sandbox cannot start and names `web.sandbox = false`, which
+renders without it. Set it only for notebooks you trust: with it off, a
+browser engine exploit in a notebook's HTML would run as you, without the
+browser's isolation. jupynvim never turns the sandbox off by itself.
+
+The `web` options of `setup()`, with their defaults:
+
+```lua
+require("jupynvim").setup({
+  web = {
+    enabled = true,     -- false (or web = false) never starts the helper
+    engine = "auto",    -- the system WebKit, else Chrome; "webkit" or "chrome" asks for one only
+    path = nil,         -- a jupynvim-web of your own instead of the plugin's
+    chrome = nil,       -- a Chrome, Chromium, Edge or Brave (or a list) to try first
+    idle_exit = 600,    -- seconds with nothing to do before the helper stops (0: never)
+    cache_mb = 96,      -- rendered frames kept in memory
+    max_fps = 30,       -- frames a second a live view sends (1 to 240)
+    network = false,    -- true lets static renders load from the network
+    render_views = 2,   -- pages rendered at once (1 to 8)
+    sandbox = true,     -- Linux: render inside the browser's sandbox
+  },
+})
+```
+
+In the environment, `JUPYNVIM_WEB=off` turns the engine off,
+`JUPYNVIM_WEB=<file>` runs that helper, `JUPYNVIM_WEB_ENGINE` overrides
+`engine`, `JUPYNVIM_CHROME` names the first Chrome to try, and
+`JUPYNVIM_CHROME_BASE` points `:JupynvimWeb install` at a mirror laid out
+as Google's (`<base>/<version>/<platform>/chrome-headless-shell-<platform>.zip`,
+an `https://` mirror or a `file://` directory); the pinned SHA-256 is
+checked the same way, and any other scheme downloads nothing.
+
+`:JupynvimWeb status` shows the engine's state in one line (which engine,
+its pid, the frame cache), `:JupynvimWeb stop` stops the helper (the next
+render starts it again), and `:JupynvimWeb install` fetches headless Chrome
+as above. `:checkhealth jupynvim` lists every engine with whether it runs
+here and why not. The helper logs to `stdpath("cache")/jupynvim/web.log`;
+`JUPYNVIM_WEB_LOG=debug` logs more.
+
 ## Concepts
 
 A jupynvim buffer is one Neovim buffer per `.ipynb` file. Cells are line
@@ -774,12 +923,12 @@ actually run.
 | `:JupynvimRestart` | Restart the active kernel. |
 | `:JupynvimClearOutputs` | Clear outputs from every code cell. |
 | `:JupynvimClearCellOutput` | Clear output for the current cell only. |
-| `:JupynvimSaveImage [path]` | Save the current cell's image to disk. |
+| `:JupynvimSaveImage [path]` | Save the current cell's image to disk, in the format it has. |
 | `:JupynvimDeleteImage` | Delete an embedded image from a markdown cell. |
-| `:JupynvimImageMode {placeholder\|kitty\|chafa}` | Switch image renderer at runtime. |
-| `:JupynvimPauseAnimations` | Pause every GIF animation, or resume them when paused. |
+| `:JupynvimImageMode {placeholder\|kitty\|text}` | Switch image renderer at runtime. |
+| `:JupynvimPauseAnimations` | Pause every animated image (GIF, APNG, WebP), or resume them when paused. |
 | `:JupynvimRecover` | Restart the backend for the notebooks that lost it (after repeated crashes or a failed start) and reattach them from the editor's copy, keeping unsaved edits and outputs. |
-| `:JupynvimRenderStats` | Show the image write counters since the last call, then reset them. |
+| `:JupynvimRenderStats` | Show the render and image counters since the last call (renders, terminal writes and their bytes, frames, images uploaded and held by the terminal, its memory, the medium, the cell size, the scale and the colour scheme), then reset them. |
 | `:JupynvimReset` | Close every session and reopen every notebook on its own backend. |
 | `:JupynvimDebug` | Print buffer/cell/notebook state. |
 | `:JupynvimPalette` | Show the color tokens jupynvim draws with and where each came from. |
@@ -792,6 +941,7 @@ actually run.
 | `:JupynvimUseJob <alias> [<jobid>]` | Route the kernel through a Slurm `srun` overlay. |
 | `:JupynvimUseLocal` | Point the explorer, terminal and picker keys back at this machine. |
 | `:JupynvimDisconnect [<alias>]` | Tear down a remote connection. |
+| `:JupynvimWeb {status\|stop\|install}` | The web engine: its state, stop its helper, or fetch headless Chrome where no engine runs. |
 
 ## Keymaps
 
@@ -881,17 +1031,36 @@ require("jupynvim").setup({
   -- How code-cell outputs and embedded markdown images are rendered.
   --   "placeholder" uses the Kitty Unicode placeholder protocol. The image
   --                 is anchored to buffer text and stays put when scrolling.
-  --                 Required for animated GIFs.
+  --                 Animated images play by colour swaps in this mode.
   --   "kitty"       uses direct kitty placement. Lives at fixed screen
-  --                 coordinates and doesn't follow scroll.
-  --   "chafa"       is an ASCII-art fallback. Use this on terminals without
-  --                 graphics support.
+  --                 coordinates and doesn't follow scroll. Animated images
+  --                 play in replace mode here (see Limitations).
+  --   "text"        draws half blocks in the terminal's colours. It is
+  --                 chosen on its own on a terminal other than kitty
+  --                 and Ghostty (see Images).
   image_renderer = "placeholder",
 
-  -- Inline image grid size in terminal cells (rows x cols). Default 16x48;
-  -- bump for sharper output on large terminals or shrink for compact display.
-  image_rows = 16,
-  image_cols = 48,
+  -- Caps on an inline image's size in terminal cells (rows x cols). nil, the
+  -- default, sets none: an image shows at its natural size, scaled down to
+  -- the window's text width and to at most 297 rows. A number caps it
+  -- further.
+  image_rows = nil,
+  image_cols = nil,
+
+  -- CSS pixels to device pixels for images: at scale 2 an image 640 CSS
+  -- pixels wide covers 1280 device pixels. "auto" asks macOS for the scale
+  -- of the display the terminal is on and takes 1 elsewhere; a number sets
+  -- it.
+  image_scale = "auto",
+
+  -- The terminal's image memory in MB. nil takes its default, 320 MB for
+  -- Ghostty and for kitty. jupynvim stays under 80 % of it, freeing the
+  -- images farthest from the windows first.
+  image_memory_mb = nil,
+
+  -- Fonts for SVG images (see Images). true downloads the face a script
+  -- needs the first time an SVG uses it; false never downloads anything.
+  fetch_fonts = true,
 
   -- How many lines of an output show. A longer one shows its first
   -- max_output_lines lines and its last 5, with a marker between them, and
@@ -900,14 +1069,14 @@ require("jupynvim").setup({
   max_output_lines = 500,
 
   -- The in-process library, libjupynvim, runs heavy work on worker threads
-  -- inside Neovim, never on the UI thread. It is optional and everything
-  -- works without it. enabled = false never loads it; native = false is
-  -- the same. path = "<file>" loads a library you built instead of the one
-  -- in core/target/release, next to jupynvim-core; ~ and $VARS in it are
-  -- expanded, and a relative path is taken from the current directory when
-  -- the library first loads. workers = 0 picks one less than the CPU
-  -- count, at least 1 and at most 4; workers = N runs N threads, 1 to 64
-  -- (a larger N runs 64).
+  -- inside Neovim, never on the UI thread. It is optional: the editor works
+  -- without it, and of the images only PNG shows. enabled = false never
+  -- loads it; native = false is the same. path = "<file>" loads a library
+  -- you built instead of the one in core/target/release, next to
+  -- jupynvim-core; ~ and $VARS in it are expanded, and a relative path is
+  -- taken from the current directory when the library first loads.
+  -- workers = 0 picks one less than the CPU count, at least 1 and at most
+  -- 4; workers = N runs N threads, 1 to 64 (a larger N runs 64).
   -- In the environment, JUPYNVIM_NATIVE=off turns it off and
   -- JUPYNVIM_NATIVE=/path/to/libjupynvim.so loads that file, even with
   -- enabled = false.
@@ -995,6 +1164,125 @@ require("jupynvim").setup({
   },
 })
 ```
+
+## Images
+
+`libjupynvim` does the work on an image: it decodes it, resizes it to the
+pixels it will cover and makes the escapes for the terminal, on worker
+threads, so the UI thread does not wait for the heavy part, and no converter
+program is started. `:checkhealth jupynvim` shows what it found (the image
+kinds it runs, the terminal's cell size, the display scale, the colour
+scheme, the medium and the terminal's memory), and `:JupynvimRenderStats`
+counts what was written.
+
+### What shows
+
+PNG, JPEG, GIF, WebP, BMP and SVG, from a kernel's outputs, from a stored
+notebook and from a markdown cell's `data:` URI. GIFs, APNGs and animated
+WebPs play (see Limitations). A PNG or JPEG of more than 64 million pixels is
+read in a separate process that keeps at most twice the size it is shown at,
+up to a billion pixels; a GIF, WebP or BMP over 64 million pixels shows one
+line that says so.
+
+### Size
+
+An image shows at its natural size: the width and height the output's
+metadata gives for its type, else its pixels, taken as CSS pixels and
+multiplied by `image_scale`. It is scaled down, never up, to fit the window's
+text width, `image_cols`, `image_rows` and 297 columns and rows (the most the
+placeholder protocol can address), and drawn at the terminal's own pixels. The
+terminal's cell size is read at start, on resize and when the window gets
+focus, so an image covers whole cells without being stretched. On macOS
+`image_scale = "auto"` is the display's scale, asked at start and when the
+window gets focus, and remembered for each terminal in
+`stdpath("state")/jupynvim/cells.json` together with its cell size, so the next
+open lays its images out at the scale they will have.
+
+### How an image reaches the terminal
+
+When a terminal first shows Neovim, jupynvim asks it what it can read, in one
+write, and every upload takes the first of three that the terminal confirmed:
+
+1. Shared memory: the terminal opens an object the library made and reads the
+   picture from it. About 100 bytes go through the terminal however big the
+   picture is.
+2. A temporary file, for a terminal that reads files but not shared memory:
+   the same, through a file in `$TMPDIR` (else `/tmp`) that the terminal
+   removes.
+3. Directly: the picture compressed with zlib and sent through the terminal's
+   own stream, in chunks, each wrapped for tmux when Neovim runs inside it.
+   Over ssh the terminal cannot open the server's memory or files, so this is
+   what a server gets, with no setting.
+
+Shared-memory objects are named `/jnv<pid>_<n>` and files
+`tty-graphics-protocol-jnv<pid>_<n>`, with the process id and a counter
+written in hex. Both are private to you (mode 0600) and removed by the
+terminal when it has read them. One it has not read within 10
+seconds goes too, and so does every one when Neovim exits.
+
+An image is uploaded once and kept by the terminal, so scrolling, folding and
+splitting windows move text, not pixels. jupynvim uploads an image when its
+cell is in a window or within a window's height of one, and keeps under 80 %
+of the terminal's memory (`image_memory_mb`, about 320 MB for Ghostty and
+kitty): above that it frees the images farthest from the windows first, never
+one in view, and uploads them again when their cell comes back.
+
+### Text mode
+
+`image_renderer = "text"` draws an image as half blocks, the picture's two
+pixels of each cell as the block's foreground and background, over the editor's
+background. It keeps both pixels of every cell: in their exact colours while
+Neovim has highlight groups for them, in 16 steps a channel beyond that, and,
+for a cell Neovim has no highlight group left for (a session close to Neovim's
+20,000 groups), as a block character without colour, the shape the cell holds
+(an edge, a line) or its tone (a shade or a full block). An animation shows its
+first frame. The renderer is chosen on its own on a terminal other than kitty
+and Ghostty (WezTerm, mosh, a plain xterm), and `"chafa"` is the old name of
+`"text"`, still accepted.
+
+### SVG
+
+An SVG is drawn as a browser draws it, in the colour scheme's side: dark when
+the canvas jupynvim draws on is dark (the colorscheme's background, with a
+luminance under 0.179; without one, the `background` option), so
+`prefers-color-scheme`, `light-dark()` and `color-scheme` in the file take
+their dark side, and light otherwise. A change of colour scheme draws it
+again. A file that takes more than 9 seconds or 768 MB to draw, or has more
+elements or nesting than the limits allow, shows one line that says so.
+
+SVG text uses the faces a browser on the machine would: the system's on
+macOS, the answers of fontconfig on Linux. Where the machine has no sans,
+serif or monospace face the library's own are used (Noto Sans, Noto Sans
+Mono and Liberation Serif, which has the metrics of Times New Roman), and Noto
+Sans for Arabic and Hebrew ships with it too. Text in a script no face of the
+machine or of these has (Chinese, Japanese, Korean, emoji and the Indic, South
+East Asian, Georgian, Armenian and Ethiopic scripts) is drawn as boxes until
+its face is fetched. With `fetch_fonts = true`, the default, jupynvim downloads
+the face the first time an SVG needs it (one file of 20 KB to 16 MB, fetched
+with `curl`, checked against a SHA-256 pinned in the plugin and kept in
+`stdpath("data")/jupynvim/fonts`); with `false` it downloads nothing.
+`:checkhealth jupynvim` lists what was fetched and why a fetch failed.
+
+### Opening a notebook full of plots
+
+A notebook with many images opens about as fast as one without. The backend
+sends each image of an output as a stand-in, its size and a reference, in
+place of its bytes; the editor lays the cells out at once, and asks for an
+image's bytes when its cell is in or near a window, one request at a time. It
+lays out at the cell size and scale it remembers, or 10 by 20 pixels and 1 the
+first time ever, and draws the images again when the terminal's own answer
+differs. The notebook on disk and `:w` are unchanged: a saved notebook holds
+every image, and `:JupynvimSaveImage` fetches the bytes of one that was not yet
+needed. A backend that predates stand-ins sends the bytes at once, as before.
+
+### Without libjupynvim
+
+A PNG shows, sized from its header and sent as the PNG it is; an APNG shows
+its first frame. A JPEG, GIF, WebP, BMP or SVG shows one line in place of the
+picture, which names its type:
+`[jpeg image: needs libjupynvim, see :checkhealth jupynvim]` for a JPEG and
+`[svg+xml image: needs libjupynvim, see :checkhealth jupynvim]` for an SVG.
+In text mode every image, a PNG too, shows that line.
 
 ## Colors
 
@@ -1162,23 +1450,26 @@ findings coexist correctly.
          ipykernel
 ```
 
-The Lua frontend encodes the Kitty graphics escapes for inline images
-itself and hands them to Neovim's UI with `nvim_ui_send` (Neovim 0.12+),
-which writes them to the terminal between its own screen updates; the
-backend does not write to the terminal then. Neovim 0.11 has no such call;
-there the escapes go out on Neovim's stderr channel, or from the backend
-when Neovim's stderr is not a terminal.
+`libjupynvim` makes the Kitty graphics escapes for inline images (it
+decodes the image, resizes it to the pixels it will cover, and wraps the
+escapes for tmux when needed), and the Lua frontend hands them to Neovim's UI
+with `nvim_ui_send` (Neovim 0.12+), which writes them to the terminal between
+its own screen updates; the backend does not write to the terminal then.
+Neovim 0.11 has no such call; there the escapes go out on Neovim's stderr
+channel, or from the backend when Neovim's stderr is not a terminal.
 
 The Lua side hijacks `*.ipynb` via `BufReadCmd`, renders cells with
-virtual-line borders, transmits PNG bytes via the Kitty graphics
-protocol, drives gif animation on a `vim.uv` timer, and owns keymaps
-and commands.
+virtual-line borders, asks the library to prepare each image when its cell
+is in or near a window, writes what comes back to the terminal, drives
+animations on a `vim.uv` timer that changes a highlight group's colour, and
+owns keymaps and commands.
 
 The Rust backend runs one async task per ZMQ socket so `send` and
 `recv` don't conflict, HMAC-SHA256 signs every message, parses and
 serializes `.ipynb` (nbformat v4) preserving unknown fields, routes
-iopub events to cells via `parent_msg_id`, and decomposes animated
-GIFs into a frame sequence with ImageMagick.
+iopub events to cells via `parent_msg_id`, and opens a notebook with
+each image output as a stand-in (its size and a reference) in place of its
+bytes, which it sends when the editor asks for them (`output_bytes`).
 
 Rust computes and Lua paints. `libjupynvim` is a Rust library that Neovim
 loads into its own process through LuaJIT's FFI. Heavy work runs on its
@@ -1205,9 +1496,9 @@ spawned over `ssh` with msgpack-RPC tunneled through its stdio.
 ```
 
 Files are read and written through the backend over the same channel
-(`jupynvim://<alias>/<path>`). Kitty image bytes are encoded locally from
-output already on this side, so plot data never crosses the link more than
-once.
+(`jupynvim://<alias>/<path>`). Images are drawn on this side by the local
+library, from bytes that cross the link once, when their cell nears a
+window; the terminal is local, so it reads them from shared memory.
 
 ## Logs
 
@@ -1219,9 +1510,12 @@ for verbose output. The Lua frontend logs to
 ending in `see the log` means: it has the whole reason, and the whole story
 around it, which `:messages` (where a shortened notice's whole line is)
 does not. When the backend exits unexpectedly, the exit line in `lua.log`
-names the signal that ended it, and a panic is written to `core.log`.
+names the signal that ended it, and a panic is written to `core.log`. The
+web engine's helper logs to `web.log` beside `lua.log`
+(`JUPYNVIM_WEB_LOG=debug` for more).
 
-Both logs are capped at 5 MiB. When a write would take a log past the cap,
+`core.log` and `lua.log` are capped at 5 MiB. When a write would take a
+log past the cap,
 its newest lines (up to 5 MiB) move to `core.log.1` or `lua.log.1` and the
 log starts over, so a log and its `.1` file take about 10 MiB at most
 together. A single line holds at most 65536 bytes; a longer one is cut and
@@ -1290,35 +1584,55 @@ foreground instead (`exec` in a wrapper script, `docker run` without `-d`).
 
 ## Limitations
 
-Kitty graphics or bust. Without a graphics-capable terminal, set
-`image_renderer = "chafa"` for ASCII output.
+Pictures need kitty or Ghostty. Any other terminal gets the half blocks of
+text mode (see Images), which keep an image's layout and colours but not its
+sharpness.
 
-Ghostty 1.3 doesn't implement the Kitty animation protocol, so animated GIFs
-are driven by re-transmitting frames on a timer. Cheap, works everywhere, but
-consumes a small amount of CPU while playing. Frames follow the GIF's own
-clock: each one shows for its delay, counted from when the GIF started, so a
-frame that goes out late or is skipped never slows the animation down. A GIF
-scrolled out of view sends nothing, also while its cell's last line is still
-on the window's last rows and none of the GIF shows; it picks up where its
-clock is when it comes back. On Neovim 0.12, when the terminal reads frames
-slower than a GIF plays (a slow link, a large animation), frames are skipped
-instead of queued, so what you type waits behind at most 64 KB of frames, or
-one frame when a frame is larger: about a second on a 60 KB/s link, a fifth of
-a second for 115 KB frames on a 600 KB/s one (`:JupynvimPauseAnimations` stops
-it); with two terminals attached (`nvim --remote-ui`), the slower one sets the
-pace. Frames go out only as fast as the terminal confirms reading them, so
-over a link with a long round trip a GIF plays slower than its own rate: at
-most 64 KB of frames, or one frame, per round trip. With several GIFs in view
-they share that, and the one that has waited longest goes first, so a slow GIF
-is not held back by a fast one. When Neovim starts, or a terminal attaches,
-leaves or resumes, the first frame waits until the terminal has answered a
-version query (XTVERSION), which Ghostty, kitty, WezTerm and tmux 3.2 or newer
-answer, so the terminal's answers to Neovim's own queries are not taken for
-the frames'. Inside tmux before 3.2, which does not answer it (jupynvim asks
-the running tmux for its version once), the query is skipped and the first GIF
-starts at once; any other terminal that does not answer it starts the first
-GIF after 30 s, once per session. If a query's answer only comes later (a very
-slow link), the query is used again from then on. Quitting, suspending or
+Ghostty 1.3 doesn't implement the Kitty animation protocol, so jupynvim plays
+an animated image (GIF, APNG, animated WebP) itself. In swap mode, which is
+the one an animation plays in unless it is too big (see replace mode below),
+every distinct frame is uploaded once, as an image of its own, and each tick
+sets the colour of one highlight group to the id of the frame that is due,
+which moves the placeholder cells to that frame. A tick is one highlight
+change: no image bytes, no text changed, no render. So nothing is sent while
+the animation plays, typing waits behind no frames, and Neovim 0.11 keeps the
+animation's rate while the screen redraws nonstop (scrolling, typing). Frames
+follow the animation's own clock: each one shows for its delay, counted from
+when the animation started (a delay of 10 ms or less plays at 100 ms, as
+browsers do), so a late tick never slows the animation down. An animation out
+of view runs no timer and sends nothing; it picks up where its clock is when
+it comes back. The price is the terminal's image memory, one image per
+distinct frame: frames that repeat share one.
+
+Replace mode plays an animation by sending each frame as it comes due,
+replacing the one before. jupynvim uses it when the frames would not fit in
+the terminal's image memory (the memory, less the other images in view and
+16 MB; `image_memory_mb` sets it), and with `image_renderer = "kitty"`, where
+there is no placeholder cell to recolour. It is cheap and works everywhere,
+but consumes a small amount of CPU while playing. A GIF in replace mode
+scrolled out of view sends nothing. On Neovim 0.12, when the terminal reads
+frames slower than a GIF plays (a slow link, a large animation), frames are
+skipped instead of queued, so what you type waits behind at most 64 KB of
+frames, or one frame when a frame is larger: about a second on a 60 KB/s
+link, a fifth of a second for 115 KB frames on a 600 KB/s one
+(`:JupynvimPauseAnimations` stops it); with two terminals attached
+(`nvim --remote-ui`), the slower one sets the pace.
+
+What goes direct (every frame in replace mode, and every upload on a link
+whose terminal reads neither shared memory nor files, as over ssh) goes out
+only as fast as the terminal confirms reading it, so over a link with a long
+round trip a GIF plays slower than its own rate: at most 64 KB of frames, or
+one frame, per round trip. With several GIFs in view they share that, and the
+one that has waited longest goes first, so a slow GIF is not held back by a
+fast one. When Neovim starts, or a terminal attaches, leaves or resumes, the
+first frame or upload waits until the terminal has answered a version query
+(XTVERSION), which Ghostty, kitty, WezTerm and tmux 3.2 or newer answer, so
+the terminal's answers to Neovim's own queries are not taken for the frames'.
+Inside tmux before 3.2, which does not answer it (jupynvim asks the running
+tmux for its version once), the query is skipped and the first GIF starts at
+once; any other terminal that does not answer it starts the first GIF after
+30 s, once per session. If a query's answer only comes later (a very slow
+link), the query is used again from then on. Quitting, suspending or
 detaching waits for the frames still on their way to the terminal, as long as
 the link has been seen to need, up to a bound, so none of the terminal's
 answers reaches your shell. Nothing is sent while no terminal shows Neovim
@@ -1338,15 +1652,17 @@ rows of image data printed as text) until you pause the GIF with
 `:JupynvimPauseAnimations` (run it again to resume) and then run `:mode` (or
 press `<C-l>` with its default mapping), which clears and redraws the screen;
 `:redraw!` does not, and a redraw while the GIF still plays can garble the
-screen again. jupynvim holds a GIF's frames back while Neovim redraws the
-screen (scrolling, typing) and sends the frame its clock is at once the screen
-has been still for 150 ms, or after a second at the latest, so it is rare; a
-redraw that starts while an image is being written (a GIF frame, a new plot)
-can still do it. `:JupynvimPauseAnimations` stops the GIF frames that cause
-most of it. jupynvim keeps image writes few there: nothing for GIFs out of
-view, GIF frames only between screen redraws, and a refresh of the visible
-images at most once a second, once you stop typing. Neovim 0.12 writes images
-in order with the screen and does not have this problem.
+screen again. jupynvim holds a replace-mode GIF's frames back while Neovim
+redraws the screen (scrolling, typing) and sends the frame its clock is at
+once the screen has been still for 150 ms, or after a second at the latest, so
+it is rare; a redraw that starts while an image is being written (a GIF frame,
+a new plot) can still do it. A swap-mode animation sends no frames, so it
+causes none of it, and `:JupynvimPauseAnimations` stops the replace-mode
+frames that cause most of the rest. jupynvim keeps image writes few there:
+nothing for GIFs out of view, GIF frames only between screen redraws, and a
+refresh of the visible images at most once a second, once you stop typing.
+Neovim 0.12 writes images in order with the screen and does not have this
+problem.
 
 One local backend serves every local notebook, and each remote has one
 backend for its notebooks. `:JupynvimReset` reopens every notebook on its own
@@ -1378,7 +1694,8 @@ Past about a thousand distinct 24-bit colors in a session, further colors in
 outputs are drawn with the nearest of 512.
 
 A Neovim built without LuaJIT, or one linked against musl as on Alpine,
-cannot load the prebuilt `libjupynvim`, and jupynvim runs without it.
+cannot load the prebuilt `libjupynvim`, and jupynvim runs without it, with
+the images PNG only (see Images).
 
 ## Thanks
 

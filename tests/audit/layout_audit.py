@@ -126,6 +126,7 @@ ALLOW = [
     ("core/src/widgets.rs", "the widget model store: " + _RUST_ONE),
     ("core/src/writes.rs", "the exit's write gate: " + _RUST_ONE),
     ("core/native/src/lib.rs", "the library's root and its C exports; core/native/Cargo.toml names it"),
+    ("core/imghead/src/lib.rs", "the image header readers' crate root; core/imghead/Cargo.toml names it"),
     ("core/web/src/main.rs", "the web helper's entry point; core/web/Cargo.toml names it"),
     ("core/web/src/frame.rs", "frames: " + _RUST_ONE),
     ("core/web/src/host.rs", "the host loop: " + _RUST_ONE),
@@ -1070,6 +1071,7 @@ core/src/widgets.rs core/src/writes.rs core/src/kernel/mod.rs
 core/native/Cargo.toml core/native/build.rs core/native/src/lib.rs core/native/src/runtime/mod.rs
 core/native/tests/abi.rs core/native/tests/data/a.bin
 core/native/vendor/usvg/src/lib.rs core/native/vendor/usvg/src/parser/a.rs
+core/imghead/Cargo.toml core/imghead/src/lib.rs
 core/web/Info.plist core/web/src/main.rs core/web/src/frame.rs core/web/src/host.rs core/web/src/log.rs
 core/web/src/svg.rs core/web/src/engine/mod.rs
 """.split()

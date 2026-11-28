@@ -45,6 +45,8 @@ PY="$(jnv_vkitty_python)"            # after: source tests/lib/vkitty/python.sh
 bash tests/screen/vkitty/vkitty_screen.sh                         # all screen cases (1 battery, 2 to 4 notebook,
                                                     # 5 snapshot cursor, 6 writer rule)
 bash tests/screen/vkitty/vkitty_screen.sh 1                       # the battery only
+bash tests/screen/outputs/image_screen.sh                         # the 21 image cases of the image pipeline
+bash tests/screen/outputs/image_screen.sh formats lazy narrow     # some of them, by number or name
 ```
 
 Every program of the harness runs under `python -I` and sets `sys.dont_write_bytecode` itself
@@ -76,7 +78,7 @@ fault switches below) and `meta` (checks on the harness's own files).
 | `render.py`, `fonts.py`, `ssim.py` | the renderer, its fonts, the structural similarity score |
 | `grid_tmux.py`, `battery.py` | a tmux `capture-pane` dump as a snapshot and the comparison; the VT streams of the tmux test |
 | `relay.py`, `live.py`, `recording.py`, `replay.py` | the live recorder, its live terminal worker, the recording format, replay |
-| `checks.py` | the checks of the notebook screen cases |
+| `checks.py` | the checks of the notebook screen cases (`grid`, `tiles`, `fit`, `place`, `anim`, `uploads`, ...) |
 | `perfclock.py` | samples, counters and verdicts that decide a timing limit on undisturbed measurements |
 | `faults.py` | switches that break one component on purpose |
 
@@ -88,8 +90,9 @@ runs in, and records every byte.
 ```
 relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
          [--profile ghostty-1.4.0|ghostty-1.3.1|kitty]
-         [--hop auto|tmux|tmux-off|none] [--respond ghostty|none] [--gfx-fifo PATH] [--ctl PATH]
-         [--no-forward] [--media-unlink yes|no] -- CMD ARGS...
+         [--hop auto|tmux|tmux-off|none] [--respond ghostty|ghostty-noxtv|plain|none]
+         [--gfx-fifo PATH] [--ctl PATH] [--no-forward] [--media-unlink yes|no] [--no-shm] [--no-file]
+         [--leftover X,Y] -- CMD ARGS...
 ```
 
 - Inside a tmux pane, run it as the pane's command: the child's bytes go on to tmux and the
@@ -120,7 +123,19 @@ relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
   Nothing is sent to the child. Replay and the live terminal both apply it (the `reattach` event),
   so a test can assert that every placeholder cell resolves again only after the images were
   re-uploaded (`missing` before, empty after). `quit` sends SIGTERM to the child.
-- `--respond ghostty` answers the child's queries the way the model does (see "VT queries"). It
+- `--leftover X,Y` sets the pixel size the child reads from its terminal (`TIOCGWINSZ`) to cells
+  times the cell size plus X and Y pixels, where it is twice `--pad` on both axes without it:
+  Ghostty reports the grid and what is left of the window, so a cell is exact only where the
+  division has one answer (`image.lua` `read_cell`).
+- `--respond ghostty` answers the child's queries the way the model does (see "VT queries"),
+  `--respond ghostty-noxtv` the same without the XTVERSION answer (a Kitty terminal behind a link
+  that does not carry it, as under mosh) and `--respond plain` as a terminal with no graphics:
+  DSR and DA1 only, every APC dropped (counted, nothing stored, no `a=q` answer), no XTVERSION
+  and no DA2. The mode is in the start event (`respond`), so a replay answers as the run did.
+  Behind tmux (`--hop tmux`, the relay inside a pane) tmux answers the queries and the modes
+  change nothing; a test of a terminal that answers no XTVERSION behind tmux puts
+  `tests/lib/stream/tty_relay.py --drop-xtversion` between the pane and the relay, as
+  `tests/screen/outputs/image_screen.sh` case 18 does. It
   runs the model in a worker process of its own (`live.py`), which the relay feeds with one line
   per event. The bytes stay in the recording's files, so the relay's cost per read does not include
   the emulator. The worker's answers arrive asynchronously, as a real terminal's do, so a `resp`
@@ -132,6 +147,10 @@ relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
 - The tap reads every file or shared memory object a transmission names, once, and removes it as
   the terminal would (`--media-unlink yes`, the default), so the replay never needs the object
   again: its bytes are in `blobs/`.
+- `--no-shm` makes the terminal one that does not read shared memory (a transmission or a query with
+  `t=s` is answered `EINVAL: invalid data` and its object is left where it is), `--no-file` one that
+  reads no file (`f` and `t` alike): the editor on another machine than its terminal, as over ssh,
+  has both. They are `DirectMedia(refuse=...)` of `media.py`.
 
 A recording is a folder:
 
@@ -367,9 +386,12 @@ them. The model follows the hop:
 | `CSI 6 n` | the cursor position (relative to the top margin in origin mode) | no answer |
 | `CSI ? 6 n`, `CSI ? 996 n`, a DSR with other than one parameter | no answer | no answer |
 | Kitty graphics query `a=q` | answered | answered when it comes inside a passthrough DCS |
+| `CSI > q`, `CSI > 0 q` (XTVERSION) | `ESC P > \| ghostty 1.4.0 ESC \` (the profile's name; `kitty(0.42.2)` for kitty) | no answer |
 
-Not answered under either hop: XTVERSION (`CSI > q`), XTGETTCAP (`DCS + q`), DECRQM, the OSC 11
-colour query, the kitty keyboard protocol query, and the colour scheme report (`CSI ? 996 n`).
+Not answered under either hop: XTGETTCAP (`DCS + q`), DECRQM, the OSC 11 colour query, the kitty
+keyboard protocol query, and the colour scheme report (`CSI ? 996 n`). Without a hop through tmux the
+XTVERSION answer is Ghostty's; a terminal that answers none (`--respond ghostty-noxtv`, `plain`)
+is `Terminal(answers=...)` (`vt.ANSWERS`).
 Answers are delivered to the child as the model produces them. A real tmux passes the answers it
 receives through its key parser and encodes them again; the two are the same while `extended-keys`
 is off.

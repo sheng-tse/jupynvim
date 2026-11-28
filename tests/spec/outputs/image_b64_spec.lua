@@ -8,10 +8,10 @@
 -- is the kind of cost v0.4.5 just took out of the render path.
 --
 -- Two older bugs sit on the same path and are covered here too. A jpeg or gif
--- is stored as its converted png, so the cache never matched and ImageMagick
--- ran again on every render. Without ImageMagick the chafa fallback stored a
--- renderer that never matched the one asked for, and every render scheduled
--- another one, forever.
+-- was stored as its converted png, so the cache never matched and the
+-- conversion ran again on every render; and a fallback stored a renderer that
+-- never matched the one asked for, so every render scheduled another one,
+-- forever. The library decodes a jpeg once and no process is started.
 
 package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
 
@@ -35,6 +35,8 @@ local NB     = require("jupynvim.notebook")
 local Image  = require("jupynvim.notebook.image")
 local Render = require("jupynvim.notebook.render")
 J.setup({ log_level = "warn", image_renderer = "placeholder" })
+-- the images are the library's (PNG, JPEG, the rest), as in a real session
+chk("the library is loaded for this spec", require("jupynvim.native").load())
 
 local notes = {}
 vim.notify = function(m) notes[#notes + 1] = tostring(m) end
@@ -82,8 +84,9 @@ end
 -- the first output of cell c1 in `buf`
 local function C1(buf) return Image.output_key(Image.output_owner(buf, "c1"), 1) end
 
+-- the image of a key once it is in the terminal (state up), else what there is
 local function placement(key, ms)
-  vim.wait(ms or 3000, function() return Image._placements[key] ~= nil end, 20)
+  vim.wait(ms or 3000, function() local p = Image._placements[key]; return p ~= nil and p.state == "up" end, 20)
   return Image._placements[key]
 end
 
@@ -120,8 +123,10 @@ for _, v in ipairs({
   local p = placement(C1(buf))
   chk(label .. ": the image is transmitted", p and p.renderer == "placeholder",
       p and ("renderer " .. tostring(p.renderer)) or "no placement")
+  -- the backend sends the image's bytes (msgpack bin), whatever shape the file
+  -- stored its base64 in
   local stored = NB.get(buf).cells[1].outputs[1].data["image/png"]
-  chk(label .. ": the model holds it once, cleaned", stored == PNG,
+  chk(label .. ": the model holds the image bytes", stored == RAW,
       type(stored) .. " of length " .. (type(stored) == "string" and #stored or #stored))
   chk(label .. ": :JupynvimSaveImage writes the original bytes", save_bytes(buf) == RAW)
   close(buf)
@@ -162,7 +167,8 @@ do
   buf = open(write_nb({ svg_cell({ SVG:sub(1, 40), SVG:sub(41) }) }))
   chk("and so does one stored as a list of lines", save_bytes(buf) == SVG)
   close(buf)
-  -- an output carrying both: the raster, every time, not whichever pairs() gave
+  -- an output carrying both: the svg (Image.MIMES ranks it before the png, as
+  -- VS Code does), every time, not whichever pairs() gave
   local both = image_cell("c1", "image/png", PNG)
   both.outputs[1].data["image/svg+xml"] = SVG
   buf = open(write_nb({ both }))
@@ -181,7 +187,7 @@ do
   end
   local saved = save_bytes(buf)
   pairs = real_pairs
-  chk("an output with png and svg saves the png", saved == RAW)
+  chk("an output with png and svg saves the svg, the one that shows", saved == SVG)
   close(buf)
   -- a markdown data URI is base64 whatever its mime, svg included
   buf = open(write_nb({ {
@@ -209,56 +215,42 @@ do
   close(buf)
 end
 
--- ── non-png: convert once, not on every render ─────────────────────────
--- png bytes labelled jpeg take the same conversion path as a real jpeg.
-local magick = vim.fn.executable("magick") == 1 or vim.fn.executable("convert") == 1
-local real_system = vim.fn.system
-local conversions = 0
-vim.fn.system = function(cmd, ...)
-  if type(cmd) == "string" and cmd:find("magick", 1, true) then conversions = conversions + 1 end
-  return real_system(cmd, ...)
-end
-
-if magick then
-  local buf = open(write_nb({ image_cell("c1", "image/jpeg", PNG) }))
-  placement(C1(buf), 8000)
+-- ── a jpeg is decoded once, and no process is started ────────────────
+-- (the first version of this spec asked that a converter program ran once for
+-- a jpeg; the library reads it in this process: one PROBE and one PREPARE over
+-- five renders, and no process of any kind)
+local spawned = 0
+local real_system, real_vsystem, real_jobstart = vim.fn.system, vim.system, vim.fn.jobstart
+vim.fn.system = function(...) spawned = spawned + 1; return real_system(...) end
+vim.system = function(...) spawned = spawned + 1; return real_vsystem(...) end
+vim.fn.jobstart = function(...) spawned = spawned + 1; return real_jobstart(...) end
+do
+  local fh = io.open("tests/fixtures/images/photo.jpg", "rb")
+  local JPEG = fh and fh:read("*a") or ""
+  if fh then fh:close() end
+  chk("the JPEG fixture is there", #JPEG > 1000, #JPEG)
+  local buf = open(write_nb({ image_cell("c1", "image/jpeg", vim.base64.encode(JPEG)) }))
+  local p = placement(C1(buf), 8000)
+  chk("a jpeg is shown: its image is in the terminal", p and p.state == "up" and p.renderer == "placeholder",
+      p and ("state " .. tostring(p.state)) or "no image")
   vim.wait(300)
-  conversions = 0
+  local R = Image._registry.stat
+  local prepares0, probes0 = R.prepares, R.probes
+  spawned = 0
   local win = vim.fn.bufwinid(buf)
   for _ = 1, 5 do Render.refresh_sync(NB.get(buf), win) end
-  chk("a jpeg is not converted again on re-render", conversions == 0,
-      conversions .. " ImageMagick runs over 5 renders")
+  chk("a jpeg is not decoded again on re-render: no PROBE, no PREPARE over 5 renders",
+      R.prepares == prepares0 and R.probes == probes0, ("%d PREPAREs, %d PROBEs"):format(R.prepares - prepares0, R.probes - probes0))
+  chk("no process is started for a jpeg over 5 renders", spawned == 0, spawned .. " processes")
   close(buf)
-else
-  io.write("  skip jpeg re-conversion: no ImageMagick\n")
 end
+vim.fn.system, vim.system, vim.fn.jobstart = real_system, real_vsystem, real_jobstart
 
--- ── no ImageMagick: the chafa fallback must settle ─────────────────────
-if vim.fn.executable("chafa") == 1 then
-  local real_exec = vim.fn.executable
-  vim.fn.executable = function(name)
-    if name == "magick" or name == "convert" then return 0 end
-    return real_exec(name)
-  end
-  local buf = open(write_nb({ image_cell("c1", "image/jpeg", PNG) }))
-  local p = placement(C1(buf), 8000)
-  chk("without ImageMagick a jpeg falls back to chafa", p and p.renderer == "chafa")
-  local n0 = Render._render_n or 0
-  vim.wait(1500)
-  local renders = (Render._render_n or 0) - n0
-  chk("the chafa fallback does not re-render forever", renders < 10,
-      renders .. " renders in 1.5s of idle")
-  close(buf)
-  vim.fn.executable = real_exec
-else
-  io.write("  skip chafa fallback: no chafa\n")
-end
-
--- Chafa renders code-cell images in terminals without Kitty graphics support,
--- but only when it is the configured renderer. The terminal running the spec
--- is set aside too. From Ghostty or kitty its own variables made
--- image.supported() true, and the check passed without the fix.
-if vim.fn.executable("chafa") == 1 then
+-- ── the text mode ("chafa" is its old name) outside Kitty ───────────────
+-- The terminal running the spec is set aside too. From Ghostty or kitty its
+-- own variables made image.supported() true, and the check passed without
+-- the fix.
+do
   local saved = { TERM = vim.env.TERM, TERM_PROGRAM = vim.env.TERM_PROGRAM,
                   GHOSTTY_RESOURCES_DIR = vim.env.GHOSTTY_RESOURCES_DIR,
                   KITTY_WINDOW_ID = vim.env.KITTY_WINDOW_ID }
@@ -266,19 +258,34 @@ if vim.fn.executable("chafa") == 1 then
   vim.env.TERM_PROGRAM, vim.env.GHOSTTY_RESOURCES_DIR, vim.env.KITTY_WINDOW_ID = nil, nil, nil
   chk("the spec runs as a terminal without Kitty graphics", not Image.supported())
   J.setup({ log_level = "warn", image_renderer = "chafa" })
+  chk("the configured name chafa is the text renderer", Image.renderer() == "text")
   local buf = open(write_nb({ image_cell("c1", "image/png", PNG) }))
   local p = placement(C1(buf), 8000)
-  chk("configured chafa renders code-cell images outside Kitty", p and p.renderer == "chafa")
-  local lines = Image.ascii_lines_for(C1(buf))
-  chk("non-Kitty Chafa output contains rendered lines", lines and #lines > 0)
+  chk("configured chafa renders code-cell images outside Kitty as text", p and p.renderer == "text" and p.state == "up",
+      p and ("renderer " .. tostring(p.renderer) .. " state " .. tostring(p.state)) or "no image")
+  local rows = Image.rows(C1(buf), "")
+  chk("non-Kitty text output contains rendered rows", rows and #rows > 0 and rows[1][2] and rows[1][2][1]:find("\u{2580}", 1, true) ~= nil)
+  -- once it shows, the text mode settles: the image asks for no render and
+  -- no PREPARE while idle (the character-art fallback this replaced once
+  -- rendered again and again). Renders the notebook makes for its own reasons (the
+  -- kernel coming up on a loaded machine) are not the image's.
+  -- (first the redraws its arrival asks for: until 300 ms pass with none, at most 3 s)
+  local st = Image._registry.stat
+  local t_end = vim.uv.now() + 3000
+  repeat
+    local before = st.refreshes
+    vim.wait(300)
+  until st.refreshes == before or vim.uv.now() > t_end
+  local rf0, pr0 = st.refreshes, st.prepares
+  vim.wait(1500)
+  local refreshes, prepares = st.refreshes - rf0, st.prepares - pr0
+  chk("the text mode asks for no render and no PREPARE again while idle", refreshes == 0 and prepares == 0,
+      refreshes .. " renders asked for, " .. prepares .. " PREPAREs in 1.5 s of idle")
   close(buf)
   J.setup({ log_level = "warn", image_renderer = "placeholder" })
   for k, v in pairs(saved) do vim.env[k] = v end
-else
-  io.write("  skip non-Kitty Chafa render: no chafa\n")
 end
 
-vim.fn.system = real_system
 vim.fn.delete(tmp, "rf")
 
 if fails == 0 then

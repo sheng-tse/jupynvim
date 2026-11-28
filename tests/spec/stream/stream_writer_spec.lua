@@ -199,6 +199,16 @@ local FA, FB = vim.base64.encode(png(40, 30, 2)), vim.base64.encode(png(40, 30, 
 local GIF1 = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="
 
 local Image = require("jupynvim.notebook.image")
+-- This spec is about the shared writer: the escapes the editor writes for a PNG
+-- and the frames and answers that pace them. The library path (PREPARE, shared
+-- memory) has its own spec (image_pipeline_spec); here images take the path of a
+-- machine without the library (PNG as f=100 base64), so the bytes written are
+-- the PNG itself.
+Image._native_off = true
+-- one image per key, as this spec's checks count them: equal bytes under two
+-- keys are one image in the registry (image_pipeline_spec C), which these
+-- checks of the writer are not about
+Image._no_share = true
 -- Without nvim_ui_send the module notes each redraw (Image._note_redraw, from
 -- a decoration provider) and holds gif frames, catch-ups and heals while the
 -- screen redraws (section Q). The modules here load with a stand-in
@@ -442,11 +452,16 @@ do
   -- whitespace comes off first (clean_b64), then the rest is checked
   local wrapped = {}
   for i = 1, #PNG, 76 do wrapped[#wrapped + 1] = PNG:sub(i, i + 75) end
+  -- (a PNG of its own: equal bytes upload once, so the PNG of A would be
+  -- shared with spec_a and send nothing)
+  local PNG_S2B = vim.base64.encode(png(40, 30, 21))
+  wrapped = {}
+  for i = 1, #PNG_S2B, 76 do wrapped[#wrapped + 1] = PNG_S2B:sub(i, i + 75) end
   reset()
   local r5 = ask("spec_s2b", table.concat(wrapped, "\n") .. "\n", { renderer = "placeholder" })
   local tx = first_tx()
   chk("S2b a valid PNG wrapped every 76 characters is still transmitted, whitespace removed first",
-    has_ok and r5.id ~= nil and tx ~= nil and payload(tx) == PNG,
+    has_ok and r5.id ~= nil and tx ~= nil and payload(tx) == PNG_S2B,
     has_ok and ("id %s, transmits %d"):format(tostring(r5.id), frames_out()) or NOFN)
 
   -- without the FFI a pattern makes the same check
@@ -490,8 +505,11 @@ do
   -- a key that shows an image gets other data that is not base64 (a display
   -- handle updated with a bad value): the old image does not stay
   if has_ok then
+    -- (a PNG of its own, not shared with another key: the old image is freed
+    -- only when no key shows it any more)
+    local PNG_S5 = vim.base64.encode(png(40, 30, 22))
     reset()
-    local ra = ask("spec_s5", PNG)
+    local ra = ask("spec_s5", PNG_S5)
     local old = Image._placements.spec_s5
     local old_id = old and old.image_id
     local timer = vim.uv.new_timer()
@@ -508,7 +526,7 @@ do
     -- asked again for the same bad value it is refused at once; a good value later shows again
     reset()
     local rc = ask("spec_s5", HOSTILE)
-    local rd = ask("spec_s5", PNG)
+    local rd = ask("spec_s5", PNG_S5)
     chk("S5b the refused value is still refused at once, and a valid image for the key shows again",
       rc.sync and rc.id == nil and rc.wrote == 0 and rd.id ~= nil and Image._placements.spec_s5 ~= nil,
       ("again: callbacks %d, writes %d; valid: id %s"):format(rc.n, rc.wrote, tostring(rd.id)))
@@ -655,8 +673,12 @@ reset()
 Image.ensure_transmitted("spec_d", PNG, function() end, { renderer = "placeholder" })
 pcall(Image.set_visible_probe, "spec_d", function() return false end)
 local pd = Image._placements.spec_d
+-- (an image asked for while no terminal shows the editor makes no write at all,
+-- and waits: it goes up when one does, see D4; the held writes counted here are
+-- the delete of the visible placements)
+Image.clear_visible_placements()
 chk("D3 once the terminal UI left nothing is written, on no path, and the writes held are counted",
-  pd ~= nil and #ui_out == 0 and #chan_out == 0 and (Image._held_n or 0) - held0 == 2,
+  pd ~= nil and #ui_out == 0 and #chan_out == 0 and (Image._held_n or 0) - held0 == 1,
   ("ui_send %d, stderr %d, held %d"):format(#ui_out, #chan_out, (Image._held_n or 0) - held0))
 -- nvim_ui_send reaches only UIs with a terminal (stdout_tty): a GUI or an
 -- embedding client would drop the bytes, and it shows no Kitty graphics
@@ -669,20 +691,25 @@ do
   -- a terminal UI attaches: it gets what it missed, through nvim_ui_send:
   -- the delete of the visible placements, then the image sent while held,
   -- with its placement, and nothing placed twice
-  local id = tostring(pd and pd.image_id or -1)
-  local place_d = pd and ("\27_Ga=p,U=1,i=%d,p=1,c=%d,r=%d,q=2\27\\"):format(pd.image_id, pd.cols, pd.rows) or "?"
+  -- (the image is in view, as the probe says now; its id is made when it goes up)
+  pcall(Image.set_visible_probe, "spec_d", function() return true end)
   tty_ui = true; install()
   reset()
   vim.api.nvim_exec_autocmds("UIEnter", {})
   vim.wait(500, function() return #ui_out >= 2 end, 5)
   vim.wait(100)
+  local id = tostring(pd and pd.image_id or -1)
+  local place_d = pd and ("\27_Ga=p,U=1,i=%d,p=1,c=%d,r=%d,q=2\27\\"):format(pd.image_id or -1, pd.cols, pd.rows) or "?"
   local tx = first_tx() or ""
   chk("D4 a terminal UI attaching sends the image held meanwhile, with its placement, through nvim_ui_send",
     pd and tx:find("\27_Ga=t,f=100,i=" .. id .. ",", 1, true) == 1 and payload(tx) == PNG
       and tx:sub(-#place_d) == place_d and #chan_out == 0
-      and count(ui_out, function(s) return s:find("i=" .. id .. ",", 1, true) ~= nil end) == 1,
+      -- (sent once; the image's first upload of the session is followed by the
+      -- one-time clean placement, as in A4)
+      and count(ui_out, function(s) return s:find("a=t,f=100,i=" .. id .. ",", 1, true) ~= nil end) == 1,
     ("ui_send %d, stderr %d"):format(#ui_out, #chan_out))
-  chk("D6 and the delete it missed, first", ui_out[1] == "\27_Ga=d,d=a,q=2\27\\" and #ui_out == 2,
+  chk("D6 and the delete it missed, first", ui_out[1] == "\27_Ga=d,d=a,q=2\27\\" and #ui_out == 3
+      and ui_out[3] == ("\27_Ga=d,d=i,i=%s,q=2\27\\"):format(id) .. place_d,
     vim.inspect(ui_out):sub(1, 200))
   Image.clear_for_cell("spec_d")
 end
@@ -696,6 +723,10 @@ local CellMode = require("jupynvim.notebook.cellmode")
 J.setup({ log_level = "warn", image_renderer = "placeholder" })
 vim.notify = function() end
 
+-- The notebook's plots are 480 x 320 px: at the 10 x 20 px cell of a test
+-- (no terminal to measure) they are 48 x 16 cells, the box these checks of the
+-- layout were written for (an image takes the size of its pixels).
+local PNG_E, FA_E = vim.base64.encode(png(480, 320, 1)), vim.base64.encode(png(480, 320, 2))
 local function out_png(b64)
   return { output_type = "display_data", metadata = vim.empty_dict(),
            data = { ["image/png"] = b64, ["text/plain"] = "<Figure>" } }
@@ -704,12 +735,12 @@ local long = {}
 for i = 1, 60 do long[i] = ("v%d = %d"):format(i, i) end
 local cells = {
   { cell_type = "code", id = "e1", metadata = vim.empty_dict(), source = "plot(1)", execution_count = 1,
-    outputs = { out_png(PNG) } },
+    outputs = { out_png(PNG_E) } },
   { cell_type = "code", id = "e2", metadata = vim.empty_dict(), source = table.concat(long, "\n"),
     execution_count = vim.NIL, outputs = {} },
   { cell_type = "code", id = "e3", metadata = vim.empty_dict(), execution_count = 3,
     source = "a = 3\nb = a + 1\nc = b * 2\nd = c - 1\nplot(3)",
-    outputs = { out_png(FA) } },
+    outputs = { out_png(FA_E) } },
   { cell_type = "markdown", id = "e4", metadata = vim.empty_dict(),
     source = "a gif ![g](data:image/gif;base64," .. GIF1 .. ")" },
 }
@@ -804,6 +835,14 @@ local cl = J.client
 local orig_call, orig_sync = cl.call, cl.call_sync
 cl.call = function(self, m, ...) if m:find("^kitty_") then kitty_rpc = kitty_rpc + 1 end return orig_call(self, m, ...) end
 cl.call_sync = function(self, m, ...) if m:find("^kitty_") then kitty_rpc = kitty_rpc + 1 end return orig_sync(self, m, ...) end
+-- (the open sends each plot as a stand-in whose bytes come when it nears a window, D32: the third cell's plot, in
+-- view since show_c3, is fetched and drawn by a render before what renders and an edit write is counted, as its
+-- bytes were there from the open before)
+pcall(Image.sync_view)
+vim.wait(5000, function() local e = Image._registry.entries[okey(3)]; return e ~= nil and e.lazy == nil end, 10)
+Render.refresh_sync(nb, win)
+vim.wait(5000, function() return Image.image_state(okey(3)) == "up" end, 10)
+vim.wait(100)
 reset()
 for _ = 1, 5 do Render.refresh_sync(nb, win) end
 vim.api.nvim_win_set_cursor(win, { r3.start + 1, 0 })
@@ -1164,19 +1203,24 @@ do
     end
     chk("M5 a markdown image follows the same rule at the bottom edge and under the top filler", #bad == 0, bad_list(bad))
 
-    -- virtual lines of another plugin on the anchor line only push the rows
-    -- down: a gif that could be in view is never taken for hidden
+    -- virtual lines of another plugin on the anchor line that the screen draws
+    -- before the cell's push its rows down (they come before ours in a listing
+    -- of the line's marks, as the screen draws them): a gif they push below the
+    -- window is hidden, and at the top, where the last filler rows show, the
+    -- rows still in them count. (Before this feature every such line only made
+    -- the probe err towards on screen; image_pipeline_spec V checks the rule
+    -- against the screen itself.)
     bad = {}
     local ns_other = vim.api.nvim_create_namespace("spec_foreign")
     vim.api.nvim_buf_set_extmark(mbuf, ns_other, anc_s - 1, 0, {
       virt_lines = { { { "d1", "Normal" } }, { { "d2", "Normal" } }, { { "d3", "Normal" } } } })
-    -- the last row where the gif's first row is still in view without the foreign lines
-    if anchor_at(anc_s, h - run_s[1].off - 1) and not seen(keys[1]) then bad[#bad + 1] = "bottom: a visible gif taken for hidden" end
+    -- the last row where the gif's first row is still in view without the foreign lines: they push it below
+    if anchor_at(anc_s, h - run_s[1].off - 1) and seen(keys[1]) then bad[#bad + 1] = "bottom: a gif pushed below the window by 3 lines is on screen" end
     local _, n_f, run_f = layout("xs")
     local tfs, w0s = topfill_at(anc_s, 3)
     if tfs == 3 and w0s == anc_s + 1 and not seen(keys[1]) then bad[#bad + 1] = "top: a visible gif taken for hidden" end
     vim.api.nvim_buf_clear_namespace(mbuf, ns_other, 0, -1)
-    chk("M6 other virtual lines under the anchor never make a gif that could be in view count as hidden", #bad == 0, bad_list(bad))
+    chk("M6 other virtual lines drawn before the cell's push its rows down: a gif pushed below the window is hidden", #bad == 0, bad_list(bad))
 
     -- the tick sends nothing for a gif whose rows are out of view, and plays it once they show
     local pk = Image._placements[keys[1]]
@@ -1806,8 +1850,12 @@ end
 -- The rest of I drives a gif by hand: its clock ticks once a minute, and
 -- push(p, i) sends frame i now the way a scroll back into view does
 -- (Image._catch_up), true when it went out.
+local hand_n = 0
 local function hand_gif(key, frames)
-  Image.ensure_transmitted(key, frames[1], function() end, { renderer = "placeholder" })
+  -- the first frame is a real PNG (the box of the image is read from its
+  -- header); the frames the clock sends are the ones given
+  hand_n = hand_n + 1
+  Image.ensure_transmitted(key, vim.base64.encode(png(40, 30, 500 + hand_n)), function() end, { renderer = "placeholder" })
   local p = Image._placements[key]
   pcall(Image.set_visible_probe, key, function() return true end)
   if p then
@@ -2673,8 +2721,8 @@ do
   Image._remote_mode = true
   auto_mark = true
   Image._frame_window = 64 * 1024
-  Image.ensure_transmitted("spec_i21a", one, function() end, { renderer = "placeholder" })
-  Image.ensure_transmitted("spec_i21b", one, function() end, { renderer = "placeholder" })
+  Image.ensure_transmitted("spec_i21a", vim.base64.encode(png(40, 30, 231)), function() end, { renderer = "placeholder" })
+  Image.ensure_transmitted("spec_i21b", vim.base64.encode(png(40, 30, 232)), function() end, { renderer = "placeholder" })
   local A, B = Image._placements.spec_i21a, Image._placements.spec_i21b
   local calls = 0
   pcall(Image.set_visible_probe, "spec_i21a", function() return true end)
@@ -2745,7 +2793,7 @@ do
   auto_mark = false
   Image._frame_window = 64 * 1024
   local A2 = hand_gif("spec_i18da", { one, one })
-  Image.ensure_transmitted("spec_i18db", one, function() end, { renderer = "placeholder" })
+  Image.ensure_transmitted("spec_i18db", vim.base64.encode(png(40, 30, 233)), function() end, { renderer = "placeholder" })
   local B2 = Image._placements.spec_i18db
   pcall(Image.set_visible_probe, "spec_i18db", function() return true end)
   if B2 then B2.frames, B2.delays = { one, one, one }, { 30, 30, 30 } end
@@ -3476,7 +3524,7 @@ do
     i1.carry == 1, ("owed on %s"):format(tostring(i1.carry)))
   answer_mark()
   -- with no UI left to answer, and across a suspend, nothing is owed on
-  Image.clear_for_cell("spec_i24h")
+  Image.clear_for_cell("spec_i24i")
   tty_ui = true; install(); ui_changed(); reset()
   local p3 = hand_gif("spec_i24c", F)
   ui_changed(); reset()
@@ -4107,6 +4155,7 @@ package.path = tree .. "/lua/?.lua;" .. tree .. "/lua/?/init.lua;" .. package.pa
     if drop_api then f:write("vim.api.nvim_ui_send = nil\n") end
     f:write([[
 local Image = require("jupynvim.notebook.image")
+Image._native_off, Image._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
 local n = 0
 Image._note_redraw = function() n = n + 1 end
 vim.cmd("redraw")
@@ -4208,6 +4257,7 @@ end
 package.loaded["jupynvim.notebook.image"] = nil
 vim.env.TMUX = "/x/tmux-1/default,1,0"
 local Img2 = require("jupynvim.notebook.image")
+Img2._native_off, Img2._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
 vim.env.TMUX = nil
 tty_ui = true; install()
 if Img2._ui_changed then Img2._ui_changed() end
@@ -4267,6 +4317,7 @@ local function load_after_ui(v011, late)
   package.loaded["jupynvim.notebook.image"] = nil
   tty_ui = true; ui_send_api = not v011; install()
   local L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   if not late then L.attach(fake_client(false), vim.env.JUPYNVIM_TTY) end
   return L
 end
@@ -4363,6 +4414,7 @@ local function load_tui(v011, own_tui, here, local_ok)
   package.loaded["jupynvim.notebook.image"] = nil
   tty_ui = own_tui and true or false; ui_send_api = not v011; install()
   local L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   local c = fake_client(local_ok)
   L.attach(c, vim.env.JUPYNVIM_TTY)
   return L, stub_here(L, here), c
@@ -4394,11 +4446,18 @@ local function ui_gone()
   tty_ui = false; install()
   vim.api.nvim_exec_autocmds("UILeave", {})
 end
+-- (the id of an image is made when it goes up, so the prefix of its transmit is
+-- worked out when it is looked for, after the terminal UI is back)
 local function tx_of(L, key)
-  local pl = L._placements[key]
-  return pl and ("\27_Ga=t,f=100,i=%d,"):format(pl.image_id) or "?"
+  return function()
+    local pl = L._placements[key]
+    return pl and ("\27_Ga=t,f=100,i=%d,"):format(pl.image_id or -1) or "?"
+  end
 end
-local function sent(list, tx) return count(list, function(s) return s:find(tx, 1, true) == 1 end) end
+local function sent(list, tx)
+  if type(tx) == "function" then tx = tx() end
+  return count(list, function(s) return s:find(tx, 1, true) == 1 end)
+end
 do
   -- :detach, then nvim --remote-ui in the terminal the editor was started in
   local L, asked = load_tui(true, true, function(pid) return pid == 4242 end)
@@ -4498,6 +4557,7 @@ do
   package.loaded["jupynvim.notebook.image"] = nil
   tui_chan = 18; tty_ui = "tui"; ui_send_api = false; install()
   local L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   local q = stub_here(L, function(pid) return pid == 4343 end)
   L.attach(fake_client(false), vim.env.JUPYNVIM_TTY)
   reset()
@@ -4574,8 +4634,12 @@ do
   tui_attach(20, 9393, q)
   local function tx_back()
     local n = 0
-    for _, x in ipairs(c.async) do
-      if x[1] == "kitty_transmit_virtual" and pb and x[2].image_id == pb.image_id and x[2].png_b64 == PNG then n = n + 1 end
+    -- (the image goes up when a terminal is back, in a call that waits for the
+    -- backend, as the first upload of an image does)
+    for _, list in ipairs({ c.async, c.sync }) do
+      for _, x in ipairs(list) do
+        if x[1] == "kitty_transmit_virtual" and pb and x[2].image_id == pb.image_id and x[2].png_b64 == PNG then n = n + 1 end
+      end
     end
     return n
   end
@@ -4599,6 +4663,7 @@ do
   package.loaded["jupynvim.notebook.image"] = nil
   tui_chan = 21; tty_ui = "tui"; ui_send_api = false; install()
   local L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   local q = stub_here(L, function(pid) return pid == 9494 end)
   tui_pid[21] = 9494
   vim.api.nvim_exec_autocmds("ChanInfo", {})
@@ -4624,6 +4689,7 @@ do
   package.loaded["jupynvim.notebook.image"] = nil
   tty_ui = true; ui_send_api = true; install()
   local L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   ui_gone()
   reset()
   local c = fake_client(true)
@@ -4645,13 +4711,23 @@ do
   L.clear_all()
 end
 vim.api.nvim_get_chan_info = real_chan_info
+-- A stand-in --remote-ui client on a pty of the spec's own, asked about only
+-- once its shell has run: a client has long started when its channel names
+-- its pid, and the system gives no arguments for a process whose exec is not
+-- done yet (a process a moment after it was started, on a busy host).
+local function pty_stand_in(word)
+  local up = false
+  local job = vim.fn.jobstart({ "sh", "-c", "echo up; read x", word }, { pty = true, on_stdout = function() up = true end })
+  vim.wait(5000, function() return up end, 5)
+  return job
+end
 do
   -- the real question, asked in a child Neovim whose stderr is a pty of its
   -- own (a pty job): yes for a process it started (so on that terminal)
   -- whose arguments are a --remote-ui client's; no for one on that terminal
   -- that is not a --remote-ui client, for a --remote-ui one on another pty
   -- (a pty job of the spec's), and for a process that is gone
-  local elsewhere = vim.fn.jobstart({ "sh", "-c", "read x", "--remote-ui" }, { pty = true })
+  local elsewhere = pty_stand_in("--remote-ui")
   local gone_obj = vim.system({ "true" })
   gone_obj:wait()
   local done_pid = gone_obj.pid
@@ -4661,9 +4737,16 @@ do
   f:write(([[
 package.path = %q .. "/lua/?.lua;" .. %q .. "/lua/?/init.lua;" .. package.path
 local I = require("jupynvim.notebook.image")
+I._native_off, I._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
 local got = {}
-local a = vim.system({ "sh", "-c", "read x", "--remote-ui" }, { stdin = true })
-local b = vim.system({ "sh", "-c", "read x", "other" }, { stdin = true })
+local function stand_in(word)
+  local up = false
+  local p = vim.system({ "sh", "-c", "echo up; read x", word }, { stdin = true, stdout = function(_, d) if d then up = true end end })
+  vim.wait(5000, function() return up end, 5)
+  return p
+end
+local a = stand_in("--remote-ui")
+local b = stand_in("other")
 local function ask(name, pid)
   if not I._pid_in_my_terminal then got[#got + 1] = name .. "=missing"; return end
   I._pid_in_my_terminal(pid, function(v) got[#got + 1] = name .. "=" .. tostring(v) end)
@@ -4695,22 +4778,29 @@ do
   -- with its stderr on /dev/null and a pty as its controlling terminal,
   -- where the backend's local mode writes, that terminal is the one
   -- compared; and when it cannot tell, the answer is no (the writes stay
-  -- held): no ps on its PATH, or no terminal at all (a new session with its
-  -- output on pipes)
+  -- held): no way to ask (the direct question off and no ps on its PATH),
+  -- or no terminal at all (a new session with its output on pipes). The
+  -- system answers the question itself, in the editor's process, so no ps
+  -- is started and a slow one cannot turn the answer into no (H11e); ps
+  -- answers only where that cannot (the direct question off, H11c and H11f)
   local child = tmp .. "/pidtty2.lua"
   local cwd = vim.fn.getcwd()
   local f = io.open(child, "w")
   f:write(([[
 package.path = %q .. "/lua/?.lua;" .. %q .. "/lua/?/init.lua;" .. package.path
 local I = require("jupynvim.notebook.image")
-local a = vim.system({ "/bin/sh", "-c", "read x", "--remote-ui" }, { stdin = true })
+I._native_off, I._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
+if os.getenv("JNV_SPEC_NODIRECT") == "1" then I._pidtty_direct = false end
+local up = false
+local a = vim.system({ "/bin/sh", "-c", "echo up; read x", "--remote-ui" }, { stdin = true, stdout = function(_, d) if d then up = true end end })
+vim.wait(5000, function() return up end, 5)
 local got = {}
 local function ask(name, pid)
   if not I._pid_in_my_terminal then got[#got + 1] = name .. "=missing"; return end
   I._pid_in_my_terminal(pid, function(v) got[#got + 1] = name .. "=" .. tostring(v) end)
 end
 ask("remote_ui_here", a.pid)
-if arg[2] then ask("remote_ui_elsewhere", tonumber(arg[2])) end
+if arg[2] then ask(arg[3] or "remote_ui_elsewhere", tonumber(arg[2])) end
 local want = arg[2] and 2 or 1
 vim.wait(5000, function() return #got == want end, 10)
 local late = #got < want and (" (%%d of %%d not answered in 5 s: ps had not returned)"):format(want - #got, want) or ""
@@ -4734,7 +4824,7 @@ o:close()
     if rc == -1 then vim.fn.jobstop(job) end
     return rc
   end
-  local other = vim.fn.jobstart({ "sh", "-c", "read x", "--remote-ui" }, { pty = true })
+  local other = pty_stand_in("--remote-ui")
   local res_b = tmp .. "/pidtty_ctty.txt"
   local rc_b = run(vim.list_extend({ "/bin/sh", "-c", 'exec "$0" "$@" 2>/dev/null' },
     vim.list_extend(vim.deepcopy(nv), { res_b, tostring(vim.fn.jobpid(other)) })), { pty = true })
@@ -4745,9 +4835,10 @@ o:close()
   local nops = tmp .. "/nops"
   vim.fn.mkdir(nops, "p")
   local res_c = tmp .. "/pidtty_nops.txt"
-  local rc_c = run(vim.list_extend(vim.deepcopy(nv), { res_c }), { pty = true, env = { PATH = nops } })
+  local rc_c = run(vim.list_extend(vim.deepcopy(nv), { res_c }),
+    { pty = true, env = { PATH = nops, JNV_SPEC_NODIRECT = "1" } })
   local out_c = read(res_c)
-  chk("H11c with no ps to ask the answer is no",
+  chk("H11c with the direct question off and no ps to ask the answer is no",
     out_c == "stderr=tty ps=0 remote_ui_here=false", ("%s (child rc %s)"):format(out_c, tostring(rc_c)))
   local res_d = tmp .. "/pidtty_none.txt"
   local obj = vim.system(vim.list_extend(vim.deepcopy(nv), { res_d }), { detach = true })
@@ -4755,6 +4846,41 @@ o:close()
   local out_d = read(res_d)
   chk("H11d with no terminal to compare with (stderr not one, no controlling terminal) the answer is no",
     out_d == "stderr=pipe ps=1 remote_ui_here=false", ("%s (child rc %s)"):format(out_d, tostring(r_d and r_d.code)))
+  -- a ps that takes 4 s (a host under load: ps reads the whole process
+  -- table) is first on the child's PATH, notes that it ran, and then runs
+  -- the real one: the answers are the system's own, yes for the client and
+  -- no for a process that is gone, and no ps was started
+  local gone_e = vim.system({ "true" })
+  gone_e:wait()
+  local slow = tmp .. "/slowps"
+  vim.fn.mkdir(slow, "p")
+  local ran = tmp .. "/slowps_ran"
+  os.remove(ran)
+  local sf = io.open(slow .. "/ps", "w")
+  sf:write(("#!/bin/sh\necho ran >> '%s'\nsleep 4\nexec '%s' \"$@\"\n"):format(ran, vim.fn.exepath("ps")))
+  sf:close()
+  vim.uv.fs_chmod(slow .. "/ps", tonumber("755", 8))
+  local res_e = tmp .. "/pidtty_slow.txt"
+  local rc_e = run(vim.list_extend(vim.deepcopy(nv), { res_e, tostring(gone_e.pid), "gone" }),
+    { pty = true, env = { PATH = slow .. ":" .. (os.getenv("PATH") or "") } })
+  local out_e = read(res_e)
+  local ps_started = io.open(ran) ~= nil
+  chk("H11e a slow ps is not asked: the answers come from the system, in the editor's process, and no ps is started",
+    out_e == "stderr=tty ps=1 gone=false remote_ui_here=true" and not ps_started,
+    ("%s, ps started %s (child rc %s)"):format(out_e, tostring(ps_started), tostring(rc_e)))
+  -- the ps way, where the direct one is off: yes for a --remote-ui process
+  -- on the child's terminal, no for one on another pty
+  local other_f = pty_stand_in("--remote-ui")
+  local res_f = tmp .. "/pidtty_ps.txt"
+  local rc_f = run(vim.list_extend(vim.deepcopy(nv), { res_f, tostring(vim.fn.jobpid(other_f)) }),
+    { pty = true, env = { JNV_SPEC_NODIRECT = "1" } })
+  vim.fn.jobstop(other_f)
+  local out_f = read(res_f)
+  -- (ps is started with a limit of 3 s, and a host with many sections running at once can keep it longer: then the
+  -- answer is no, whatever the terminals are. Beside other sections of a parallel suite this check is not judged but
+  -- deferred to the suite's run of this spec alone, where it decides: tests/lib/outputs/timed_beside.lua)
+  require("timed_beside").check(chk, "H11f with the direct question off ps answers: yes on the editor's terminal, no on another",
+    out_f == "stderr=tty ps=1 remote_ui_elsewhere=false remote_ui_here=true", ("%s (child rc %s)"):format(out_f, tostring(rc_f)))
 end
 -- ── I, continued: when the tmux version is asked, and which tmux answers ─
 -- Asked once when the backend is attached, inside tmux only (the rule the
@@ -4782,6 +4908,7 @@ do
     vim.env.TMUX, vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH = env_tmux, env_disable
     tty_ui = true; ui_send_api = true; install()
     local L = require("jupynvim.notebook.image")
+    L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
     vim.env.TMUX, vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH = nil, nil
     L._tmux_server_version_cmd, L._tmux_version_cmd = server, binary
     L.attach(fake_client(false), vim.env.JUPYNVIM_TTY)
@@ -4830,7 +4957,9 @@ do
   local function load_no_backend(v011)
     package.loaded["jupynvim.notebook.image"] = nil
     tty_ui = true; ui_send_api = not v011; install()
-    return require("jupynvim.notebook.image")
+    local Lx = require("jupynvim.notebook.image")
+    Lx._native_off, Lx._no_share = true, true
+    return Lx
   end
   local function gif(L, key)
     local F = {}
@@ -4883,6 +5012,7 @@ do
   vim.env.TMUX = tmp .. "/tmux-sock,1,0"
   tty_ui = true; ui_send_api = true; install()
   L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   vim.env.TMUX = nil
   L._tmux_server_version_cmd = { "sh", "-c", ("echo server >> '%s'; echo 3.1c"):format(ran) }
   L._tmux_version_cmd = { "sh", "-c", ("echo binary >> '%s'; echo 3.1c"):format(ran) }
@@ -4918,9 +5048,11 @@ do
   vim.api.nvim_exec_autocmds("UIEnter", {})
   vim.wait(300, function() return #ui_out > 0 end, 5)
   vim.wait(100)
-  local tx = pl and ("\27_Ga=t,f=100,i=%d,"):format(pl.image_id) or "?"
+  local tx = pl and ("\27_Ga=t,f=100,i=%d,"):format(pl.image_id or -1) or "?"
+  -- (the image asked for while held makes no write to hold: it goes up when a
+  -- terminal is back; the held write is the delete of the visible placements)
   chk("R6 with no local backend nothing is written while no terminal shows the editor, each write is held, and the held image goes out when one is back",
-    gone == 0 and held >= 2 and count(ui_out, function(s) return s:find(tx, 1, true) == 1 end) == 1,
+    gone == 0 and held >= 1 and count(ui_out, function(s) return s:find(tx, 1, true) == 1 end) == 1,
     ("while detached %d, held %d, sent back %d"):format(gone, held, count(ui_out, function(s) return s:find(tx, 1, true) == 1 end)))
   L.clear_all()
 
@@ -4937,14 +5069,19 @@ do
   L.ensure_transmitted("spec_r6b", FB, function() end, { renderer = "placeholder" })
   local mode6, gone6, held6 = L._remote_mode, #ui_out + #chan_out, (L._held_n or 0) - h6
   local p6 = L._placements.spec_r6b
-  local tx6 = p6 and ("\27_Ga=t,f=100,i=%d,"):format(p6.image_id) or "?"
-  local function back6() return count(chan_out, function(x) return x:find(tx6, 1, true) == 1 end) end
+  -- (the image's id is made when it goes up, at the resume)
+  local function back6()
+    local tx6 = p6 and ("\27_Ga=t,f=100,i=%d,"):format(p6.image_id or -1) or "?"
+    return count(chan_out, function(x) return x:find(tx6, 1, true) == 1 end)
+  end
   fire("VimResume")
   vim.wait(300, function() return back6() > 0 end, 5)
   local mode6b = L._remote_mode
   stderr_kind = "tty"
   chk("R6b with no local backend and the mode left off (Neovim 0.11, stderr not a terminal) a write while suspended is held, nothing is written, and the image is encoded here and sent at the resume",
-    mode6 == false and mode6b == false and gone6 == 0 and held6 >= 1 and back6() == 1,
+    -- (an image asked for while suspended makes no write to hold: it is
+    -- prepared and sent when the editor is back)
+    mode6 == false and mode6b == false and gone6 == 0 and held6 == 0 and back6() == 1,
     ("mode %s then %s, written while suspended %d, held %d, sent at the resume %d"):format(tostring(mode6),
       tostring(mode6b), gone6, held6, back6()))
   L.clear_all()
@@ -4962,6 +5099,7 @@ do
   package.loaded["jupynvim.notebook.image"] = nil
   tty_ui = false; ui_send_api = true; install()
   L = require("jupynvim.notebook.image")
+  L._native_off, L._no_share = true, true  -- (a module loaded again: the writer path, one image per key)
   local c = fake_client(true)
   L.attach(c, vim.env.JUPYNVIM_TTY)
   L._suspended = true
@@ -4976,7 +5114,9 @@ do
   reset()
   L.ensure_transmitted("spec_r8c", FB, function() end, { renderer = "placeholder" })
   chk("R8 a local backend is asked to write only while writes are not held, and once it exited the image is encoded here, not dropped",
-    not L._remote_mode and asked_held == 0 and held_n >= 1 and asked_live >= 1 and backend_writes(c) == asked_live
+    -- (an image asked for while writes are held makes no call to hold: it is
+    -- prepared and written when they are not)
+    not L._remote_mode and asked_held == 0 and held_n == 0 and asked_live >= 1 and backend_writes(c) == asked_live
       and count(chan_out, is_tx) >= 1,
     ("remote %s, asked while held %d, held %d, asked after %d, then %d, on the stderr channel %d"):format(tostring(L._remote_mode),
       asked_held, held_n, asked_live, backend_writes(c), count(chan_out, is_tx)))
@@ -5025,7 +5165,8 @@ do
       [IMG] = { tty_write = true },
       ["palette.lua"] = { ["M._send"] = true },
       -- own nvim -l processes with stdout on a pipe (main tree only)
-      ["backend/install_lib_job.lua"] = true, ["backend/native_probe.lua"] = true } },
+      ["backend/install_lib_job.lua"] = true, ["backend/install_web_job.lua"] = true,
+      ["backend/native_probe.lua"] = true } },
     { "the terminal's device", { "/dev/tty", "/dev/stdout", "/dev/stderr", "/dev/fd/[12]%f[%D]",
         "/proc/self/fd/[12]%f[%D]", "JUPYNVIM_TTY", "resolve_tty%s*%(" }, {
       -- tty_write opens it; resolve_tty asks tty(1) for its path; M.attach
@@ -5091,7 +5232,7 @@ do
     end)
   end
   local took = (vim.uv.hrtime() - t0) / 1e6
-  chk("W1 the plugin's source reaches the terminal only in the functions meant for it (image.lua tty_write, send_marker, drain_acks; the palette's M._send; the two install helper processes; the terminal's path named for the backend)",
+  chk("W1 the plugin's source reaches the terminal only in the functions meant for it (image.lua tty_write, send_marker, drain_acks; the palette's M._send; the three install helper processes; the terminal's path named for the backend)",
     #files > 0 and #stray == 0 and took < 200,
     ("%d files in %.0f ms; not allowed: %s"):format(#files, took, table.concat(stray, "; ")))
   -- the places of image.lua hold what they are allowed for: a rename cannot
@@ -5165,10 +5306,4 @@ vim.uv.guess_handle = real_guess_handle
 ui_send_api = true; install()
 
 vim.fn.delete(tmp, "rf")
-if fails == 0 then
-  io.write("\nALL STREAM-WRITER CHECKS PASSED\n")
-  vim.cmd("qa!")
-else
-  io.write(("\nSTREAM-WRITER: %d CHECK(S) FAILED\n"):format(fails))
-  vim.cmd("cquit 1")
-end
+require("timed_beside").finish(fails, "ALL STREAM-WRITER CHECKS PASSED", "STREAM-WRITER")

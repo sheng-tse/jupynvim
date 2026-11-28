@@ -2,7 +2,8 @@
 //! and completions collected by poll after a wake byte.
 //!
 //! Lock order, everywhere: `q`, then `done`, then the wake socket's lock;
-//! never the reverse. No lock is held while a job runs.
+//! never the reverse. No lock is held while a job runs, and none of them
+//! while the shared-memory ledger (`image::shm`) is taken.
 //!
 //! A submit takes no lock unless it has to wake a worker. It pushes its job
 //! onto the inbox, a lock-free stack that only a holder of `q` takes from:
@@ -37,13 +38,19 @@ use std::thread;
 
 use crate::runtime::abi::{CANCELLED, EINVAL, EKIND, ENOJOB, ERR, ESHUTDOWN, FLAG_COPY, OK, PANIC, PRIO_MASK};
 use crate::runtime::jobs::{self, JobCx, JobErr};
+use crate::image::{fonts, shm};
 use crate::runtime::panic::guard;
 use crate::runtime::wake::Wake;
 
 /// The most workers a pool takes.
 pub const MAX_WORKERS: u32 = 64;
-/// Worker stack size: deep enough for the recursive engines later kinds run.
-const STACK_SIZE: usize = 8 << 20;
+/// Worker stack size: deep enough for the recursive engines the kinds run
+/// (the SVG converter and renderer: 512 levels of the converter at the most
+/// measured 7.5 KiB each, with room for another architecture's larger
+/// frames and for the pictures inside an SVG; a job in a process of its own
+/// keeps the same stack, and its overflow ends only that process). Virtual
+/// memory until a page is touched.
+const STACK_SIZE: usize = 16 << 20;
 /// The number of priority lanes (visible, normal, background).
 const LANES: usize = 3;
 
@@ -89,6 +96,8 @@ struct Job {
     kind: u32,
     input: Input,
     cancel: Arc<AtomicBool>,
+    /// `$TMPDIR` as the submitting thread saw it, for a job that may write a file.
+    temp: shm::JobTemp,
 }
 
 /// A submitted job on the inbox, newest first.
@@ -153,6 +162,9 @@ pub(crate) struct Shared {
     next: AtomicU64,
     /// Condvar notifies a submit made (tests and diagnostics).
     notifies: AtomicU64,
+    /// This context's id for the shared-memory objects its jobs make
+    /// (`image::shm`): held until polled, removed by close.
+    shm_ctx: u64,
     #[cfg(test)]
     gate: Gate,
 }
@@ -294,6 +306,7 @@ impl Pool {
             wake,
             next: AtomicU64::new(1),
             notifies: AtomicU64::new(0),
+            shm_ctx: shm::new_ctx(),
             #[cfg(test)]
             gate: Gate::default(),
         });
@@ -362,8 +375,13 @@ impl Pool {
             return Err(ESHUTDOWN);
         }
         let id = sh.next.fetch_add(1, Ordering::Relaxed);
+        // read here, on the caller's thread, and never on a worker (see `shm::JobTemp`)
+        let temp = if jobs::writes_files(kind) { shm::JobTemp::read() } else { shm::JobTemp::Unread };
+        if jobs::reads_fonts(kind) {
+            fonts::note_env();
+        }
         let node = Box::into_raw(Box::new(Node {
-            job: Job { id, kind, input, cancel: Arc::new(AtomicBool::new(false)) },
+            job: Job { id, kind, input, cancel: Arc::new(AtomicBool::new(false)), temp },
             prio: prio as usize,
             next: ptr::null_mut(),
         }));
@@ -436,27 +454,35 @@ impl Pool {
     /// wake first, so a completion that lands after this call always writes
     /// a new wake byte. Every completion an earlier call handed out counts
     /// as handled from here on (the caller polls again once it has dealt
-    /// with what it got). `max == 0` moves nothing and changes nothing.
+    /// with what it got). `max == 0` moves nothing and changes nothing. The
+    /// shared-memory objects a completion names belong to the caller from
+    /// here on.
     pub fn poll(&self, max: usize) -> Vec<Done> {
         if max == 0 {
             return Vec::new();
         }
         let sh = &*self.shared;
         sh.wake.reset();
-        let mut done = lock(&sh.done);
-        let taken = sh.taken.load(Ordering::Relaxed);
-        sh.handled.store(taken, Ordering::Release);
-        let n = max.min(done.len());
-        sh.taken.store(taken + n as u64, Ordering::Relaxed);
-        done.drain(..n).collect()
+        let out: Vec<Done> = {
+            let mut done = lock(&sh.done);
+            let taken = sh.taken.load(Ordering::Relaxed);
+            sh.handled.store(taken, Ordering::Release);
+            let n = max.min(done.len());
+            sh.taken.store(taken + n as u64, Ordering::Relaxed);
+            done.drain(..n).collect()
+        };
+        shm::release(sh.shm_ctx, out.iter().map(|d| d.job));
+        out
     }
 
     /// Shut down without waiting: queued jobs are dropped without
     /// completions, running jobs get their cancel flag, idle workers wake
     /// and exit, and the wake socket's write end is closed. Workers are
     /// never joined; one still finishing a job exits when it is done.
-    /// Calling it again only frees a job a submit racing the first call
-    /// pushed after it (dropping the pool calls it again).
+    /// Every shared-memory object of a job whose completion was not polled
+    /// is removed, and a running job makes no new one. Calling it again
+    /// only frees a job a submit racing the first call pushed after it
+    /// (dropping the pool calls it again).
     pub fn close(&self) {
         let sh = &*self.shared;
         let mut q = lock(&sh.q);
@@ -472,6 +498,7 @@ impl Pool {
         drop(q);
         sh.cv.notify_all();
         sh.wake.close();
+        shm::close_ctx(sh.shm_ctx);
     }
 
     /// Reserve a job id from the submit counter without queuing a job, for
@@ -568,7 +595,7 @@ fn post(sh: &Shared, d: Done) -> Option<u64> {
 /// lock held, publish its completion and wake the caller; exit on shutdown.
 fn worker_loop(sh: &Shared) {
     loop {
-        let job = {
+        let mut job = {
             let mut q = lock(&sh.q);
             loop {
                 if q.shutdown {
@@ -611,7 +638,11 @@ fn worker_loop(sh: &Shared) {
                 }
             }
         };
-        let r = guard(|| jobs::run(job.kind, job.input.as_slice(), &JobCx { cancel: &job.cancel }));
+        let scope = shm::Scope { ctx: sh.shm_ctx, job: job.id };
+        let cx = JobCx { cancel: &job.cancel, on_worker: true, shm: Some(scope) };
+        let temp = shm::enter_job(std::mem::replace(&mut job.temp, shm::JobTemp::Unread));
+        let r = guard(|| jobs::run(job.kind, job.input.as_slice(), &cx));
+        drop(temp);
         let (status, result) = match r {
             Ok(Ok(v)) => (OK, v),
             Ok(Err(JobErr::Err(m))) => (ERR, Some(m.into_bytes())),
@@ -919,7 +950,7 @@ mod tests {
         h.pool.close();
         let flag = Arc::new(AtomicBool::new(false));
         let node = Box::into_raw(Box::new(Node {
-            job: Job { id: 0, kind: KIND_NOP, input: Input::Owned(vec![1, 2, 3]), cancel: flag.clone() },
+            job: Job { id: 0, kind: KIND_NOP, input: Input::Owned(vec![1, 2, 3]), cancel: flag.clone(), temp: shm::JobTemp::Unread },
             prio: PRIO_NORMAL as usize,
             next: std::ptr::null_mut(),
         }));
@@ -998,7 +1029,7 @@ mod tests {
         let sh = &h.pool.shared;
         let id = sh.next.fetch_add(1, Ordering::Relaxed);
         let node = Box::into_raw(Box::new(Node {
-            job: Job { id, kind: KIND_NOP, input: Input::Owned(Vec::new()), cancel: Arc::new(AtomicBool::new(false)) },
+            job: Job { id, kind: KIND_NOP, input: Input::Owned(Vec::new()), cancel: Arc::new(AtomicBool::new(false)), temp: shm::JobTemp::Unread },
             prio: PRIO_NORMAL as usize,
             next: std::ptr::null_mut(),
         }));

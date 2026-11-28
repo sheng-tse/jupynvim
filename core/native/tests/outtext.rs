@@ -16,7 +16,7 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use jupynvim::abi::*;
+use jupynvim::runtime::abi::*;
 use jupynvim::outtext::window::{build_window, decode_window};
 use jupynvim::outtext::{self, decode, Style};
 use jupynvim::*;

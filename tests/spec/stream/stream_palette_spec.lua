@@ -108,6 +108,10 @@ local FA, FB = vim.base64.encode(png(40, 30, 2)), vim.base64.encode(png(40, 30, 
 local GIF1 = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="
 
 local Image = require("jupynvim.notebook.image")
+-- This spec is about the palette's question beside the frames in flight: the
+-- images take the path of a machine without the library (the PNG itself as f=100
+-- base64), one image per key; the library path has image_pipeline_spec.
+Image._native_off, Image._no_share = true, true
 local function ui_changed() if Image._ui_changed then Image._ui_changed() end end
 -- the image module's own autocmds and hooks: absent on a tree without them,
 -- where the checks that need them must fail one by one, not stop the spec
@@ -171,8 +175,12 @@ end
 -- The rest of I drives a gif by hand: its clock ticks once a minute, and
 -- push(p, i) sends frame i now the way a scroll back into view does
 -- (Image._catch_up), true when it went out.
+local hand_n = 0
 local function hand_gif(key, frames)
-  Image.ensure_transmitted(key, frames[1], function() end, { renderer = "placeholder" })
+  -- the first frame is a real PNG (its box is read from the header); the
+  -- frames the clock sends are the ones given
+  hand_n = hand_n + 1
+  Image.ensure_transmitted(key, vim.base64.encode(require("png_fixture")(40, 30, 600 + hand_n)), function() end, { renderer = "placeholder" })
   local p = Image._placements[key]
   pcall(Image.set_visible_probe, key, function() return true end)
   if p then

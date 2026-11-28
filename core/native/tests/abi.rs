@@ -119,9 +119,9 @@ fn poll_n(ctx: *mut JnvCtx, n: usize) -> Vec<JnvDone> {
 }
 
 #[test]
-fn abi_version_is_one_three() {
+fn abi_version_is_one_five() {
     let _l = start();
-    assert_eq!(jnv_abi_version(), 0x0001_0003);
+    assert_eq!(jnv_abi_version(), 0x0001_0005);
     assert_eq!(jnv_abi_version() >> 16, ABI_MAJOR);
     assert_eq!(jnv_abi_version() & 0xffff, ABI_MINOR);
 }
@@ -176,6 +176,10 @@ fn kind_supported_answers_for_every_diagnostic_kind() {
     for k in [0, 8, 0x00ff, 0x0100, 0x0700, u32::MAX] {
         assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
     }
+    // The web kinds are completion kinds, never pool jobs.
+    for k in [KIND_WEB, KIND_WEB_EVENT] {
+        assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
+    }
 }
 
 #[test]
@@ -186,6 +190,30 @@ fn kind_supported_answers_for_the_palette_kinds() {
     }
     assert_eq!((KIND_PALETTE, KIND_PALETTE_SCHEMA, KIND_PALETTE_READABLE), (0x0800, 0x0801, 0x0802));
     for k in [0x07ff, 0x0803, 0x0900, 0x0801 + 0x10000] {
+        assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
+    }
+}
+
+#[test]
+fn kind_supported_answers_for_the_image_kinds() {
+    let _l = start();
+    for k in [
+        KIND_IMAGE_PROBE,
+        KIND_IMAGE_PREPARE,
+        KIND_IMAGE_UNLINK,
+        KIND_IMAGE_QUERY,
+        KIND_TMUX_WRAP,
+        KIND_TTY_SIZE,
+        KIND_B64_ENCODE,
+        KIND_IMAGE_SHM_STAT,
+        KIND_DISPLAY_SCALE,
+        KIND_FONT_DIR,
+    ] {
+        assert_eq!(jnv_kind_supported(k), 1, "kind {k}");
+    }
+    assert_eq!((KIND_IMAGE_PROBE, KIND_B64_ENCODE), (0x0500, 0x0506));
+    assert_eq!((KIND_IMAGE_SHM_STAT, KIND_DISPLAY_SCALE, KIND_FONT_DIR), (0x0507, 0x0508, 0x0509));
+    for k in [0x04ff, 0x050a, 0x0500 + 0x10000] {
         assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
     }
 }
@@ -319,6 +347,50 @@ fn every_export_taking_a_ctx_accepts_null() {
         let mut done = [JnvDone { job: 0, kind: 0, status: -1, result: null_mut() }; 4];
         assert_eq!(jnv_poll(ctx, done.as_mut_ptr(), done.len()), 0);
         assert_eq!(done[0].status, -1, "nothing written");
+        let text = b"helper=/x\nhello={}\n";
+        assert_eq!(jnv_web_config(ctx, text.as_ptr() as *const c_char, text.len()), EINVAL);
+        let mut job = 0u64;
+        assert_eq!(jnv_web_send(ctx, WEB_RENDER, 0, 0, null(), 0, null(), 0, &mut job), EINVAL);
+        assert_eq!(job, 0);
+        let mut out: *mut JnvBuf = 1 as *mut JnvBuf;
+        assert_eq!(jnv_web_frame(ctx, 1, &mut out), EINVAL);
+        assert!(out.is_null(), "out is set to NULL first");
+        out = 1 as *mut JnvBuf;
+        assert_eq!(jnv_web_state(ctx, &mut out), EINVAL);
+        assert!(out.is_null(), "out is set to NULL first");
+        assert_eq!(jnv_web_stop(ctx), EINVAL);
+    }
+}
+
+#[test]
+fn a_fresh_context_has_an_unconfigured_web_client() {
+    let _l = start();
+    let ctx = open(1);
+    unsafe {
+        let mut out: *mut JnvBuf = null_mut();
+        assert_eq!(jnv_web_state(ctx, &mut out), OK);
+        let s = take_text(out);
+        assert!(s.contains("\"state\":\"unconfigured\""), "{s}");
+        let mut job = 0u64;
+        let h = b"{\"width\":10}";
+        assert_eq!(jnv_web_send(ctx, WEB_RENDER, 0, 0, h.as_ptr() as *const c_char, h.len(), null(), 0, &mut job), EINVAL);
+        assert_eq!(job, 0);
+        let mut out: *mut JnvBuf = null_mut();
+        assert_eq!(jnv_web_frame(ctx, 1, &mut out), ENOJOB);
+        assert!(out.is_null());
+        assert_eq!(jnv_web_stop(ctx), OK);
+        // A web job id the context never gave is unknown to the pool and
+        // to the web client alike.
+        assert_eq!(jnv_cancel(ctx, 77), ENOJOB);
+        // A config never starts anything: state stopped, no pid, and a
+        // helper that does not exist is never looked at.
+        let t = b"helper=/nonexistent/jupynvim-web\nhello={\"want\":\"x\"}\n";
+        assert_eq!(jnv_web_config(ctx, t.as_ptr() as *const c_char, t.len()), OK);
+        let mut out: *mut JnvBuf = null_mut();
+        assert_eq!(jnv_web_state(ctx, &mut out), OK);
+        let s = take_text(out);
+        assert!(s.contains("\"state\":\"stopped\"") && s.contains("\"pid\":null"), "{s}");
+        jnv_close(ctx);
     }
 }
 

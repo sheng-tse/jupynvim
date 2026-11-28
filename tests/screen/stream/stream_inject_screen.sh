@@ -18,7 +18,7 @@
 # text did, or (with nvim_ui_send, Neovim 0.12+) when an escape sequence was
 # cut (tests/lib/stream/escape_scan.py).
 #
-# Needs tmux. No ImageMagick. JNV_STREAM_NVIM=/path/to/nvim runs another
+# Needs tmux. No gif is made. JNV_STREAM_NVIM=/path/to/nvim runs another
 # Neovim (0.11 has no in-order writer: there the cut count is only printed).
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -60,7 +60,9 @@ cat > "$WORK/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
 vim.o.termguicolors = true
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
+-- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
+require("jupynvim.notebook.image")._anim_mode = "replace"
 LUA
 
 # an interactive shell, as the user's; the pane's raw output (what the

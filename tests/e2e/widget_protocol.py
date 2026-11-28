@@ -668,6 +668,53 @@ def decoded_buffers(entry):
             for b in entry.get("buffers") or []]
 
 
+RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp")
+
+
+def image_bytes(v):
+    """A raster image value as bytes: the core sends it as msgpack bin, the
+    saved file holds base64 text (a string, or lines)."""
+    if isinstance(v, list) and all(isinstance(x, str) for x in v):
+        v = "".join(v)
+    if isinstance(v, str):
+        try:
+            return base64.b64decode("".join(v.split()))
+        except ValueError:
+            return v
+    return v
+
+
+def image_values(node):
+    """`node` with every raster image of a `data` member as bytes. A live model
+    reaches the frontend with its images as msgpack bin and the saved state
+    holds them as base64 text; as bytes they are one value."""
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            v = image_values(v)
+            if k == "data" and isinstance(v, dict):
+                v = {m: image_bytes(x) if m in RASTER else x for m, x in v.items()}
+            out[k] = v
+        return out
+    if isinstance(node, list):
+        return [image_values(x) for x in node]
+    return node
+
+
+def live_images(node):
+    """Every raster image value of a `data` member in a live state, as the core sent it."""
+    found = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "data" and isinstance(v, dict):
+                found += [x for m, x in v.items() if m in RASTER]
+            found += live_images(v)
+    elif isinstance(node, list):
+        for x in node:
+            found += live_images(x)
+    return found
+
+
 def w10():
     # The slider b is shown; a is only assigned. Saved state holds b, its Layout
     # and its Style, and not a. Reopened with no kernel, the same models are
@@ -787,12 +834,16 @@ def w11():
                 continue
             if entry.get("model_name") != want["model_name"]:
                 differ.append(f"{mid} model_name")
-            if entry.get("state") != want["state"]:
+            if image_values(entry.get("state")) != image_values(want["state"]):
                 differ.append(f"{mid} state")
             if decoded_buffers(entry) != decoded_buffers(want):
                 differ.append(f"{mid} buffers")
-        report("W11 each saved state equals its live state (buffers as bytes)",
+        report("W11 each saved state equals its live state (buffers and images as bytes)",
                bool(expected) and not differ, "; ".join(differ[:5]))
+        images = [x for m in live for x in live_images(m.get("state"))]
+        report("W11 the images in the live models are msgpack bin, not base64 text",
+               bool(images) and all(isinstance(x, bytes) for x in images),
+               f"{len(images)} images, types {sorted({type(x).__name__ for x in images})}")
 
         err, _ = nb.cl.call("stop_kernel", {"session_id": nb.sid}, timeout=60)
         reopen = Client()

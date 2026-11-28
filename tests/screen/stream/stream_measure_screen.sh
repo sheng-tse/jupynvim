@@ -38,11 +38,19 @@
 # where the result must be decided, and rerun when it says so. The undecided
 # checks are counted in one line before the verdict.
 #
-# Needs the headless pixel harness, ImageMagick 7 (magick), tmux and the
+# Needs the headless pixel harness (its python3 makes the gifs), tmux and the
 # built core. JNV_STREAM_NVIM=/path/to/nvim runs another Neovim (0.11 mode
 # when it has no nvim_ui_send); JNV_STREAM_MEASURE=1 only prints the numbers;
 # JNV_STREAM_KEEP=DIR copies each run's folder (recording included) to DIR;
 # JNV_STREAM_DECIDE=1 turns an UNDECIDED timed check into a failure.
+#
+# Run beside other sections (the suite's first run of a section: JNV_SECTION_QUIET names a file) with
+# JNV_STREAM_DECIDE=1, the runs are measured without --decide: when no check failed and some were
+# undecided, this writes "N timing checks undecided (host busy): LIST" to that file, says so and ends 0,
+# and the suite runs this screen test again alone, where the host is quiet and every check decides (an
+# undecided one is then a failure). A check that failed on a quiet host fails at once and is never run
+# again. JNV_STREAM_FORCE_BUSY=1 (stream_measure.py) makes every timed check undecided, for the tests of
+# this rule.
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BIN="$ROOT/core/target/release/jupynvim-core"
@@ -57,7 +65,10 @@ NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
 MEASURE="${JNV_STREAM_MEASURE:-}"
 KEEP="${JNV_STREAM_KEEP:-}"
 DECIDE="${JNV_STREAM_DECIDE:-}"
-command -v magick >/dev/null || { echo "SKIP stream_measure: no ImageMagick 7 (magick)"; exit 0; }
+QUIET="${JNV_SECTION_QUIET:-}"
+# stream_measure.py's --decide: not in the suite's first run beside other sections, which defers an undecided check
+PYDECIDE="$DECIDE"
+[ -z "$QUIET" ] || PYDECIDE=""
 VK="$ROOT/tests/lib/vkitty"
 if [ ! -f "$VK/relay.py" ]; then
   # a tree from before the harness has neither it nor its screen test; a tree
@@ -95,14 +106,14 @@ cleanup() {
 jnv_on_exit cleanup
 
 # 16 frames at 80 ms, and a static plot
-( cd "$WORK" && for i in $(seq 0 15); do
-    magick -size 480x320 gradient:'#1e3050-#402060' -fill "rgb($((i * 15)),200,$((240 - i * 15)))" \
-      -draw "circle $((40 + i * 25)),160 $((40 + i * 25)),110" "f_$(printf %02d "$i").png" || exit 1
-  done \
-  && magick -delay 8 -loop 0 f_*.png anim.gif \
-  && magick -size 640x400 xc:white -stroke '#3070c0' -strokewidth 3 -fill none \
-       -draw 'polyline 20,380 180,320 340,240 500,160 620,40' plot.png ) \
-  || { echo "FAIL stream_measure: ImageMagick could not make the images"; exit 1; }
+"$VKPY" -I -B "$ROOT/tests/lib/outputs/make_gif.py" "$WORK/anim.gif" 480 320 16 8 \
+  && "$VKPY" -I -B -c '
+import sys
+from PIL import Image, ImageDraw
+im = Image.new("RGB", (640, 400), "white")
+ImageDraw.Draw(im).line([(20, 380), (180, 320), (340, 240), (500, 160), (620, 40)], fill=(0x30, 0x70, 0xc0), width=3)
+im.save(sys.argv[1])' "$WORK/plot.png" \
+  || { echo "FAIL stream_measure: make_gif.py could not make the images"; exit 1; }
 
 # the gif cell, a 28-line cell, a 12-line cell with the plot
 python3 - "$WORK" <<'PY'
@@ -196,7 +207,9 @@ vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
 vim.o.termguicolors = true
 vim.o.number = true
-require("jupynvim").setup({ core_path = "$BIN", auto_venv = false })
+require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1 })
+-- the screens prove the stream window, which carries the frames of replace mode: a swap animation sends none
+require("jupynvim.notebook.image")._anim_mode = "replace"
 local I = require("jupynvim.notebook.image")
 function _G.__stats(tag)
   local f = io.open("$RUN/stats", "a")
@@ -318,7 +331,7 @@ SH
   jnv_stop_session "$S" || leak=1
 
   local out rc n
-  out="$("$VKPY" -I "$ROOT/tests/lib/stream/stream_measure.py" "$RUN" --run "$1" --mode "$MODE" --pre011 "${PRE011_MIN:-0}" ${MEASURE:+--measure} ${DECIDE:+--decide} 2>&1)"
+  out="$("$VKPY" -I "$ROOT/tests/lib/stream/stream_measure.py" "$RUN" --run "$1" --mode "$MODE" --pre011 "${PRE011_MIN:-0}" ${MEASURE:+--measure} ${PYDECIDE:+--decide} 2>&1)"
   rc=$?
   printf '%s\n' "$out"
   # the timing checks the host left undecided: "run R <check id>"
@@ -355,6 +368,12 @@ if [ "$leak" = 0 ]; then
 else
   echo "FAIL nvim and its terminal multiplexer stopped cleanly  -- LEAK above"
   fails=$((fails + 1))
+fi
+if [ "$fails" = 0 ] && [ -n "$QUIET" ] && [ -n "$DECIDE" ] && [ "$UNDECIDED_N" != 0 ]; then
+  # no check failed on a quiet host and some could not decide beside other sections: the suite runs this again alone
+  printf '%d timing checks undecided (host busy): %s\n' "$UNDECIDED_N" "$UNDECIDED_LIST" > "$QUIET"
+  printf '\nstream_measure: %d timing checks undecided with other sections running: the suite runs this again alone\n' "$UNDECIDED_N"
+  exit 0
 fi
 if [ "$UNDECIDED_N" != 0 ]; then
   printf '\nstream_measure: %d timing checks undecided (host busy): %s\n' "$UNDECIDED_N" "$UNDECIDED_LIST"

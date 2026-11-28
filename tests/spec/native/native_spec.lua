@@ -131,7 +131,7 @@ io.write(("  status: state=%s version=%s abi=%s path=%s workers=%s load_ms=%.3f 
   tonumber(st.load_ms) or -1, tostring(st.reason), tostring(st.fix)))
 chk("A3 state is ok", st.state == "ok", st.state)
 chk("A3 version equals core/Cargo.toml (v" .. tostring(VERSION) .. ")", st.version == VERSION, st.version)
-chk("A3 ABI is 1.3", st.abi == "1.3", st.abi)
+chk("A3 ABI is 1.5", st.abi == "1.5", st.abi)
 chk("A3 path is the build next to jupynvim-core", st.path == LIB, st.path)
 chk("A3 and it came from the plugin's own place (source plugin)", st.source == "plugin", tostring(st.source))
 chk("A3 1 to 4 worker threads", type(st.workers) == "number" and st.workers >= 1 and st.workers <= 4,
@@ -164,15 +164,17 @@ for name, val in (block or ""):gmatch("JNV_([%w_]+)%s*=%s*(%d+)") do
   elseif name:match("^PRIO_") then lua = N.PRIO[name:sub(6):lower()]
   elseif name == "FLAG_COPY" then lua = N.FLAG_COPY
   elseif name:match("^SIZEOF_") then lua = val
+  elseif name:match("^WEB_") then lua = N.WEB and N.WEB[name:sub(5)]
   else lua = N.STATUS[name] end
   local okc, cval = pcall(function() return ffi.C["JNV_" .. name] end)
   chk(("A5 JNV_%s = %d in ffi.C and in native.lua"):format(name, val),
       okc and cval == val and lua == val, ("ffi %s, lua %s"):format(tostring(cval), tostring(lua)))
 end
-chk("A5 the header declares all 27 constants", consts == 27, consts)
+chk("A5 the header declares all 52 constants", consts == 52, consts)
 local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
 chk("A5 native.lua has no constant the header lacks",
-    count(N.KIND) == 13 and count(N.STATUS) == 8 and count(N.PRIO) == 3)
+    count(N.KIND) == 25 and count(N.STATUS) == 8 and count(N.PRIO) == 3 and type(N.WEB) == "table" and count(N.WEB) == 13,
+    vim.inspect({ N.KIND, N.WEB }))
 local lib = N.lib()
 chk("A6 lib() gives the loaded library", lib ~= nil and lib == S.lib)
 local kinds_ok = true
@@ -192,9 +194,19 @@ chk("A6 jnv_kind_supported is 1 for the output text store window kind 1538",
     lib.jnv_kind_supported(1538) == 1 and N.KIND.OUTTEXT_STORE_WINDOW == 1538)
 chk("A6 jnv_kind_supported is 1 for the output text window kind 1537",
     lib.jnv_kind_supported(1537) == 1 and N.KIND.OUTTEXT_WINDOW == 1537)
-chk("A6 has_abi(0) to has_abi(3) are true, has_abi(4) is false",
+chk("A6 jnv_kind_supported is 0 for the web completion kinds 2304 and 2305",
+    lib.jnv_kind_supported(2304) == 0 and lib.jnv_kind_supported(2305) == 0)
+chk("A6 jnv_kind_supported is 1 for the image kinds 1280 to 1289 and 0 for 1279 and 1290",
+    (function()
+      for k = 1280, 1289 do if lib.jnv_kind_supported(k) ~= 1 then return false end end
+      local names = { "IMAGE_PROBE", "IMAGE_PREPARE", "IMAGE_UNLINK", "IMAGE_QUERY", "TMUX_WRAP", "TTY_SIZE", "B64_ENCODE",
+                      "IMAGE_SHM_STAT", "DISPLAY_SCALE", "FONT_DIR" }
+      for i, n in ipairs(names) do if N.KIND[n] ~= 1279 + i then return false end end
+      return lib.jnv_kind_supported(1279) == 0 and lib.jnv_kind_supported(1290) == 0
+    end)())
+chk("A6 has_abi(0) to has_abi(5) are true, has_abi(6) is false",
     N.has_abi(0) == true and N.has_abi(1) == true and N.has_abi(2) == true and N.has_abi(3) == true
-    and N.has_abi(4) == false)
+    and N.has_abi(4) == true and N.has_abi(5) == true and N.has_abi(6) == false)
 -- A6c. The frame reader (ABI 1.3, jnv_frames_*) through native.lua: ready()
 -- reads the state, frames() makes a reader that never loads the library.
 do
@@ -232,8 +244,9 @@ end
 do
   chk("A6b sizeof(jnv_outtext_req) is 24", ffi.sizeof("jnv_outtext_req") == 24, ffi.sizeof("jnv_outtext_req"))
   chk("A6b sizeof(jnv_outtext_store_req) is 24", ffi.sizeof("jnv_outtext_store_req") == 24, ffi.sizeof("jnv_outtext_store_req"))
-  chk("A6b PTR_KINDS names exactly the kinds 1537 and 1538",
-      N.PTR_KINDS[1537] == true and N.PTR_KINDS[1538] == true and count(N.PTR_KINDS) == 2 and not N.PTR_KINDS[1536])
+  chk("A6b PTR_KINDS names exactly the kinds 1280, 1281, 1537 and 1538",
+      N.PTR_KINDS[1537] == true and N.PTR_KINDS[1538] == true and N.PTR_KINDS[1280] == true and N.PTR_KINDS[1281] == true
+        and count(N.PTR_KINDS) == 4 and not N.PTR_KINDS[1536] and not N.PTR_KINDS[1282])
   -- a request string with text 0 and len 1: the library would answer it with
   -- an error (status 1) without reading any address, so a missing refusal
   -- fails this check cleanly instead of crashing
@@ -511,8 +524,12 @@ local ok6, err6 = pcall(function()
   local pq = N._new_context({ workers = 1 })
   chk("A6c2 a private context with one worker", pq ~= nil)
   if pq then
+    -- The worker sleeps HOLD ms while the request is overwritten. The sleep is in the visible lane, like the request:
+    -- the lanes are served most urgent first, so a sleep in the normal lane that the worker had not taken yet when it
+    -- woke would run after the request, which then read its text before the overwrite.
+    local HOLD = 600
     local function overwritten(opts)
-      pq:submit(N.KIND.SLEEP, N.u32(150), nil, function() end)
+      pq:submit(N.KIND.SLEEP, N.u32(HOLD), { priority = "visible" }, function() end)
       local text = "one\ntwo\nthree\nfour"
       local req = ffi.new("jnv_outtext_req[1]")
       req[0].text = ffi.cast("uintptr_t", ffi.cast("const char *", text))
@@ -971,7 +988,7 @@ chk("A6c to A6h ran without an error", ok6, err6)
 -- inside an await while the outer await's batch still holds records the
 -- inner await's poll would overwrite in a shared array, on completions a
 -- batch below it already holds (up to three levels deep), and the poll
--- order such an await keeps. tests/native/child_case.lua (case
+-- order such an await keeps. tests/lib/native/child_case.lua (case
 -- await_nested) makes the checks; each is reported here.
 do
   local j, why = child("await_nested")
@@ -1219,6 +1236,104 @@ chk("B6 every buffer is freed (jnv_live_buffers back to its start)", tonumber(li
     tostring(lib.jnv_live_buffers()) .. " vs " .. live0)
 s64 = nil
 
+-- ── B7. the image kinds (ABI 1.2) through Lua ────────────────────────────
+section("B7. the image kinds")
+do
+  local function u32_at(str, off) return tonumber(ffi.cast("const uint32_t*", ffi.cast("const char*", str) + off)[0]) end
+  local function address_of(str) return tonumber(ffi.cast("uintptr_t", ffi.cast("const char*", str))) end
+  local fh = io.open(REPO .. "/tests/fixtures/images/plot.png", "rb")
+  local png = fh and fh:read("*a") or ""
+  if fh then fh:close() end
+  chk("B7 the fixture tests/fixtures/images/plot.png is there", #png > 1000, #png)
+  local o1, wrapped = N.call(K.TMUX_WRAP, "a\27b")
+  chk("B7 TMUX_WRAP doubles the ESC and frames the bytes", o1 == true and wrapped == "\27Ptmux;a\27\27b\27\\", vim.inspect(wrapped))
+  -- PROBE and PREPARE take a request that holds the source's address: only
+  -- call_raw_ptr and submit_ptr send one (see A6b). These stand in for the
+  -- old N.call: the request in memory the test owns, the answer as text.
+  local function call_ptr(kind, req)
+    local buf = ffi.new("char[?]", #req)
+    ffi.copy(buf, req, #req)
+    local st, out = N.call_raw_ptr(kind, ffi.cast("const char*", buf), #req)
+    local keep = buf  -- (alive across the call)
+    if out == nil then return false, tostring(st) end
+    local text = N.tostring(out)
+    if st == 0 then return true, text end
+    return false, text, st
+  end
+  local o2, b64 = N.call(K.B64_ENCODE, "abcd")
+  chk("B7 B64_ENCODE is standard base64", o2 == true and b64 == "YWJjZA==", vim.inspect(b64))
+  -- PROBE: "JIP1", enc, mime, 0 0, u64 address, u64 length; the source is read in place
+  local req = "JIP1" .. "\0\0\0\0" .. N.u64(address_of(png)) .. N.u64(#png)
+  local po, pout = call_ptr(K.IMAGE_PROBE, req)
+  chk("B7 PROBE of a PNG answers JIO1 with its size (640x480), 1 frame, no async", po == true and #pout == 32
+      and pout:sub(1, 4) == "JIO1" and pout:byte(5) == 1 and pout:byte(6) == 0 and pout:byte(7) == 0
+      and u32_at(pout, 8) == 640 and u32_at(pout, 12) == 480 and u32_at(pout, 16) == 1, vim.inspect(pout))
+  local nonimage = "not an image at all"
+  local bo, bmsg = call_ptr(K.IMAGE_PROBE, "JIP1" .. "\0\0\0\0" .. N.u64(address_of(nonimage)) .. N.u64(19))
+  chk("B7 PROBE of text is an error with a message", bo == false and has(bmsg, "not an image"), vim.inspect(bmsg))
+  -- PREPARE on a worker with the source anchored: static, shared memory, one pixel per cell
+  local function prepare_req(src, medium)
+    return "JIQ1" .. N.u32(1) .. N.u64(address_of(src)) .. N.u64(#src)
+      .. "\0\0" .. string.char(medium) .. "\2" .. "\0\0"
+      .. "\128\2" .. "\224\1" .. "\1\0" .. "\1\0" .. "\0\0"
+      .. N.u32(640) .. N.u32(480) .. N.u32(0) .. N.u32(128) .. N.u32(1) .. N.u32(0xabcdef)
+  end
+  local prep, res = prepare_req(png, 0), nil
+  local prep_buf = ffi.new("char[?]", #prep)
+  ffi.copy(prep_buf, prep, #prep)
+  local jid = N.submit_ptr(K.IMAGE_PREPARE, ffi.cast("const char*", prep_buf), #prep, png, {}, function(ok, val) res = { ok, val } end)
+  chk("B7 a submitted PREPARE answers a job id and keeps its anchor until the answer is handed over",
+      type(jid) == "number" and jid >= 1 and S.ctx.pending[jid] ~= nil and S.ctx.pending[jid].data[2] == png, tostring(jid))
+  vim.wait(5000, function() return res ~= nil end, 1)
+  chk("B7 and lets go of it after", S.ctx.pending[jid] == nil)
+  chk("B7 PREPARE on a worker gives JIR1: static, 1 frame, one shared-memory name", res ~= nil and res[1] == true
+      and res[2]:sub(1, 4) == "JIR1" and res[2]:byte(5) == 0 and u32_at(res[2], 8) == 1, vim.inspect(res and res[1]))
+  if res and res[1] then
+    local r = res[2]
+    local flen = u32_at(r, 28)
+    local at = 24 + 8 + flen
+    local nnames = u32_at(r, at)
+    local nlen = r:byte(at + 5)
+    local name = r:sub(at + 6, at + 5 + nlen)
+    chk("B7 and the name is a /jnv object that UNLINK removes once and then no more", nnames == 1 and name:sub(1, 4) == "/jnv"
+        and (function()
+          local req_u = "\1\0" .. string.char(#name) .. name
+          local _, first = N.call(K.IMAGE_UNLINK, req_u)
+          local _, second = N.call(K.IMAGE_UNLINK, req_u)
+          return u32_at(first, 0) == 1 and u32_at(second, 0) == 0
+        end)(), vim.inspect({ nnames, name }))
+  end
+  local to, tmsg = N.call(K.TTY_SIZE, N.u32(2147483000))
+  chk("B7 TTY_SIZE of a process that does not exist is an error naming it", to == false and has(tmsg, "TTY_SIZE:"), vim.inspect(tmsg))
+  local qo, qout = N.call(K.IMAGE_QUERY, N.u32(77) .. "\0")
+  local qnl = qo and qout:byte(1) or 0
+  local qname = qo and qout:sub(2, 1 + qnl) or ""
+  chk("B7 QUERY gives a /jnv object name and an a=q escape for it", qo == true and qname:sub(1, 4) == "/jnv"
+      and has(qout, "\27_Ga=q,i=77,s=1,v=1,f=24,t=s;") and qout:sub(-2) == "\27\\", vim.inspect(qout))
+  -- SHM_STAT counts the library's own names that exist and removes nothing
+  if qo then
+    local req_s = "\1\0" .. string.char(#qname) .. qname
+    local _, st1 = N.call(K.IMAGE_SHM_STAT, req_s)
+    local _, st1b = N.call(K.IMAGE_SHM_STAT, req_s)
+    N.call(K.IMAGE_UNLINK, req_s)
+    local _, st2 = N.call(K.IMAGE_SHM_STAT, req_s)
+    local foreign = "/other_" .. tostring(vim.fn.getpid())
+    local _, st3 = N.call(K.IMAGE_SHM_STAT, "\1\0" .. string.char(#foreign) .. foreign)
+    chk("B7 SHM_STAT counts an object that exists (twice the same: nothing is removed), 0 once it is unlinked, and never a foreign name",
+        u32_at(st1, 0) == 1 and u32_at(st1b, 0) == 1 and u32_at(st2, 0) == 0 and u32_at(st3, 0) == 0,
+        vim.inspect({ u32_at(st1, 0), u32_at(st1b, 0), u32_at(st2, 0), u32_at(st3, 0) }))
+  end
+  -- DISPLAY_SCALE answers a u16 scale times 100 (100 where no display is asked)
+  local dres
+  N.submit(K.DISPLAY_SCALE, N.u32(vim.fn.getpid()), {}, function(ok, val) dres = { ok, val } end)
+  vim.wait(5000, function() return dres ~= nil end, 1)
+  chk("B7 DISPLAY_SCALE of this process answers a scale between 1 and 8 as two bytes", dres ~= nil and dres[1] == true
+      and #dres[2] == 2 and (function() local v = dres[2]:byte(1) + 256 * dres[2]:byte(2); return v >= 100 and v <= 800 end)(),
+      vim.inspect(dres))
+  local dbo, dbmsg = N.call(K.DISPLAY_SCALE, "abc")
+  chk("B7 DISPLAY_SCALE of a request that is not four bytes is an error", dbo == false and has(dbmsg, "DISPLAY_SCALE"), vim.inspect(dbmsg))
+end
+
 -- ── C. jobs, the wake pipe and the pump ──────────────────────────────────
 section("C. jobs, the wake pipe and the pump")
 live0 = tonumber(lib.jnv_live_buffers())
@@ -1244,6 +1359,36 @@ end)
 wait_for(function() return fill ~= nil end)
 chk("C2 a raw 64 MiB FILL result is read in place through the pointer, then freed", fill ~= nil
     and fill.len == FILL_N and fill.at == 12345 % 251 and fill.last == (FILL_N - 1) % 251, vim.inspect(fill))
+
+-- C2b. A raw result is freed once: a second free, or a read after the free, is
+-- refused without touching the library (malloc aborts the process on a double
+-- free, which these calls used to do)
+do
+  local live_before = tonumber(lib.jnv_live_buffers())
+  local st, b = N.call_raw(K.ECHO, "twice")
+  local p, n = N.view(b)
+  chk("C2b a raw result is read in place: its pointer and length", st == 0 and b ~= nil and n == 5 and ffi.string(p, n) == "twice")
+  chk("C2b it is one live buffer", tonumber(lib.jnv_live_buffers()) == live_before + 1)
+  N.free(b)
+  chk("C2b freeing it gives the buffer back", tonumber(lib.jnv_live_buffers()) == live_before)
+  N.free(b)
+  chk("C2b freeing it again does nothing (no abort, no second release)", tonumber(lib.jnv_live_buffers()) == live_before)
+  chk("C2b tostring of a freed buffer is nil", N.tostring(b) == nil)
+  chk("C2b view of a freed buffer raises", pcall(N.view, b) == false)
+  local _, b2 = N.call_raw(K.ECHO, "once")
+  chk("C2b tostring copies and frees: the text, then no live buffer", N.tostring(b2) == "once"
+      and tonumber(lib.jnv_live_buffers()) == live_before)
+  N.free(b2)
+  chk("C2b and a free after tostring does nothing", tonumber(lib.jnv_live_buffers()) == live_before)
+  N.free(nil)
+  chk("C2b free of nil does nothing", true)
+  local raw_cb
+  N.submit(K.ECHO, "async", { raw = true }, function(ok, buf) raw_cb = { ok, buf } end)
+  vim.wait(3000, function() return raw_cb ~= nil end, 1)
+  local cbuf = raw_cb and raw_cb[2]
+  chk("C2b a raw result of a job is freed once too", raw_cb ~= nil and raw_cb[1] == true
+      and (function() N.free(cbuf); N.free(cbuf); return tonumber(lib.jnv_live_buffers()) == live_before end)())
+end
 
 local s_ptr = string.rep("q", 4096)
 local addr = ffi.cast("uint64_t", ffi.cast("uintptr_t", ffi.cast("const char*", s_ptr)))
@@ -2079,19 +2224,19 @@ section("F. the checks on the fake libraries (in this process)")
 vim.env.JNV_FAKE = "ok"
 local pr = N._probe(FAKE)
 chk("F8 control: the fake in ok mode passes _probe with the plugin version", pr.ok == true
-    and pr.version == VERSION and pr.abi == "1.3", vim.inspect(pr))
+    and pr.version == VERSION and pr.abi == "1.5", vim.inspect(pr))
 local flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
 chk("F8 control: and _open_lib with the version check", flib ~= nil and fstate == "ok", vim.inspect({ fstate, freason }))
 local preal = N._probe(LIB)
-chk("F8 _probe of the real library", preal.ok == true and preal.version == VERSION and preal.abi == "1.3", vim.inspect(preal))
+chk("F8 _probe of the real library", preal.ok == true and preal.version == VERSION and preal.abi == "1.5", vim.inspect(preal))
 vim.env.JNV_FAKE = "abi_major"
 flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
-chk("F9 ABI major 2: mismatch, ABI 2.0", flib == nil and fstate == "mismatch" and has(freason, "has ABI 2.0, this plugin needs 1.3 or a later 1.x"),
+chk("F9 ABI major 2: mismatch, ABI 2.0", flib == nil and fstate == "mismatch" and has(freason, "has ABI 2.0, this plugin needs 1.5 or a later 1.x"),
     vim.inspect({ fstate, freason }))
 vim.env.JNV_FAKE = "ok"
-flib, fstate, freason = N._open_lib(FAKE, { want = VERSION, need_minor = 4 })
-chk("F10 a plugin that needs ABI 1.4: mismatch naming 1.3 and 1.4", flib == nil and fstate == "mismatch"
-    and has(freason, "ABI 1.3") and has(freason, "needs 1.4"), vim.inspect({ fstate, freason }))
+flib, fstate, freason = N._open_lib(FAKE, { want = VERSION, need_minor = 6 })
+chk("F10 a plugin that needs ABI 1.6: mismatch naming 1.5 and 1.6", flib == nil and fstate == "mismatch"
+    and has(freason, "ABI 1.5") and has(freason, "needs 1.6"), vim.inspect({ fstate, freason }))
 vim.env.JNV_FAKE = "version"
 flib, fstate, freason = N._open_lib(FAKE, { want = VERSION })
 chk("F11 another version: mismatch naming both", flib == nil and fstate == "mismatch"
@@ -2162,14 +2307,14 @@ local function clean(part) return not has(part, "WARNING") and not has(part, "ER
 
 -- H1 the library loads: an OK line with its version, ABI, path and workers
 local hj, htext, hlib, hinst = health({})
-local hl = hj and line_with(hlib, "libjupynvim v" .. VERSION .. " (ABI 1.3)")
+local hl = hj and line_with(hlib, "libjupynvim v" .. VERSION .. " (ABI 1.5)")
 local nw = hj and tonumber(hj.status.workers)
 chk("H1 the report has the library's section, after the backend's and before the installer's", hj ~= nil
     and (htext:find(BACKEND_HEAD, 1, true) or math.huge) < (htext:find(LIB_HEAD, 1, true) or -1)
     and htext:find(LIB_HEAD, 1, true) < (htext:find(INSTALL_HEAD, 1, true) or -1), htext)
-chk("H1 with the library: OK libjupynvim v" .. VERSION .. " (ABI 1.3) at the library, its worker threads",
+chk("H1 with the library: OK libjupynvim v" .. VERSION .. " (ABI 1.5) at the library, its worker threads",
     level(hl) == "ok" and nw ~= nil and nw >= 1 and nw <= 4
-    and has(hl, ("libjupynvim v%s (ABI 1.3) at %s, %d worker thread%s"):format(VERSION, LIB, nw or -1, nw == 1 and "" or "s")),
+    and has(hl, ("libjupynvim v%s (ABI 1.5) at %s, %d worker thread%s"):format(VERSION, LIB, nw or -1, nw == 1 and "" or "s")),
     hl or hlib)
 chk("H1 nothing in the library's section warns", hj ~= nil and clean(hlib), hlib)
 chk("H1 setup({}) loads nothing; the default native config is enabled with workers = 0", hj ~= nil
@@ -2182,7 +2327,7 @@ chk("H1 :checkhealth makes no notice", hj ~= nil and #hj.notes == 0, hj and vim.
 hj, htext, hlib = health({ JUPYNVIM_NATIVE = missing })
 hl = line_with(hlib, "libjupynvim is not installed at")
 chk("H2 JUPYNVIM_NATIVE=<missing file>: WARNING libjupynvim is not installed at it",
-    level(hl) == "warn" and has(hl, "libjupynvim is not installed at " .. missing .. "; everything works without it"),
+    level(hl) == "warn" and has(hl, "libjupynvim is not installed at " .. missing .. "; the editor works without it, with PNG images only"),
     hl or hlib)
 chk("H2 the advice points at JUPYNVIM_NATIVE, not at an install that would not change it",
     has(hlib, "- JUPYNVIM_NATIVE names this file; unset it, or point it at a library you built")
@@ -2245,8 +2390,8 @@ chk("H7 the advice points at JUPYNVIM_NATIVE", named_advice(hlib), hlib)
 -- H8 a Neovim without LuaJIT
 hj, htext, hlib = health({ JNV_TEST_NOFFI = "1" })
 hl = line_with(hlib, "libjupynvim needs LuaJIT")
-chk("H8 a Neovim without LuaJIT: needs LuaJIT; everything works without it (info, no warning)",
-    hl == "- libjupynvim needs LuaJIT, and this Neovim was built without it; everything works without it"
+chk("H8 a Neovim without LuaJIT: needs LuaJIT; the editor works without it, with PNG images only (info, no warning)",
+    hl == "- libjupynvim needs LuaJIT, and this Neovim was built without it; the editor works without it, with PNG images only"
     and clean(hlib), hl or hlib)
 
 -- H9 native.path in setup() names a missing file
@@ -2272,7 +2417,7 @@ hj, htext, hlib, hinst = health({ JNV_TEST_LIB_TARGET = "test-target:" .. EXT, J
 hl = line_with(hlib, "libjupynvim is not installed at")
 chk("H10 no library where a prebuilt is made: WARNING libjupynvim is not installed at the plugin's place",
     hj ~= nil and hj.status.state == "missing" and level(hl) == "warn"
-    and has(hl, "libjupynvim is not installed at " .. plib .. "; everything works without it"), hl or htext)
+    and has(hl, "libjupynvim is not installed at " .. plib .. "; the editor works without it, with PNG images only"), hl or htext)
 chk("H10 the advice is the install", hj ~= nil and hj.status.fix == "Run :JupynvimInstall"
     and has(hlib, "- Run :JupynvimInstall"), hlib)
 hl = line_with(hinst, "library prebuilt for this platform")
@@ -2286,7 +2431,7 @@ hj, htext, hlib, hinst = health({ JNV_TEST_LIB_TARGET = "none" }, plug)
 hl = line_with(hlib, "no libjupynvim prebuilt")
 chk("H11 no library and no prebuilt for this platform: how to build it (info, no warning)",
     hj ~= nil and hj.status.state == "missing" and hl == "- no libjupynvim prebuilt is made for this platform; "
-    .. "cargo build --release in core/ builds it; everything works without it" and clean(hlib), hl or htext)
+    .. "cargo build --release in core/ builds it; the editor works without it, with PNG images only" and clean(hlib), hl or htext)
 chk("H11 the installer's section names no library prebuilt", hj ~= nil
     and not has(hinst, "library prebuilt for this platform:") and not has(hinst, "library prebuilt was refused"), hinst)
 

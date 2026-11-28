@@ -1,6 +1,7 @@
 -- Build a real PNG in pure Lua, so image specs need no fixture files and no
 -- Python. RGB, 8 bits, deflate "stored" blocks. The pixels depend on `seed`,
--- so two seeds give two distinct images of the same size.
+-- so two seeds give two distinct images of the same size; or they are what
+-- `px(x, y)` says (0xRRGGBB, x and y from 0) when that is given.
 local bit = require("bit")
 
 local crc_table = {}
@@ -45,13 +46,18 @@ local function zlib_stored(raw)
   return table.concat(out)
 end
 
-return function(w, h, seed)
+return function(w, h, seed, px)
   seed = seed or 0
   local rows = {}
   for y = 0, h - 1 do
     local r = { "\0" }
     for x = 0, w - 1 do
-      r[#r + 1] = string.char((x * 7 + seed) % 256, (y * 5 + seed * 3) % 256, (x + y + seed * 11) % 256)
+      if px then
+        local c = px(x, y)
+        r[#r + 1] = string.char(math.floor(c / 65536) % 256, math.floor(c / 256) % 256, c % 256)
+      else
+        r[#r + 1] = string.char((x * 7 + seed) % 256, (y * 5 + seed * 3) % 256, (x + y + seed * 11) % 256)
+      end
     end
     rows[#rows + 1] = table.concat(r)
   end
