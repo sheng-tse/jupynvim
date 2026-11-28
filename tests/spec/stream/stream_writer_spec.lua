@@ -937,27 +937,35 @@ do
   local function idx_of(cid) for i, c in ipairs(mnb.cells) do if c.id == cid then return i end end end
   local PH = vim.fn.nr2char(0x10EEEE)
   -- the anchor line, the number of virtual lines under it, and the runs of
-  -- them that hold placeholders: { off (0-based), rows } per image
+  -- them that hold placeholders: { off (0-based), rows } per image. The rows
+  -- are those of every mark under the line, in the order Neovim draws them
+  -- (the cell's blank row under its last line is a mark of its own, before
+  -- the one that holds the bottom border and the images), so an offset counts
+  -- from the first row under the line.
   local function layout(cid)
     local r = CellMode.ranges(mbuf)[idx_of(cid)]
     local anchor = math.max(r.stop, r.start + 1)
     local marks = vim.api.nvim_buf_get_extmarks(mbuf, mnb.border_ns, { anchor - 1, 0 }, { anchor - 1, -1 }, { details = true })
+    local rows = {}
     for _, m in ipairs(marks) do
       local d = m[4]
-      if d.virt_lines and not d.virt_lines_above and #d.virt_lines > 1 then
-        local runs, cur = {}, nil
-        for i, vl in ipairs(d.virt_lines) do
-          local txt = ""
-          for _, ch in ipairs(vl) do txt = txt .. ch[1] end
-          if txt:find(PH, 1, true) then
-            if not cur then cur = { off = i - 1, rows = 0 }; runs[#runs + 1] = cur end
-            cur.rows = cur.rows + 1
-          else
-            cur = nil
-          end
-        end
-        return anchor, #d.virt_lines, runs
+      if d.virt_lines and not d.virt_lines_above then
+        for _, vl in ipairs(d.virt_lines) do rows[#rows + 1] = vl end
       end
+    end
+    if #rows > 1 then
+      local runs, cur = {}, nil
+      for i, vl in ipairs(rows) do
+        local txt = ""
+        for _, ch in ipairs(vl) do txt = txt .. ch[1] end
+        if txt:find(PH, 1, true) then
+          if not cur then cur = { off = i - 1, rows = 0 }; runs[#runs + 1] = cur end
+          cur.rows = cur.rows + 1
+        else
+          cur = nil
+        end
+      end
+      return anchor, #rows, runs
     end
   end
   local h = vim.api.nvim_win_get_height(mwin)
@@ -1029,18 +1037,25 @@ do
     vim.inspect(mnb.image_spans and mnb.image_spans.xk))
 
   if run_s and run_k and run_k[2] and run_w and run_m then
-    -- bottom edge, one image: the cell's last line on the last row, the one above, and the third from the bottom
+    -- bottom edge, one image: the cell's last line on the last rows, and on
+    -- each side of the row where the image's first row reaches the last row
+    -- (run_s[1].off virtual lines come before it, so that is h - off); both
+    -- outcomes must be expected, or the rows would not tell the sides apart
     local bad = {}
-    for _, row in ipairs({ h, h - 1, h - 2, h - 3 }) do
-      if not anchor_at(anc_s, row) then bad[#bad + 1] = "row " .. row .. " unreachable"
-      else
-        local want = run_s[1].off < h - row
-        local got = seen(keys[1])
-        if got ~= want then bad[#bad + 1] = ("anchor on row %d of %d: %s, want %s"):format(row, h, tostring(got), tostring(want)) end
+    local on_n, off_n = 0, 0
+    for _, row in ipairs({ h, h - 1, h - run_s[1].off, h - run_s[1].off - 1 }) do
+      if row >= 1 then
+        if not anchor_at(anc_s, row) then bad[#bad + 1] = "row " .. row .. " unreachable"
+        else
+          local want = run_s[1].off < h - row
+          if want then on_n = on_n + 1 else off_n = off_n + 1 end
+          local got = seen(keys[1])
+          if got ~= want then bad[#bad + 1] = ("anchor on row %d of %d: %s, want %s"):format(row, h, tostring(got), tostring(want)) end
+        end
       end
     end
     chk("M1 an image whose cell's last line is on the window's last rows is off screen; with one row in view it is on",
-      #bad == 0, bad_list(bad))
+      #bad == 0 and on_n >= 1 and off_n >= 1, bad_list(bad) .. (" (expected on %d, off %d)"):format(on_n, off_n))
 
     -- a plot, then a gif: the gif hangs below the window for as long as the plot is tall
     bad = {}
@@ -1064,16 +1079,27 @@ do
     local line_w = vim.fn.strdisplaywidth(vim.api.nvim_buf_get_lines(mbuf, anc_w - 1, anc_w, false)[1])
     local text_w = vim.api.nvim_win_get_width(mwin) - vim.fn.getwininfo(mwin)[1].textoff
     local wrap_rows = math.ceil(line_w / text_w)
-    for _, row in ipairs({ h - 4, h - 3, h - 2, h - 1 }) do
-      if anchor_at(anc_w, row) then
+    -- the image's first row is in view while the first text row is at most
+    -- h - off - wrap_rows; b is the first row where it is not. Two rows on
+    -- each side of that edge are tried (both outcomes must be expected), and
+    -- the lowest row where the whole line still fits.
+    local b = h - run_w[1].off - wrap_rows + 1
+    local on_n, off_n = 0, 0
+    for _, row in ipairs({ b - 2, b - 1, b, h - wrap_rows + 1 }) do
+      if row < 1 then
+        bad[#bad + 1] = "row " .. row .. " is above the window"
+      elseif anchor_at(anc_w, row) then
         local want = run_w[1].off < h - (row + wrap_rows - 1)
+        if want then on_n = on_n + 1 else off_n = off_n + 1 end
         local got = seen(keys[4])
         if got ~= want then bad[#bad + 1] = ("first text row %d (%d rows): %s, want %s"):format(row, wrap_rows, tostring(got), tostring(want)) end
       else
         bad[#bad + 1] = "row " .. row .. " unreachable"
       end
     end
-    chk("M3 a wrapped last line counts all its rows (here " .. wrap_rows .. ")", #bad == 0 and wrap_rows >= 2, bad_list(bad))
+    chk("M3 a wrapped last line counts all its rows (here " .. wrap_rows .. ")",
+      #bad == 0 and wrap_rows >= 2 and on_n >= 1 and off_n >= 1,
+      bad_list(bad) .. (" (expected on %d, off %d)"):format(on_n, off_n))
 
     -- the top filler: the end of the cell's virtual lines, then the next cell's top border
     bad = {}
@@ -1144,7 +1170,8 @@ do
     local ns_other = vim.api.nvim_create_namespace("spec_foreign")
     vim.api.nvim_buf_set_extmark(mbuf, ns_other, anc_s - 1, 0, {
       virt_lines = { { { "d1", "Normal" } }, { { "d2", "Normal" } }, { { "d3", "Normal" } } } })
-    if anchor_at(anc_s, h - 2) and not seen(keys[1]) then bad[#bad + 1] = "bottom: a visible gif taken for hidden" end
+    -- the last row where the gif's first row is still in view without the foreign lines
+    if anchor_at(anc_s, h - run_s[1].off - 1) and not seen(keys[1]) then bad[#bad + 1] = "bottom: a visible gif taken for hidden" end
     local _, n_f, run_f = layout("xs")
     local tfs, w0s = topfill_at(anc_s, 3)
     if tfs == 3 and w0s == anc_s + 1 and not seen(keys[1]) then bad[#bad + 1] = "top: a visible gif taken for hidden" end
@@ -1159,7 +1186,7 @@ do
     reset()
     vim.wait(400)
     local hidden_n = frames_out()
-    anchor_at(anc_s, h - 3)
+    anchor_at(anc_s, h - run_s[1].off - 2)    -- the gif's first two rows in view
     vim.wait(600, function() return frames_out() > 0 end, 5)
     local shown_n = frames_out()
     chk("M7 a gif whose cell's last line is on the last row sends no frame; with its rows in view it does",
@@ -1210,7 +1237,7 @@ do
           vim.cmd("redraw!")
           local wi = vim.fn.getwininfo(fw)[1]
           mwin, h, first_row = fw, wi.height, 2 + v[3] + wi.winbar
-          for _, row in ipairs({ h, h - 1, h - 2, h - 3 }) do
+          for _, row in ipairs({ h, h - 1, h - run_s[1].off, h - run_s[1].off - 1 }) do
             if not anchor_at(anc_s, row) then
               bad[#bad + 1] = ("%s: row %d unreachable"):format(label, row)
             else

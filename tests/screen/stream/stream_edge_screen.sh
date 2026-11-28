@@ -3,9 +3,11 @@
 # last line is.
 #
 # The image rows are virtual lines under the cell's last source line: a
-# border first, then the image. With that line on the window's last row, or
-# the one above, none of the image shows (Neovim still reports the line as
-# the last one in view), and one row further up the first image row does.
+# blank row inside the box, the bottom border and a blank gap row, then the
+# image. With that line on the window's last row, one row above it (the blank
+# row on the last row) or three rows above it (the gap row on the last row),
+# none of the image shows (Neovim still reports the line as the last one in
+# view), and one row further up the first image row does.
 # The module sent frames whenever the line was in view, so a gif sitting just
 # below the window cost its frames on every tick (up to 64 KB unread on a
 # slow link, and on Neovim 0.11 each frame can cut the UI's escape sequences).
@@ -21,9 +23,10 @@
 # last line is on a window row, or has left the top with a number of filler
 # rows, then judges two things apart: the screen (how many rows show the
 # gif's placeholder cells) and the frames written in the next 2.5 s. With the
-# line on the last row, and on the one above, or with one filler row, the
-# screen shows no gif row and no frame may go out; with the first image row
-# on the last row, or two filler rows, the screen shows it and the gif plays.
+# line on the last row, one row above it and three rows above it (the gap row
+# on the last row), or with one filler row, the screen shows no gif row and no
+# frame may go out; with the first image row on the last row, or two filler
+# rows, the screen shows it and the gif plays.
 # The same bottom edge is judged in a floating window with a rounded border
 # (a zen or focus float, a picker's preview): its text starts one row below
 # the border, so the window's last text row is one below where the window's
@@ -207,8 +210,9 @@ step() {
 }
 step last -1
 step above -2
-step one -3
-step two -4
+step gap -4
+step one -5
+step two -6
 step_top top1 1
 step_top top2 2
 # the notebook in a bordered float
@@ -218,7 +222,7 @@ end=$((SECONDS + 15))
 until [ -s "$WORK/placed" ] || [ "$SECONDS" -ge "$end" ]; do sleep 0.1; done
 sleep 0.5
 step fl_last -1
-step fl_one -3
+step fl_one -5
 
 tmux send-keys -t "=$S:" Escape ":qa!" Enter
 jnv_wait_nvim_exit 15 || echo "nvim did not quit"
@@ -263,17 +267,20 @@ def chk(name, ok, detail=""):
     print(("  ok " if ok else "FAIL ") + name + ("" if ok else "  -- " + detail))
     if not ok: fails.append(name)
 info = {l: (steps.get(l, {}).get("placed"), rows_with_image(l), frames(l))
-        for l in ("last", "above", "one", "two", "top1", "top2", "fl_last", "fl_one")}
+        for l in ("last", "above", "gap", "one", "two", "top1", "top2", "fl_last", "fl_one")}
 for l, (pl, rows, fr) in info.items():
     print("  %-6s gif cell's last line at window row (or topfill:top line) %s, %s screen rows with image cells, %s frames in 2.5 s" % (l, pl, rows, fr))
-chk("the gif cell's last line was put on the window's last row, and the one above",
+chk("the gif cell's last line was put on the window's last row, the one above and three rows above it",
     info["last"][0] is not None and info["last"][0].split(":")[0] == info["last"][0].split(":")[1]
-    and info["above"][0] is not None and int(info["above"][0].split(":")[0]) == int(info["above"][0].split(":")[1]) - 1,
-    "%s %s" % (info["last"][0], info["above"][0]))
+    and info["above"][0] is not None and int(info["above"][0].split(":")[0]) == int(info["above"][0].split(":")[1]) - 1
+    and info["gap"][0] is not None and int(info["gap"][0].split(":")[0]) == int(info["gap"][0].split(":")[1]) - 3,
+    "%s %s %s" % (info["last"][0], info["above"][0], info["gap"][0]))
 chk("last line on the last row: the screen shows no gif row and no frame is sent",
     info["last"][1] == 0 and info["last"][2] == 0, "%s image rows, %s frames" % (info["last"][1], info["last"][2]))
 chk("last line on the row above the last: the screen shows no gif row and no frame is sent",
     info["above"][1] == 0 and info["above"][2] == 0, "%s image rows, %s frames" % (info["above"][1], info["above"][2]))
+chk("last line three rows above the last (the gap row on the last row): the screen shows no gif row and no frame is sent",
+    info["gap"][1] == 0 and info["gap"][2] == 0, "%s image rows, %s frames" % (info["gap"][1], info["gap"][2]))
 chk("first image row on the last row: the screen shows it and the gif plays",
     info["one"][1] >= 1 and (info["one"][2] or 0) >= 3, "%s image rows, %s frames" % (info["one"][1], info["one"][2]))
 chk("two image rows in view: the gif plays",
@@ -284,9 +291,9 @@ chk("the last line has left the top with one filler row: the screen shows no gif
 chk("the last line has left the top with two filler rows: the screen shows the gif's last row and the gif plays",
     info["top2"][0] == "top2:1" and info["top2"][1] == 1 and (info["top2"][2] or 0) >= 3,
     "%s, %s image rows, %s frames" % (info["top2"][0], info["top2"][1], info["top2"][2]))
-chk("in a bordered float, the gif cell's last line was put on the last text row, and then two rows above it",
+chk("in a bordered float, the gif cell's last line was put on the last text row, and then four rows above it",
     info["fl_last"][0] is not None and info["fl_last"][0].split(":")[0] == info["fl_last"][0].split(":")[1]
-    and info["fl_one"][0] is not None and int(info["fl_one"][0].split(":")[0]) == int(info["fl_one"][0].split(":")[1]) - 2,
+    and info["fl_one"][0] is not None and int(info["fl_one"][0].split(":")[0]) == int(info["fl_one"][0].split(":")[1]) - 4,
     "%s %s" % (info["fl_last"][0], info["fl_one"][0]))
 chk("in a bordered float, last line on the last text row: the screen shows no gif row and no frame is sent",
     info["fl_last"][1] == 0 and info["fl_last"][2] == 0, "%s image rows, %s frames" % (info["fl_last"][1], info["fl_last"][2]))

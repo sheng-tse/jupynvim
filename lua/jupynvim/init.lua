@@ -1408,6 +1408,8 @@ local function conceal_seps(nb, from, lines)
       })
     end
   end
+  -- a mark written outside a render pass: the next render starts from a clean namespace (markdiff.lua)
+  require("jupynvim.notebook.markdiff").mark_full(nb)
 end
 
 -- Put back what a change did to the layout, joined to its undo step. Only
@@ -1824,9 +1826,13 @@ function M._populate_buffer(nb, how)
       })
     end
   end
+  -- written outside a render pass: the next render starts from a clean namespace (markdiff.lua)
+  require("jupynvim.notebook.markdiff").mark_full(nb)
   -- wrap=true with linebreak + breakindent gives word-wrapped editing for
-  -- long content. showbreak="│ " keeps the left border visible on every
-  -- continuation row. Right border on continuation rows is a known gap.
+  -- long content. The statuscolumn draws the left border on every
+  -- continuation row, and render.lua's decoration provider (namespace
+  -- jupynvim.notebook.rborder) draws the right border on every screen row of
+  -- a source line that has room for it, wrapped rows included.
   for _, win in ipairs(vim.fn.win_findbuf(nb.buf)) do
     vim.api.nvim_win_call(win, function()
       vim.cmd("setlocal nolist signcolumn=no conceallevel=2 concealcursor=nc wrap linebreak breakindent breakindentopt=min:2,list:-1 nofoldenable foldmethod=manual nonumber relativenumber")
@@ -2066,7 +2072,11 @@ function M._attach_autocmds(buf)
       -- the buffer as modified on internal repaint events (rundo,
       -- treesitter region updates, etc.) that fire TextChanged but don't
       -- actually change visible text.
-      if nb.saved_hash then
+      -- Only while the flag is off: setting it again when it is on marks the
+      -- status lines and the window for another redraw, and a typed key then
+      -- brought two redraw cycles instead of one (and the hash of the whole
+      -- buffer on every key).
+      if nb.saved_hash and not vim.bo[buf].modified then
         local current = vim.fn.sha256(table.concat(lines, "\n"))
         if current ~= nb.saved_hash then
           pcall(vim.api.nvim_set_option_value, "modified", true, { buf = buf })

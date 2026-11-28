@@ -187,6 +187,40 @@ J.clients["faketest"] = nil
 chk("a bind pass while connected does not swallow your mapping",
     desc_of(MINE) == "MY OWN EXPLORER", "desc is " .. tostring(desc_of(MINE)))
 
+-- ── the explorer key with the explorer the only window and a float open ──
+-- The explorer key hides the tree when another window is left to show, and
+-- opens it fresh at the root when it is the only one (it cannot be closed).
+-- A float (a notification, the right border's floats of the notebook the
+-- explorer just took the window from) is no window to be left with: with the
+-- tree as the only tiled window and a float open, the key still opens it fresh.
+do
+  local RE = require("jupynvim.remote.explorer")
+  local saved = { visible_win = RE.visible_win, close = RE.close, browse = J.remote_browse, soon = J._refresh_notebooks_soon }
+  local calls = {}
+  RE.visible_win = function() return vim.api.nvim_get_current_win() end
+  RE.close = function(alias) calls[#calls + 1] = "close " .. alias end
+  J.remote_browse = function(alias, root, opts) calls[#calls + 1] = "browse " .. alias .. " " .. tostring(opts and opts.fresh) end
+  J._refresh_notebooks_soon = function() end
+  J.clients["faketest"] = { job = 1 }
+  J._set_active_alias("faketest")
+  vim.cmd("only")
+  local fbuf = vim.api.nvim_create_buf(false, true)
+  local fwin = vim.api.nvim_open_win(fbuf, false, { relative = "editor", row = 1, col = 1, width = 10, height = 1, style = "minimal" })
+  J.explorer_cwd()
+  chk("explorer key, the tree the only tiled window and a float open: it opens fresh, it does not try to close",
+      table.concat(calls, "|") == "browse faketest true", table.concat(calls, "|"))
+  calls = {}
+  vim.cmd("split")
+  J.explorer_cwd()
+  chk("explorer key with another tiled window left: it hides the tree",
+      table.concat(calls, "|") == "close faketest", table.concat(calls, "|"))
+  vim.cmd("only")
+  pcall(vim.api.nvim_win_close, fwin, true)
+  RE.visible_win, RE.close, J.remote_browse, J._refresh_notebooks_soon = saved.visible_win, saved.close, saved.browse, saved.soon
+  J._set_active_alias(nil)
+  J.clients["faketest"] = nil
+end
+
 if fails == 0 then
   io.write("\nALL DISPATCH-KEY CHECKS PASSED\n")
   vim.cmd("qa!")

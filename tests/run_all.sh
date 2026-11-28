@@ -48,6 +48,10 @@
 #      the faults and the throughput groups, and the file checks of meta)
 #      + multi_image_spec.lua (several images in one cell, issue #34, and
 #      clear_output(wait) / update_display_data)
+#      + cellbox_spec.lua (the cell box: images placed from the rows recorded
+#      under the last line, the blank row under it as the statuscolumn sees it,
+#      the right border's marks row by row, what a redraw keeps of them, and
+#      the timing of both)
 #      + install_spec.lua (installing the binary without lazy.nvim, #33)
 #      + output_cache_spec.lua (equal-length output after fast reruns)
 #      + html_table_spec.lua (a Styler-like output shows its HTML table as text)
@@ -86,6 +90,11 @@
 #      gif frames in flight: their status answers are not taken for its own)
 #   5. frame_layout.sh (real rendered screen via tmux: frame alignment across
 #      terminal-split / floating-window layout changes)
+#      cellbox_screen.sh (real nvim via tmux: the first cell's top border on
+#      open, the blank row under a cell's last line with its borders and the
+#      selected cell's bar, the blank row before the first output, and the right
+#      border: skipped only where it would cover text, its color, and what it
+#      costs a keystroke and a scroll)
 #      vkitty_screen.sh (the headless Kitty graphics harness against tmux 3.5a:
 #      the VT battery, every stream's screen and cursor compared with the
 #      emulator's)
@@ -383,7 +392,7 @@ section "remote-hl spec" "$rc"
 for spec in spec/remote/remote_pick_open_spec spec/remote/remote_open_layout_spec spec/cells/dispatch_keys_spec spec/remote/deploy_probe_spec \
             spec/backend/backend_startup_spec \
             spec/cells/keymap_override_spec spec/outputs/image_b64_spec spec/lsp/reopen_lsp_spec spec/cells/edit_nav_spec \
-            spec/outputs/multi_image_spec spec/install/install_spec spec/outputs/output_cache_spec e2e/stale_output_e2e spec/outputs/output_view_spec \
+            spec/outputs/multi_image_spec spec/cells/cellbox_spec spec/install/install_spec spec/outputs/output_cache_spec e2e/stale_output_e2e spec/outputs/output_view_spec \
             spec/outputs/html_table_spec \
             spec/outputs/config_comment_spec spec/backend/pixi_env_spec spec/install/release_version_spec \
             spec/native/native_spec spec/widgets/widget_spec e2e/widget_e2e spec/palette/palette_spec spec/remote/routing_spec \
@@ -418,6 +427,8 @@ echo
 echo "── 5/6 frame-layout (tmux rendered screen) ─"
 bash "$ROOT/tests/screen/cells/frame_layout.sh"
 section "frame layout" "$?"
+bash "$ROOT/tests/screen/cells/cellbox_screen.sh"
+section "cellbox screen" "$?"
 bash "$ROOT/tests/screen/remote/remote_hl_screen.sh"
 section "remote-hl screen" "$?"
 bash "$ROOT/tests/screen/cells/edit_nav_screen.sh"

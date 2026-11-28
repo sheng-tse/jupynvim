@@ -117,7 +117,49 @@ function M.statuscol(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     buf = vim.api.nvim_get_current_buf()
   end
-  return M._statuscol_for(buf, vim.v.lnum, vim.v.virtnum)
+  local lnum, virtnum = vim.v.lnum, vim.v.virtnum
+  -- The topline's own rows (see M._stc_top): a row Neovim numbers with a line above the window's topline and a
+  -- virtual number that counts on from 0 is a row of the topline.
+  if virtnum >= 0 then
+    local top = M._stc_top[vim.g.statusline_winid]
+    if top and lnum < top then lnum = top end
+  end
+  return M._statuscol_for(buf, lnum, virtnum)
+end
+
+-- The topline (1-based) of each window of the redraw that is drawing it. With the filler rows under the line above the
+-- topline hidden in whole or part (a view that starts at a cell separator, with the previous cell's blank row, bottom
+-- border and gap scrolled off above it), Neovim evaluates the first rows of the topline with the number of the line
+-- above it and a virtual number that counts on from 0 (as many rows as filler rows are hidden; plain Neovim 0.11 and
+-- 0.12 do the same under any line that has virtual lines), so the statuscolumn drew that line's gutter, its relative
+-- number and left border, over the next cell's top border. Of the lines above the topline only filler rows are on
+-- the screen, and they have v:virtnum < 0, so a row with v:virtnum >= 0 and a v:lnum below the topline is a row of
+-- the topline: the rule in M.statuscol. The border provider (render.lua) records the window it is asked to draw in
+-- on_win, for every window and before its early returns, and clears the table in on_end, so an evaluation outside a
+-- redraw cycle (a test, nvim_eval_statusline) is never remapped. g:statusline_winid is the window being drawn for the
+-- 'statuscolumn' this module sets (the "%!" form), on Neovim 0.11 and 0.12.
+M._stc_top = {}
+
+-- The filler rows between line `lnum` (1-based) and the next one, all of
+-- them: the virtual rows of any plugin under this line and above the next.
+-- Neovim gives each of them v:lnum = lnum and v:virtnum = -(the rows left,
+-- itself included), so the first one is virtnum = -rows. A leftcol row
+-- counts here and is never evaluated by the statuscolumn. Inside a pcall
+-- because an error in a 'statuscolumn' expression makes Neovim drop the
+-- option.
+function M._rows_after(buf, lnum)
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then return 0 end
+  local th = vim.api.nvim_win_text_height
+  local ok, n = pcall(function()
+    if lnum < vim.api.nvim_buf_line_count(buf) then
+      return th(win, { start_row = lnum, end_row = lnum }).fill
+    end
+    -- rows under the last line count only in a call with no end_row
+    return th(win, { start_row = lnum - 1 }).fill
+      - th(win, { start_row = lnum - 1, end_row = lnum - 1 }).fill
+  end)
+  return ok and n or 0
 end
 
 -- Pure form (testable): gutter content for (buf, lnum, virtnum).
@@ -141,19 +183,27 @@ function M._statuscol_for(buf, lnum, virtnum)
   local editing = (not command) and idx == ((st and st.edit_idx) or sel)
   local boxed = (cell and cell.cell_type == "code") or editing
   -- selection indicator: far-left bar (VSCode), same for every cell type;
-  -- frames themselves stay calm and identical. Virtual rows (images,
-  -- spacers, table borders) and output rows keep the bar so it runs the
-  -- cell's full height without gaps.
+  -- frames themselves stay calm and identical. Every row this function draws
+  -- has the bar: source and output lines, the blank row under a code cell's
+  -- last line, markdown's virtual rows (table borders, images). The rows
+  -- that cover the gutter (virt_lines_leftcol: the header and footer
+  -- borders, images, the gap before them) are never evaluated here and have
+  -- none; that is also why the blank row is not one of them.
   local bar = (idx == sel) and "%#JupynvimBarSel#▌%*" or " "
   local in_src = line0 < r.stop
-  if virtnum < 0 or not in_src or not boxed then
+  -- The blank row under the last line is the first filler row after it
+  -- (virtnum = -the rows under the line): it also gets the left border.
+  local spacer = virtnum < 0 and boxed and lnum == r.stop and virtnum == -M._rows_after(buf, lnum)
+  if (virtnum < 0 and not spacer) or not in_src or not boxed then
     return bar .. string.rep(" ", M.GUTTER - 1)
   end
   local cbusy = cell and nb.cell_state and nb.cell_state[cell.id]
     and nb.cell_state[cell.id].exec_state == "busy"
   local edge = "%#" .. (cbusy and "JupynvimBusy" or "JupynvimBorder") .. "#│%* "
-  if virtnum > 0 then
-    return bar .. "    " .. edge  -- wrap continuation rows carry no number
+  if virtnum ~= 0 then
+    -- wrap continuation rows (virtnum > 0) carry no number; the blank row
+    -- under the last line (virtnum < 0, the spacer) none either
+    return bar .. "    " .. edge
   end
   -- RELATIVE numbering in EVERY cell, anchored on the cell's "current line",
   -- which is ALWAYS highlighted ORANGE. The current line is, in order: the live
@@ -251,6 +301,96 @@ function M.enter_command(buf)
   vim.cmd("redraw")
 end
 
+-- Show the virtual lines above buffer line 1 (the first cell's top border) in
+-- window `win`: the view goes to topline 1 with exactly that many filler rows
+-- above it. The count is read from the extmarks and must be exact: Neovim's
+-- update_topline drops a topfill larger than the filler rows that exist (a
+-- topfill of 5 over one border row came back as 0 and the border stayed
+-- hidden). With `keep_cursor` the cursor line and column are kept, and only a
+-- window that is still at topline 1 is touched (the user may have scrolled
+-- away); without it the cursor is left where the caller put it. Returns false
+-- when no filler rows exist above line 1, i.e. the border is not drawn yet:
+-- call this after the render that draws it (a scheduled callback queued after
+-- the scheduled render, as enter_edit and goto_cell do). A render that changes
+-- the count takes the view along by itself (render.lua, follow_fill), which is
+-- also what shows the border on open.
+function M.reveal_first_border(buf, win, keep_cursor)
+  -- it also runs from queued callbacks: the buffer or window may be gone by then
+  if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then return false end
+  local n = require("jupynvim.notebook.render").fill_above(buf, 1)
+  if n == 0 then return false end
+  vim.api.nvim_win_call(win, function()
+    if keep_cursor then
+      local v = vim.fn.winsaveview()
+      -- winrestview redraws the window: not for a view that is already there
+      if v.topline == 1 and v.topfill ~= n then
+        pcall(vim.fn.winrestview, { topline = 1, topfill = n, lnum = v.lnum, col = v.col })
+      end
+    else
+      pcall(vim.fn.winrestview, { topline = 1, topfill = n })
+    end
+  end)
+  return true
+end
+
+-- ── the search preview ────────────────────────────────────────────────────
+-- 'incsearch' and 'inccommand' preview what is typed in the command line (/, ?, :g/, :%s/) with the view its match
+-- needs: near the top of the notebook that is line 1 at topfill 0, the first cell's top border above it hidden,
+-- and no WinScrolled fires until the command line ends (Enter lands with the border by the handler on
+-- WinScrolled). A decoration provider's on_start runs before any window of a redraw is drawn, so the view is set
+-- there, in the redraw that would have shown the row without the border; a scheduled callback comes after that
+-- redraw (a frame without the border on every key). The view is only set where the preview moved it to line 1
+-- short of the rows: a view the command line was opened in and that the preview left alone (a match in sight, a
+-- border a scroll key hid) is not touched, and nothing is set outside command-line mode (one nil test a redraw).
+-- It asks for as many rows as fit with the cursor line (the match) on screen, below 'scrolloff'.
+local preview_ns = vim.api.nvim_create_namespace("jupynvim.cellmode.preview")
+local preview_group = vim.api.nvim_create_augroup("jupynvim.cellmode.preview", { clear = true })
+local cmd_view   -- the notebook window the command line was opened from and its view: { win, buf, topline, topfill }
+M._preview_reveals = 0   -- test hook: the views the provider set
+
+vim.api.nvim_create_autocmd("CmdlineEnter", {
+  group = preview_group,
+  callback = function()
+    local win = vim.api.nvim_get_current_win()
+    local buf = vim.api.nvim_win_get_buf(win)
+    if not Notebook.get(buf) then
+      cmd_view = nil
+      return
+    end
+    local v = vim.fn.winsaveview()
+    cmd_view = { win = win, buf = buf, topline = v.topline, topfill = v.topfill }
+  end,
+})
+vim.api.nvim_create_autocmd("CmdlineLeave", {
+  group = preview_group,
+  callback = function() cmd_view = nil end,
+})
+
+local function preview_on_start()
+  local cv = cmd_view
+  if not cv then return end
+  local win = vim.api.nvim_get_current_win()
+  if win ~= cv.win or vim.api.nvim_win_get_buf(win) ~= cv.buf then return end
+  local v = vim.fn.winsaveview()
+  if v.topline ~= 1 or (v.topline == cv.topline and v.topfill == cv.topfill) then return end
+  local n = require("jupynvim.notebook.render").fill_above(cv.buf, 1)
+  if v.topfill >= n then return end
+  local H = vim.api.nvim_win_get_height(win)
+  local so = vim.wo[win].scrolloff
+  if so < 0 then so = vim.o.scrolloff end
+  so = math.min(so, math.floor((H - 1) / 2))
+  local ok, th = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = v.lnum - 1 })
+  if not ok or type(th) ~= "table" or not th.all then return end
+  local k = math.min(n, H - (th.all - n) - so)
+  if k <= v.topfill then return end
+  if pcall(vim.fn.winrestview, { topline = 1, topfill = k, lnum = v.lnum, col = v.col }) then
+    M._preview_reveals = M._preview_reveals + 1
+  end
+end
+-- as the border's provider: interpreted, no trace
+if jit then jit.off(preview_on_start, true) end
+vim.api.nvim_set_decoration_provider(preview_ns, { on_start = preview_on_start })
+
 function M.enter_edit(buf, keys)
   buf = buf or vim.api.nvim_get_current_buf()
   state[buf] = state[buf] or { pos = {} }
@@ -278,14 +418,7 @@ function M.enter_edit(buf, keys)
   -- line 1; pull it into view
   if idx == 1 and win ~= -1 then
     vim.schedule(function()
-      if vim.api.nvim_win_is_valid(win) then
-        vim.api.nvim_win_call(win, function()
-          local v = vim.fn.winsaveview()
-          if v.topline == 1 then
-            pcall(vim.fn.winrestview, { topline = 1, topfill = 5, lnum = v.lnum, col = v.col })
-          end
-        end)
-      end
+      M.reveal_first_border(buf, win, true)
     end)
   end
   if keys then
@@ -305,8 +438,12 @@ local function select_cell(buf, idx)
   -- redrawn live with the cursor) and NO reveal-scroll: forcing a layout
   -- pass via line("w$") + normal! <C-e> on every j/k thrashed redraws
   -- (badly, against the gif's continuous frame writes) and made cell
-  -- navigation laggy. nvim's own scrolloff keeps the cell in view.
+  -- navigation laggy. nvim's own scrolloff keeps the cell in view. The one
+  -- exception is the arrival at the first cell, where a cursor move does not
+  -- bring its top border along: j and k elsewhere cost nothing, and a view
+  -- already there is left alone.
   pcall(vim.api.nvim_win_set_cursor, win, { r.start + 1, 0 })
+  if idx == 1 then M.reveal_first_border(buf, win, true) end
 end
 
 function M.move_selection(buf, delta)
@@ -333,6 +470,9 @@ function M.goto_cell(buf, idx)
   st.region = "src"
   pcall(vim.api.nvim_win_set_cursor, win, { r.start + 1, 0 })
   refresh_render(buf)  -- the edited-cell frame follows, and markdown shows raw
+  if idx == 1 then
+    vim.schedule(function() M.reveal_first_border(buf, win, true) end)
+  end
 end
 
 -- whole-cell clipboard (source lines + type), VSCode yy/p semantics
@@ -569,17 +709,24 @@ end
 -- These scroll only outside insert mode. In it <C-u> and <C-w> delete, <C-d>
 -- dedents and <C-e> and <C-y> copy a character, and <C-u> at a cell's start
 -- joins it onto the separator, which is no reason to leave the cursor where
--- a broken layout put it.
-local CTRL_SCROLL = {}
+-- a broken layout put it. After CTRL-X, <C-e> and <C-y> scroll in insert and
+-- Replace mode too, and go on scrolling while that submode lasts
+-- (i_CTRL-X_CTRL-E): complete_info() reads "ctrl_x" when the first comes and
+-- "scroll" from the second on, "" for a plain <C-e> or <C-y>.
+local CTRL_SCROLL, CTRLX_SCROLL = {}, {}
 for _, k in ipairs({ "<C-e>", "<C-y>", "<C-d>", "<C-u>", "<C-f>", "<C-b>" }) do
   CTRL_SCROLL[vim.keycode(k)] = true
 end
+CTRLX_SCROLL[vim.keycode("<C-e>")], CTRLX_SCROLL[vim.keycode("<C-y>")] = true, true
 local function scrolls(k)
   if not k or k == "" then return false end
   if SCROLL_KEYS[k] then return true end
   if not CTRL_SCROLL[k] then return false end
   local m = vim.api.nvim_get_mode().mode:sub(1, 1)
-  return m ~= "i" and m ~= "R"
+  if m ~= "i" and m ~= "R" then return true end
+  if not CTRLX_SCROLL[k] then return false end
+  local cm = vim.fn.complete_info({ "mode" }).mode
+  return cm == "ctrl_x" or cm == "scroll"
 end
 -- A mouse button, with or without modifiers or a multi-click prefix.
 local CLICK_KEYS = {}
@@ -1123,9 +1270,51 @@ function M.attach(buf, api)
   -- comes with the key that brought focus back, not a scroll key, so record
   -- where the cursor was left, per window. WinScrolled also fires for a
   -- window that only changed size, which moves no cursor.
+  -- A cursor motion that brings the view up to line 1 (gg in a long first cell,
+  -- k, a search, :1, <C-o>, a jump into the first cell) leaves the rows above
+  -- line 1 scrolled off, the first cell's top border among them: Neovim shows
+  -- them for a scroll key only. zz, z. and zt near the top (n mapped to nzzzv
+  -- among them) leave the view on line 1 and drop the rows, which moves no
+  -- topline, only topfill. A window made shorter cuts them to keep the cursor
+  -- line on screen, and made taller again (:cclose, a split closed, a terminal
+  -- grown back) it gets none of them back. They come back here, before the
+  -- redraw, so no frame goes without them; where they do not all fit with the
+  -- cursor line, Neovim keeps the cursor line and shows what fits. A scroll key
+  -- stops where the user asked: a view it left on line 1 short of the rows
+  -- (`hidden`) keeps that through keys that move no view and through resizes,
+  -- until a key moves the view. Where Neovim cuts the rows a reveal asks for
+  -- (a window too short for them and the cursor line, a large 'scrolloff'), it
+  -- cuts them the same way each time: one more WinScrolled, never a loop.
+  local hidden = {}
+  local function short_at_top(id)
+    if vim.fn.line("w0", id) ~= 1 then return false end
+    local tf = vim.api.nvim_win_call(id, vim.fn.winsaveview).topfill
+    return tf < require("jupynvim.notebook.render").fill_above(buf, 1)
+  end
   vim.api.nvim_create_autocmd("WinScrolled", {
     group = resize_group,
     callback = function()
+      for w, ev in pairs(vim.v.event or {}) do
+        local id = tonumber(w)
+        if id and vim.api.nvim_win_is_valid(id) and vim.api.nvim_win_get_buf(id) == buf then
+          local moved = ev.topline ~= 0 or ev.topfill ~= 0
+          local want
+          if (ev.width or 0) ~= 0 or (ev.height or 0) ~= 0 then
+            -- a resize (no key scrolls a window and sizes it)
+            want = not hidden[id]
+          elseif last_key_scrolled then
+            if moved then hidden[id] = short_at_top(id) or nil end
+          elseif moved then
+            hidden[id] = nil
+            want = true
+          end
+          -- line("w0") is a fast path: a view away from the top needs no count
+          -- of the rows and no look at its view
+          if want and vim.fn.line("w0", id) == 1 then
+            M.reveal_first_border(buf, id, true)
+          end
+        end
+      end
       local st = state[buf]
       if not st or st.mode ~= "edit" then return end
       local cur = vim.api.nvim_get_current_win()
@@ -1136,6 +1325,19 @@ function M.attach(buf, api)
           st.dragged[id] = vim.api.nvim_win_get_cursor(id)
         end
       end
+    end,
+  })
+  -- A notebook shown again in a window (:e #, :bnext, <C-^>, a buffer picker)
+  -- gets the cursor of its last visit back, not the rows above line 1: shown at
+  -- line 1, it gets them back as on open, before the redraw. (On open the
+  -- rows are not drawn yet; the first render takes the view to them.)
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = resize_group,
+    buffer = buf,
+    callback = function()
+      local win = vim.api.nvim_get_current_win()
+      if vim.api.nvim_win_get_buf(win) ~= buf then return end
+      if vim.fn.line("w0", win) == 1 then M.reveal_first_border(buf, win, true) end
     end,
   })
   vim.api.nvim_create_autocmd(
@@ -1175,17 +1377,10 @@ function M.attach(buf, api)
     end,
   })
 
+  -- the first cell's top border is a virt line ABOVE buffer line 1: the first
+  -- render, which draws it, takes a view on line 1 to it (render.lua,
+  -- follow_fill), so the open shows it with no reveal of its own
   M.enter_command(buf)
-  -- the first cell's top border is a virt line ABOVE buffer line 1: pull
-  -- it into view on open
-  vim.schedule(function()
-    local win = vim.fn.bufwinid(buf)
-    if win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] <= 3 then
-      vim.api.nvim_win_call(win, function()
-        pcall(vim.fn.winrestview, { topline = 1, topfill = 5 })
-      end)
-    end
-  end)
 end
 
 function M.setup_hl()

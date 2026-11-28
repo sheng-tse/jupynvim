@@ -57,7 +57,7 @@ end
 LUA
 
 jnv_stop_session "$S"
-tmux new-session -d -s "$S" -x 140 -y 30
+tmux new-session -d -s "$S" -x 140 -y 32
 tmux set-option -t "$S" status off
 tmux send-keys -t "$S" "cd $WORK && XDG_STATE_HOME=$WORK/state XDG_CACHE_HOME=$WORK/cache nvim -u $WORK/init.lua nav.ipynb" Enter
 

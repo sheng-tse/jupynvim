@@ -148,12 +148,12 @@ for _, m in ipairs(marks) do
   if m[4].line_hl_group == "JupynvimCellBg" then has_bg = true end
 end
 assert(not has_bg, "code cells must NOT get a background fill")
-for _, m in ipairs(marks) do
-  local d = m[4]
-  if d.virt_text_pos == "right_align" and m[2] <= 1 then
-    error("markdown cell has a right border while not edited")
-  end
-end
+-- the right border is drawn per screen row by the decoration provider, which
+-- reads the color each boxed cell was rendered with: none for the markdown
+-- cell while it is not edited, the border color for a code cell
+assert(Render.right_border_hl(nb, 1) == nil, "markdown cell has a right border while not edited")
+assert(Render.right_border_hl(nb, 2) == "JupynvimBorder", "a code cell must have the border color for its right border: "
+  .. tostring(Render.right_border_hl(nb, 2)))
 -- output regions are masked to plain text (no treesitter code colors)
 local plain = false
 for _, m in ipairs(marks) do
@@ -176,6 +176,7 @@ for _, m in ipairs(marks) do
   end
 end
 assert(md_blob:find("Markdown", 1, true), "edited markdown cell must show its editor box")
+assert(Render.right_border_hl(nb, 1) ~= nil, "an edited markdown cell must have a right border")
 feed("<Esc>")
 print("E2. markdown edit box ok")
 

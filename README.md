@@ -286,7 +286,7 @@ one with `:JupynvimOpen new-notebook.ipynb`.
 
 Inside the buffer, move your cursor into a code cell and press `<leader>nr`
 or `<S-CR>`. The execution count badge cycles to `[*]`, then `[1]`, and the
-output appears below the code framed by the same border. `<leader>nb` adds a
+output appears below the cell's bottom border. `<leader>nb` adds a
 code cell below, `<leader>nm` converts it to markdown, and `<leader>nK`
 opens a picker listing every installed kernelspec.
 
@@ -378,8 +378,12 @@ on the notebook object. The buffer text contains only what you'd type as
 the cell's source.
 
 Cells aren't floating windows or scratch buffers. Splits, marks, motions,
-and search all work like a normal buffer. The visual block appearance comes
-from extmark virtual text, not separate windows.
+and search all work like a normal buffer. The visual block comes from extmark
+virtual text (the top and bottom borders and the blank row inside the frame),
+the statuscolumn (the left border) and a decoration provider (the right
+border), not from separate windows. A row no mark can reach, such as ghost text
+that runs over two row ends, gets a one-cell float over its last cell for as
+long as it is on screen.
 
 The Rust backend (`jupynvim-core`) owns the Jupyter connection. One runs on
 this machine for every local notebook, and one on each connected remote for

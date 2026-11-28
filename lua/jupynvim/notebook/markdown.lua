@@ -140,8 +140,15 @@ M._unicodify_math = unicodify_math
 
 -- ---------- helpers (must be declared before any caller) ----------
 
+-- M._put(lnum, col, opts): set by a render around M.render, so that the marks go through the pass that keeps the ones
+-- that did not change (markdiff.lua) and stay owned by the cell; unset, a mark is set at once.
 local function set_mark(buf, ns, lnum, col, opts)
-  pcall(vim.api.nvim_buf_set_extmark, buf, ns, lnum, col, opts)
+  local put = M._put
+  if put then
+    put(lnum, col, opts)
+  else
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, lnum, col, opts)
+  end
 end
 
 local function conceal_range(buf, ns, lnum, start_col, end_col, char)

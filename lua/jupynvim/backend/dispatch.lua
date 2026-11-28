@@ -7,6 +7,16 @@
 
 local Dispatch = {}
 
+-- Windows that are not floating. The explorer key hides the tree only when a window is left to show: a float (a
+-- notification, the right border's floats of the notebook the tree took the window from) is none.
+local function tiled_count()
+  local n = 0
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_config(w).relative == "" then n = n + 1 end
+  end
+  return n
+end
+
 function Dispatch.install(M)
 M._resolved_home = {}
 function M._note_resolved_home(alias, path)
@@ -81,7 +91,7 @@ local function explorer_toggle(root_for)
   if alias and M.clients[alias] and M.clients[alias].job then
     local re = require("jupynvim.remote.explorer")
     local win = re.visible_win(alias)
-    if win and #vim.api.nvim_list_wins() > 1 then
+    if win and tiled_count() > 1 then
       -- toggle: hide it (picker-based explorer needs picker:close, not win_close)
       if re.close then pcall(re.close, alias) else pcall(vim.api.nvim_win_close, win, false) end
       M._refresh_notebooks_soon()
