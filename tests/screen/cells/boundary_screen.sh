@@ -176,7 +176,14 @@ case_13() {
 case_14() {
   start
   k j; k Enter; k g g; k I
-  tmux send-keys -t "$S" BSpace F5; sleep 3
+  # The execution bar shows a duration (`✓ 0.1s`, render.lua exec_status_chunks)
+  # from a run's end or from a saved stamp. make_nb saves none, so before the
+  # keys c1 and c5 show `[1] ✓` without one, and the wait is for the run's end
+  # to show, not for a time.
+  if wait_kernel; then
+    tmux send-keys -t "$S" BSpace F5
+    wait_screen '✓ [0-9]' "$SCREEN_WAIT" "the run F5 started"
+  fi
   save
   check "a run in the same keys as a <BS> at a cell's start keeps every cell" \
     "$INTACT and cells['c1'] == base['c1'] and cells['c3'] == base['c3']"

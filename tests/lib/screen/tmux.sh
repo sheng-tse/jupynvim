@@ -38,7 +38,13 @@
 #   jnv_wait_file_eq FILE VALUE [SECS] FILE holds exactly VALUE (20)
 #
 # The waits poll every 0.1 s and return 0 as soon as the condition holds, 1
-# at the timeout. A process still running 10 s after its session or the
+# at the timeout. What ran in a pane includes what its program left when that
+# was killed: an nvim's server leads a session of its own once its TUI is
+# gone, so only the pane's terminal still ties it to the pane, until the pane
+# closes. Both stops give each pane's terminal (pane_tty) to run_procs.py
+# snapshot (--tty), which takes a process of the run that holds it on fd 0 to
+# 2 as under that pane (a pane whose shell has ended first has no terminal
+# left to tie it by). A process still running 10 s after its session or the
 # server was stopped is stopped by tests/lib/suite/run_procs.py, written to
 # $JNV_RUN_ROOT/leaks and printed as a LEAK line, and the stop returns 1.
 # A script counts that as a failure: it checks what jnv_stop_session returns
@@ -73,16 +79,34 @@ _jnv_poll() {
   done
 }
 
-# jnv_stop_session [NAME]: the process trees of the session's panes are
-# recorded (pid and start time), the session is killed, and the call returns
-# once every recorded process has ended (1 when one had to be stopped).
+# _jnv_snap_words LINES: the words that give run_procs.py snapshot the panes
+# of LINES, one per line as "PANE_PID PANE_TTY" (a line with a pid alone, as
+# the server's is, is a pid alone): --tty TTY for each pane that has a
+# terminal, then the pids.
+_jnv_snap_words() {
+  local pid tty ttys="" pids=""
+  while read -r pid tty; do
+    [ -n "$pid" ] || continue
+    pids="$pids $pid"
+    [ -z "$tty" ] || ttys="$ttys --tty $tty"
+  done <<< "$1"
+  printf '%s%s\n' "$ttys" "$pids"
+}
+
+# jnv_stop_session [NAME]: the process trees of the session's panes, and what
+# holds a pane's terminal on fd 0 to 2 (an nvim's server whose TUI is gone
+# leads a session of its own: the terminal is all that ties it to its pane),
+# are recorded (pid and start time), the session is killed, and the call
+# returns once every recorded process has ended (1 when one had to be
+# stopped).
 jnv_stop_session() {
-  local s="${1:-${S:-}}" pids snap
+  local s="${1:-${S:-}}" panes words snap
   [ -n "$s" ] || return 0
-  pids="$(tmux list-panes -s -t "=$s:" -F '#{pane_pid}' 2>/dev/null)"
-  [ -n "$pids" ] || return 0
+  panes="$(tmux list-panes -s -t "=$s:" -F '#{pane_pid} #{pane_tty}' 2>/dev/null)"
+  [ -n "$panes" ] || return 0
+  words="$(_jnv_snap_words "$panes")"
   # shellcheck disable=SC2086
-  snap="$(_jnv_procs snapshot $pids)"
+  snap="$(_jnv_procs snapshot $words)"
   tmux kill-session -t "=$s" 2>/dev/null
   printf '%s\n' "$snap" | _jnv_procs reap --timeout 10 --label "$(basename "$0") session $s"
 }
@@ -93,11 +117,12 @@ _jnv_server_gone() { [ -z "$(_jnv_server_pid)" ]; }
 # jnv_tmux_stop: the same for every pane of the server and the server
 # itself; then the socket file, once no server answers on it.
 jnv_tmux_stop() {
-  local pids snap rc=0 p="${_JNV_TMUX_SOCKET_PATH:-}"
-  pids="$(tmux list-panes -a -F '#{pane_pid}' 2>/dev/null; _jnv_server_pid)"
-  if [ -n "$pids" ]; then
+  local panes words snap rc=0 p="${_JNV_TMUX_SOCKET_PATH:-}"
+  panes="$(tmux list-panes -a -F '#{pane_pid} #{pane_tty}' 2>/dev/null; _jnv_server_pid)"
+  if [ -n "$panes" ]; then
+    words="$(_jnv_snap_words "$panes")"
     # shellcheck disable=SC2086
-    snap="$(_jnv_procs snapshot $pids)"
+    snap="$(_jnv_procs snapshot $words)"
     _jnv_tmux kill-server 2>/dev/null
     printf '%s\n' "$snap" | _jnv_procs reap --timeout 10 --label "$(basename "$0") tmux server" || rc=1
   fi

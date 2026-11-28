@@ -5,13 +5,29 @@ Every test lives in a folder named for its kind, then for its area. This page sa
 ## Running
 
 ```bash
-bash tests/run_all.sh            # the whole suite, section by section, with a summary at the end
-bash tests/run_concurrent.sh [N] # the whole suite in N copies of the tree at once (default 2)
+bash tests/run_all.sh                  # the whole suite, several sections at a time, with a summary at the end
+JNV_JOBS=4 bash tests/run_all.sh       # 4 sections at a time
+JNV_JOBS=1 bash tests/run_all.sh       # one section after another, each one's output as it comes
+bash tests/run_all.sh --list           # the sections after the build, one line each
+bash tests/run_all.sh --section NAME   # one of them, in a run of its own
+bash tests/run_concurrent.sh [N]       # the whole suite in N copies of the tree at once (default 2)
 ```
+
+The suite first runs the static audits, `cargo test` and `cargo build --release` in its own shell. Every section after that, up to the last one (the check for leftover processes), is a run of its own, `bash tests/run_all.sh --section NAME`, and several run at once: `JNV_JOBS` of them, or by default 1 per CPU, at most 16. The CPUs are those the machine has, or fewer when a cgroup CPU quota allows fewer, as in a container. The header line `jobs:` says how many run at a time and why. `JNV_JOBS` must be a whole number of 1 or more; any other value stops the suite with status 2 before its first section.
+
+Each section's output is printed whole, in the order of the table in `run_all.sh`, as soon as it and every section before it are done, so a long section shows nothing until its turn. The summary and the exit status are those of a run of one section after another: the exit status is 0 only when every section passes. With more than one section at a time, a screen test whose cases go through `run_cases` (the undo and boundary screens, for example) is split into blocks of cases, each a run of its own. A section whose timing check other sections running at once can spoil (the stream-measure screen) may run once more alone at the end; its block then shows the line `run_all: NAME is run again alone: <why>`. `JNV_JOBS=1` runs the sections one after another in print order, splits no screen test and runs none again.
+
+`--list` prints one line per section: its group, name, cost, shards and command, tab separated. `--section NAME` runs that section in a run of its own, the way the suite runs it, then the run's leftover check; it exits with the section's status, or with 1 when the section passed and the leftover check did not. It needs the binary the suite builds (`cd core && cargo build --release`), and a section that runs `python` (the backend integration, for one) needs the conda env `jupynvim` active, which the suite activates itself after the build:
+
+```bash
+conda activate jupynvim && bash tests/run_all.sh --section 'backend integration'
+```
+
+Ctrl-C stops every section run and removes its run dir.
 
 Each run gets its own run dir, kernelspec, tmux server and temp dir, so a suite never touches your shada, undo files, tmux sessions or another suite. `run_concurrent.sh` proves that: the copies start at the same moment, and it exits 0 only when every copy does.
 
-Shell tests set up that env themselves, so you can run one by hand:
+Shell tests set up that env themselves, so you can also run one by hand:
 
 ```bash
 bash tests/screen/cells/undo_screen.sh
@@ -89,14 +105,31 @@ Under `lib/` and `fixtures/` a file may be named for what it serves, so a source
 
 Every test in `audit/`, `e2e/`, `screen/` and `spec/` must be run by `tests/run_all.sh`, or by a test it runs (`e2e/isolation_spec.py` runs under `spec/suite/isolation_spec.sh`): the isolation audit's rule R7 looks for its name on a code line of `run_all.sh`, so a test nobody runs fails the suite. Node helpers elsewhere under `tests/` must be named on a code line of a test.
 
-A headless Lua spec joins the loop of specs as `spec/<area>/<name>_spec`, which gives it a section of its own. Any other test gets two lines in the part of `run_all.sh` it belongs to:
+A test is one line in the table of sections in `run_all.sh`, in its group and in print order:
 
 ```bash
-bash "$ROOT/tests/screen/<area>/<name>_screen.sh"
-section "<name> screen" "$?"
+jnv_sec_add 5 "<name> screen" 12 1 bash "$ROOT/tests/screen/<area>/<name>_screen.sh"
+jnv_sec_add 4 <name>_spec 3 1 exit_spec spec/<area>/<name>_spec
 ```
 
-Either way, say what it covers in the header comment of `run_all.sh`.
+The words of `jnv_sec_add GROUP NAME COST SHARDS CMD...` are:
+
+- `GROUP`: the part of the table it is printed in, the number of the `jnv_sec_group` header line above it.
+- `NAME`: the name the summary prints and `--section` takes, unique in the table.
+- `COST`: the whole seconds the section takes alone, measured with `bash tests/run_all.sh --section NAME`. It only orders the starts, the longest first, so a rough number costs little.
+- `SHARDS`: 1, or more only for a screen test whose cases go through `run_cases` of `lib/screen/screen_lib.sh`, each case starting its own nvim. With more than one section at a time it is then split into that many runs, each taking its block of the cases from `JNV_SHARD`.
+- `CMD`: the command and its words, run in the section's own run from the top of the repo, with `$ROOT` set to it: `bash "$ROOT/tests/..."` for a shell test, `python -u tests/...` for a Python one (unbuffered, since a section's output goes to a file), `exit_spec spec/<area>/<name>_spec` for a headless Lua spec that ends with `qa!` when it passes and `cquit 1` when it fails, or `marker_spec spec/<area>/<name>_spec "MARKER"` for one judged by a line it prints. A command that needs more than that goes in a function defined above the table, which the line then names.
+
+Only a static check of the tree, one that needs no binary and runs before the build, goes in the suite's own shell instead: its two lines go in part 0 of `run_all.sh`, below its `case "${1:-}" in` line, beside the audits there:
+
+```bash
+python3 -I "$ROOT/tests/audit/<name>.py" "$ROOT"
+section "<name>" "$?"
+```
+
+Never put a test, a `section` line or a loop of tests above the `case "${1:-}" in` line. Every section's run, and `--list`, reads `run_all.sh` up to that line, so a test there would run in the suite's own shell before the build, and once more in every section's run, many at a time. Above that line the file only sets things up and defines: variables, functions and the table. The sections spec (`spec/suite/sections_spec.sh`, B8) fails when anything else runs there.
+
+Either way, say what the test covers in the header comment of `run_all.sh`.
 
 A test under `container/` needs a Linux container, so rule R7 does not ask `run_all.sh` to run it, and rule R4 does not ask it to source the per-run env.
 

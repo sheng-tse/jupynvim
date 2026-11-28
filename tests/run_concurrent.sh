@@ -4,7 +4,10 @@
 #   bash tests/run_concurrent.sh [N]          N copies, default 2
 #
 # Each copy is a fresh copy of the source tree, made in one new dir in the
-# caller's temp dir; the build dir core/target is cloned into it (a clone
+# caller's temp dir by tests/lib/suite/copy_tree.py (without .git, and without a
+# file that git ignores only through .git/info/exclude or the person's
+# excludes file, which a test reading the copy cannot tell from a loose
+# one); the build dir core/target is cloned into it (a clone
 # costs no disk space where the file system can share blocks), so cargo
 # starts warm. Every copy starts at the same moment, in a process group of
 # its own (as a suite started on its own is), and makes its own run
@@ -29,6 +32,19 @@
 # its run dir. A process that is still there 30 s later, or at a second
 # signal, gets KILL; the suites themselves never do, so their hooks finish.
 # This script waits for the suites (up to 120 s) before it exits.
+#
+# A copy's suite counts as ended only on proof, so that a status bash lost, or
+# a pid that something else holds, never decides. The shell of a copy's suite
+# writes its exit status to $BASE/copy<i>.rc as the last thing it does
+# (JNV_EXIT_STATUS, tests/lib/suite/test_env.sh). Each pass takes a copy as
+# ended when that line is there (its status is the copy's, and nothing is
+# waited for); else when the pid test fails and a second look finds none (the
+# status is the wait's: a suite killed outright writes none, and bash answers
+# 127 for a status it lost); else, every 5 s while some copy has no status and
+# answers the pid test, when one ps (a background job that the shell waits for,
+# so that a signal is never held up by it) says its pid is not a child of this
+# script (a pid that something else took over): the wait's status as well. A listing
+# that does not hold this script's own line decides nothing.
 #
 # It runs outside the run env on purpose: each copy makes its own run.
 # Bash 3.2 compatible.
@@ -63,55 +79,19 @@ remove_base() {
 }
 
 # ── the copies ──────────────────────────────────────────
-# copy_tree SRC DST: the source tree without the build dir core/target,
-# without __pycache__ and node_modules anywhere, and without the top-level
-# examples playground and hidden dirs other than .github (version control
-# and local tool state, not part of the source). Where SRC is a git work
-# tree, only what git lists there, the layout audit's own list (git_files
-# of tests/audit/layout_audit.py): a file the person hides through
-# .git/info/exclude or an excludes file stays out too. The copy has no
-# .git, so its layout audit reads its .gitignore files alone. With no list
-# (no .git, no git, git failing) the copy is the rest of the source tree.
+# copy_tree SRC DST: tests/lib/suite/copy_tree.py. The source tree without the
+# build dir core/target, without __pycache__ and node_modules anywhere,
+# without the top-level examples playground and hidden dirs other than
+# .github (version control and local tool state, not part of the source;
+# a .git that is a file, as in a work tree made by git worktree, is left out
+# too), and, when SRC is a git work tree, without what git ignores only
+# through .git/info/exclude or the person's excludes file (D31). The copy has
+# no .git, so a test that reads the tree there (the suite's layout audit) sees
+# the .gitignore files alone, and would find such a file loose. What a
+# .gitignore file ignores is copied wherever it is, also in a dir that holds
+# files only the exclude files name: those stay out one by one.
 copy_tree() {
-  python3 -I -B -c '
-import os, shutil, sys, unicodedata
-src, dst = sys.argv[1], sys.argv[2]
-core = os.path.join(src, "core")
-
-def listed():
-    # every file git lists and each folder above one, in NFC (macOS may hand
-    # a name back decomposed); None with no list
-    sys.path.insert(0, os.path.join(src, "tests", "audit"))
-    try:
-        import layout_audit
-        files = layout_audit.git_files(src)
-    except Exception:
-        return None
-    if files is None:
-        return None
-    keep = set()
-    for rel in files:
-        parts = unicodedata.normalize("NFC", rel).split("/")
-        keep.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
-    return keep
-
-keep = listed()
-
-def skip(d, names):
-    out = {n for n in names if n in ("__pycache__", "node_modules")}
-    if d == src:
-        out |= {n for n in names if n == "examples"
-                or (n.startswith(".") and n != ".github" and os.path.isdir(os.path.join(d, n)))}
-    elif d == core and "target" in names:
-        out.add("target")
-    if keep is not None:
-        rel = os.path.relpath(d, src).replace(os.sep, "/")
-        head = "" if rel == "." else rel + "/"
-        out |= {n for n in names if unicodedata.normalize("NFC", head + n) not in keep}
-    return out
-
-shutil.copytree(src, dst, symlinks=True, ignore=skip)
-' "$1" "$2"
+  python3 -I "$SRC/tests/lib/suite/copy_tree.py" "$1" "$2"
 }
 
 # clone_dir SRC DST: DST becomes a copy of SRC, cloned where it can be
@@ -133,29 +113,10 @@ SIG_AT=0      # SECONDS when that signal came
 KILLED=""     # set once the KILL step ran
 TERMED=""     # "pid lstart" lines of the processes sent TERM
 
-# proc_tree PID...: the PIDs and every process under them, one pid per line
-proc_tree() {
-  ps -A -o pid=,ppid= | awk -v roots="$*" '
-    BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) want[r[i]] = 1 }
-    { kids[$2] = kids[$2] " " $1; seen[$1] = 1 }
-    END {
-      n = 0
-      for (p in want) if (p in seen) { q[++n] = p; got[p] = 1 }
-      for (i = 1; i <= n; i++) {
-        m = split(kids[q[i]], k, " ")
-        for (j = 1; j <= m; j++) if (!(k[j] in got)) { got[k[j]] = 1; q[++n] = k[j] }
-      }
-      for (i = 1; i <= n; i++) print q[i]
-    }'
-}
-
-# lstarts PID...: "pid lstart" for those still running (lstart is the start
-# time, so a pid that was used again never matches)
-lstarts() {
-  [ "$#" -gt 0 ] || return 0
-  LC_ALL=C ps -o pid=,lstart= -p "$(echo "$@" | tr ' ' ',')" 2>/dev/null \
-    | awk '{ $1 = $1; print }'
-}
+# jnv_proc_tree PID... (every process under the PIDs) and jnv_proc_starts
+# PID... ("pid start" for those still running; the start tells a pid used
+# again from the process it was)
+source "$SRC/tests/lib/suite/proctree.sh"
 
 # running_suites: the pids of the copies' suites still running
 running_suites() {
@@ -172,10 +133,10 @@ term_copies() {
   roots="$(running_suites)"
   [ -n "$roots" ] || return 0
   # shellcheck disable=SC2086
-  pids="$(proc_tree $roots)"
+  pids="$(jnv_proc_tree $roots)"
   [ -n "$pids" ] || return 0
   # shellcheck disable=SC2086
-  TERMED="$(lstarts $pids)"
+  TERMED="$(jnv_proc_starts $pids)"
   # shellcheck disable=SC2086
   kill -TERM $pids 2>/dev/null
 }
@@ -189,7 +150,7 @@ kill_survivors() {
   [ -n "$TERMED" ] || return 0
   roots=" $(running_suites | tr '\n' ' ') "
   # shellcheck disable=SC2046
-  same="$(printf '%s\n%s\n' "$TERMED" "$(lstarts $(printf '%s\n' "$TERMED" | awk '{ print $1 }'))" \
+  same="$(printf '%s\n%s\n' "$TERMED" "$(jnv_proc_starts $(printf '%s\n' "$TERMED" | awk '{ print $1 }'))" \
     | sort | uniq -d | awk '{ print $1 }')"
   for p in $same; do
     case "$roots" in *" $p "*) ;; *) pids="$pids $p" ;; esac
@@ -240,7 +201,7 @@ done
 i=1
 while [ "$i" -le "$N" ] && [ -z "$SIGNALLED" ]; do
   ( cd "$BASE/copy$i" && exec env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO \
-      perl -e 'setpgrp(0, 0) or exit 126; exec @ARGV or exit 127' bash tests/run_all.sh ) \
+      "JNV_EXIT_STATUS=$BASE/copy$i.rc" perl -e 'setpgrp(0, 0) or exit 126; exec @ARGV or exit 127' bash tests/run_all.sh ) \
     < /dev/null > "$BASE/copy$i.log" 2>&1 &
   PIDS[$i]=$!
   START[$i]=$SECONDS
@@ -249,20 +210,96 @@ while [ "$i" -le "$N" ] && [ -z "$SIGNALLED" ]; do
 done
 echo "run_concurrent: started; logs: $BASE/copy<i>.log"
 
-# Wait for every copy. A finished background job is reaped by bash at once,
-# so kill -0 fails for it and wait returns its saved status.
+# copy_status I: 0 and _CRC set to the exit status in $BASE/copy<I>.rc when that
+# file holds a line that read takes whole and that is digits only; else 1
+copy_status() {
+  local line=""
+  _CRC=""
+  IFS= read -r line 2> /dev/null < "$BASE/copy$1.rc" || return 1
+  case "$line" in ''|*[!0-9]*) return 1 ;; esac
+  _CRC="$line"
+}
+
+# copy_parents PID...: the pids of PID... whose parent is this script, one per
+# line, from one ps of the whole process table with the signals ignored; 1 and
+# nothing printed when the listing does not hold this script's own line (it
+# decides nothing)
+copy_parents() {
+  local ids="," p out line seen=0 kids="" nl=$'\n'
+  for p in "$@"; do ids="$ids$p,"; done
+  out="$(trap '' INT TERM HUP QUIT; ps -A -o ppid=,pid= 2>/dev/null)"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    set -f; set -- $line; set +f
+    [ "$#" -ge 2 ] || continue
+    [ "$2" != "$$" ] || seen=1
+    [ "$1" != "$$" ] || case "$ids" in *",$2,"*) kids="$kids$2$nl" ;; esac
+  done <<EOF
+$out
+EOF
+  [ "$seen" = 1 ] || return 1
+  printf '%s' "$kids"
+}
+
+# copy_ended I WHY: copy I has ended: its status is the one in its file when WHY
+# is status, else bash's for the pid
+copy_ended() {
+  if [ "$2" = status ]; then
+    RC[$1]="$_CRC"
+  else
+    wait "${PIDS[$1]}" 2>/dev/null
+    RC[$1]=$?
+  fi
+  END[$1]=$SECONDS
+}
+
+# Wait for every copy, each taken as ended on proof (see above).
 left=$STARTED
+pcheck=$SECONDS
 while [ "$left" -gt 0 ]; do
   i=1
+  held=""
   while [ "$i" -le "$STARTED" ]; do
-    if [ -z "${END[$i]:-}" ] && ! kill -0 "${PIDS[$i]}" 2>/dev/null; then
-      wait "${PIDS[$i]}"
-      RC[$i]=$?
-      END[$i]=$SECONDS
-      left=$((left - 1))
+    if [ -z "${END[$i]:-}" ]; then
+      why=""
+      if copy_status "$i"; then
+        why=status
+      elif ! kill -0 "${PIDS[$i]}" 2>/dev/null; then
+        # (the status is the last thing the copy's shell writes, so it can come after the pid is gone: one more look)
+        if copy_status "$i"; then why=status; else why=gone; fi
+      else
+        held="$held $i"
+      fi
+      if [ -n "$why" ]; then
+        copy_ended "$i" "$why"
+        left=$((left - 1))
+      fi
     fi
     i=$((i + 1))
   done
+  # every 5 s: of the copies with no status that answer the pid test, those that are not this script's children are not
+  # its suites (a pid that something else holds): taken as ended, with bash's status for the pid
+  if [ -z "$held" ]; then
+    pcheck=$SECONDS
+  elif [ $((SECONDS - pcheck)) -ge 5 ]; then
+    pcheck=$SECONDS
+    pids=""
+    for i in $held; do pids="$pids ${PIDS[$i]}"; done
+    # (the listing is a background job that the shell waits for with wait, which a caught signal ends at once: a signal that
+    # comes while the listing runs is handled now, not when a ps that a loaded machine is slow to start returns)
+    # shellcheck disable=SC2086
+    copy_parents $pids > "$BASE/parents" 2>/dev/null &
+    if wait "$!" 2>/dev/null; then
+      kids=" "
+      while IFS= read -r line; do kids="$kids$line "; done 2>/dev/null < "$BASE/parents"
+      for i in $held; do
+        case "$kids" in
+          *" ${PIDS[$i]} "*) ;;
+          *) copy_ended "$i" wait; left=$((left - 1)) ;;
+        esac
+      done
+    fi
+  fi
   [ "$left" -gt 0 ] || break
   if [ -n "$SIGNALLED" ]; then
     if [ -z "$KILLED" ] && [ $((SECONDS - SIG_AT)) -ge 30 ]; then

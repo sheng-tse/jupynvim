@@ -31,7 +31,7 @@ case_1() {
 # cells: vim's undo would put the sources back but not the cells
 case_2() {
   start plain
-  k j; k ":lua require('jupynvim').move_cell(0, 1)" Enter; sleep 1
+  k j; move_wait 1 "a3 = 3" "a2 = 2"
   k Enter; k u; k Escape
   save
   check "u inside a cell after a move keeps each source with its cell" \
@@ -89,7 +89,7 @@ case_6() {
   start plain
   k j; k j; k j; k Enter; k A; type_text "  # p1"; k Escape; k A; type_text "  # p2"; k Escape
   k A; type_text "  # p3"; k Escape; k Escape
-  k g g; k j; k ":lua require('jupynvim').move_cell(0, 1)" Enter; sleep 1
+  k g g; k j; move_wait 1 "a3 = 3" "a2 = 2"
   k Enter; k A; type_text "  # e"; k Escape
   save
   reopen
@@ -102,7 +102,7 @@ case_6() {
 # and so does u that steps over a run's output in the reopened notebook
 case_7() {
   start plain
-  k j; k ":lua require('jupynvim').move_cell(0, 1)" Enter; sleep 1
+  k j; move_wait 1 "a3 = 3" "a2 = 2"
   k Enter; k A; type_text "  # e"; k Escape
   save
   reopen
@@ -117,7 +117,7 @@ case_7() {
 # u after a run keeps undoing to the user's edit, but not past a move
 case_8() {
   start plain
-  k j; k ":lua require('jupynvim').move_cell(0, 1)" Enter; sleep 1
+  k j; move_wait 1 "a3 = 3" "a2 = 2"
   k j; run_wait
   k g g; k j; k Enter; k u; k Escape
   save
@@ -133,9 +133,9 @@ case_9() {
   k Enter; k A; type_text "  # e1"; k Escape; k Escape
   k ":lua _G.__before = vim.fn.changenr()" Enter
   k ":lua require('jupynvim').clear_cell_output(0)" Enter
-  k j; k ":lua require('jupynvim').move_cell(0, 1)" Enter; sleep 1
+  k j; move_wait 1 "a3 = 3" "a2 = 2"
   k Enter; k A; type_text "  # moved"; k Escape; k Escape
-  k ":lua require('jupynvim').move_cell(0, -1)" Enter; sleep 1
+  move_wait -1 "a2 = 2" "a3 = 3"
   k k; k Enter; k A; type_text "  # e2"; k Escape; k Escape
   k ":exe 'undo ' . luaeval('_G.__before')" Enter
   k Enter; k C-r
@@ -152,14 +152,17 @@ case_10() {
   for when in typed entered; do
     start stream
     k j; k j; k Enter; k A; type_text "  # one"; k Escape; k Escape
-    k j; k ":JupynvimRunCell" Enter
-    for _ in $(seq 1 40); do sleep 0.5; screen | grep -q "tick 0" && break; done
-    k k; k k; k Enter; k A
-    if [ "$when" = typed ]; then type_text "x"; sleep 1.2; type_text "y"; else sleep 1.2; type_text "xy"; fi
-    k Escape
-    for _ in $(seq 1 20); do sleep 0.5; screen | grep -q "tick 9" && break; done
-    sleep 0.6
-    k u
+    k j
+    if wait_kernel; then
+      k ":JupynvimRunCell" Enter
+      wait_screen "tick 0" "$SCREEN_WAIT" "the run of c4"
+      k k; k k; k Enter; k A
+      if [ "$when" = typed ]; then type_text "x"; sleep 1.2; type_text "y"; else sleep 1.2; type_text "xy"; fi
+      k Escape
+      wait_screen "tick 9" "$SCREEN_WAIT" "the run of c4"
+      sleep 0.6
+      k u
+    fi
     save
     check "u after typing while output streams undoes only the insert ($when)" \
       "order == ['c1','c2','c3','c4'] and cells['c1'] == base['c1'] and cells['c2'] == base['c2'] and cells['c3'] == ('a3 = 3  # one\nb3 = 3', 0)"
@@ -172,27 +175,21 @@ case_11() {
   local E2='cells["c2"] == ("a2 = 2\nb2 = 2  # e2", 0) and cells["c4"][0] == base["c4"][0] and cells["c4"][1] >= 1'
   start
   k j; k Enter; k G; k A; type_text "  # e2"; k Escape; k Escape
-  k j; k j; k Enter; k A; type_text "  # e4"; k F5
-  for _ in $(seq 1 20); do sleep 0.5; [ "$(ran)" -ge 1 ] && break; done
-  sleep 0.6
+  k j; k j; k Enter; k A; type_text "  # e4"; run_wait F5
   k Escape; k u
   save
   check "u after <C-CR> while typing undoes that insert only" "order == ['c1','c2','c3','c4','c5'] and $E2"
 
   start
   k j; k Enter; k G; k A; type_text "  # e2"; k Escape; k Escape
-  k j; k j; k Enter; k A; k F5
-  for _ in $(seq 1 20); do sleep 0.5; [ "$(ran)" -ge 1 ] && break; done
-  sleep 0.6
+  k j; k j; k Enter; k A; run_wait F5
   type_text "  # e4"; k Escape; k u
   save
   check "u after typing into a run's output undoes that insert only" "order == ['c1','c2','c3','c4','c5'] and $E2"
 
   start
   k j; k Enter; k G; k A; type_text "  # e2"; k Escape; k Escape
-  k j; k j; k Enter; k A; k F5
-  for _ in $(seq 1 20); do sleep 0.5; [ "$(ran)" -ge 1 ] && break; done
-  sleep 0.6
+  k j; k j; k Enter; k A; run_wait F5
   k Escape; k u
   save
   check "u after <C-CR> with nothing typed undoes the edit before the run" \
@@ -266,7 +263,7 @@ case_16() {
   k j; k j; k Enter; k A; type_text "  # one"; k Escape; k Escape
   k j; run_wait
   k k; k Enter; k u; k Escape
-  k '\'; k n; k C; sleep 0.6
+  k '\' n C; nv_sync; sleep 0.6
   local back; back=$(screen | grep -c "a3 = 3  # one")
   save
   check "u after a run, then clear all outputs, keeps the edit undone" \
@@ -298,9 +295,12 @@ case_18() {
   start stream
   k j; k j; k Enter; k A; type_text "  # one"; k Escape; k Escape
   k ":let g:jn_before = undotree().seq_last" Enter
-  k j; k ":JupynvimRunCell" Enter
-  for _ in $(seq 1 30); do sleep 0.5; screen | grep -q "tick 9" && break; done
-  sleep 0.8
+  k j
+  if wait_kernel; then
+    k ":JupynvimRunCell" Enter
+    wait_screen "tick 9" "$SCREEN_WAIT" "the run of c4"
+    sleep 0.8
+  fi
   k ":lua __rec(vim.fn.undotree().seq_last - vim.g.jn_before)" Enter
   nv_sync
   local steps; steps=$(tail -1 "$WORK/rec" 2>/dev/null)
@@ -315,13 +315,16 @@ case_18() {
 case_19() {
   start stream
   k j; k j; k Enter; k A; type_text "  # one"; k Escape; k Escape
-  k j; k ":JupynvimRunCell" Enter
-  for _ in $(seq 1 40); do sleep 0.3; screen | grep -q "tick 0" && break; done
-  k k; k Enter; k u
-  sleep 1.5
-  k C-r; sleep 0.5
-  for _ in $(seq 1 20); do sleep 0.5; screen | grep -q "tick 9" && break; done
-  sleep 0.6
+  k j
+  if wait_kernel; then
+    k ":JupynvimRunCell" Enter
+    wait_screen "tick 0" "$SCREEN_WAIT" "the run of c4"
+    k k; k Enter; k u
+    sleep 1.5
+    k C-r; sleep 0.5
+    wait_screen "tick 9" "$SCREEN_WAIT" "the run of c4"
+    sleep 0.6
+  fi
   save
   check "<C-r> after outputs landed on an undo redoes the edit" "cells['c3'] == ('a3 = 3  # one\nb3 = 3', 0)"
 }
@@ -332,7 +335,14 @@ case_19() {
 case_20() {
   start plain
   k j; k Enter; k G; k A; type_text "Z"; k Escape; k Escape
-  k k; k ":JupynvimRunCell" Enter; sleep 3
+  # The run's execute_input clears OUT1 above c2: the line shift this case is
+  # about. Wait for that, not for a time.
+  k k
+  if wait_kernel; then
+    k ":JupynvimRunCell" Enter
+    wait_screen_gone OUT1 "$SCREEN_WAIT" "the run of c1"
+    nv_sync
+  fi
   k j; k Enter; k U; sleep 0.3
   save
   check "U after an output above moved the lines leaves the other cells alone" \
@@ -344,7 +354,7 @@ case_20() {
 case_21() {
   start
   k j; k j; k Enter; k A; type_text "  # one"; k Escape; k Escape
-  k '\'; k n; k C; sleep 0.6
+  k '\' n C; nv_sync; sleep 0.6
   k Enter; k u; sleep 0.5
   local shown; shown=$(screen | grep -c OUT1)
   k Escape
