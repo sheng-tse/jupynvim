@@ -58,8 +58,41 @@ struct KernelJson {
     metadata: serde_json::Value,
 }
 
+// Tests: the kernel dirs and conda prefixes discovery reads in place of the
+// host's, on the thread that set them (with_test_host), so a test sees the
+// machine it describes and not the one it runs on.
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST: std::cell::RefCell<Option<(Vec<PathBuf>, Vec<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with discovery reading `kernel_dirs` (kernelspec dirs, each
+/// holding `<name>/kernel.json`) and `conda` (env prefixes) on this thread,
+/// and nothing of the host's.
+#[cfg(test)]
+pub(crate) fn with_test_host<T>(kernel_dirs: Vec<PathBuf>, conda: Vec<PathBuf>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HOST.with(|t| *t.borrow_mut() = None);
+        }
+    }
+    TEST_HOST.with(|t| *t.borrow_mut() = Some((kernel_dirs, conda)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+fn test_host() -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    TEST_HOST.with(|t| t.borrow().clone())
+}
+
 /// Standard Jupyter kernelspec dirs in priority order.
 fn search_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some((dirs, _)) = test_host() {
+        return dirs;
+    }
     let mut dirs = Vec::new();
     if let Ok(s) = std::env::var("JUPYTER_PATH") {
         for p in s.split(':') {
@@ -139,6 +172,10 @@ fn conda_prefixes_from(home: Option<PathBuf>) -> Vec<PathBuf> {
 /// ~/.conda/environments.txt unless they've created envs with it.
 /// Kept separate from conda_prefixes_from so tests stay hermetic.
 fn conda_prefixes() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some((_, conda)) = test_host() {
+        return conda;
+    }
     let mut out = conda_prefixes_from(dirs::home_dir());
     let mut seen: std::collections::HashSet<PathBuf> = out.iter().cloned().collect();
     fn add(p: PathBuf, out: &mut Vec<PathBuf>, seen: &mut std::collections::HashSet<PathBuf>) {
@@ -302,8 +339,9 @@ fn disambiguated(
     base: &str,
     prefix: &std::path::Path,
     label: &str,
+    qualify: bool,
 ) -> (String, String) {
-    if !found.contains_key(base) {
+    if !qualify && !found.contains_key(base) {
         return (base.to_string(), label.to_string());
     }
     let mut lab = label.to_string();
@@ -340,6 +378,43 @@ fn disambiguated(
 /// not offered with an ipykernel install (nothing is pip-installed into an
 /// env Pixi manages): it is left out.
 fn add_conda_kernels(found: &mut HashMap<String, KernelSpec>, prefixes: &[PathBuf]) {
+    add_env_kernels(found, prefixes, false);
+}
+
+/// add_conda_kernels for the project-local envs of a notebook (`project`):
+/// each kernel is named `<name>-<label>` even when `<name>` is free and is
+/// marked as a project env's (is_project_env). A project env's Python is the
+/// auto-venv's (closest_project_python_kernel) or the one named exactly (a
+/// picker's choice saved in the notebook): it never answers to the plain
+/// `python3` every notebook names, nor to a name's or a language's fallback
+/// (choose_default), so a start with auto_venv off or with a kernel picked
+/// never runs it otherwise.
+fn add_project_kernels(found: &mut HashMap<String, KernelSpec>, prefixes: &[PathBuf]) {
+    add_env_kernels(found, prefixes, true);
+}
+
+/// Marks `spec` as a kernel of a notebook's project-local env.
+fn mark_project_env(spec: &mut KernelSpec) {
+    if !spec.metadata.is_object() {
+        spec.metadata = serde_json::json!({});
+    }
+    if let Some(m) = spec.metadata.as_object_mut() {
+        let j = m.entry("jupynvim").or_insert_with(|| serde_json::json!({}));
+        if !j.is_object() {
+            *j = serde_json::json!({});
+        }
+        if let Some(j) = j.as_object_mut() {
+            j.insert("project_env".into(), serde_json::Value::Bool(true));
+        }
+    }
+}
+
+/// Whether discovery found `spec` in a notebook's project-local env.
+pub fn is_project_env(spec: &KernelSpec) -> bool {
+    spec.metadata.pointer("/jupynvim/project_env").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn add_env_kernels(found: &mut HashMap<String, KernelSpec>, prefixes: &[PathBuf], project: bool) {
     // Dedupe against already-found kernels by resolved interpreter path, so a
     // registered spec and its conda twin don't both show.
     let mut known_argv0: std::collections::HashSet<String> =
@@ -355,7 +430,7 @@ fn add_conda_kernels(found: &mut HashMap<String, KernelSpec>, prefixes: &[PathBu
                 // (VSCode-style), so every env is selectable with zero setup.
                 // Not a Pixi env, which has its packages managed by Pixi.
                 if !is_pixi_env(prefix) {
-                    synthesize_env_kernel(found, prefix, &mut known_argv0);
+                    synthesize_env_kernel(found, prefix, &mut known_argv0, project);
                 }
                 continue;
             }
@@ -393,7 +468,7 @@ fn add_conda_kernels(found: &mut HashMap<String, KernelSpec>, prefixes: &[PathBu
                     continue; // same interpreter already listed
                 }
             }
-            let (key, lab) = disambiguated(found, &base, prefix, &label);
+            let (key, lab) = disambiguated(found, &base, prefix, &label, project);
             if !spec.display_name.contains(&lab) {
                 spec.display_name = format!("{} ({})", spec.display_name, lab);
             }
@@ -404,13 +479,16 @@ fn add_conda_kernels(found: &mut HashMap<String, KernelSpec>, prefixes: &[PathBu
             if let Some(a0) = spec.argv.first() {
                 known_argv0.insert(a0.clone());
             }
+            if project {
+                mark_project_env(&mut spec);
+            }
             found.insert(key, spec);
         }
         // kernels dir existed but yielded no python kernel (e.g. only an R
         // kernel registered): still offer the env's python via auto-install
         // (except a Pixi env, as above).
         if !added_python && !is_pixi_env(prefix) {
-            synthesize_env_kernel(found, prefix, &mut known_argv0);
+            synthesize_env_kernel(found, prefix, &mut known_argv0, project);
         }
     }
 }
@@ -428,6 +506,7 @@ fn synthesize_env_kernel(
     found: &mut HashMap<String, KernelSpec>,
     prefix: &std::path::Path,
     known_argv0: &mut std::collections::HashSet<String>,
+    project: bool,
 ) {
     let py = ["bin/python", "bin/python3"]
         .iter()
@@ -441,30 +520,31 @@ fn synthesize_env_kernel(
         return;
     }
     let label = env_label(prefix);
-    let (key, lab) = disambiguated(found, "python3", prefix, &label);
+    let (key, lab) = disambiguated(found, "python3", prefix, &label, project);
     known_argv0.insert(py.clone());
-    found.insert(
-        key.clone(),
-        KernelSpec {
-            name: key,
-            path: prefix.to_path_buf(),
-            argv: vec![
-                py,
-                "-m".to_string(),
-                "ipykernel_launcher".to_string(),
-                "-f".to_string(),
-                "{connection_file}".to_string(),
-            ],
-            display_name: format!("Python ({lab}) [installs ipykernel]"),
-            language: "python".to_string(),
-            interrupt_mode: None,
-            env: HashMap::new(),
-            metadata: serde_json::json!({
-                "jupynvim": { "ensure_ipykernel": true, "prefix": prefix.to_string_lossy() }
-            }),
-            broken: None,
-        },
-    );
+    let mut spec = KernelSpec {
+        name: key.clone(),
+        path: prefix.to_path_buf(),
+        argv: vec![
+            py,
+            "-m".to_string(),
+            "ipykernel_launcher".to_string(),
+            "-f".to_string(),
+            "{connection_file}".to_string(),
+        ],
+        display_name: format!("Python ({lab}) [installs ipykernel]"),
+        language: "python".to_string(),
+        interrupt_mode: None,
+        env: HashMap::new(),
+        metadata: serde_json::json!({
+            "jupynvim": { "ensure_ipykernel": true, "prefix": prefix.to_string_lossy() }
+        }),
+        broken: None,
+    };
+    if project {
+        mark_project_env(&mut spec);
+    }
+    found.insert(key, spec);
 }
 
 pub fn discover_all() -> Vec<KernelSpec> {
@@ -504,7 +584,7 @@ pub fn discover_for_dir(dir: Option<&std::path::Path>) -> Vec<KernelSpec> {
     // Project-local envs first (closest wins naming), then conda envs
     // (miniconda, anaconda, module-loaded system installs).
     if let Some(d) = dir {
-        add_conda_kernels(&mut found, &project_env_prefixes(d));
+        add_project_kernels(&mut found, &project_env_prefixes(d));
     }
     add_conda_kernels(&mut found, &conda_prefixes());
     let mut list: Vec<KernelSpec> = found.into_values().collect();
@@ -551,7 +631,10 @@ pub enum Choice {
 /// Each step takes the first spec that is not broken (its interpreter can be
 /// found). An exact match that is broken is passed over for the later steps
 /// and reported as `replaced` with the spec that took its place; when only
-/// broken specs matched, that is `NoneWorking`.
+/// broken specs matched, that is `NoneWorking`. A project env's Python
+/// (is_project_env) is taken by its exact name alone: steps 2 and 3 pass it
+/// over, so neither `python3` nor the language `python` reaches it (the
+/// auto-venv takes it when that is on, before any of this).
 pub fn choose_default(all: &[KernelSpec], name: &str, language: Option<&str>) -> Choice {
     fn note(seen: &mut Vec<(String, Broken)>, s: &KernelSpec) {
         if let Some(b) = &s.broken {
@@ -571,8 +654,9 @@ pub fn choose_default(all: &[KernelSpec], name: &str, language: Option<&str>) ->
             }
         }
     }
+    let fallback = |s: &&KernelSpec| !(is_project_env(s) && s.language.eq_ignore_ascii_case("python"));
     let prefix = format!("{name}-");
-    for s in all.iter().filter(|s| s.name.starts_with(&prefix)) {
+    for s in all.iter().filter(|s| s.name.starts_with(&prefix)).filter(fallback) {
         if s.broken.is_none() {
             return Choice::Found { spec: s.clone(), replaced };
         }
@@ -580,7 +664,7 @@ pub fn choose_default(all: &[KernelSpec], name: &str, language: Option<&str>) ->
     }
     if let Some(lang) = language {
         let lang = lang.to_lowercase();
-        for s in all.iter().filter(|s| s.language.to_lowercase() == lang) {
+        for s in all.iter().filter(|s| s.language.to_lowercase() == lang).filter(fallback) {
             if s.broken.is_none() {
                 return Choice::Found { spec: s.clone(), replaced };
             }
@@ -977,6 +1061,60 @@ mod tests {
         assert!(found.values().any(|s| s.display_name.contains("(myproj-.venv)")),
             "labels: {:?}", found.values().map(|s| s.display_name.clone()).collect::<Vec<_>>());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A project env's kernels are named apart from the plain names every
+    /// notebook uses and are marked, and a name or a language reaches a
+    /// project env's Python only when it names it exactly; a kernel of
+    /// another language in it is a kernel like any other. On a machine with
+    /// nothing else (the test host is empty) and on one with a conda env.
+    #[test]
+    fn a_project_envs_python_is_taken_by_its_name_alone() {
+        let root = std::env::temp_dir().join(format!("jvtest-projname-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nb_dir = root.join("myproj/notebooks");
+        fs::create_dir_all(&nb_dir).unwrap();
+        // a venv with no ipykernel (offered with an install) and one holding a Julia kernel
+        let bare = root.join("myproj/.venv");
+        fs::create_dir_all(bare.join("bin")).unwrap();
+        mk_exec(&bare.join("bin/python"), "");
+        let jenv = root.join("myproj/notebooks/env");
+        let julia = jenv.join("bin/julia");
+        fs::create_dir_all(jenv.join("share/jupyter/kernels/ijulia")).unwrap();
+        fs::create_dir_all(jenv.join("bin")).unwrap();
+        mk_exec(&julia, "");
+        fs::write(jenv.join("share/jupyter/kernels/ijulia/kernel.json"),
+            serde_json::json!({ "argv": [julia.to_string_lossy(), "kernel.jl", "{connection_file}"],
+                                "display_name": "Julia", "language": "julia" }).to_string()).unwrap();
+        let conda = root.join("conda/envs/base");
+        mk_env(&conda, "Python 3 (ipykernel)");
+        for (host, prefixes, plain) in [("nothing else", vec![], None), ("a conda env", vec![conda.clone()], Some(conda.join("bin/python")))] {
+            with_test_host(vec![], prefixes, || {
+                let listed = discover_for_dir(Some(&nb_dir));
+                let venv = listed.iter().find(|s| s.argv[0] == bare.join("bin/python").to_string_lossy())
+                    .unwrap_or_else(|| panic!("{host}: the venv is listed: {listed:?}"));
+                assert_eq!(venv.name, "python3-myproj-.venv", "{host}: named apart from python3");
+                assert!(is_project_env(venv), "{host}: marked");
+                let jk = listed.iter().find(|s| s.language == "julia").expect("the env's Julia kernel is listed");
+                assert!(jk.name != "ijulia" && is_project_env(jk), "{host}: {}", jk.name);
+                // python3 and the language python never reach the venv; its own name does
+                for (name, language) in [("python3", Some("python")), ("python3", None), ("jvtest-nope", Some("python"))] {
+                    match choose_default(&listed, name, language) {
+                        Choice::Found { spec, .. } => {
+                            assert_ne!(spec.argv[0], venv.argv[0], "{host}: {name} {language:?} took the project env");
+                            assert_eq!(Some(PathBuf::from(&spec.argv[0])), plain, "{host}: {name} {language:?}");
+                        }
+                        other => assert!(plain.is_none(), "{host}: {name} {language:?} gave {other:?}"),
+                    }
+                }
+                assert!(matches!(choose_default(&listed, &venv.name, Some("python")),
+                    Choice::Found { ref spec, .. } if spec.argv[0] == venv.argv[0]), "{host}: the picker's name starts it");
+                // the env's Julia kernel is a fallback by its language like any other
+                assert!(matches!(choose_default(&listed, "julia", Some("julia")),
+                    Choice::Found { ref spec, .. } if spec.language == "julia"), "{host}: the Julia kernel by language");
+            });
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

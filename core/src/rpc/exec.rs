@@ -2203,27 +2203,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A kernelspec registered in `dir` (a kernelspec dir, `<dir>/<name>/kernel.json`) that runs `py`. Its python.
+    fn registered_kernel(dir: &Path, name: &str, language: &str, py: &Path) -> String {
+        mk_exec(py);
+        let kdir = dir.join(name);
+        std::fs::create_dir_all(&kdir).unwrap();
+        let py = py.to_string_lossy().into_owned();
+        std::fs::write(
+            kdir.join("kernel.json"),
+            json!({
+                "argv": [py, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+                "display_name": name,
+                "language": language,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        py
+    }
+
     /// The env beside a notebook of another language is not its kernel, and
-    /// neither is any env when auto_venv is off or a kernel was picked.
+    /// neither is any env when auto_venv is off or a kernel was picked:
+    /// whatever else the machine has (here nothing, a registered python3, or
+    /// a conda env with ipykernel, the registry conda users have), a
+    /// Python notebook then gets that Python or none, never the project's.
     #[test]
     fn the_project_env_is_left_for_another_language_and_when_auto_venv_is_off() {
         let root = env_root("other");
         let dir = root.join("proj");
         let venv_py = mk_bare_env(&dir.join(".venv"));
+        let reg = root.join("registry");
+        let reg_py = registered_kernel(&reg, "python3", "python", &root.join("sys/bin/python"));
+        let conda = root.join("conda/envs/base");
+        let conda_py = mk_env_with_kernel(&conda, "python3", "python");
         let server = Server::new();
-        for (meta, params) in [
-            (json!({ "kernelspec": { "name": "julia-1.12", "display_name": "Julia", "language": "julia" } }), auto(None, true)),
-            (json!({ "kernelspec": { "name": "ir", "display_name": "R", "language": "R" } }), auto(None, true)),
-            (json!({ "kernelspec": { "name": "julia-1.12", "language": "" }, "language_info": { "name": "julia" } }), auto(None, true)),
-            (json!({ "kernelspec": { "name": "ir", "language": "plaintext" }, "language_info": { "name": "R" } }), auto(None, true)),
-            (json!({ "language_info": { "name": "plaintext" } }), auto(None, false)),
-            (json!({ "kernelspec": { "name": "python3", "language": "python3" } }), auto(None, false)),
-            (json!({ "language_info": { "name": "plaintext" } }), auto(Some("python3"), true)),
+        // (metadata, the start's params, whether the notebook is Python)
+        let cases = [
+            (json!({ "kernelspec": { "name": "julia-1.12", "display_name": "Julia", "language": "julia" } }), auto(None, true), false),
+            (json!({ "kernelspec": { "name": "ir", "display_name": "R", "language": "R" } }), auto(None, true), false),
+            (json!({ "kernelspec": { "name": "julia-1.12", "language": "" }, "language_info": { "name": "julia" } }), auto(None, true), false),
+            (json!({ "kernelspec": { "name": "ir", "language": "plaintext" }, "language_info": { "name": "R" } }), auto(None, true), false),
+            (json!({ "language_info": { "name": "plaintext" } }), auto(None, false), true),
+            (json!({ "kernelspec": { "name": "python3", "language": "python3" } }), auto(None, false), true),
+            (json!({ "language_info": { "name": "plaintext" } }), auto(Some("python3"), true), true),
+        ];
+        for (host, dirs, prefixes, python) in [
+            ("nothing else", vec![], vec![], None),
+            ("a registered python3", vec![reg.clone()], vec![], Some(reg_py.as_str())),
+            ("a conda env with ipykernel", vec![], vec![conda.clone()], Some(conda_py.as_str())),
         ] {
-            let session = session_in(&dir, meta.clone());
-            let got = started(&server, &session, &params);
-            assert_ne!(got.as_deref(), Some(venv_py.as_str()),
-                "metadata {meta}, auto_venv {}, kernel {:?}", params.auto_venv, params.kernel_name);
+            kernelspec::with_test_host(dirs, prefixes, || {
+                for (meta, params, is_python) in &cases {
+                    let session = session_in(&dir, meta.clone());
+                    let got = started(&server, &session, params);
+                    let what = format!("{host}: metadata {meta}, auto_venv {}, kernel {:?}", params.auto_venv, params.kernel_name);
+                    assert_ne!(got.as_deref(), Some(venv_py.as_str()), "{what}");
+                    assert_eq!(got.as_deref(), if *is_python { python } else { None }, "{what}");
+                }
+            });
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2260,24 +2297,32 @@ mod tests {
     /// A notebook whose kernel is not installed falls back to an installed
     /// kernel of its language, read the same way: "Python 3" is python, and
     /// an empty kernelspec.language is passed over for language_info.
+    ///
+    /// The machine has a registered Python kernel and the project env holds a
+    /// Julia one: a kernel registered in a project env is a kernel of its
+    /// language like any other (only the env's Python is the auto-venv's).
     #[test]
     fn a_missing_kernel_falls_back_by_the_language_the_editor_reads() {
         let root = env_root("fallback");
         let dir = root.join("proj");
         mk_env_with_kernel(&dir.join(".venv"), "jvtest-julia-kernel", "julia");
+        let reg = root.join("registry");
+        registered_kernel(&reg, "jvtest-python", "python", &root.join("sys/bin/python"));
         let server = Server::new();
-        for (meta, want) in [
-            (json!({ "kernelspec": { "name": "jvtest-no-such-kernel", "language": "Python 3" } }), "python"),
-            (json!({ "kernelspec": { "name": "jvtest-no-such-kernel", "language": "" },
-                     "language_info": { "name": "julia" } }), "julia"),
-        ] {
-            let session = session_in(&dir, meta.clone());
-            let got = server
-                .resolve_spec(&session, &auto(None, false))
-                .map(|r| r.spec.language.to_lowercase())
-                .map_err(|e| format!("{e:#}"));
-            assert_eq!(got.as_deref(), Ok(want), "metadata {meta}");
-        }
+        kernelspec::with_test_host(vec![reg.clone()], vec![], || {
+            for (meta, want) in [
+                (json!({ "kernelspec": { "name": "jvtest-no-such-kernel", "language": "Python 3" } }), "python"),
+                (json!({ "kernelspec": { "name": "jvtest-no-such-kernel", "language": "" },
+                         "language_info": { "name": "julia" } }), "julia"),
+            ] {
+                let session = session_in(&dir, meta.clone());
+                let got = server
+                    .resolve_spec(&session, &auto(None, false))
+                    .map(|r| r.spec.language.to_lowercase())
+                    .map_err(|e| format!("{e:#}"));
+                assert_eq!(got.as_deref(), Ok(want), "metadata {meta}");
+            }
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
