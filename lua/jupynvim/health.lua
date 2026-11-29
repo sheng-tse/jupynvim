@@ -488,6 +488,20 @@ function M._images(h)
     st.images, st.evictions))
 end
 
+-- The language servers' settings that can be wrong: the limit of the probe that asks a Julia or R notebook's
+-- kernel for its project and libraries (lsp/env.lua).
+function M._lsp(h)
+  h.start("jupynvim: language servers")
+  local EV = require("jupynvim.lsp.env")
+  local why = EV.timeout_problem()
+  if why then
+    h.warn(why, { "Set lsp_env_timeout_ms in setup() to a whole number of milliseconds of at least 1" })
+  else
+    h.ok(("the kernel's Julia or R is given %d ms to name its project and libraries (lsp_env_timeout_ms)")
+      :format(EV.timeout()))
+  end
+end
+
 function M.check()
   local h = vim.health
   local J = require("jupynvim")
@@ -536,6 +550,7 @@ function M.check()
   M._images(h)
   M._jit(h)
   M._web(h, J)
+  M._lsp(h)
 
   h.start("jupynvim: installing the prebuilt")
   local tag = want and ("v" .. want)

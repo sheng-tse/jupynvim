@@ -42,6 +42,8 @@
 --       machine is its host name, system, release and processor and its C
 --       library: a container and its host, which share the first four, are
 --       two machines
+--   P15 a probe that still runs when its Neovim quits is stopped with it, not
+--       left running on its own
 -- Run from the repo root through tests/lib/suite/test_env.sh.
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
 package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
@@ -1494,6 +1496,39 @@ do
 
   Probes._host, Probes._libc = real_host, real_libc
   Probes._reset_memory()
+end
+
+-- ── P15 a probe that still runs when its Neovim quits ───────────────────
+-- A Neovim of its own asks an interpreter that answers only after 30 s and quits
+-- at once. A process vim.system started outlives the Neovim that started it
+-- unless the plugin stops it: the probe must be gone right after the quit.
+
+do
+  local slow = WORK .. "/p15/pyw"
+  write(slow, "#!/bin/sh\nexec perl -e 'alarm 60; select(undef, undef, undef, 30)'\n", true)
+  local pidfile = WORK .. "/p15/pid"
+  local code = table.concat({
+    "vim.opt.runtimepath:prepend(" .. ("%q"):format(REPO) .. ")",
+    "package.path = " .. ("%q"):format(REPO .. "/lua/?.lua;" .. REPO .. "/lua/?/init.lua;") .. " .. package.path",
+    "local real = vim.system",
+    "local pid",
+    "vim.system = function(...) local o = real(...) pid = pid or o.pid return o end",
+    "require('jupynvim.backend.probes').site_paths(" .. ("%q"):format(slow) .. ", function() end)",
+    "local f = assert(io.open(" .. ("%q"):format(pidfile) .. ", 'w')) f:write(tostring(pid)) f:close()",
+    "vim.cmd('qa!')",
+  }, "\n")
+  local res = uncounted(function()
+    return real_system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "--cmd", "lua " .. code },
+      { text = true, env = { XDG_CACHE_HOME = WORK .. "/p15/cache" }, timeout = 60000 }):wait(60000)
+  end)
+  local pid = tonumber(slurp(pidfile) or "")
+  chk("P15 the Neovim of its own started the probe and quit", res.code == 0 and pid ~= nil,
+      vim.inspect({ res.code, pid, res.stderr }))
+  local function alive() return pid ~= nil and uv.kill(pid, 0) == 0 end
+  -- a killed probe is reaped by the process that inherits it, at once
+  local gone = pump(function() return not alive() end, 3000)
+  chk("P15 the probe is stopped with the Neovim that started it, not left to run", gone, "pid " .. tostring(pid))
+  if alive() then uv.kill(pid, "sigkill") end
 end
 
 -- the stand-ins are put back, the work folder is removed

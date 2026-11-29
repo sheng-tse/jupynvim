@@ -38,9 +38,9 @@
 -- server's root). It never blocks: the question is a call whose answer
 -- runs a callback, the probe is vim.system with a callback, and an answer is
 -- kept for EV.ttl_ms by (binary, flags, env, cwd). A probe that fails, or runs
--- past EV.timeout_ms, starts the server without the injection and logs one
--- warn line. A remote notebook has no injection: its kernel's files are on the
--- remote.
+-- past its limit (EV.timeout(): setup's lsp_env_timeout_ms, 10 s by default),
+-- starts the server without the injection and logs one warn line. A remote
+-- notebook has no injection: its kernel's files are on the remote.
 --
 -- No `julia/*` notification is ever sent to a server (LanguageServer.jl 6.x
 -- stops on one it does not know), so a change of project is a restart.
@@ -49,14 +49,56 @@ local Log = require("jupynvim.log")
 
 local EV = {}
 
--- A probe that takes longer is stopped and counts as failed.
-EV.timeout_ms = 10000
+-- A probe that takes longer than its limit is stopped and counts as failed. The
+-- limit is setup({ lsp_env_timeout_ms = N }), a whole number of milliseconds of
+-- at least 1 (a fraction is dropped), read when each probe starts. Any other
+-- value is refused as the plugin's other number options are: the default stays,
+-- and the plugin's log and :checkhealth jupynvim say why (EV.timeout_problem).
+EV.DEFAULT_TIMEOUT_MS = 10000
+-- (a spec sets this to stand in for the setting; nil reads the setting)
+EV.timeout_ms = nil
 -- How long an answer is kept. A kernel restarted a minute after Project.toml or
 -- the manifest changed asks again; the open's probe and the start of the kernel
 -- right after it share one.
 EV.ttl_ms = 30000
 
 local uv = vim.uv
+
+-- The setting as setup() left it, and why it is refused (nil when it is not).
+local function timeout_setting()
+  local J = package.loaded["jupynvim"]
+  local v
+  if type(J) == "table" and type(J.config) == "table" then v = J.config.lsp_env_timeout_ms end
+  if v == nil then return nil end
+  local n = tonumber(v)
+  if not n or n ~= n or n < 1 or n == math.huge then
+    return nil, ("lsp_env_timeout_ms = %s is not a positive number of milliseconds; the default, %d, is used")
+      :format(vim.inspect(v), EV.DEFAULT_TIMEOUT_MS)
+  end
+  return math.floor(n)
+end
+
+-- Why setup's lsp_env_timeout_ms is refused, or nil.
+function EV.timeout_problem()
+  local _, why = timeout_setting()
+  return why
+end
+
+-- The limit of the probe that starts now, in milliseconds. A refused setting is
+-- logged once for each value it is given.
+local warned_for
+function EV.timeout()
+  if EV.timeout_ms ~= nil then return EV.timeout_ms end
+  local ms, why = timeout_setting()
+  if why then
+    if warned_for ~= why then
+      warned_for = why
+      Log.warn("lsp env: " .. why)
+    end
+    return EV.DEFAULT_TIMEOUT_MS
+  end
+  return ms or EV.DEFAULT_TIMEOUT_MS
+end
 
 local function now_ms() return uv.hrtime() / 1e6 end
 local function basename(p) return type(p) == "string" and p:match("[^/]*$") or "" end
@@ -307,6 +349,24 @@ local function parse_r(out, env)
   return { kind = "r", home = home, ver = rows[2], paths = vim.list_slice(rows, 3), env = env }
 end
 
+-- The probes that run, by their cache key: a process vim.system started is not
+-- stopped when Neovim exits (one jobstart started is), and would go on past
+-- its limit, which only this Neovim enforced (a cold Julia for many seconds, a
+-- hung one for good). A Neovim that exits while probes run stops them with SIGKILL,
+-- as native.lua does its own probe. The autocmd is made with the first probe.
+local running = {}
+local leave_hooked = false
+local function hook_leave()
+  if leave_hooked then return end
+  leave_hooked = true
+  pcall(vim.api.nvim_create_autocmd, "VimLeavePre", {
+    group = vim.api.nvim_create_augroup("jupynvim_lsp_env_leave", { clear = true }),
+    callback = function()
+      for _, proc in pairs(running) do pcall(proc.kill, proc, "sigkill") end
+    end,
+  })
+end
+
 -- Runs one probe, `cmd` in `cwd` with `env`, and calls done(result, err) once, on the
 -- main loop. `key` is what the answer is kept by (for EV.ttl_ms, failures too: a
 -- probe that failed is not asked again within it), a run in flight is joined,
@@ -335,11 +395,15 @@ local function run_cached(key, cmd, cwd, env, parse, failed, done)
       if not ok then Log.error("lsp env: a probe callback failed: " .. tostring(e)) end
     end
   end
-  local ok, err = pcall(vim.system, cmd, { cwd = cwd, env = env, text = true, timeout = EV.timeout_ms },
+  -- (the exit callback runs on a later turn of the loop, after `box.proc` is set)
+  local box = {}
+  local limit = EV.timeout()
+  local ok, err = pcall(vim.system, cmd, { cwd = cwd, env = env, text = true, timeout = limit },
     function(res)
       vim.schedule(function()
+        if box.proc then running[box.proc] = nil end
         if res.signal ~= 0 or res.code ~= 0 then
-          local why = res.code == 124 and ("no answer in %d ms"):format(EV.timeout_ms)
+          local why = res.code == 124 and ("no answer in %d ms"):format(limit)
             or ("exit %s: %s"):format(tostring(res.code), vim.trim((res.stderr or ""):match("[^\n]*") or ""))
           return finish(nil, why)
         end
@@ -349,7 +413,11 @@ local function run_cached(key, cmd, cwd, env, parse, failed, done)
   if not ok then
     -- the tool is not there, or the folder is not
     vim.schedule(function() finish(nil, tostring(err)) end)
+    return
   end
+  box.proc = err
+  running[err] = err
+  hook_leave()
 end
 
 -- Runs the probe of one kernelspec and calls done(result, err) once, on the main loop.

@@ -374,6 +374,31 @@ end
 -- makes one client of a name per notebook, whatever order the attaches (the
 -- enable wrapper's pass, the kernel's, the open's) come in.
 local inflight = {}
+
+-- The clients the notebooks' starts made, by id. vim.lsp's exit handler stops
+-- the clients get_clients() gives, which leaves out one that has not finished
+-- its initialize: its server, started detached, would run on after Neovim (a
+-- server that never answered keeps running for good). At VimLeavePre such a
+-- client is stopped here, by force (its process is sent SIGTERM), as the
+-- probes are; one that is initialized is vim.lsp's to stop.
+local started = {}
+local leave_hooked = false
+local function track(id)
+  if type(id) ~= "number" then return end
+  started[id] = true
+  if leave_hooked then return end
+  leave_hooked = true
+  pcall(vim.api.nvim_create_autocmd, "VimLeavePre", {
+    group = vim.api.nvim_create_augroup("jupynvim_lsp_leave", { clear = true }),
+    callback = function()
+      for cid in pairs(started) do
+        local c = vim.lsp.get_client_by_id(cid)
+        if c and not c.initialized and not c:is_stopped() then pcall(c.stop, c, true) end
+      end
+    end,
+  })
+end
+
 local function release(buf, name, entry)
   local of = inflight[buf]
   if of and of[name] == entry then
@@ -680,6 +705,16 @@ function M.attach(buf, ft, py_path, extra_paths, only)
         return entry.py, entry.extra
       end
       local function start_with_log()
+        -- Neovim is leaving (v:exiting is set from VimLeavePre on): its own exit handler has stopped, or is
+        -- stopping, the clients it had, and a server started now would be one it never stops. The server's
+        -- process outlives Neovim (vim.lsp starts it detached), and one that never got its initialize, with no
+        -- process id of a client to watch, runs on for good. A start the root search or the kernel's probe let
+        -- through during the exit (another plugin's VimLeavePre that waits, as conform's and the tmux hooks'
+        -- do, runs the loop) starts nothing.
+        if vim.v.exiting ~= vim.NIL then
+          done()
+          return
+        end
         -- A client of this name is on the notebook already (another attach started it, or the user's own
         -- vim.lsp.start or the legacy framework's manager did while this start waited): it is the one, and
         -- it learns the interpreter. lsp.start would not reuse a client that is still starting.
@@ -695,6 +730,7 @@ function M.attach(buf, ft, py_path, extra_paths, only)
         if ft == "python" and kind then give_python(interpreter_now()) end
         local ok, res = pcall(lsp.start, cfg, opts)
         done()
+        if ok then track(res) end
         if ok and res and env_lang then
           local nb0 = require("jupynvim.notebook").get(buf)
           if nb0 then EV.started(nb0, res) end

@@ -85,6 +85,14 @@ M.config = {
   -- for a server that supports it). Name a server here only when it should
   -- stay off notebooks; it still attaches to ordinary files.
   lsp_blocklist = {},
+  -- How long, in milliseconds, a Julia or R notebook's language servers wait
+  -- for the kernel's own Julia or R to say which project and libraries the
+  -- kernel has (lsp/env.lua). A probe that runs longer is stopped and the
+  -- server starts without them (one warning in the log). Raise it where a first
+  -- start of Julia or R is slow, a network home or a cluster's module for
+  -- example. A number of at least 1, a fraction dropped; any other value is
+  -- refused: the default stays and :checkhealth jupynvim says why.
+  lsp_env_timeout_ms = 10000,
   -- Named remote profiles for :JupynvimOpenRemote. Each entry maps an alias
   -- (used as `alias:relative/path` in the command) to a connection spec.
   -- Example:

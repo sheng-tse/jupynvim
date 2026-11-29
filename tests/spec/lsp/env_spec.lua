@@ -45,6 +45,15 @@
 --   E4  a remote notebook gets no probe and no injection
 --   E5  a probe that fails or runs too long starts the server without
 --       injection and logs one warn line
+--   E9  a probe that still runs when its Neovim quits is stopped with it, not
+--       left running on its own
+--   E11 no server is started once Neovim is leaving, and a server the
+--       notebook started that has not answered its initialize is stopped with
+--       Neovim
+--   E10 setup's lsp_env_timeout_ms is the probe's limit (10000 by default): a
+--       Julia that answers after 10.5 s is used with 15000 and not with the
+--       default; a value that is not a positive number is refused (the default
+--       is used, the log and :checkhealth jupynvim say why)
 --   E8  the R server keeps its own packages (family F12): its R's .libPaths()
 --       under its own cmd_env and root lead R_LIBS and the kernel's libraries
 --       follow, only when the kernel runs the same R (home, version, platform);
@@ -321,7 +330,8 @@ local function reset()
   for _, c in ipairs(vim.lsp.get_clients()) do pcall(c.stop, c, true) end
   vim.wait(1500, function() return #vim.lsp.get_clients() == 0 end, 20)
   vim.env.HOME = HOME0
-  if EV then EV.timeout_ms, EV.ttl_ms = 10000, 30000; EV._reset() end
+  -- (timeout_ms nil: the probe's limit is setup's lsp_env_timeout_ms, 10000 by default; E5 sets one of its own)
+  if EV then EV.timeout_ms, EV.ttl_ms = nil, 30000; EV._reset() end
 end
 
 -- the backend answers list_kernels with `list` (an error string: that error) while fn runs, so a spec
@@ -1496,6 +1506,187 @@ section("E5 the probe runs too long", function()
   chk("E5 (time out) exactly one warn line", env_warns() - w0 == 1, tostring(env_warns() - w0))
 end)
 
+-- A Neovim of its own asks an R that answers only after 30 s (the probe of an R
+-- server's own R, EV.server_r) and quits at once. A process vim.system started
+-- outlives the Neovim that started it unless the plugin stops it: the probe must
+-- be gone right after the quit.
+section("E9 a probe that still runs when its Neovim quits is stopped with it", function()
+  local D = tmp .. "/e9"
+  local slow = D .. "/bin/R"
+  write(slow, "#!/bin/sh\nexec perl -e 'alarm 60; select(undef, undef, undef, 30)'\n")
+  vim.fn.setfperm(slow, "rwxr-xr-x")
+  local pidfile = D .. "/pid"
+  local code = table.concat({
+    "vim.opt.runtimepath:prepend(" .. ("%q"):format(ROOT) .. ")",
+    "package.path = " .. ("%q"):format(ROOT .. "/lua/?.lua;" .. ROOT .. "/lua/?/init.lua;") .. " .. package.path",
+    "local real = vim.system",
+    "local pid",
+    "vim.system = function(...) local o = real(...) pid = pid or o.pid return o end",
+    "require('jupynvim.lsp.env').server_r({ cmd = { " .. ("%q"):format(slow) .. " } }, "
+      .. ("%q"):format(D) .. ", function() end)",
+    "local f = assert(io.open(" .. ("%q"):format(pidfile) .. ", 'w')) f:write(tostring(pid)) f:close()",
+    "vim.cmd('qa!')",
+  }, "\n")
+  local res = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "--cmd", "lua " .. code },
+    { text = true, timeout = 60000 }):wait(60000)
+  local pid = tonumber(read(pidfile) or "")
+  chk("E9 the Neovim of its own started the probe and quit", res.code == 0 and pid ~= nil, dump({ res.code, pid, res.stderr }))
+  local function alive() return pid ~= nil and vim.uv.kill(pid, 0) == 0 end
+  -- a killed probe is reaped by the process that inherits it, at once
+  chk("E9 the probe is stopped with the Neovim that started it, not left to run",
+      poll_for(function() return not alive() end, 3000), "pid " .. tostring(pid))
+  if alive() then vim.uv.kill(pid, "sigkill") end
+end)
+
+-- lsp_env_timeout_ms, setup's limit of a probe, as setup() leaves it in J.config. A Julia that answers after 10.5 s:
+-- with the default (10000) its probe is stopped and gives nothing; with 15000 its answer is used. The limit is read
+-- when each probe starts, and what reaches vim.system is the limit (a fraction dropped). A value that is not a
+-- positive number is refused as the plugin's other number options are: the default is what a probe gets, the log
+-- says why once for each value, and :checkhealth jupynvim warns with the same reason.
+section("E10 lsp_env_timeout_ms reaches the probe, and a value that is not a positive number is refused", function()
+  reset()
+  local cfg0 = J.config.lsp_env_timeout_ms
+  local function limit_now() return EV.timeout and EV.timeout() or EV.timeout_ms end
+  local function problem() return EV.timeout_problem and EV.timeout_problem() or nil end
+  local function health(rec)
+    local H = require("jupynvim.health")
+    if not H._lsp then rec[#rec + 1] = "no language servers section"; return end
+    H._lsp({ start = function() end, ok = function(m) rec[#rec + 1] = "ok " .. m end,
+             warn = function(m) rec[#rec + 1] = "warn " .. m end, info = function() end })
+  end
+  chk("E10 the default in setup's config is 10000", cfg0 == 10000 and limit_now() == 10000, dump({ cfg0, limit_now() }))
+  local D = tmp .. "/e10"
+  local pa, pb = D .. "/pa", D .. "/pb"
+  project(pa)
+  project(pb)
+  julia_kernel("jnv-e10a", { "--project=" .. pa }, { JNV_PROBE_SLEEP = "10.5" })
+  julia_kernel("jnv-e10b", { "--project=" .. pb }, { JNV_PROBE_SLEEP = "10.5" })
+  -- (and one that answers at once, for the probes started under a refused value)
+  local pc = D .. "/pc"
+  project(pc)
+  julia_kernel("jnv-e10c", { "--project=" .. pc })
+  -- what each probe's vim.system is given, by the kernelspec's project (the open of a notebook may start its own
+  -- probe, which the explicit one below then joins: each project's every probe is counted)
+  local real_system, limits = vim.system, {}
+  vim.system = function(cmd, opts, on_exit)
+    if type(cmd) == "table" and type(cmd[1]) == "string" and cmd[1]:find("/julia$") and vim.tbl_contains(cmd, "-e") then
+      for _, a in ipairs(cmd) do
+        local proj = type(a) == "string" and a:match("^%-%-project=(.*)$")
+        if proj then limits[proj] = limits[proj] or {}; table.insert(limits[proj], opts and opts.timeout) end
+      end
+    end
+    return real_system(cmd, opts, on_exit)
+  end
+  local ok, err = pcall(function()
+    local ga, ea, gb, eb
+    -- A's probe starts with the default in place, B's once lsp_env_timeout_ms is 15000
+    local bufa = open(write_nb(D .. "/a/n.ipynb", "julia", "jnv-e10a"))
+    EV.probe(NB.get(bufa), "julia", function(res, e) ga, ea = res, e or false end)
+    poll_for(function() return limits[pa] ~= nil end, 8000)
+    J.config.lsp_env_timeout_ms = 15000
+    local bufb = open(write_nb(D .. "/b/n.ipynb", "julia", "jnv-e10b"))
+    EV.probe(NB.get(bufb), "julia", function(res, e) gb, eb = res, e or false end)
+    poll_for(function() return limits[pb] ~= nil end, 8000)
+    local t0 = vim.uv.hrtime()
+    poll_for(function() return (ga or ea ~= nil) and (gb or eb ~= nil) end, 25000)
+    local s = (vim.uv.hrtime() - t0) / 1e9
+    chk("E10 each probe got the limit of the moment it started (10000 for A, 15000 for B)",
+        eq(limits[pa], { 10000 }) and eq(limits[pb], { 15000 }), dump(limits))
+    chk("E10 with the default a Julia that answers after 10.5 s is stopped and gives nothing",
+        ga == nil and ea == "no answer in 10000 ms", dump({ ga, ea }))
+    chk("E10 with lsp_env_timeout_ms = 15000 its answer is used", gb and gb.project == pb, dump({ gb, eb, s }))
+    local bufc = open(write_nb(D .. "/c/n.ipynb", "julia", "jnv-e10c"))
+    -- what is accepted: a number, a numeric string (as the plugin's other number options take it), a fraction dropped
+    for _, c in ipairs({ { 30000, 30000 }, { "20000", 20000 }, { 1500.7, 1500 }, { 1, 1 } }) do
+      J.config.lsp_env_timeout_ms = c[1]
+      chk(("E10 lsp_env_timeout_ms = %s gives a limit of %d ms"):format(vim.inspect(c[1]), c[2]),
+          limit_now() == c[2] and problem() == nil, dump({ limit_now(), problem() }))
+    end
+    -- what is refused
+    for _, v in ipairs({ 0, -5, 0.5, "abc", "", false, true, {}, 0 / 0, math.huge }) do
+      J.config.lsp_env_timeout_ms = v
+      local w0 = env_warns()
+      local first, second = limit_now(), limit_now()
+      local why = problem() or ""
+      local warns = {}
+      health(warns)
+      local label = ("E10 lsp_env_timeout_ms = %s is refused"):format(vim.inspect(v))
+      chk(label .. ": the probe gets the default, 10000", first == 10000 and second == 10000, dump({ first, second }))
+      chk(label .. ": the reason names the option and the default",
+          why:find("lsp_env_timeout_ms = ", 1, true) ~= nil and why:find("not a positive number", 1, true) ~= nil
+            and why:find("10000", 1, true) ~= nil, why)
+      vim.wait(200)
+      chk(label .. ": the log says it once", env_warns() - w0 == 1, tostring(env_warns() - w0))
+      chk(label .. ": :checkhealth jupynvim warns with that reason", #warns == 1 and warns[1] == "warn " .. why, dump(warns))
+      -- and a probe started now is given the default
+      limits[pc] = nil
+      local got
+      EV._reset()
+      EV.probe(NB.get(bufc), "julia", function(res, e) got = res or e or false end)
+      poll_for(function() return got ~= nil end, 8000)
+      chk(label .. ": a probe started now gets 10000, and answers", eq(limits[pc], { 10000 }) and type(got) == "table"
+          and got.project == pc, dump({ limits[pc], got }))
+      EV._reset()
+    end
+    J.config.lsp_env_timeout_ms = cfg0
+    local oks = {}
+    health(oks)
+    chk("E10 with the default :checkhealth jupynvim says the limit", #oks == 1 and oks[1]:find("^ok ") ~= nil
+        and oks[1]:find("10000 ms", 1, true) ~= nil, dump(oks))
+  end)
+  vim.system = real_system
+  J.config.lsp_env_timeout_ms = cfg0
+  if not ok then error(err, 0) end
+end)
+
+-- A Neovim of its own opens a Julia notebook whose server waits for the kernel's probe (its Julia answers after
+-- 1.5 s) and quits at once, with a VimLeavePre of another plugin's that waits (as conform's does; jupynvim's own tmux
+-- hooks wait too), which runs the loop after vim.lsp's exit handler has stopped every client it had. The probe's
+-- answer then comes inside the exit: the start it lets through must start nothing, since a server started then is
+-- one vim.lsp never stops, its process detached and never told the client's process id (a pyright-langserver of
+-- the fast-open screen was left so on CI). The server is a stand-in that notes its pid and never answers. The
+-- control: the same Neovim quitting after the probe answered starts the server, which is stopped at the exit: a
+-- client that has not finished its initialize is one vim.lsp's exit handler leaves out (get_clients() skips it).
+section("E11 no server is started once Neovim is leaving, and one started before is stopped with it", function()
+  local D = tmp .. "/e11"
+  local proj = D .. "/proj"
+  project(proj)
+  julia_kernel("jnv-e11", { "--project=" .. proj }, { JNV_PROBE_SLEEP = "1.5" })
+  local nbpath = write_nb(D .. "/nb/n.ipynb", "julia", "jnv-e11")
+  local function run(label, quit_ms)
+    local pidfile = D .. "/" .. label .. ".pid"
+    local standin = D .. "/" .. label .. "-server"
+    write(standin, "#!/bin/sh\necho $$ > '" .. pidfile .. "'\nexec perl -e 'alarm 30; sleep 30'\n")
+    vim.fn.setfperm(standin, "rwxr-xr-x")
+    local code = table.concat({
+      "vim.opt.runtimepath:prepend(" .. ("%q"):format(ROOT) .. ")",
+      "package.path = " .. ("%q"):format(ROOT .. "/lua/?.lua;" .. ROOT .. "/lua/?/init.lua;") .. " .. package.path",
+      "require('jupynvim').setup({ log_level = 'warn', auto_install = false, auto_venv = false })",
+      "vim.lsp.config('jnv_e11', { cmd = { " .. ("%q"):format(standin) .. " }, filetypes = { 'julia' }, root_dir = "
+        .. ("%q"):format(D .. "/nb") .. " })",
+      "vim.lsp.enable('jnv_e11')",
+      "vim.cmd('edit ' .. vim.fn.fnameescape(" .. ("%q"):format(nbpath) .. "))",
+      "vim.api.nvim_create_autocmd('VimLeavePre', { callback = function() vim.wait(4000, function() return false end, 20) end })",
+      "vim.defer_fn(function() vim.cmd('qa!') end, " .. quit_ms .. ")",
+    }, "\n")
+    local res = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-c", "lua " .. code },
+      { text = true, timeout = 60000, env = { JNV_PROBE_TAG = label } }):wait(60000)
+    local pid = tonumber(read(pidfile) or "")
+    local function alive() return pid ~= nil and vim.uv.kill(pid, 0) == 0 end
+    local gone = poll_for(function() return not alive() end, 3000)
+    if alive() then vim.uv.kill(pid, "sigkill") end
+    return res, pid, gone
+  end
+  local res, pid = run("quit", 300)
+  chk("E11 the Neovim that quits while the probe runs exits", res.code == 0, dump({ res.code, res.stderr }))
+  chk("E11 the start the probe's answer lets through during the exit starts no server", pid == nil, "pid " .. tostring(pid))
+  local res2, pid2, gone2 = run("control", 4000)
+  chk("E11 control: the Neovim that quits after the probe answered exits", res2.code == 0, dump({ res2.code, res2.stderr }))
+  chk("E11 control: its server was started", pid2 ~= nil, "no pid")
+  chk("E11 control: and it is stopped with the Neovim (it never answered its initialize, so vim.lsp's own exit handler "
+      .. "passes it over)", gone2, "pid " .. tostring(pid2))
+end)
+
 section("E5 no kernelspec, an error from the backend, and a tool that is not there", function()
   reset()
   local D = tmp .. "/e5c"
@@ -2046,12 +2237,20 @@ section("E7 the start key, the restart keys, the API, the picker and a recovery 
     counter.take()
     calls = {}
     local function running() return nb.kernel_started == true and nb.kernel_starting == nil end
+    -- the kernel that `trigger` brings is up: its start's reply reached the language layer (a call with the
+    -- kernel's argv) and the notebook runs it. Not `running()` alone: the kernel of the member before still runs
+    -- when a trigger first waits on the backend (the picker lists the kernelspecs first, and its stop and start
+    -- come after the answer: 2 s and more on a 3-vCPU CI VM), so the kernel up then is the old one.
+    local function landed()
+      for _, call in ipairs(calls) do if call.argv then return running() end end
+      return false
+    end
     -- a member: `trigger` makes a kernel come up, `py` is the interpreter the kernel it brings runs
     local function member(label, trigger, py, expect_calls, ready)
       calls = {}
       counter.take()
       trigger()
-      chk("E7 " .. label .. ": a kernel is up", poll_for(ready or running, 90000), dump({ nb.kernel_started, nb.kernel_starting, nb.kernel_error }))
+      chk("E7 " .. label .. ": a kernel is up", poll_for(ready or landed, 90000), dump({ nb.kernel_started, nb.kernel_starting, nb.kernel_error }))
       vim.wait(2000)
       local n_block, where = counter.take()
       chk("E7 " .. label .. ": no process ran on the main loop", n_block == 0, where)

@@ -389,8 +389,27 @@ local function site_valid(exe, e)
   return true
 end
 
--- the probes under way, by interpreter: [exe] = { cbs = {...} }
+-- the probes under way, by interpreter: [exe] = { cbs = {...}, proc = <vim.system object> }
 local inflight = {}
+
+-- A process vim.system started is not stopped when Neovim exits (one jobstart
+-- started is): it would go on running, past its timeout, which only this Neovim
+-- enforced, and for good when it hangs. So a Neovim that exits while probes run
+-- stops them with SIGKILL, as native.lua does its own probe. The autocmd is made
+-- with the first probe.
+local leave_hooked = false
+local function hook_leave()
+  if leave_hooked then return end
+  leave_hooked = true
+  pcall(vim.api.nvim_create_autocmd, "VimLeavePre", {
+    group = vim.api.nvim_create_augroup("jupynvim_probes_leave", { clear = true }),
+    callback = function()
+      for _, fl in pairs(inflight) do
+        if fl.proc then pcall(fl.proc.kill, fl.proc, "sigkill") end
+      end
+    end,
+  })
+end
 
 local function call_all(cbs, paths, hit)
   for _, f in ipairs(cbs) do
@@ -490,10 +509,15 @@ function M.site_paths(py, cb)
   local pre = { lst = sig_of(M._lstat, exe), st = sig_of(M._stat, exe), env = env_sig(), watch = {} }
   for _, p in ipairs(config_candidates(exe)) do pre.watch[#pre.watch + 1] = { p, sig_of(M._stat, p) } end
   M.stats.probes = M.stats.probes + 1
-  local started = pcall(vim.system, { exe, "-c", PROBE }, { text = true, timeout = M.PROBE_TIMEOUT_MS }, function(res)
+  local started, proc = pcall(vim.system, { exe, "-c", PROBE }, { text = true, timeout = M.PROBE_TIMEOUT_MS }, function(res)
     vim.schedule(function() finish(exe, fl, pre, res) end)
   end)
-  if not started then vim.schedule(function() finish(exe, fl, pre, nil) end) end
+  if started then
+    fl.proc = proc
+    hook_leave()
+  else
+    vim.schedule(function() finish(exe, fl, pre, nil) end)
+  end
 end
 
 -- ── the version of a core binary ────────────────────────────────────────

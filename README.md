@@ -1292,6 +1292,15 @@ require("jupynvim").setup({
   -- to your source files).
   lsp_blocklist = {},
 
+  -- How long, in milliseconds, a Julia or R notebook's language servers
+  -- wait for the kernel's own Julia or R to name its project and libraries.
+  -- A probe that runs longer is stopped and the server starts without them
+  -- (one warning in the log). Raise it where a first start of Julia or R is
+  -- slow (a network home, a cluster's module). A number of at least 1, a
+  -- fraction dropped; any other value is refused: the default stays and
+  -- :checkhealth jupynvim says why.
+  lsp_env_timeout_ms = 10000,
+
   -- Restore animated (smooth) scrolling inside notebook buffers. Off by
   -- default so cell navigation is one-shot and frames stay aligned. Set true
   -- if you use snacks.scroll and want it back in notebooks.
