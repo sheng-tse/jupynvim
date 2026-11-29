@@ -21,7 +21,9 @@
 # about 25 KB/s (several frames take seconds), in a private tmux pane whose window-style is dark (tmux
 # answers an OSC 11 query from it). The notebook holds one animated gif in
 # view. The test types :set background=light once the gif plays and watches
-# the next seconds: 'background' must stay light, Neovim's handler must have
+# until the palette's question is answered and the gif has gone on after it
+# (at most 120 s each; the link is slower on a busy host than its rate says):
+# 'background' must stay light, Neovim's handler must have
 # been given none of the palette's answers (the options log shows the one
 # change), the palette must have asked and been answered, some frame's status
 # answer must have come before the question's own answer (the precondition),
@@ -138,14 +140,32 @@ function _G.__ready()
     end
   end
 end
+local before_answers, at_answer
 function _G.__state(tag)
   local info = P.info()
+  if tag == "before" then before_answers = P._stats.answers end
   put("snap", string.format("%s background=%s handler=%d queries=%d answers=%d forwarded=%d fallbacks=%d frames=%d marks=%d\n",
     tag, vim.o.background, #vim.api.nvim_get_autocmds({ group = "nvim.tty", event = "TermResponse" }),
     P._stats.queries, P._stats.answers, P._stats.forwarded, P._stats.fallbacks, I._frames_sent or 0, I._marks_got or 0))
 end
 local timer = vim.uv.new_timer()
 timer:start(100, 100, vim.schedule_wrap(function() pcall(_G.__ready) end))
+-- what the case waits for after the user's change, read from the editor and not from the clock: the palette's answer
+-- to the question the change asked (answered), then the gif going on after it (played: a frame sent since, and more
+-- than 5 in all). How long they take is the link's
+local function mark(name) local f = io.open(D .. "/" .. name, "w"); f:write("1"); f:close() end
+local watch = vim.uv.new_timer()
+watch:start(50, 50, vim.schedule_wrap(function()
+  if not before_answers then return end
+  if not at_answer and P._stats.answers > before_answers then
+    at_answer = I._frames_sent or 0
+    mark("answered")
+  end
+  if at_answer and (I._frames_sent or 0) > math.max(5, at_answer) then
+    mark("played")
+    watch:stop()
+  end
+end))
 local f = io.open(D .. "/pid", "w"); f:write(tostring(vim.fn.getpid())); f:close()
 LUA
 
@@ -246,7 +266,10 @@ stpal_nvim_0115_dir() {
 
 q() { printf %q "$1"; }
 # run NAME NOTEBOOK: nvim behind the relay (25 KB/s) in a dark pane; the gif plays; :set background=light,
-# then 12 s of watching
+# then the watching: until the palette's question is answered and the gif has gone on after it. The relay's rate is
+# the most it passes: on a busy host it passes less (a GitHub runner's 3 CPUs brought the question's answer 13 s
+# after the change, the same on 4 efficiency cores of this machine kept busy), so a fixed time of watching ended
+# before the answer came. Each wait is at most 120 s, the hang guard of the slow cases
 run() {
   local name="$1" nb="$2" P="$WORK/$1" S="jupy_stpal_$1_$$"
   mkdir -p "$P"
@@ -267,7 +290,8 @@ SH
   tmux send-keys -t "=$S:" ":lua __state('before')" Enter
   sleep 2
   tmux send-keys -t "=$S:" ":set background=light" Enter
-  sleep 12
+  jnv_wait_file_eq "$P/answered" 1 120 || echo "  $name: the palette's question was not answered within 120 s"
+  jnv_wait_file_eq "$P/played" 1 120 || { echo "never" >> "$P/never"; echo "  $name: the gif did not go on within 120 s of the answer"; }
   tmux send-keys -t "=$S:" ":lua __state('after')" Enter
   sleep 3
   tmux send-keys -t "=$S:" Escape ":qa!" Enter

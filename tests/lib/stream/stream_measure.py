@@ -814,6 +814,18 @@ def self_test():
         stream_sampler.ps_children = real_ps
     check("H9b the process tree from one ps: a failed ps keeps the set, an answer adds the descendants",
           ps_failed == {1, 9} and ps_found == {1, 2, 3, 9}, "%r %r" % (ps_failed, ps_found))
+    # H9d the schedule: a round on time keeps it, one a little late too, and one that ran late (the sampler
+    # waited for a CPU) moves the next round to a whole round after it, never at once: a round taken at once
+    # covered under a millisecond, with no CPU tick in it and so no idle share (the H9c failure on a busy host)
+    rs = stream_sampler.ROUND_S
+    on_time = stream_sampler.next_round(10.0, 10.0)
+    a_bit = stream_sampler.next_round(10.0, 10.0 + rs * 0.4)
+    stalled = stream_sampler.next_round(10.0, 10.0 + rs * 3.2)
+    check("H9d the sampler's schedule: on time and a little late it keeps its rounds, after a stall the next "
+          "round is a whole round later, so no round covers less than half a round",
+          abs(on_time - (10.0 + rs)) < 1e-9 and abs(a_bit - (10.0 + rs)) < 1e-9
+          and abs(stalled - (10.0 + rs * 4.2)) < 1e-9,
+          "%r %r %r (round %r)" % (on_time, a_bit, stalled, rs))
     # the sampler itself, for a few rounds, following this process: it finds
     # its own process as this one's child (the live look at the tree), and
     # every round has the host's idle share where the platform tells it

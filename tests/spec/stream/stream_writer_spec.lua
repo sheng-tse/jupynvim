@@ -1238,10 +1238,14 @@ do
       pk ~= nil and hidden_n == 0 and shown_n > 0, ("hidden %d frames, in view %d"):format(hidden_n, shown_n))
     Image.pause_animations()
 
-    -- the cost of the probe for a cell in view
+    -- the cost of the probe for a cell in view (a time: beside other sections of a parallel suite one over its limit is
+    -- not judged but deferred to the suite's run of this spec alone, where the same limit decides; the ubuntu runner
+    -- read 173 us beside the other runs of image_beside_spec.sh and 17 us in this spec's own section:
+    -- tests/lib/outputs/timed_beside.lua)
     anchor_at(anc_k, 10)
     local us, why = cost_us(2000, function() seen(keys[3]) end)
-    chk(("M8 the probe of a cell in view costs under 100 us (%.1f us%s)"):format(us, why), us < 100)
+    require("timed_beside").check(chk, ("M8 the probe of a cell in view costs under 100 us (%.1f us%s)"):format(us, why),
+      us < 100, "over its limit of 100 us")
 
     -- A floating window with a top border: getwininfo().winrow is the
     -- border's row but screenpos() gives text rows, so the window's first

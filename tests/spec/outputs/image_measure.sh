@@ -38,8 +38,11 @@
 #                    clean (at most 5 % of the window plus 0.2 ms on the efficiency cores, at least 80 % of the
 #                    attempt's highest cold-open clock): at least nine of each kind, with more alternating pairs up
 #                    to 27; fewer is undecided and the attempt runs again; the limit is unchanged. The rule's own
-#                    check (image_measure.py open-rule-check, made-up sessions) runs first. Every figure is judged,
-#                    each a median ratio at most 1.10: to the first render (the notebook on the screen) and to the
+#                    check (image_measure.py open-rule-check, made-up sessions) runs first, then three readings of
+#                    what fresh memory costs this machine against warm memory (image_measure.lua M.fresh_memory).
+#                    Every figure is judged, each a median ratio at most 1.10 (on this Mac; where fresh memory costs
+#                    more against warm memory than here, the margin over 1 grows by as much: image_measure.py
+#                    open_limit, never narrower): to the first render (the notebook on the screen) and to the
 #                    last of the open, from the start of the session, from the read of the file and from the :edit. The
 #                    backend's pipe is read the way the editor reads it, and the editor's reader is linear (the Lua
 #                    reader of lua/jupynvim/rpc.lua joins the reads of a message once, and the library's reader takes
@@ -528,6 +531,15 @@ case_5() {
   local n
   # the session rule's own check first: made-up sessions through open-report (image_measure.py open-rule-check)
   IMPY open-rule-check || { fail_later "image_measure open_time: the session rule's own check failed (lines above)"; return 0; }
+  # what fresh memory costs this machine against warm memory, in three new editors (image_measure.lua M.fresh_memory):
+  # open-report holds the figures' margin over 1 at it (image_measure.py open_limit; this Mac's limit is 1.10 exactly)
+  local i
+  rm -f "$WORK"/fresh_memory_*.json
+  for i in 1 2 3; do
+    IM_CASE=fresh_memory IM_OUT="$WORK/fresh_memory_$i.json" \
+      perl -e 'alarm 60; exec @ARGV' nvim --headless -u NONE -c "luafile $IMLIB/image_measure.lua" > /dev/null 2>&1 \
+      || { fail_later "image_measure open_time: the fresh memory reading $i did not run"; return 0; }
+  done
   for n in $IM_OPEN_COUNTS; do
     IMPY nb-open "$WORK/nb_plots_$n.ipynb" "$IMG" "$n" plots a && IMPY nb-open "$WORK/nb_text_$n.ipynb" "$IMG" "$n" text a \
       && IMPY nb-open "$WORK/nb_plots_${n}_e.ipynb" "$IMG" "$n" plots e && IMPY nb-open "$WORK/nb_text_${n}_e.ipynb" "$IMG" "$n" text e \
@@ -694,8 +706,14 @@ im_swap_attempt() {
   nv_sync || return 1
   im_mark_async "$name" s0
   start=$SECONDS
+  # Six scroll keys every 0.1 s: a held key's pace (60 a second, twice a usual key repeat), which keeps the editor
+  # redrawing with no pause of 150 ms. Sent with no pause at all, the keys come as fast as this machine starts tmux
+  # clients: about 2000 a second in an Ubuntu container, more than the editor takes, which then works off a backlog
+  # of typed keys for 13 to 15 s, and while keys wait Neovim (0.11.5 and 0.12.6 alike) draws none of the highlight
+  # changes a timer makes: the GIF read 0 and 1 frame changes there, and 72 and 73 of 72.5 paced.
   while [ $((SECONDS - start)) -lt 6 ]; do
     tmux send-keys -t "$S" C-e C-e C-e C-y C-y C-y
+    sleep 0.1
   done
   im_mark_async "$name" s1
   jnv_wait_file_eq "$WORK/ctl_$name.ack" s1 40 || fail_later "image_measure $name: the relay did not acknowledge mark s1"
@@ -728,7 +746,7 @@ run_names() {
     esac
     args+=("$a")
   done
-  run_cases "${args[@]}"
+  run_cases ${args[@]+"${args[@]}"}
 }
 
 run_names "$@"

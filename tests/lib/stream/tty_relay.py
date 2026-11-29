@@ -45,6 +45,12 @@ confirmed (OK), so the program has a medium at once instead of waiting
 timeout means text mode); a question that asks for no answer (q=2) gets none. As a
 terminal's answers do, they come in order: an answer waits behind the answer to an
 XTVERSION request the terminal was sent before the question (at most 0.5 s).
+With --pace-log FILE the relay writes one line there when it ends, the pace it
+kept: "pace full=N bytes=B s=S read=R delay_ms=D", N the reads that took a whole
+--read (output was waiting: the link was full), B their bytes and S the seconds the
+relay took for them (from the read before each to it, its waits for output left
+out), so S / B is the seconds a byte took on this host in this run, against the set
+D / R: a busy host makes the relay's sleeps and its own work longer.
 With --drop-xtversion the terminal's answers to an
 XTVERSION request (ESC P > | name ESC \\) never reach the program, standing
 in for a terminal that answers status requests but not that (tmux before 3.2,
@@ -82,6 +88,8 @@ ap.add_argument("--confirm-direct", action="store_true",
                 help="answer the program's a=q questions: t=s and t=t refused, t=d confirmed")
 ap.add_argument("--out-rate", type=float, default=0.0,
                 help="KB/s: read the program's output at once and pass it on at this rate")
+ap.add_argument("--pace-log", default="",
+                help="write one line here at the end: the pace the relay kept (see the top of this file)")
 ap.add_argument("cmd", nargs=argparse.REMAINDER)
 a = ap.parse_args()
 cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
@@ -267,6 +275,8 @@ def pass_out(final=False):
         if not final:
             return
         time.sleep(0.005)
+# --pace-log: the whole reads, their bytes and seconds; the read before; the seconds waited for output since
+pace_full, pace_bytes, pace_s, pace_prev, pace_wait = 0, 0, 0.0, None, 0.0
 old = termios.tcgetattr(0)
 tty.setraw(0)
 try:
@@ -287,10 +297,13 @@ try:
             wait = w if wait is None else min(wait, w)
         if out or confirm_q:
             wait = 0.005 if wait is None else min(wait, 0.005)
+        t_sel = time.monotonic()
         try:
             r, _, _ = select.select([0, master], [], [], wait)
         except InterruptedError:
+            pace_wait += time.monotonic() - t_sel
             continue
+        pace_wait += time.monotonic() - t_sel
         if 0 in r:
             d = os.read(0, 4096)
             if not d:
@@ -318,6 +331,11 @@ try:
             if rate > 0:
                 out += d
                 continue
+            t_read = time.monotonic()
+            if pace_prev is not None and len(d) == a.read:
+                pace_full, pace_bytes = pace_full + 1, pace_bytes + len(d)
+                pace_s += max(0.0, t_read - pace_prev - pace_wait)
+            pace_prev, pace_wait = t_read, 0.0
             watch_out(d)
             watch_marker(d)
             v = memoryview(d)
@@ -335,6 +353,13 @@ finally:
         pass_out(final=True)
     except OSError:
         pass
+    if a.pace_log:
+        try:
+            with open(a.pace_log, "a") as fh:
+                fh.write("pace full=%d bytes=%d s=%.6f read=%d delay_ms=%g\n"
+                         % (pace_full, pace_bytes, pace_s, a.read, a.delay_ms))
+        except OSError:
+            pass
     termios.tcsetattr(0, termios.TCSADRAIN, old)
     try:
         os.kill(pid, signal.SIGTERM)

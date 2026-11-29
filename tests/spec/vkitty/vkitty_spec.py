@@ -1069,6 +1069,19 @@ def _ms(seconds):
     return "%d ms" % round(seconds * 1000)
 
 
+def _scaled_text(limit, more=""):
+    """How a rate limit held at this machine's speed reads in a note: '2.5 MB/s' on a machine as
+    fast as the one it was set on or faster, '1.2 MB/s (2.5 MB/s at this machine's speed 0.48)' on a
+    slower one; `more` goes in the brackets too."""
+    from vkitty import perfclock as pc
+    sp = pc.speed()
+    extra = [more] if more else []
+    if sp < 1:
+        extra.insert(0, "%s at this machine's speed %.2f" % (_mb_s(limit), sp))
+    text = _mb_s(pc.scaled(limit))
+    return "%s (%s)" % (text, "; ".join(extra)) if extra else text
+
+
 def _ms3(millis):
     return "%.2f ms" % millis
 
@@ -1097,15 +1110,17 @@ def _perf_tokens():
     cuts = chunked[PRINT] - whole[PRINT]
     check(0 <= cuts < len(samples), "the chunked feed has %d more text tokens than the whole one "
           "(at most one per piece boundary, %d)" % (cuts, len(samples) - 1))
-    tui_note = _perf_limit("perf/tokens", pc.rate_verdict(samples, 10e6), "TUI", _mb_s,
-                           "10 MB/s (budget 20)")
+    # the limits are held at this machine's speed (perfclock.scaled: a slower CPU gets the share of
+    # them its speed gives, a faster one keeps them)
+    tui_note = _perf_limit("perf/tokens", pc.rate_verdict(samples, pc.scaled(10e6)), "TUI", _mb_s,
+                           _scaled_text(10e6, "budget 20"))
 
     chunk = b"Q" * 4096
     body = b"".join(apc(b"Ga=t,f=100,m=1;" + chunk) for _ in range(8000))
     check(len(body) >= 32 * mb, "APC stream is too small")
     samples = _timed_pieces(Tokenizer(count_whole).feed, body, 1000000, offsets=True)
-    apc_note = _perf_limit("perf/tokens", pc.rate_verdict(samples, 150e6), "APC", _mb_s,
-                           "150 MB/s (budget 300)")
+    apc_note = _perf_limit("perf/tokens", pc.rate_verdict(samples, pc.scaled(150e6)), "APC", _mb_s,
+                           _scaled_text(150e6, "budget 300"))
     return "%s over %d MB; %s over %d MB" % (tui_note, len(tui) // mb, apc_note,
                                               len(body) // mb)
 
@@ -3282,13 +3297,14 @@ def _perf_replay_text():
     stream = _tui_stream(8 * mb, 7)
     t = Terminal(160, 50)
     samples = _timed_pieces(t.feed, stream)
-    none_note = _perf_limit("perf/replay_text", pc.rate_verdict(samples, 2.5e6),
-                            "replay of 8 MB under hop none", _mb_s, "2.5 MB/s")
+    # (held at this machine's speed, as perf/tokens is)
+    none_note = _perf_limit("perf/replay_text", pc.rate_verdict(samples, pc.scaled(2.5e6)),
+                            "replay of 8 MB under hop none", _mb_s, _scaled_text(2.5e6))
     # the same model behind tmux (hop tmux, the UTF-8 rule included) on the first 4 MB
     tmux_term = Terminal(160, 50, hop=HOP_TMUX)
     samples = _timed_pieces(tmux_term.feed, stream[:4 * mb])
-    tmux_note = _perf_limit("perf/replay_text", pc.rate_verdict(samples, 2.5e6),
-                            "replay of 4 MB under hop tmux", _mb_s, "2.5 MB/s")
+    tmux_note = _perf_limit("perf/replay_text", pc.rate_verdict(samples, pc.scaled(2.5e6)),
+                            "replay of 4 MB under hop tmux", _mb_s, _scaled_text(2.5e6))
     return "%s; %s" % (none_note, tmux_note)
 
 
@@ -10780,6 +10796,31 @@ def _perfclock_verdicts():
         eq((sampler.known, sampler.clean()), (known, clean), "ProcSampler with " + why)
     eq(pc.ProcSampler().clean(), True, "a sampler that followed nothing is clean")
     return "rate, median and tries verdicts, retry counts, classify and ProcSampler.clean"
+
+
+@case("perfclock", "scaled")
+def _perfclock_scaled():
+    """A rate limit held at the machine's speed: the share its speed gives on a slower machine, the
+    limit itself on one as fast or faster, never under an eighth; the speed is measured once."""
+    from vkitty import perfclock as pc
+    saved = pc._speed
+    try:
+        for sp, want in ((0.5, 5.0), (1.0, 10.0), (1.7, 10.0), (pc.MIN_SPEED, 10.0 / 8)):
+            pc._speed = sp
+            eq(pc.scaled(10.0), want, "scaled(10) at speed %r" % sp)
+        pc._speed = None
+        first = pc.speed()
+        check(pc.MIN_SPEED <= first, "the speed %r is at least MIN_SPEED" % first)
+        eq(pc.speed(), first, "the speed is measured once a process")
+        # the reference follows the interpreter's version: its own, the nearest below, the lowest
+        rates = pc.REF_RATES
+        for version, want in (((3, 14, 4), rates[(3, 14)]), ((3, 12, 1), rates[(3, 12)]),
+                              ((3, 13, 0), rates[(3, 12)]), ((3, 15, 0), rates[(3, 14)]),
+                              ((3, 10, 0), rates[min(rates)])):
+            eq(pc.ref_rate(version), want, "the reference rate of Python %d.%d" % version[:2])
+    finally:
+        pc._speed = saved
+    return "this machine's speed %.2f" % pc.speed()
 
 
 @case("perfclock", "blocking_is_work")

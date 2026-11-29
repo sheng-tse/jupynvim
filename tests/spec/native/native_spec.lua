@@ -1848,11 +1848,31 @@ do
   chk("D8 the release budget is 100 us on macOS and 5 ms elsewhere (the unmapping of 16,384 pages)",
       free_budget_us("OSX") == 100 and free_budget_us("Linux") == 5000 and free_budget_us("BSD") == 5000)
   -- The release of more results, in the clean-sample way: the first of FREE_TRIES samples,
-  -- FREE_GAP_MS apart, under the platform's budget passes. A stall of the whole machine (a
+  -- FREE_GAP_MS apart, within its limit passes. A stall of the whole machine (a
   -- loaded host starving the VM: the same moment shows a 64 MiB read 5 times slower and
   -- round trips 10 times slower, and the release at 7 ms where a quiet run takes 100 us) ends
   -- within seconds; a release that is slow in the code is slow in every sample.
+  -- The limit of a sample is the platform's budget plus twice what the system's own release
+  -- of as many touched pages takes right beside it (os_release_us: malloc, every byte written
+  -- as FILL writes them, free, the free timed): the release of a result is that unmapping and
+  -- nothing more. A machine whose pages go back at once (this Mac: 2 to 8 us for the system's
+  -- release) is held to the budget itself; a macOS that runs in a virtual machine gives every
+  -- page back through its hypervisor (the 3-vCPU CI VM: 774 to 2810 us for the result's
+  -- release in each of 12 samples, never under 100 us), so its own release is measured and
+  -- allowed. A copy of the 64 MiB, which the budget exists to forbid, costs its page faults,
+  -- the memcpy and a second free: several times the system's release on either (1.2 to 4.4 ms
+  -- here against 2 us).
   local FREE_TRIES, FREE_GAP_MS = 12, 500
+  pcall(ffi.cdef, "void *malloc(size_t size); void free(void *ptr);")
+  local function os_release_us()
+    local p = ffi.C.malloc(FILL_N)
+    if p == nil then return math.huge end
+    ffi.fill(p, FILL_N, 7)
+    local f0 = now()
+    ffi.C.free(p)
+    return (now() - f0) / 1e3
+  end
+  local function free_limit_us(ctl_us) return free_budget_us() + 2 * ctl_us end
   local function first_clean(tries, gap_ms, first, sample, ok)
     local runs = { first }
     if ok(first) then return true, runs end
@@ -1863,6 +1883,7 @@ do
     end
     return false, runs
   end
+  -- a sample: { the result's release, the system's own release right after it } in us
   local function release_sample()
     local freed
     ctx:submit(K.FILL, N.u64(FILL_N), { raw = true }, function(o, b)
@@ -1871,13 +1892,13 @@ do
       freed = (now() - f0) / 1e3
     end)
     wait_for(function() return freed ~= nil end)
-    return freed or math.huge
+    return { freed or math.huge, os_release_us() }
   end
-  local function free_ok(us) return us < free_budget_us() end
-  local free_met, free_runs = first_clean(FREE_TRIES, FREE_GAP_MS, d8_free_us, release_sample, free_ok)
+  local function free_ok(s) return s[1] < free_limit_us(s[2]) end
+  local free_met, free_runs = first_clean(FREE_TRIES, FREE_GAP_MS, { d8_free_us, os_release_us() }, release_sample, free_ok)
   local shown = {}
-  for i, us in ipairs(free_runs) do shown[i] = ("%.1f"):format(us) end
-  chk(("D8 releasing the 64 MiB result takes under %d us on this platform (%s) (runs: %s us)"):format(
+  for i, s in ipairs(free_runs) do shown[i] = ("%.1f/%.1f"):format(s[1], s[2]) end
+  chk(("D8 releasing the 64 MiB result takes under %d us on this platform (%s) plus twice the system's own release of 64 MiB beside it (runs, result/system: %s us)"):format(
       free_budget_us(), jit.os, table.concat(shown, ", ")), free_met)
   -- the gate itself, with made-up samples: a stall of five samples passes on the sixth, a release
   -- that is slow every time fails after exactly FREE_TRIES, and a clean first sample asks for no more
@@ -1900,6 +1921,17 @@ do
     local met3, r3 = first_clean(FREE_TRIES, 0, 106.4, s3, under)
     chk("D8 the release gate takes a clean first sample without asking for another", met3 and #r3 == 1 and c3() == 0,
         ("met %s, %d samples, %d calls"):format(tostring(met3), #r3, c3()))
+    -- the limit by the system's own release, with made-up pairs: a release that costs the system's unmapping
+    -- (the CI VM's 881 us beside its 850 us) passes where the budget alone fails; one past the budget plus
+    -- twice the system's release fails, and with a system that gives its pages back at once the budget decides
+    local b = free_budget_us()
+    chk("D8 the limit of a sample is the platform's budget plus twice the system's release beside it",
+        free_limit_us(0) == b and free_limit_us(850) == b + 1700, ("%s, %s"):format(free_limit_us(0), free_limit_us(850)))
+    chk("D8 a release that costs what the system's own release costs passes, where the budget alone would fail",
+        free_ok({ b + 881.1, 850.4 }) and not (b + 881.1 < b), tostring(free_ok({ b + 881.1, 850.4 })))
+    chk("D8 a release past the budget plus twice the system's release fails, and the budget decides beside a release of 2 us",
+        not free_ok({ b + 2 * 850.4 + 1, 850.4 }) and not free_ok({ b + 5, 2 }) and free_ok({ b - 1, 0 }),
+        ("%s %s %s"):format(tostring(free_ok({ b + 2 * 850.4 + 1, 850.4 })), tostring(free_ok({ b + 5, 2 })), tostring(free_ok({ b - 1, 0 }))))
   end
   live_back("D8")
 

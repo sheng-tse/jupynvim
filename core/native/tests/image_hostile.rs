@@ -61,7 +61,7 @@ impl Answer {
     }
     /// The job ran out of time, which says nothing about what else it would have answered.
     fn is_the_clock(&self) -> bool {
-        self.status != OK && (self.bytes == LONG_READ.as_bytes() || self.bytes == LONG_DRAW.as_bytes() || self.bytes == LONG_DECODE.as_bytes())
+        self.status != OK && is_the_clock_text(&self.bytes)
     }
 }
 
@@ -890,6 +890,11 @@ fn two_thousand_full_canvas_siblings_give_the_time_error() {
 const LONG_READ: &str = "the SVG takes too long to read";
 const LONG_DRAW: &str = "the SVG takes too long to draw";
 const LONG_DECODE: &str = "the image takes too long to decode";
+
+/// The message of a job its clock ended.
+fn is_the_clock_text(m: &[u8]) -> bool {
+    m == LONG_READ.as_bytes() || m == LONG_DRAW.as_bytes() || m == LONG_DECODE.as_bytes()
+}
 const COMPLEX_READ: &str = "the SVG is too complex to read";
 const COMPLEX_DRAW: &str = "the SVG is too complex to draw";
 const HEAP_READ: &str = "the SVG needs too much memory to read (the limit is 768 MB)";
@@ -1465,6 +1470,17 @@ fn process_case(name: &str) {
                 let b = std::slice::from_raw_parts((*done[0].result).ptr, (*done[0].result).len);
                 say(done[0].status, t.elapsed(), &String::from_utf8_lossy(b));
             }
+        }
+        "process_gigapixel" => {
+            // a_gigapixel_png_of_zeros_answers_within_the_budget: the one job of this process, so the last child
+            // made here is its process ("none" when it made none); then the answer
+            let src = keep(huge_png(32768, 32768));
+            let (a, took) = job_on_worker(PREPARE, prepare_req(src, 100, 100), LIMIT);
+            let pid = last_child();
+            // SAFETY: signal 0 only asks whether the process exists.
+            let process = if pid == 0 { "none" } else if unsafe { libc::kill(pid, 0) } != 0 { "gone" } else { "there" };
+            let answer = if a.status == OK { format!("a picture ({} bytes)", a.bytes.len()) } else { String::from_utf8_lossy(&a.bytes).into_owned() };
+            say(a.status, took, &format!("{process} {answer}"));
         }
         "process_settled" => {
             // nothing of the library ran in this process yet: what a child would
@@ -2610,16 +2626,30 @@ fn a_png_header_of_a_gigapixel_with_a_short_stream_errors_within_the_budget() {
 /// A valid picture of a billion pixels (1 << 30, the limit), 32 KB of file, is read at the size it is shown at
 /// within the budget, or stopped by the clock of its process: never a hang, never more heap than the process's
 /// limit, and its process is gone with its job.
+///
+/// The job runs in a process of the test binary of its own (`process_gigapixel`): in this one the id of the last
+/// child made is that of whichever job of the other cases forked last, a process that may well still run, so only
+/// there does it name this job's process. As `answered` does, a run that is late or that the job's own clock ended
+/// runs again with no other job of this binary beside it.
 #[test]
 fn a_gigapixel_png_of_zeros_answers_within_the_budget() {
-    let src = keep(huge_png(32768, 32768));
-    let (a, took) = answered(PREPARE, prepare_req(src, 100, 100));
-    println!("1 Gpx PNG of zeros: {took:?} {} ({} bytes)", if a.status == OK { "a picture".into() } else { String::from_utf8_lossy(&a.bytes).into_owned() }, a.bytes.len());
-    if a.status != OK {
-        let m = a.message();
-        assert!(m.contains("takes too long to decode") || m.contains("too much memory"), "{m}");
+    let r = rerun(|| {
+        let r = child_run("process_gigapixel", "");
+        let took = Duration::from_millis(r.took_ms);
+        let answer = r.message.split_once(' ').map_or("", |(_, a)| a);
+        if r.status != OK && is_the_clock_text(answer.as_bytes()) {
+            Err(format!("out of time after {took:?}"))
+        } else if took >= BUDGET {
+            Err(format!("took {took:?}, over the budget"))
+        } else {
+            Ok(r)
+        }
+    });
+    let (process, answer) = r.message.split_once(' ').unwrap_or((r.message.as_str(), ""));
+    println!("1 Gpx PNG of zeros: {} ms, {answer}, its process {process}", r.took_ms);
+    assert_eq!(r.exit, 0, "the child ended with {}", r.exit);
+    if r.status != OK {
+        assert!(answer.contains("takes too long to decode") || answer.contains("too much memory"), "{answer}");
     }
-    let pid = last_child();
-    // SAFETY: signal 0 only asks whether the process exists.
-    assert!(pid == 0 || unsafe { libc::kill(pid, 0) } != 0, "the process of the job is still there");
+    assert_ne!(process, "there", "the process of the job is still there");
 }

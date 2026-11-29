@@ -38,7 +38,9 @@ run() {
     perl -e 'alarm 600; exec { $ARGV[0] } @ARGV or do { print STDERR "exec $ARGV[0]: $!\n"; exit 127 }' "$@" 2>&1)
   rc=$?
   printf '%s\n' "$out" > "$D/$name.out"
-  chk "$name: the run ends 0 beside other sections with every timed check over its limit" "$rc" "rc $rc, last line: $(printf '%s\n' "$out" | tail -1)"
+  # (the failed checks are named: the outputs go with the run, and a failure on a loaded CI runner has nothing else)
+  chk "$name: the run ends 0 beside other sections with every timed check over its limit" "$rc" \
+    "rc $rc, last line: $(printf '%s\n' "$out" | tail -1); failed: $(printf '%s\n' "$out" | grep -E '^FAIL|\[FAIL\]' | head -4 | cut -c1-240 | tr '\n' '|')"
   printf '%s\n' "$out" | grep -q 'DEFERRED'
   chk "$name: it says which checks it deferred (a DEFERRED line)" $?
   # (kernel_stall prints a failed case's checks before its rule takes the case back, as it does on a busy host)

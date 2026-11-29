@@ -6,7 +6,8 @@
 -- more levels of columns (a MultiIndex), the header rows above the last one
 -- left-aligned (a row of index names is not a level); columns two spaces apart;
 -- a caption centered on a line of its own, under the table for caption-side:
--- bottom. The timing checks run with 3x headroom;
+-- bottom. The timing checks run with 3x headroom (the 262,144 cells times the
+-- host's factor, read from a control beside them: see B45-2 below);
 -- JNV_PERF_STRICT=1 asserts the budgets themselves (1,000 x 10 in 10 ms,
 -- 262,144 cells in 250 ms) and the medians print either way.
 package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
@@ -697,13 +698,69 @@ do
   local n = select(2, text:gsub("\n", "\n")) + 1
   chk("H9 1,000 x 10 in budget (B45-1)", n == 1001 and med <= limit, string.format("%d lines, %.2f ms", n, med))
 end
+-- B45-2's limit is its budget times the host's factor. The budget is for a host like the one it was set on (a 16-core
+-- M-series Mac). The conversion of 22.7 MB is bound by memory (75 MB of fresh strings, about 4,500 page faults), and a
+-- host whose memory is slower takes longer for the same code: the 3-vCPU CI VM reads 64 MiB 5 times slower than that
+-- Mac (native_spec D5: 6.3 ms against 1.3 ms) and took 1757 ms here where the Mac takes 193 ms, while its 1,000 x 10
+-- above took 13.5 ms against 7. So the factor is control / CONTROL_REF_MS (see the bounds below), from a
+-- control measured twice right after each conversion on the same HTML, the best of its six runs: a plain pass that
+-- takes the text between its tags as strings and joins them by row, the conversion's own kind of work.
+-- CONTROL_REF_MS is its best on that Mac in this spec: 42 ms (the lowest read here, at a 1-minute load of 8 on 16
+-- cores, 2026-11-29; 47 to 55 ms at a load of 9 to 13, where the conversion took 206 to 263 ms against 193 at rest).
+-- The budget's 3x headroom covers a host up to 1.5 times slower, so below CONTROL_FACTOR_MIN the factor is 1 and the
+-- budget decides as before, everyday load included; past it the limit follows the host, at most CONTROL_FACTOR_MAX
+-- times the budget: the CI VM's measured slowdown with a third more (9 x: 1757 ms against 193 ms). A slower
+-- conversion on any host is slower beside the same control. JNV_PERF_STRICT=1 asserts the budget itself (no factor).
+local CONTROL_REF_MS = 42
+local CONTROL_FACTOR_MIN, CONTROL_FACTOR_MAX = 1.5, 12
+local function plain_rows(html)
+  local find, sub, concat = string.find, string.sub, table.concat
+  local rows, row, pos, n = {}, {}, 1, #html
+  while pos <= n do
+    local lt = find(html, "<", pos, true)
+    if not lt then break end
+    if lt > pos then row[#row + 1] = sub(html, pos, lt - 1) end
+    local gt = find(html, ">", lt + 1, true)
+    if not gt then break end
+    if sub(html, lt + 1, lt + 3) == "/tr" then rows[#rows + 1] = concat(row, "  "); row = {} end
+    pos = gt + 1
+  end
+  return concat(rows, "\n")
+end
 do
   local html = styler_html(26214, 10)
-  local med, text = median_ms(html, 3)
-  local limit = strict and 250 or 750
-  io.write(string.format("  H9 26,214 x 10 (%.1f MB of HTML): median %.1f ms (limit %d ms)\n", #html / 1048576, med, limit))
+  -- (each run starts from a collected heap: the conversion's 75 MB of garbage would otherwise be paid by the run after
+  -- it, the control's 40 ms reading 47 to 57 ms right after a conversion)
+  local function control_ms()
+    collectgarbage()
+    local t0 = vim.uv.hrtime()
+    plain_rows(html)
+    return (vim.uv.hrtime() - t0) / 1e6
+  end
+  control_ms() -- warm
+  local ms, ctl, text = {}, {}, nil
+  for i = 1, 3 do
+    text = nil
+    collectgarbage()
+    local t0 = vim.uv.hrtime()
+    text = HtmlTable.to_text(html)
+    ms[i] = (vim.uv.hrtime() - t0) / 1e6
+    ctl[#ctl + 1] = control_ms()
+    ctl[#ctl + 1] = control_ms()
+  end
+  table.sort(ms)
+  table.sort(ctl)
+  -- (the control's best of its six runs: what the host is, not a burst of other work while one of them ran)
+  local med, cbest = ms[2], ctl[1]
+  local budget = strict and 250 or 750
+  local f = cbest / CONTROL_REF_MS
+  local factor = (strict or f < CONTROL_FACTOR_MIN) and 1 or math.min(CONTROL_FACTOR_MAX, f)
+  local limit = budget * factor
+  io.write(string.format("  H9 26,214 x 10 (%.1f MB of HTML): median %.1f ms (budget %d ms, host factor %.2f from the control's best %.1f ms against %d ms, limit %.0f ms)\n",
+    #html / 1048576, med, budget, factor, cbest, CONTROL_REF_MS, limit))
   local n = select(2, text:gsub("\n", "\n")) + 1
-  chk("H9 262,144 cells in budget (B45-2)", n == 26215 and med <= limit, string.format("%d lines, %.1f ms", n, med))
+  chk("H9 262,144 cells in budget (B45-2)", n == 26215 and med <= limit,
+    string.format("%d lines, %.1f ms (limit %.0f ms: budget %d ms, host factor %.2f)", n, med, limit, budget, factor))
 end
 
 if fails > 0 then

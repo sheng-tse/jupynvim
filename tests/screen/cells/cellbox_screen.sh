@@ -2271,6 +2271,30 @@ rb_keys_lua() {
 local R = require("jupynvim.notebook.render")
 local BF = require("jupynvim.notebook.rborder_float")
 local PC = dofile(ROOT .. "/tests/lib/cells/perfclock.lua")
+-- JNV_RB_SLOW_WARM=MS (a proof, never in the suite): each line the warm-up walks takes MS more (counted where the
+-- walk counts its lines, R._rborder_walks, only inside a warm step), a warm-up gone slow
+if tonumber(vim.env.JNV_RB_SLOW_WARM) then
+  local slow, inner, warming, walks = tonumber(vim.env.JNV_RB_SLOW_WARM) * 1e6, R._rborder_warm_step, false, nil
+  walks, R._rborder_walks = R._rborder_walks, nil
+  setmetatable(R, {
+    __index = function(_, k) if k == "_rborder_walks" then return walks end end,
+    __newindex = function(t, k, v)
+      if k ~= "_rborder_walks" then return rawset(t, k, v) end
+      if warming then
+        local t0 = vim.uv.hrtime()
+        while vim.uv.hrtime() - t0 < slow do end
+      end
+      walks = v
+    end,
+  })
+  R._rborder_warm_step = function(...)
+    warming = true
+    local ok, more = pcall(inner, ...)
+    warming = false
+    if not ok then error(more) end
+    return more
+  end
+end
 local cols, ctx = R._rborder_cols, R._rborder_ctx
 local warm_step = R._rborder_warm_step
 local border_ns, border_p, float_ns, float_p = R._rborder_ns, R._rborder_provider, BF._ns, BF._provider
@@ -2412,6 +2436,31 @@ function _G.__rbwarm()
   local n = 0
   for _ in pairs(R._rborder_ctx(vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf(), 0, 0).memo.cols) do n = n + 1 end
   __rec("warm " .. n)
+end
+-- __rbpace FLOOR: the time between two keys of a <C-f> run on this machine ("pace S MS": seconds, and the ms of the
+-- control below here). A person pages at FLOOR (0.15 s) on the machine the case was set on, an M3 Max, where the
+-- warm-up walks the page after the next key well before it comes. A slower machine (the CI's runners read 3.6 and
+-- 7.5 times its CPU time for a key) gives the warm-up as many times the work for a page in the same time, so the
+-- keys come as many times further apart: how much slower this machine is is read from a control of the walk's kind
+-- that is not the walk (a Thai text taken a character at a time, each one's width asked of Neovim, the best of
+-- seven runs) against RB_CONTROL_MS, its time on that Mac in this case's sessions (the highest of twenty-four
+-- readings there, 0.50 to 0.63), never faster than FLOOR and at most eight times it (the Rust budgets' rule:
+-- core/native/tests/image_perf.rs). The walk itself sets nothing here, so a warm-up that walks slower than it did, or
+-- less in its slices, falls behind the keys and fails, on every machine (each line 5 ms slower: th at 380x100 walks
+-- at its keys, where a pace taken from the walk stretched to 1.7 s and passed).
+local RB_CONTROL_MS = 0.63
+local RB_CONTROL_TEXT = string.rep("การฝึกอบรมโมเดลใช้เวลานาน เราบันทึกค่าความสูญเสีย ", 6)
+function _G.__rbpace(floor)
+  local best = math.huge
+  for _ = 1, 7 do
+    local t0, w = vim.uv.hrtime(), 0
+    for _ = 1, 10 do
+      for ch in RB_CONTROL_TEXT:gmatch("[%z\1-\127\194-\244][\128-\191]*") do w = w + vim.fn.strdisplaywidth(ch) end
+    end
+    best = math.min(best, (vim.uv.hrtime() - t0) / 1e6)
+  end
+  local pace = floor * math.min(8, math.max(1, best / RB_CONTROL_MS))
+  __rec(("pace %.3f %.3f"):format(pace, best))
 end
 function _G.__rbcmp()
   local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
@@ -2897,7 +2946,11 @@ case_12() {
 # new; here the pass has seen it, so a key walks no line and the border takes a
 # table lookup. The best of three, as in rb_type_page. A slice of the warm-up that
 # runs between two keys (a page past what the first pass reached) is idle time: not
-# part of a key's walks and time (see rb_keys_lua). Then what the memo holds is read
+# part of a key's walks and time (see rb_keys_lua). The keys come 0.15 s apart, or
+# further apart on a slower machine by as much as a control that is not the walk reads
+# slower than on an M3 Max (__rbpace: the CI's runners take 3.6 (ubuntu) and 7.5
+# (macOS) times its CPU time for a key, and at 0.15 s the warm-up falls behind the keys
+# there). Then what the memo holds is read
 # against the exact walk, and the rows against the screen without the border.
 rb_cf_page() {
   local kind="$1" cols="$2" rows="$3" md="${4:-}" try i name mode="rbpage:$1:$2"
@@ -2926,12 +2979,20 @@ c = [l.split() for l in lines if l.startswith("warm ")]
 ok = len(c) == 1 and int(c[0][1]) >= 150
 detail = "readings %r" % c
 PY
+  # the keys come at a person's pace, held at this machine's speed by a control that is not the walk (__rbpace)
+  local pace
+  lua_cmd '__rbpace(0.15)'
+  grep '^pace ' "$WORK/rec" | sed "s/^/  $name: /"
+  pace="$(awk '$1 == "pace" { p = $2 } END { print p }' "$WORK/rec")"
+  case "$pace" in
+    ''|*[!0-9.]*) fail_later "$name: the pace of the keys was not measured (__rbpace gave '$pace')"; pace=0.15 ;;
+  esac
   lua_cmd '__rbkeys_reset()'
   for try in 1 2 3; do
     lua_cmd 'vim.api.nvim_win_set_cursor(0, { 1, 0 }) vim.cmd("redraw!") __rbkeys_start("n")'
     for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
       tmux send-keys -t "=$S:" C-f
-      sleep 0.15
+      sleep "$pace"
     done
     nv_sync
     lua_cmd "__rbkeys_stop({{'cpu',0.5,1},{'cpu',0.95,4},{'wall',0.5,1},{'wall',0.95,4}})"
@@ -3856,14 +3917,17 @@ rb_bytes() { python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$1
 # The typescript is flushed on every write (-F on macOS, -f elsewhere): without it script writes the file in blocks
 # of 4 KiB (on macOS also every 30 s), so its size, which rb_bytes reads, is a multiple of 4 KiB that lags what nvim
 # wrote, and a count of a few KiB moves by a block with what came before it.
+# The two scripts take the command differently: the BSD one of macOS as the words after the file, util-linux's (Linux)
+# as one string given to -c, since it reads a word after the file that starts with - as an option of its own (`nvim -u`
+# ends it with "invalid option -- 'u'" before nvim starts, and the keys meant for nvim go to the pane's shell).
 rb_script_nb() {
-  local flush=-f
-  [ "$(uname -s)" = Darwin ] && flush=-F
+  local run="script -q -f -c 'nvim -u $WORK/init.lua $1' $WORK/typescript"
+  [ "$(uname -s)" = Darwin ] && run="script -q -F $WORK/typescript nvim -u $WORK/init.lua $1"
   stop_session
   tmux new-session -d -s "$S" -x "$2" -y "$3"
   tmux set-option -t "=$S:" status off
   rm -f "$WORK/typescript"
-  tmux send-keys -t "=$S:" "cd $WORK && XDG_STATE_HOME=$WORK/state script -q $flush $WORK/typescript nvim -u $WORK/init.lua $1" Enter
+  tmux send-keys -t "=$S:" "cd $WORK && XDG_STATE_HOME=$WORK/state $run" Enter
   local n=0
   until cap | grep -qF -- "$4"; do
     n=$((n + 1))

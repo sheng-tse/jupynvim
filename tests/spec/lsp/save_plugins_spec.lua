@@ -72,6 +72,26 @@ end
 local REAL = have_plugins()
 local function need_real() if not REAL then return "JUPYNVIM_TEST_LSP_ENV has no plugins" end end
 
+-- The R of P2's styler: the R the language servers' env was made with (its r/R) and that env's library r/lib, which
+-- holds styler (tests/lib/lsp/provision.sh installs it there from its pinned snapshot), so the case runs the same on
+-- a clean R (the CI's) as on one whose own library has styler. Its Rscript reaches the case's Neovim alone, through a
+-- folder of its own on PATH (macOS's R folder holds an fc-cache too). Gives the Rscript, or nil and why not.
+local function env_rscript()
+  if not REAL then return nil, "JUPYNVIM_TEST_LSP_ENV has no plugins" end
+  local f = io.open(ENV .. "/r/R", "r")
+  local r = f and vim.trim(f:read("*a") or "") or ""
+  if f then f:close() end
+  if r == "" or vim.fn.executable(r) ~= 1 then
+    return nil, "JUPYNVIM_TEST_LSP_ENV records no R that runs (" .. ENV .. "/r/R; bash tests/lib/lsp/provision.sh, part r)"
+  end
+  local rs = vim.fn.fnamemodify(r, ":h") .. "/Rscript"
+  if vim.fn.executable(rs) ~= 1 then return nil, "no Rscript beside the env's R " .. r end
+  local out = vim.system({ rs, "--no-save", "-e", "cat(requireNamespace('styler', quietly = TRUE))" },
+    { text = true, env = { R_LIBS_USER = ENV .. "/r/lib", R_ENVIRON_USER = "/dev/null", R_PROFILE_USER = "/dev/null" } }):wait()
+  if (out.stdout or ""):find("TRUE") == nil then return nil, "the env's R finds no styler with " .. ENV .. "/r/lib" end
+  return rs
+end
+
 -- T17's notebook: c1 code (a row with trailing spaces, an unformatted row) with an output whose rows end in spaces, c2
 -- markdown (a hard break: two spaces), c3 code
 local OUT_SEP, CELL_SEP = "# %%[jupynvim:out]", "# %%[jupynvim:cell-sep]"
@@ -898,11 +918,15 @@ for _, mode in ipairs(MODES) do
   local name = ("P2 an R notebook with styler, the README autocmd, %s mode"):format(mode)
   case(name, {
     skip = function()
-      local r = need_real()
-      if r then return r end
-      if vim.fn.executable("Rscript") ~= 1 then return "no Rscript" end
-      local out = vim.system({ "Rscript", "--no-save", "-e", "cat(requireNamespace('styler', quietly = TRUE))" }, { text = true }):wait()
-      if (out.stdout or ""):find("TRUE") == nil then return "no styler" end
+      local rs, why = env_rscript()
+      if not rs then return why end
+    end,
+    -- the env's Rscript, alone in a folder first on PATH, and its library
+    child_env = function(dir)
+      local rs = assert(env_rscript())
+      vim.fn.mkdir(dir .. "/rbin", "p")
+      assert(vim.uv.fs_symlink(rs, dir .. "/rbin/Rscript"))
+      return { PATH = dir .. "/rbin:" .. vim.env.PATH, R_LIBS_USER = ENV .. "/r/lib" }
     end,
     run = function(H)
       H.formatter_nvim(true)
@@ -2395,14 +2419,14 @@ local function start_case(name)
   local dir = ("%s/%s"):format(tmp, name:gsub("[^%w]+", "_"))
   vim.fn.mkdir(dir, "p")
   local proc = vim.system({ "perl", "-e", "alarm 170; exec @ARGV", vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-l", SELF },
-    { text = true, cwd = ROOT, env = {
+    { text = true, cwd = ROOT, env = vim.tbl_extend("force", {
       JNV_SP_CASE = name, JNV_SP_DIR = dir,
       -- a state and a cache folder of its own: editors that start together make the shared undo folder at the same
       -- moment, which Neovim itself can fail (E5003)
       XDG_STATE_HOME = dir .. "/xdg/state", XDG_CACHE_HOME = dir .. "/xdg/cache",
       -- (R as the suite's other R cases run it: nothing of the user's startup files)
       R_ENVIRON_USER = "/dev/null", R_PROFILE_USER = "/dev/null",
-    } })
+    }, CASES[name].child_env and CASES[name].child_env(dir) or {}) })
   return function()
     local res = proc:wait()
     local out = io.open(dir .. "/child.out", "w")
@@ -2504,8 +2528,12 @@ for _, name in ipairs(ORDER) do
   if not (ONLY and ONLY ~= "" and not name:find(ONLY)) then
     local skip = CASES[name].skip and CASES[name].skip()
     if skip then
-      -- (one SKIP line above says it for the cases of the real plugins)
-      if REAL then io.write("-- " .. name .. "\n  SKIP " .. name .. ": " .. skip .. "\n") end
+      -- (one SKIP line above says it for the cases of the real plugins.) With the env every case runs: what one
+      -- still lacks there fails it, so a run with JUPYNVIM_TEST_LSP_ENV (the CI's) never passes over a case.
+      if REAL then
+        io.write("-- " .. name .. "\n")
+        chk(name .. ": runs with JUPYNVIM_TEST_LSP_ENV set", false, skip)
+      end
     else
       io.write("-- " .. name .. "\n")
       local idx

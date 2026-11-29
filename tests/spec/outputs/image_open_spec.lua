@@ -243,7 +243,23 @@ do
   for _ in pairs(Render._cells_near()) do near_cells = near_cells + 1 end
   chk("O6b one sync_view asks the views of the cells near the window only", views > 0 and views == near_cells and views < 60,
       views .. " views asked, " .. near_cells .. " cells near")
-  -- every image's class is what its own view says (the finder leaves out no image that shows or is near)
+  -- every image's class is what its own view says (the finder leaves out no image that shows or is near). The open
+  -- sends each plot as a stand-in (core/src/notebook/lazy.rs): an image has no picture, and so no class, until the
+  -- fetch its view started brings its bytes and the sync_view of their landing ran (image_fetch.lua,
+  -- Image._lazy_landed). That is a round trip to the backend and a prepare on a worker, longer than a turn of the
+  -- loop on a busy or slow machine, so the classes are read once every image in view has landed; one that never
+  -- lands leaves none in view, which fails below.
+  local function in_view_landed()
+    local n = 0
+    for key, e in pairs(R.entries) do
+      if e.group == "notebook" and real_view(nb, e.cell, nil, key) == "visible" then
+        if not (e.img and e.img.cls) then return false end
+        n = n + 1
+      end
+    end
+    return n > 0
+  end
+  vim.wait(10000, in_view_landed, 10)
   local wrong, visible = {}, 0
   for key, e in pairs(R.entries) do
     if e.group == "notebook" and e.img then

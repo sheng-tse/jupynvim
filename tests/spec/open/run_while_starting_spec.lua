@@ -974,6 +974,10 @@ end)
 case("RS25", function()
   reset_stamps()
   local g = installing("jnv-g-install")
+  -- The install's message counts from before the open: the backend starts the
+  -- kernel, and says it installs ipykernel, while the open is still being
+  -- answered, so on a slow machine the message is in before open() returns.
+  local n_open = #notes
   local buf, nb = open(three("jnv-g-install"))
   local n0, s0 = #notes, #sent
   chk("RS25 the start is in flight", nb.kernel_starting == true and not started(nb))
@@ -982,7 +986,7 @@ case("RS25", function()
   J.run_below(buf)
   chk("RS25 the runs are queued, without the still-starting warning", queued(nb, "c1") and queued(nb, "c3")
     and #since(n0) == 0, vim.inspect(since(n0)))
-  chk("RS25 the backend is installing ipykernel", wait(10000, function() return said(n0, "installing ipykernel") end),
+  chk("RS25 the backend is installing ipykernel", wait(10000, function() return said(n_open, "installing ipykernel") end),
     vim.inspect(notes))
   settle(1500)
   chk("RS25 still waiting after a while of the install", queued(nb, "c1") and not started(nb) and #execs(s0) == 0

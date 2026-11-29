@@ -227,16 +227,23 @@ local function count(path, method)
   return n
 end
 
--- what the client answered to the server's own requests (workspace/applyEdit)
+-- what the client answered to the server's own requests (workspace/applyEdit), as the server logged them. The client
+-- sends its answer once it has applied the edit, and the server logs it when it reads it: a loaded host does that well
+-- after the rows changed (the efficiency cores of a Mac read an empty log right after the edit landed). So the log is
+-- read until an answer is in (at most 6 s), then once more 200 ms later, so that a second answer counts too.
 local function applied_answers(path)
-  local out = {}
-  for _, r in ipairs(log_records(path)) do
-    local m = r.msg
-    if r.dir == "in" and m and m.method == nil and type(m.id) == "string" and type(m.result) == "table" then
-      out[#out + 1] = m.result
+  local function read()
+    local out = {}
+    for _, r in ipairs(log_records(path)) do
+      local m = r.msg
+      if r.dir == "in" and m and m.method == nil and type(m.id) == "string" and type(m.result) == "table" then
+        out[#out + 1] = m.result
+      end
     end
+    return out
   end
-  return out
+  if vim.wait(6000, function() return #read() > 0 end, 20) then vim.wait(200) end
+  return read()
 end
 
 -- Start a fake server (a new process, a new log) that serves every python

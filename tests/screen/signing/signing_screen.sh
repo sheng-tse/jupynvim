@@ -359,8 +359,11 @@ held_shows() { cap | sed -n "$(( HROW - 2 )),${HROW}p" | grep -qF -- "$1"; }
 screen_has() { tmux capture-pane -pJ -t "=$S:" | grep -qF -- "$1"; }
 no_prompt() { ! cap | grep -qF "Press ENTER"; }
 # with the rows joined: a long report wraps where Neovim puts it, and tmux
-# does not know those rows as wrapped
-flat_has() { cap | tr -d '\n' | grep -qF -- "$1"; }
+# does not know those rows as wrapped. Each row whole (-N): without it tmux
+# drops the blanks a row ends in, so a report whose wrap comes right after a
+# space joins without it (at 80 columns the x86_64 musl core's refusal ends
+# its first row with the space of "its signature")
+flat_has() { tmux capture-pane -pN -t "=$S:" | tr -d '\n' | grep -qF -- "$1"; }
 same_file() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
 # the files of DIR other than NAMES (an upload left behind, a marker)
 others_in() {

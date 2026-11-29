@@ -3062,7 +3062,9 @@ do
   -- `variant` "arrive" (outputs drawn in c1 while it is out), "edit" (a character typed into c3 while it is out)
   -- or "none" (nothing happens); `observe(buf, c, variant, now)` judges once the answer is in
   -- (`variant` "between": the outputs drawn opts.between ms after the ask, after the server's answer and before the
-  -- kernel client's; opts.wait: how long the answers are waited for after the arrival, 700 ms by default)
+  -- kernel client's; opts.wait: how long the answers are waited for after the arrival, 700 ms by default; opts.method:
+  -- the method of the request `start` sends, whose answer is waited for, however late, before `observe` judges:
+  -- "stream" and "typing" keep changing the notebook until it is in, "none" waits for it)
   local function y_run(label, mode, variant, start, observe, opts)
     opts = opts or {}
     y_n = y_n + 1
@@ -3086,13 +3088,43 @@ do
     local rows0 = vim.api.nvim_buf_line_count(buf)
     printed = {}
     start(buf, c)
+    -- opts.method: the requests of that method out for this buffer right after the ask (or at the first change), whose
+    -- answers the member waits for (still_out)
+    local out = {}
+    local function note_out()
+      for id, r in pairs(c and c.requests or {}) do
+        if r.type == "pending" and r.method == opts.method and r.bufnr == buf then out[id] = true end
+      end
+    end
+    local function still_out()
+      for id in pairs(out) do
+        local r = c.requests[id]
+        if r and r.type == "pending" then return true end
+      end
+      return false
+    end
+    if opts.method then note_out() end
     local mid
     if variant == "stream" or variant == "typing" then
-      -- the notebook changes every 100 ms while the answers are out (a stream of output, or of typing)
-      for k = 1, 5 do
+      -- the notebook changes every 100 ms while the answers are out (a stream of output, or of typing). The answer
+      -- comes the server's 300 ms after the ask plus the round trip, which a loaded host stretches past the five
+      -- changes (a 3-vCPU CI VM took the codeLens answer of [edit, stream] past them, and the check read no lens
+      -- at all): so with opts.method the changes go on, every 100 ms, while a request of that method that was out
+      -- when they started is still pending (at most 5 s more), and the last change comes after its answer was read
+      local function change(k)
         if variant == "stream" then O.arrive_now(buf, 1, k % 2 == 1 and LINES3 or "uno\ndos\ntres\n") else type_in_c3(buf) end
+      end
+      for k = 1, 5 do
+        change(k)
         if k == 1 then mid = lines_of(buf) end
+        if opts.method and next(out) == nil then note_out() end
         if k < 5 then vim.wait(100) end
+      end
+      local more = 0
+      while opts.method and still_out() and more < 50 do
+        vim.wait(100)
+        more = more + 1
+        change(5 + more)
       end
       vim.wait(30)
     else
@@ -3106,7 +3138,14 @@ do
       chk(label .. ": and the cursor is on c3's `c = a * 2` still (precondition)",
           vim.api.nvim_win_get_cursor(0)[1] - 1 == buf_row(buf, "c = a * 2"))
     end
-    if variant ~= "stream" and variant ~= "typing" then vim.wait(opts.wait or 700) end
+    if variant ~= "stream" and variant ~= "typing" then
+      vim.wait(opts.wait or 700)
+      -- (with opts.method, and the answer still out on a loaded host: until it was read, at most 5 s more)
+      if opts.method and still_out() then
+        vim.wait(5000, function() return not still_out() end, 20)
+        vim.wait(30)
+      end
+    end
     observe(buf, c, variant, mid)
     close_floats()
     f18_close(buf)
@@ -3163,7 +3202,7 @@ do
               or ": no hint while the code changes (Neovim's own rule)"),
               want and (#rows == 1 and rows[1] == mrow) or (not want and #rows == 0), vim.inspect(rows))
           vim.lsp.inlay_hint.enable(false, { bufnr = buf })
-        end)
+        end, { method = "textDocument/inlayHint" })
         -- (Neovim 0.12: vim.lsp.codelens.enable, asked again after every change and judged by its version; 0.11 has
         -- no enable: one vim.lsp.codelens.refresh, drawn with no version check, read where it is drawn)
         label = ("Y2 codeLens [%s, %s]"):format(mode, ctl)
@@ -3187,7 +3226,7 @@ do
               .. (variant == "typing" and " (Neovim 0.11's own rule)" or "")) or ": no lens while the code changes (Neovim's own rule)"),
               want and (#rows == 1 and rows[1] == mrow) or (not want and #rows == 0), vim.inspect(rows))
           if lens12 then vim.lsp.codelens.enable(false, { bufnr = buf }) else vim.lsp.codelens.clear(nil, buf) end
-        end)
+        end, { method = "textDocument/codeLens" })
       end
     end
   end
@@ -3441,10 +3480,27 @@ do
           end
           vim.lsp.buf.code_action()
         end
+        -- the notebook changes between the two answers: the earlier server's (300 ms) is in and the later one's
+        -- (900 ms) is still out. A loaded host stretches the earlier round trip past the 450 ms waited here, and an
+        -- answer that reaches Neovim after the typed character is kept in the layout of the typed text, so its rows go
+        -- with the outputs drawn after it, which the control cannot tell from Neovim's own rule: so the change waits for
+        -- the earlier answer (at most 5 s more), and the later one must still be out (precondition)
+        local function out_of(cl)
+          for _, r in pairs(cl and cl.requests or {}) do
+            if r.type == "pending" and r.bufnr == buf then return true end
+          end
+          return false
+        end
         vim.wait(450)
+        if variant ~= "none" then
+          vim.wait(5000, function() return not out_of(early) end, 10)
+          vim.wait(30)
+          chk(label .. ": the earlier server's answer is in and the later one's is out when the notebook changes (precondition)",
+              not out_of(early) and out_of(late))
+        end
         if variant == "edit" then type_in_c3(buf) end
         if variant ~= "none" then O.arrive_now(buf, 1, LINES3) end
-        vim.wait(1200, function() return got ~= nil end, 20)
+        vim.wait(5000, function() return got ~= nil end, 20)
         vim.wait(100)
         vim.ui.select = select0
         local mark1 = member == "codeAction" and (buf_row(buf, "c = a * 2") + 1) or mark_buf(buf)

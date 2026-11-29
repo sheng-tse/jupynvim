@@ -3566,7 +3566,10 @@ def t_b12_launcher_scripts_that_run_are_listed_and_start():
                 r = subprocess.run([str(script), "-c", "print('runs')"], capture_output=True, text=True,
                                    env=env, timeout=30)
                 runs[name] = r.returncode == 0 and r.stdout.strip() == "runs"
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
+                # Linux hands env the rest of a `#!/usr/bin/env PATH=... prog` line as one
+                # argument: env takes all of it as the assignment and runs the script again,
+                # forever, until the timeout kills it. Such a script does not run by itself here.
                 runs[name] = False
             print(f"  B12 {name}: a #! line of {len(line.encode())} bytes; the script "
                   f"{'runs' if runs[name] else 'does not run'} by itself on this host")

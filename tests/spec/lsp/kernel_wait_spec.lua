@@ -285,6 +285,67 @@ local function backend_idle(nb)
   end
   return false
 end
+-- The kernel's completer and inspector load on their first ask (IPython's completer and jedi), and a loaded host
+-- takes that past the backend's 2 s for a shell request: on the 3-vCPU CI VM beside two other sections, K1's first
+-- completion of notebook mode was answered `complete_request timed out` and offered only the server's item, which
+-- fails K1 twice though the kernel answers in its own time once loaded. So each is asked here, through the backend,
+-- until one answer is ok (at most 60 s): K1 then asks a kernel that is ready, as the K7 cases do.
+local function kernel_ready(nb)
+  local cl = J._live_client(nb)
+  if not cl then return false end
+  local asks = {
+    { "complete", { session_id = nb.session_id, code = "pri", cursor_pos = 3 } },
+    { "inspect", { session_id = nb.session_id, code = "print", cursor_pos = 5, detail_level = 0 } },
+  }
+  local t0 = ms_now()
+  for _, a in ipairs(asks) do
+    local ok = false
+    while not ok and ms_now() - t0 < 60000 do
+      local done
+      cl:call(a[1], a[2], function(err, res) ok = err == nil and type(res) == "table" and res.status == "ok"; done = true end)
+      vim.wait(10000, function() return done end, 10)
+    end
+    if not ok then return false end
+  end
+  return true
+end
+-- B22 cold: the kernel's first completion, before anything loaded its completer, is answered ok through the backend
+-- within the backend's 2 s for a shell request (what K1 asked before kernel_ready, which now warms the kernel first). A
+-- timed check by the plan's load rule: beside other sections (JNV_SECTION_QUIET) a run over its limit is deferred;
+-- alone it fails when the 1-minute load before and after it was at most the CPU count, else it is UNDECIDED (a pass,
+-- a failure with JNV_COALESCE_DECIDE=1). A first ask cannot be made twice, so there is one measurement, not budgeted()'s
+-- retries.
+local function cold_first(L, nb)
+  local cl = J._live_client(nb)
+  local label = L .. ": B22 the kernel's first completion, cold, is answered ok within the backend's 2 s"
+  if not cl then chk(label, false, "no backend client"); return end
+  local before = load1()
+  local t0 = ms_now()
+  local done, ok, why
+  cl:call("complete", { session_id = nb.session_id, code = "pri", cursor_pos = 3 }, function(err, res)
+    ok = err == nil and type(res) == "table" and res.status == "ok"
+    why = err ~= nil and (type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err))
+      or (type(res) == "table" and res.status) or "no answer"
+    done = true
+  end)
+  vim.wait(10000, function() return done end, 5)
+  local ms, after = ms_now() - t0, load1()
+  if ok and not FORCE_OVER then
+    chk(("%s: %.0f ms"):format(label, ms), true)
+    return
+  end
+  if QUIET ~= "" then
+    io.write(("  DEFERRED beside other sections (run again alone): %s: %.0f ms, %s%s (load %.1f/%.1f on %d CPUs)\n")
+      :format(label, ms, tostring(why), FORCE_OVER and " (JNV_COALESCE_FORCE_OVER=1)" or "", before, after, cpus))
+    deferred[#deferred + 1] = label
+    return
+  end
+  if (before <= cpus and after <= cpus) or DECIDE then
+    chk(label, false, ("%.0f ms, %s (load %.1f/%.1f on %d CPUs)"):format(ms, tostring(why), before, after, cpus))
+  else
+    io.write(("  ok %s UNDECIDED (load %.1f on %d CPUs), %.0f ms, %s\n"):format(label, math.max(before, after), cpus, ms, tostring(why)))
+  end
+end
 -- ms from vim.lsp.buf.hover() (after `prep`) to a float that holds every string of `wants` (nil: none within 8 s),
 -- and the floats
 local function hover_ms(prep, wants)
@@ -471,6 +532,8 @@ local function flavour(F)
   local function cprep(text, col) return function() put(ctl, text, col) end end
   vim.cmd("buffer " .. buf)
   chk(L .. ": the backend holds no run (precondition)", backend_idle(nb))
+  cold_first(L, nb)
+  chk(L .. ": the kernel's completer and inspector are loaded (precondition)", kernel_ready(nb))
 
   -- K1 the kernel idle: its answer joins the server's, one call each
   do
@@ -758,6 +821,7 @@ do
       local function cprep(text, col) return function() put(ctl, text, col) end end
       vim.cmd("buffer " .. buf)
       chk(L .. ": the remote backend holds no run (precondition)", backend_idle(nb))
+      chk(L .. ": the remote kernel's completer and inspector are loaded (precondition)", kernel_ready(nb))
       do
         local log, restore = rpc_log(nb)
         CM.enter_command(buf)

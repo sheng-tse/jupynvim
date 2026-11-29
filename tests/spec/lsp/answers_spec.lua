@@ -2545,7 +2545,8 @@ section("R real servers", function()
   --      an await in an async with block), while a name nobody defines is reported and an await inside a def is kept
   --      (pyright and basedpyright report it; pyflakes reports no await inside a function);
   --   S  a code edit made while c1 prints a row every 50 ms (the first change since the open: Neovim's own wait starts
-  --      again with every frame) is checked: its undefined name is reported on its row, within 20 s (with no cell
+  --      again with every frame; one row is printed right after the edit, so even a server that answers within 50 ms
+  --      answers after a row) is checked: its undefined name is reported on its row, within 20 s (with no cell
   --      printing a server reports it in about a second), and while the cell goes on printing what Neovim stores is
   --      on the rows of now (vim.diagnostic.get, a quickfix list);
   --   C  the control: the same edit with no cell printing.
@@ -2610,7 +2611,7 @@ section("R real servers", function()
           end
           -- S: an edit while c1 prints every 50 ms
           local n, timer = 0, vim.uv.new_timer()
-          timer:start(0, 50, vim.schedule_wrap(function()
+          local function print_row()
             n = n + 1
             if vim.api.nvim_buf_is_valid(t.nb) then
               O.arrive(t.nb, 1, ("line\n"):rep(n))
@@ -2618,7 +2619,8 @@ section("R real servers", function()
               timer:stop()
               timer:close()
             end
-          end))
+          end
+          timer:start(0, 50, vim.schedule_wrap(print_row))
           wait_for(function() return n >= 20 end, 5000)
           local n0 = n
           vim.bo[t.nb].modifiable = true
@@ -2626,6 +2628,11 @@ section("R real servers", function()
           vim.api.nvim_buf_set_lines(t.nb, r + 1, r + 1, false, { "print(zz_typed)" })
           vim.bo[t.nb].modifiable = false
           local t0 = vim.uv.hrtime()
+          -- The edit is made right after a row of the timer (the wait above returns at one), so the timer's next
+          -- row comes 50 ms later, and a server that answers sooner (ty in notebook mode: 14 to 30 ms here) would be
+          -- answered before any row: one more row now, before the loop runs again and the change can reach the
+          -- server, puts a row between the edit and every server's answer.
+          print_row()
           -- (nothing here asks the server: a request would send Neovim's pending changes first)
           local got = wait_for(function()
             local rows = rows_naming("zz_typed")
@@ -2634,7 +2641,8 @@ section("R real servers", function()
           local ms = (vim.uv.hrtime() - t0) / 1e6
           chk(label .. " S: the name typed while c1 prints is reported on its row within 20 s", got,
               dump({ rows_naming("zz_typed"), row_of("print(zz_typed)"), ms }))
-          -- (one row every 50 ms while the server worked: at least one fewer than the 50 ms that passed)
+          -- (the row right after the edit, then one every 50 ms while the server worked: at least one fewer than the
+          -- 50 ms that passed)
           chk(label .. " S: c1 printed all along (precondition: " .. (n - n0) .. " rows drawn in " .. math.floor(ms) .. " ms)",
               n - n0 >= math.max(1, math.min(10, math.floor(ms / 50) - 1)))
           local n1 = n

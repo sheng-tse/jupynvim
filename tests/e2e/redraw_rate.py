@@ -22,7 +22,12 @@ B2 counts, so it decides at any load. B6 is a timed check and follows the plan's
 load rule: over its limit it fails only when the 1-minute load average before
 and after the run was at most the CPU count; otherwise R2 runs again (3 tries)
 and then prints UNDECIDED and passes. JNV_COALESCE_DECIDE=1 turns UNDECIDED into
-a failure. Each cell has 300 s to become idle; a cell not idle by then fails the run.
+a failure. The wait for a cell to become idle is a hang guard, not a budget: how long a
+burst takes is the kernel's own speed (a bare jupyter_client takes 26.5 s for R2's prints where
+the whole run here takes 25.9 s on a 16-core Mac; a 3-vCPU CI VM took 87 s alone and past 300 s
+beside two other sections). So a cell has 300 s, and past them as long as its output grew in the
+last 30 s, at most 900 s in all; a cell that is not idle by then and whose output stood still for
+30 s, or that ran 900 s, fails the run.
 
 Run by tests/run_all.sh (section "redraw rate"), or alone inside the run env:
   bash -c 'source tests/lib/suite/test_env.sh; python tests/e2e/redraw_rate.py'
@@ -46,6 +51,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 CORE = os.environ.get("JUPYNVIM_CORE") or os.path.join(ROOT, "core/target/release/jupynvim-core")
 DECIDE = os.environ.get("JNV_COALESCE_DECIDE") == "1"
 IDLE_CAP = 300.0
+# past IDLE_CAP the wait goes on while the cell's output grew in this many seconds (a run still making progress), at
+# most IDLE_CEIL s in all: three times the cap, as sections_spec.sh's fake suites get 3 x DEADLINE. The slowest run
+# seen needed about 360 s (R2 on the 3-vCPU CI VM beside two other sections, past 300 s; 87 s alone there), so a
+# throughput regression that works off a backlog for longer still fails.
+PROGRESS_S = 30.0
+IDLE_CEIL = 3 * IDLE_CAP
+IDLE_DETAIL = (f"not idle, and its output stood still for {PROGRESS_S:.0f} s past the {IDLE_CAP:.0f} s, "
+               f"or it ran {IDLE_CEIL:.0f} s")
 WINDOW_MAX = 32
 LATE_P99_MS = 33.0
 LATE_MAX_MS = 100.0
@@ -261,23 +274,35 @@ class Editor:
             return (type(ec) == 'number') and ec or 0
         """, idx)
 
-    def wait_idle(self, idx, before, cap=IDLE_CAP):
-        """The cell ran (its execution count moved) and is idle. Returns the seconds it took, or None."""
+    def wait_idle(self, idx, before, cap=IDLE_CAP, progress=PROGRESS_S):
+        """The cell ran (its execution count moved) and is idle. Returns the seconds it took, or None: not idle
+        after `cap` s and its output (the count of outputs and each stream's length) the same for `progress` s,
+        or not idle after IDLE_CEIL s."""
         t0 = time.time()
         expr = """
             local idx, before = ...
             local nb = require('jupynvim.notebook').get(vim.api.nvim_get_current_buf())
+            local OT = require('jupynvim.notebook.outtext')
             local c = nb.cells[idx]
             local st = nb.cell_state[c.id]
             local ec = (type(c.execution_count) == 'number') and c.execution_count or 0
-            return ec ~= before and st ~= nil and st.exec_state == 'idle'
+            local size = { tostring(#(c.outputs or {})) }
+            for _, o in ipairs(c.outputs or {}) do
+              if o.output_type == 'stream' then size[#size + 1] = tostring(OT.text_key(o)) end
+            end
+            return { ec ~= before and st ~= nil and st.exec_state == 'idle', table.concat(size, ':') }
         """
-        end = time.time() + cap
-        while time.time() < end:
-            if self.nv.lua(expr, idx, before):
-                return time.time() - t0
+        size, grew = None, t0
+        while True:
+            idle, now_size = self.nv.lua(expr, idx, before)
+            now = time.time()
+            if idle:
+                return now - t0
+            if now_size != size:
+                size, grew = now_size, now
+            if now - t0 >= cap and (now - grew >= progress or now - t0 >= IDLE_CEIL):
+                return None
             time.sleep(0.2)
-        return None
 
     def settle(self, quiet=0.7, cap=60.0):
         """Nothing is drawn any more: no frame or sync pending, and neither the render count nor the
@@ -450,7 +475,7 @@ def main():
         # R1: the progress bar
         r1 = Run(ed, 1, "R1")
         ok1 = r1.go()
-        report(f"R1 the cell is idle within {IDLE_CAP:.0f} s", ok1, "not idle")
+        report(f"R1 the cell is idle within {IDLE_CAP:.0f} s, or later while its output grows", ok1, IDLE_DETAIL)
         if ok1:
             check_b2("R1", r1)
 
@@ -460,7 +485,7 @@ def main():
         for attempt in range(1, 4):
             r2 = Run(ed, 2, "R2")
             ok2 = r2.go()
-            report(f"R2 the cell is idle within {IDLE_CAP:.0f} s", ok2, "not idle")
+            report(f"R2 the cell is idle within {IDLE_CAP:.0f} s, or later while its output grows", ok2, IDLE_DETAIL)
             if not ok2:
                 break
             renders, flushes = check_b2("R2", r2)

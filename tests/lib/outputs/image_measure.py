@@ -33,6 +33,7 @@ import base64
 import importlib.util
 import json
 import os
+import platform
 import statistics
 import sys
 
@@ -467,6 +468,63 @@ OPEN_FIGURES = (("cold_first_ms", "from the start of the session to the first re
 STATE_SHARE, STATE_SLACK, STATE_FLOOR, STATE_MIN_P = 0.05, 0.2, 0.80, 0.05
 OPEN_CLEAN, OPEN_MAX_PAIRS = 9, 27
 
+# The limit of every open_time figure is the median ratio OPEN_LIMIT, plots against text, on the machine it was set on
+# (an M3 Max). What plots add to an open is mostly work that scales with the notebook's bytes (its line count, the
+# backend's read of 2.6 or 10.5 MB, the early render), whose strings are fresh memory in a new editor and a new backend;
+# the text twin's open is mostly the editor's own work. A machine whose fresh pages cost more than its own work on
+# memory already touched (a virtual machine's page faults: the ubuntu runner read plots 1.111 to 1.154 against text
+# where an M3 Max under the same Linux reads 0.93 to 1.08) makes that share larger with nothing changed in the code. So,
+# as the Rust budgets' Calibration does (core/native/tests/image_perf.rs), the run measures that cost first
+# (image_measure.lua M.fresh_memory: fresh pages over warm ones, in new editors, the least of FRESH_RUNS) and the margin
+# over 1 is multiplied by how much higher that ratio is than the M3 Max's under the same system (FRESH_NOMINALS),
+# never by less than 1 and at most FRESH_MAX (a limit of 1.30 at most, about twice the excess of the runner's figures):
+# on that Mac the limit is OPEN_LIMIT exactly, under macOS and under Linux. A uniformly slower machine leaves the ratio
+# as it is, and the limit too.
+OPEN_LIMIT, FRESH_MAX, FRESH_RUNS = 1.10, 3.0, 3
+# What fresh memory costs the M3 Max against its warm memory, by the system the run is on (platform.system()): the
+# highest least of three readings seen there (fifteen readings under macOS; under Linux twenty-one, and the three of a
+# run of the suite's own, whose least read 9.62), rounded up. Linux is Docker Desktop's virtual machine on that Mac
+# (tests/ci/container.sh), where the figures read 0.93 to 1.08 against the limit 1.10: fresh pages cost a Linux guest
+# more than macOS itself (7.4 to 11.2 against 3.2 to 3.9) with no more of the figures for it, so a reference from
+# another system would widen the limit for nothing. A system with no reference keeps the limit.
+FRESH_NOMINALS = {"Darwin": 3.75, "Linux": 10.0}
+
+
+def fresh_nominal(system=None):
+    """The reference reading of `system` (this one by default), or None."""
+    return FRESH_NOMINALS.get(system or platform.system())
+
+
+def system_name():
+    """This system as the lines name it."""
+    return {"Darwin": "macOS"}.get(platform.system(), platform.system())
+
+
+def fresh_factor(work, system=None):
+    """(factor, the least ratio read, how many readings, the reference) from the fresh_memory_*.json files of `work`
+    (image_measure.sh case 5 writes FRESH_RUNS of them) against the reference of `system` (this one by default);
+    factor 1 when there are none or the system has no reference."""
+    ratios = []
+    for name in sorted(os.listdir(work)) if os.path.isdir(work) else []:
+        if name.startswith("fresh_memory_") and name.endswith(".json"):
+            try:
+                with open(os.path.join(work, name)) as fh:
+                    ratios.append(float(json.load(fh)["ratio"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    nominal = fresh_nominal(system)
+    if not ratios:
+        return 1.0, None, 0, nominal
+    least = min(ratios)
+    if nominal is None:
+        return 1.0, least, len(ratios), None
+    return min(FRESH_MAX, max(1.0, least / nominal)), least, len(ratios), nominal
+
+
+def open_limit(factor):
+    """The median ratio a figure is held to on a machine whose fresh memory costs `factor` times the reference's."""
+    return 1.0 + (OPEN_LIMIT - 1.0) * factor
+
 
 def ghz(st):
     """The performance cores' clock in a window (GHz), None when they ran less than STATE_MIN_P ms in it."""
@@ -662,7 +720,8 @@ def cmd_open_report(argv):
     COUNT cells (open_<kind>_<count>_<tag>.json and edit_<kind>_<count>_<tag>.json), read with the linear reader, one
     line each with the CPU's state of its windows. Every figure is judged on the sessions that state left clean (D36,
     above; OPEN_CLEAN of each kind at least, else every figure is undecided), each the median ratio of the notebook of
-    plots to the one with text outputs, at most 1.10: the first render (the notebook on the screen) and the last render
+    plots to the one with text outputs, at most 1.10 (OPEN_LIMIT, held at this machine's fresh memory: open_limit): the
+    first render (the notebook on the screen) and the last render
     of the open (the moment the notebook stands as it will stay: the follow-up render a notebook gets, the rows of its
     images and the first transmissions are all done), each from the start of the session (`nvim notebook.ipynb`), from
     the read of its file and from an :edit in the running editor. Printed beside them: the ASIS_N pairs read by the
@@ -728,6 +787,16 @@ def cmd_open_report(argv):
                                  % (count, what, asis_n, amed["plots"][rf], got / 1e3, floor / 1e3), run, "o1", "e")
             print(line)
             states.append(state)
+    factor, least, nfresh, nominal = fresh_factor(work)
+    limit = open_limit(factor)
+    if nfresh:
+        print("open_time %d: fresh memory costs this machine %.3f times its warm memory (the least of %d readings; "
+              "%s): the figures' limit %.3f"
+              % (count, least, nfresh, "an M3 Max under %s %.2f" % (system_name(), nominal) if nominal is not None
+                 else "no reference for %s, so the limit stays" % system_name(), limit))
+    limit_text = ("limit %.2f" % OPEN_LIMIT if factor == 1.0
+                  else "limit %.3f: %.2f at this machine's fresh memory, x%.2f of the reference's"
+                  % (limit, OPEN_LIMIT, factor))
     for f, what in OPEN_FIGURES:
         if not decided:
             print("UNDECIDED open_time %d %s: %d clean sessions of plots and %d of text, %d needed (the CPU's state "
@@ -736,8 +805,8 @@ def cmd_open_report(argv):
             continue
         p, t = med["plots"], med["text"]
         ratio = p[f] / t[f]
-        state, line = decide(ratio <= 1.10, "open_time %d %s: median ratio of %d and %d clean sessions %.3f (%+.1f ms; "
-                             "limit 1.10)" % (count, what, pc, tc, ratio, p[f] - t[f]), run, "o0", "o1")
+        state, line = decide(ratio <= limit, "open_time %d %s: median ratio of %d and %d clean sessions %.3f "
+                             "(%+.1f ms; %s)" % (count, what, pc, tc, ratio, p[f] - t[f], limit_text), run, "o0", "o1")
         print(line)
         states.append(state)
     if missing:
@@ -817,6 +886,8 @@ def cmd_open_rule_check(argv):
     def asis_reads(what, ms, kb):
         return "open_time 160 as is: the pipe's reads %s to the first render with plots, median of 3: %.1f ms for " \
                "at least %.1f kB (limit 7 ms, at least 16.0 kB)" % (what, ms, kb)
+    # the reference of this system (cases k and l; macOS's where the system has none, which leaves k failing)
+    NOM = fresh_nominal() or FRESH_NOMINALS["Darwin"]
     cases = (
         ("a: three disturbed sessions of plots left out, the figures judged on 9 and 12 clean ones", {}, 0,
          [session("plots", t, ": clean") for t in range(1, 10)] + [session("plots", t, left) for t in (10, 11, 12)]
@@ -872,6 +943,16 @@ def cmd_open_rule_check(argv):
         ("j: an answer of under 100 bytes a plot (nothing of it timed) fails both lines", {"asis": (0.1, 8000)}, 1,
          [has("FAIL " + asis_reads("from the read", 0.1, 8.0) + "; no host numbers"),
           has("FAIL " + asis_reads("from :edit", 0.1, 8.0) + "; no host numbers")]),
+        ("k: plots 1.176 against text on a machine whose fresh memory reads twice the reference: the limit 1.20 "
+         "passes it",
+         {"plots_clean_ms": 20.0, "fresh": (NOM * 2, NOM * 3, NOM * 2.5)}, 0,
+         [has("ok " + edit_first + "9 and 12 clean sessions 1.176 (+3.0 ms; limit 1.200: 1.10 at this machine's fresh "
+              "memory, x2.00 of the reference's)"),
+          has("fresh memory costs this machine %.3f times its warm memory (the least of 3 readings; an M3 Max under %s "
+              "%.2f): the figures' limit 1.200" % (NOM * 2, system_name(), NOM))]),
+        ("l: the same with readings at the reference: the limit 1.10 fails it",
+         {"plots_clean_ms": 20.0, "fresh": (NOM, NOM * 0.9, NOM * 1.1)}, 1,
+         [has("FAIL " + edit_first + "9 and 12 clean sessions 1.176 (+3.0 ms; limit 1.10)")]),
     )
     bad = 0
     for what, opts, want, checks in cases:
@@ -880,6 +961,10 @@ def cmd_open_rule_check(argv):
             work, run = os.path.join(d, "work"), os.path.join(d, "run")
             os.makedirs(work)
             os.makedirs(run)
+            opts = dict(opts)
+            for i, ratio in enumerate(opts.pop("fresh", ())):
+                with open(os.path.join(work, "fresh_memory_%d.json" % (i + 1)), "w") as fh:
+                    json.dump({"ratio": ratio}, fh)
             build(work, **opts)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -895,6 +980,38 @@ def cmd_open_rule_check(argv):
             print("\n".join("  | " + ln for ln in out.splitlines()))
         else:
             print("ok open rule: %s" % what)
+    # the calibration itself: no readings, readings under the reference (never narrower), the least of several, the
+    # cap, and the reference of the system the run is on
+    def factor_of(ratios, system=None):
+        d = tempfile.mkdtemp(prefix="jnv_open_fresh_")
+        try:
+            for i, ratio in enumerate(ratios):
+                with open(os.path.join(d, "fresh_memory_%d.json" % (i + 1)), "w") as fh:
+                    json.dump({"ratio": ratio}, fh)
+            return fresh_factor(d, system)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    near = lambda a, b: abs(a - b) < 1e-9
+    lx, mac = FRESH_NOMINALS["Linux"], FRESH_NOMINALS["Darwin"]
+    for what, ok in (
+            ("m: no readings: factor 1, the limit 1.10",
+             factor_of([])[:3] == (1.0, None, 0) and near(open_limit(1.0), 1.10)),
+            ("n: readings under the reference: factor 1, the limit never narrower than 1.10",
+             factor_of([NOM * 0.5, NOM])[0] == 1.0),
+            ("o: the least reading decides: three and two times the reference give factor 2, the limit 1.20",
+             near(factor_of([NOM * 3, NOM * 2])[0], 2.0) and near(open_limit(2.0), 1.20)),
+            ("p: past the cap: factor FRESH_MAX, the limit at most %.2f" % open_limit(FRESH_MAX),
+             factor_of([NOM * 100])[0] == FRESH_MAX and near(open_limit(FRESH_MAX), 1.0 + 0.10 * FRESH_MAX)),
+            ("q: the reference is the run's system's: the Linux reference read under Linux gives factor 1, under macOS "
+             "%.2f" % min(FRESH_MAX, lx / mac),
+             factor_of([lx], "Linux")[0] == 1.0 and near(factor_of([lx], "Darwin")[0], min(FRESH_MAX, lx / mac))),
+            ("r: a system with no reference keeps the limit: factor 1 whatever it reads",
+             factor_of([lx * 10], "Plan9")[:2] == (1.0, lx * 10) and fresh_nominal("Plan9") is None)):
+        if ok:
+            print("ok open rule: %s" % what)
+        else:
+            bad += 1
+            print("FAIL open rule: %s" % what)
     return 1 if bad else 0
 
 

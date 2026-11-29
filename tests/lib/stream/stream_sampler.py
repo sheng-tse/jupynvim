@@ -8,7 +8,8 @@ system call per process, because one ps there costs 2 % of a core; one ps
 elsewhere). 20 times a second the sampler reads every followed process's CPU
 seconds and the seconds it was runnable but waiting for a CPU (proc_counters of
 tests/lib/vkitty/perfclock.py: proc_pid_rusage on macOS, /proc/<pid>/schedstat on
-Linux) and appends one line to RUN/procs.jsonl:
+Linux) and appends one line to RUN/procs.jsonl (a round that ran late moves the next
+one to a whole round after it, so no round covers less than half a round: next_round):
 
   {"t": <time.monotonic()>, "m": <the last mark in RUN/marks.log or null>,
    "p": {"<pid>": [<cpu seconds>, <seconds waiting for a CPU>], ...},
@@ -152,6 +153,17 @@ def tree(roots, known, children=None):
     return known | seen
 
 
+def next_round(due, t):
+    """The time of the round after the one that was due at `due` and read at `t`: the next one on
+    the schedule, except that no round comes sooner than half a round after the one before. A
+    round that ran late (the sampler waited for a CPU: a host that is busy, or a virtual machine
+    whose CPUs the host took) moves the next one to a whole round after it. Taken at once instead,
+    the next round covered well under a millisecond, in which no CPU tick passes: its reading had
+    no idle share, and a round in which one tick did pass read an idle share of 0 or 1."""
+    nxt = due + ROUND_S
+    return nxt if nxt - t >= ROUND_S / 2 else t + ROUND_S
+
+
 class Marks:
     """The complete lines of marks.log, read from where the previous round stopped."""
 
@@ -229,7 +241,7 @@ def main(argv):
                 gone_since = now
             elif now - gone_since >= GONE_S:
                 return 0
-            nxt += ROUND_S
+            nxt = next_round(nxt, now)
             now = time.monotonic()
             if nxt < now:
                 nxt = now

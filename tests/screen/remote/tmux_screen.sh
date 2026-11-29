@@ -910,10 +910,18 @@ ts_sib_empty() {
   if [ "$n" = 0 ]; then echo "ok $1: the sibling pane has read 0 bytes"
   else fail_later "tmux $1: the sibling pane read $n bytes ($(od -c "$WORK/sib_in" | head -n 3 | tr '\n' ' ')): the terminal's answers were typed into it"; fi
 }
-# ts_answers_is WANT: the editor's account says the terminal's answers come to its pane (True) or not (False)
+# ts_answers_is WANT SECS: within SECS seconds the editor's account says the terminal's answers come to its pane (True)
+# or not (False). The editor learns of a focus change after it: tmux's window-pane-changed hook signals it and it asks
+# tmux (image_tmux.lua, at most one query every GAP_MS), which a loaded machine stretches, so the account is read
+# until it says WANT
 ts_answers_is() {
-  ts_state_do answers_probe || return 1
-  [ "$(ts_get answers_probe 'd.get("tmux") and d["tmux"].get("answers")')" = "$1" ]
+  local end=$((SECONDS + $2))
+  while :; do
+    ts_state_do answers_probe || return 1
+    [ "$(ts_get answers_probe 'd.get("tmux") and d["tmux"].get("answers")')" = "$1" ] && return 0
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.2
+  done
 }
 # ts_no_queries CLIENT MARK LABEL: the recording of the terminal has no a=q after the mark
 ts_no_queries() {
@@ -951,7 +959,7 @@ ts_sib_reattach() {
   ts_state_do sib_a || return 0
   asks_a="$(ts_get sib_a 'd["probe_asks"]')"
   ts_sibling || return 0
-  ts_answers_is False || fail_later "tmux $label: the editor does not take the focus to be elsewhere within 10 s"
+  ts_answers_is False 10 || fail_later "tmux $label: the editor does not take the focus to be elsewhere within 10 s"
   # the only client detaches, another terminal attaches, the sibling still has the focus
   vk_client_quit c1
   ts_keep c1
@@ -1081,7 +1089,7 @@ ts_far_run() {
   ts_state_expect far_a "$label" 'd["probe_asks"]' 0
   ts_sibling || return 0
   if [ "$ed011" = 1 ]; then sleep 1   # (a guard: nothing on 0.11 depends on what the editor makes of the focus)
-  else ts_answers_is False || fail_later "tmux $label: the editor does not take the focus to be elsewhere within 10 s"; fi
+  else ts_answers_is False 10 || fail_later "tmux $label: the editor does not take the focus to be elsewhere within 10 s"; fi
   # the editor is scrolled to the end: its images are asked for, with the sibling focused
   vk_mark c1 scroll0 || return 0
   ts_do "vim.cmd('normal! G')" || return 0
@@ -1195,6 +1203,6 @@ ts_case_numbers() {
 # (run_cases at the start of a line: tests/spec/suite/sections_spec.sh checks that every screen test split into blocks
 # calls it there)
 ts_case_numbers "$@"
-run_cases "${TS_ARGS[@]}"
+run_cases ${TS_ARGS[@]+"${TS_ARGS[@]}"}
 [ "$VK_RAN" -gt 0 ] || [ -n "${JNV_SHARD:-}" ] || fail_later "no case selected"
 finish "pane visibility screen"

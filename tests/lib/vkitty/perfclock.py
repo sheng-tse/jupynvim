@@ -334,3 +334,104 @@ def retry(measure, limit, tries=TRIES):
         if value <= limit or clean:
             break
     return tries_verdict(made, limit), made
+
+
+# ------------------------------------------------------------ machine speed ---
+# A rate limit of in-process work is a number for the machine and interpreter it was set on. A
+# slower CPU makes every sample slower with nothing changed in the code, and its samples are clean:
+# the thread was not switched out and lost no time it can see (a hypervisor's stolen time is in no
+# counter of the guest). The ubuntu runner of the CI (4 vCPU x86_64) ran the harness on Python 3.14
+# at 0.69 (the tokenizer) to 0.48 (the replay) of the rate the same Python 3.14 has on an M3 Max. So
+# such a limit is held at this machine's speed: speed() is the rate of a fixed piece of work of the
+# harness's kind (a regex scan of terminal text and its escapes, slices, tuples, a dict of counts,
+# and the text written a cell at a time into a row) on this interpreter and machine, over the rate
+# the same interpreter version has on the machine the limits were set on (REF_RATES, an M3 Max: the
+# suite's Python 3.14 there, Homebrew's, and the jupynvim env's 3.12; another version takes the
+# nearest one below it, or the lowest). scaled(limit) is the limit times that speed when it is under
+# 1, and the limit itself on a machine as fast or faster (the rule of the Rust budgets' Calibration
+# in core/native/tests/image_perf.rs, never below an eighth). The work is the harness's kind and not
+# the code under test, so a change that slows the code is held to the same share of the limit on
+# every machine: a tokenizer that loses its fast paths (6.5 times slower) fails at the speed of the
+# ubuntu runner too.
+# bytes a second of _speed_work as speed() reads it on the M3 Max, by Python (major, minor): the
+# lowest reading seen there (twelve processes at a load of 2.4 read 28.8 to 29.9 and 20.1 to 20.5,
+# the suite's own vkitty run at a load of 5 read 27.6 and 19.2), rounded down, so that machine reads
+# at least 1 and its own limits stand
+REF_RATES = {(3, 12): 19.0e6, (3, 14): 27.5e6}
+
+
+def ref_rate(version=None):
+    """The reference rate of an interpreter version (sys.version_info by default): its own, else the
+    nearest one below it, else the lowest."""
+    v = tuple((version or sys.version_info)[:2])
+    if v in REF_RATES:
+        return REF_RATES[v]
+    below = [k for k in REF_RATES if k <= v]
+    return REF_RATES[max(below)] if below else REF_RATES[min(REF_RATES)]
+
+
+SPEED_RUNS = 9               # runs of the work; the best clean one counts
+MIN_SPEED = 1 / 8            # a reading under it is taken as it
+
+
+def _speed_data():
+    words = b"training the model on data takes a while so we log validation loss per epoch".split()
+    parts, x = [], 7
+    for _ in range(30000):
+        x = (x * 75 + 74) % 65537
+        parts.append(words[x % len(words)])
+        if x % 5 == 0:
+            parts.append(b"\x1b[%d;%dm" % (x % 8 + 30, x % 2))
+        if x % 23 == 0:
+            parts.append(b"\n")
+    return b" ".join(parts)
+
+
+def _speed_work(data, width=160):
+    import re
+    match = re.compile(rb"[^\x1b\n]+|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b.|\n").match
+    counts = {}
+    row = [" "] * width
+    col, pos, n, toks = 0, 0, len(data), []
+    while pos < n:
+        end = match(data, pos).end()
+        kind = data[pos]
+        toks.append((kind, pos, end))
+        counts[kind] = counts.get(kind, 0) + 1
+        if kind == 10:
+            col = 0
+        elif kind != 27:
+            for ch in data[pos:end].decode("ascii"):
+                row[col] = ch
+                col += 1
+                if col == width:
+                    col = 0
+        pos = end
+    return len(toks)
+
+
+_speed = None
+
+
+def speed():
+    """This interpreter on this machine against the one the rate limits were set on: the best rate
+    of the clean runs of _speed_work over ref_rate() (the best run of all when none was clean), at
+    least MIN_SPEED. Measured once a process."""
+    global _speed
+    if _speed is None:
+        data = _speed_data()
+        _speed_work(data)
+        best_clean = best_any = 0.0
+        for _ in range(SPEED_RUNS):
+            _, sample = timed(_speed_work, data, units=len(data))
+            rate = sample.units / sample.wall if sample.wall > 0 else 0.0
+            best_any = max(best_any, rate)
+            if sample.clean:
+                best_clean = max(best_clean, rate)
+        _speed = max(MIN_SPEED, (best_clean or best_any) / ref_rate())
+    return _speed
+
+
+def scaled(limit):
+    """A lower bound on a rate held at this machine's speed: limit * speed(), at most limit."""
+    return limit * min(1.0, speed())

@@ -611,6 +611,15 @@ left no counted measurement: the case line says `UNDECIDED` with the counted sha
 the spec ends with the line `N timed cases undecided (host busy): CASES` before its verdict. A quiet
 machine decides every limit.
 
+A slower CPU is not a busy host: its samples count, and are slower all the same. So the rate limits
+of the tokenizer and the replay are held at the machine's speed (`perfclock.speed` and `scaled`): a
+fixed piece of work of the harness's kind (a regex scan of terminal text, tuples, a dict of counts,
+text written a cell at a time) is timed once a run, and on a machine where it runs at a share of
+its rate where the limits were set (an M3 Max, with the same Python version: `REF_RATES` has 3.12
+and 3.14) the limits are that share of the table's, never less than an eighth; a machine as fast or
+faster keeps them. The ubuntu runner of the CI ran the tokenizer at 0.69 and the replay at 0.48 of
+an M3 Max's rate on the same Python 3.14.
+
 | Path | Budget |
 |---|---|
 | Tokenizer, TUI like text | 17 MB/s or more (asserted 10 MB/s) |
