@@ -339,7 +339,7 @@ LUA
 }
 
 WANT=("$@")
-want() { [ ${#WANT[@]} -eq 0 ] || [[ " ${WANT[*]} " == *" $1 "* ]]; }
+want() { [ ${#WANT[@]} -eq 0 ] || [[ " ${WANT[*]+"${WANT[*]}"} " == *" $1 "* ]]; }
 # a terminal that speaks no Kitty graphics: none of the variables the plugin looks for
 NOKITTY="env -u KITTY_WINDOW_ID -u GHOSTTY_RESOURCES_DIR -u GHOSTTY_BIN_DIR -u GHOSTTY_SURFACE_ID TERM_PROGRAM=tmux TERM=screen"
 want renderer && run_case renderer ', image_renderer = "text"' ""

@@ -967,7 +967,9 @@ EOF_SPEC
     vk_wait_placeholders 30 || { fail_later "image $name: no placeholder for $mark within 30 s"; return 0; }
     sleep 1.5
     tmux capture-pane -t "=$S:" -p > "$WORK/grid_$mark.txt"
-    dims="$("$VKPY" -I -B - "$WORK/grid_$mark.txt" <<'PY'
+    # (the answer goes through a file, not $(...): bash 3.2, the /bin/bash of macOS, reads the quotes of a here-document
+    # inside a command substitution, and the apostrophe of the comment below would leave the whole script unparsed)
+    "$VKPY" -I -B - "$WORK/grid_$mark.txt" > "$WORK/grid_$mark.dims" <<'PY'
 import sys
 # the first picture on the screen: the first run of rows that hold placeholder cells (the next cell's picture
 # may start below it, after a gap)
@@ -980,7 +982,7 @@ for line in open(sys.argv[1], encoding="utf-8").read().split("\n"):
 widths = {sum(1 for ch in line if ch == "\U0010eeee") for line in block}
 print("%sx%d" % (widths.pop() if len(widths) == 1 else "mixed", len(block)))
 PY
-)"
+    dims="$(cat "$WORK/grid_$mark.dims")"
     if [ "$dims" = "$grid_want" ]; then echo "ok tmux grid $mark: $dims placeholder cells (ceil(w/16) x ceil(h/32))"
     else fail_later "image $name: the $mark picture shows a $dims grid in capture-pane, $grid_want expected"; fi
   done
@@ -1644,6 +1646,6 @@ ic_case_numbers() {
 # (run_cases at the start of a line: tests/spec/suite/sections_spec.sh checks that every screen test split into blocks
 # calls it there)
 ic_case_numbers "$@"
-run_cases "${IC_ARGS[@]}"
+run_cases ${IC_ARGS[@]+"${IC_ARGS[@]}"}
 [ "$VK_RAN" -gt 0 ] || [ -n "${JNV_SHARD:-}" ] || fail_later "no case selected"
 ic_finish "image screen"

@@ -546,6 +546,6 @@ ra_case_numbers() {
 # (run_cases at the start of a line: tests/spec/suite/sections_spec.sh checks that every screen test split into blocks
 # calls it there)
 ra_case_numbers "$@"
-run_cases "${RA_ARGS[@]}"
+run_cases ${RA_ARGS[@]+"${RA_ARGS[@]}"}
 [ "$VK_RAN" -gt 0 ] || [ -n "${JNV_SHARD:-}" ] || fail_later "no case selected"
 finish "reattach screen"

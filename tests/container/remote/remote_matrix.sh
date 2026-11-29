@@ -67,7 +67,7 @@ RM_CASES=(
   "rows|RM-12|the rows of the pictures in capture-pane against the rows the editor's lines give them, in every setup"
 )
 if [ "${1:-}" = "--list" ]; then
-  for c in "${RM_CASES[@]}"; do
+  for c in ${RM_CASES[@]+"${RM_CASES[@]}"}; do
     IFS='|' read -r n r w <<< "$c"
     printf '%s\t%s\t%s\n' "$n" "$r" "$w"
   done
@@ -221,7 +221,7 @@ PYNB
 #   RM_ED_OUT    that folder
 
 # rx COMMAND: a command line run on the remote (stdin passes through)
-rx() { "${RM_SSH[@]}" "$1"; }
+rx() { ${RM_SSH[@]+"${RM_SSH[@]}"} "$1"; }
 
 # rm_nvim_pin ARCH: `<url> <sha256>` of Neovim for Linux, the release tests/ci/provision.sh pins
 rm_nvim_pin() {
@@ -415,9 +415,9 @@ rm_up() {
   RM_CONTAINER_SSH=(ssh -F /dev/null -p "$port" -i "$WORK/rm_key" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR
     -o "UserKnownHostsFile=$WORK/rm_known" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10
     -o ServerAliveInterval=5 -o ServerAliveCountMax=3 jnv@127.0.0.1)
-  RM_SSH=("${RM_CONTAINER_SSH[@]}")
+  RM_SSH=(${RM_CONTAINER_SSH[@]+"${RM_CONTAINER_SSH[@]}"})
   for i in $(seq 1 60); do
-    if "${RM_SSH[@]}" true > /dev/null 2>&1; then up=1; break; fi
+    if ${RM_SSH[@]+"${RM_SSH[@]}"} true > /dev/null 2>&1; then up=1; break; fi
     sleep 0.5
   done
   [ "$up" = 1 ] || { fail_later "matrix: sshd did not answer within 30 s"; return 1; }
@@ -552,7 +552,7 @@ rm_ssh_nvim() {
 
 case_ssh_nvim() {
   rm_up || { rm_say RM-03 FAIL "the container is not up"; return; }
-  RM_SSH=("${RM_CONTAINER_SSH[@]}")
+  RM_SSH=(${RM_CONTAINER_SSH[@]+"${RM_CONTAINER_SSH[@]}"})
   RM_RD="/home/jnv/rm"
   rm_ssh_nvim container RM-03
 }
@@ -601,7 +601,7 @@ case_remote_mode() {
   RM_ED_OUT="$WORK/out_$name"
   mkdir -p "$RM_ED_OUT"
   rm -f "$WORK/rpc_in" "$WORK/rpc_out" "$WORK/rpc_status"
-  "$VKPY" -I -B - "$WORK/profile.json" "$ROOT/tests/lib/remote/ssh_tee.py" "$WORK/rpc_in" "$WORK/rpc_out" "$WORK/rpc_status" "$RM_RD" "${RM_CONTAINER_SSH[@]}" <<'PY'
+  "$VKPY" -I -B - "$WORK/profile.json" "$ROOT/tests/lib/remote/ssh_tee.py" "$WORK/rpc_in" "$WORK/rpc_out" "$WORK/rpc_status" "$RM_RD" ${RM_CONTAINER_SSH[@]+"${RM_CONTAINER_SSH[@]}"} <<'PY'
 import json
 import sys
 
@@ -681,7 +681,7 @@ case_mosh() {
   rm_up || { rm_say RM-05 FAIL "the container is not up"; return; }
   rm_begin
   local name=mosh out line port key script="$WORK/launch_mosh.sh" cap
-  RM_SSH=("${RM_CONTAINER_SSH[@]}")
+  RM_SSH=(${RM_CONTAINER_SSH[@]+"${RM_CONTAINER_SSH[@]}"})
   RM_RD="/home/jnv/rm"
   RM_ED_WHERE=remote
   RM_ED_OUT="$RM_RD/out"
@@ -754,7 +754,7 @@ rm_host_probe() {
   local cfg=()
   [ "$alias" = container ] && cfg=(-F "$WORK/rm_ssh_config")
   RM_HOST_SSH=(ssh ${cfg[@]+"${cfg[@]}"} -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=no -o ControlPath=none "$alias")
-  perl -e 'alarm 40; exec @ARGV' "${RM_HOST_SSH[@]}" true > /dev/null 2> "$WORK/host_probe.err" < /dev/null
+  perl -e 'alarm 40; exec @ARGV' ${RM_HOST_SSH[@]+"${RM_HOST_SSH[@]}"} true > /dev/null 2> "$WORK/host_probe.err" < /dev/null
   rc=$?
   [ "$rc" = 0 ] && return 0
   RM_HOST_LINE="$(grep -v '^[[:space:]]*$' "$WORK/host_probe.err" | head -n 1)"
@@ -771,7 +771,7 @@ rm_host_clean() {
     RM_HOST_DIR=""
     return 0
   fi
-  "${RM_HOST_SSH[@]}" "rm -rf -- '$RM_HOST_DIR'" > /dev/null 2>&1 < /dev/null || true
+  ${RM_HOST_SSH[@]+"${RM_HOST_SSH[@]}"} "rm -rf -- '$RM_HOST_DIR'" > /dev/null 2>&1 < /dev/null || true
   RM_HOST_DIR=""
 }
 
@@ -779,7 +779,7 @@ rm_host_clean() {
 rm_host_clean_check() {
   local d="$1"
   rm_host_clean
-  if "${RM_HOST_SSH[@]}" "test ! -e '$d'" < /dev/null > /dev/null 2>&1; then
+  if ${RM_HOST_SSH[@]+"${RM_HOST_SSH[@]}"} "test ! -e '$d'" < /dev/null > /dev/null 2>&1; then
     echo "ok hosts: the folder $d is removed from the host"
   else
     rm_say RM-11 FAIL "$d is still on the host after the run (the one folder this run made there)"
@@ -794,7 +794,7 @@ rm_host() {
     rm_say RM-11 SKIP "$alias: $RM_HOST_LINE"
     return
   fi
-  arch="$("${RM_HOST_SSH[@]}" uname -m < /dev/null 2> /dev/null)"
+  arch="$(${RM_HOST_SSH[@]+"${RM_HOST_SSH[@]}"} uname -m < /dev/null 2> /dev/null)"
   case "$arch" in
     arm64) arch=aarch64 ;;
     amd64) arch=x86_64 ;;
@@ -807,13 +807,13 @@ rm_host() {
   rm_begin
   if ! rm_art "$arch"; then rm_end RM-11 "" "$alias: "; return; fi
   # (the host's own temp folder: mktemp -d -t puts the folder where the host's mktemp keeps its temporary folders)
-  d="$("${RM_HOST_SSH[@]}" 'mktemp -d -t jnv-rm.XXXXXX' < /dev/null 2> /dev/null)"
+  d="$(${RM_HOST_SSH[@]+"${RM_HOST_SSH[@]}"} 'mktemp -d -t jnv-rm.XXXXXX' < /dev/null 2> /dev/null)"
   if ! [[ "$d" =~ ^/[A-Za-z0-9_./-]+/jnv-rm\.[A-Za-z0-9]{6}$ ]]; then
     rm_say RM-11 FAIL "$alias: mktemp -d said '$d'"
     return
   fi
   RM_HOST_DIR="$d"
-  RM_SSH=("${RM_HOST_SSH[@]}")
+  RM_SSH=(${RM_HOST_SSH[@]+"${RM_HOST_SSH[@]}"})
   RM_RD="$d"
   jnv_on_exit rm_host_clean
   if rm_stage "$d"; then
@@ -902,14 +902,14 @@ case_rows() {
 want=("$@")
 for w in ${want[@]+"${want[@]}"}; do
   found=0
-  for c in "${RM_CASES[@]}"; do [ "${c%%|*}" = "$w" ] && found=1; done
+  for c in ${RM_CASES[@]+"${RM_CASES[@]}"}; do [ "${c%%|*}" = "$w" ] && found=1; done
   [ "$found" = 1 ] || { echo "remote-matrix: no case '$w' (bash $0 --list)"; exit 2; }
 done
 ran_all=1
 [ ${#want[@]} -eq 0 ] || ran_all=0
-for c in "${RM_CASES[@]}"; do
+for c in ${RM_CASES[@]+"${RM_CASES[@]}"}; do
   n="${c%%|*}"
-  if [ ${#want[@]} -eq 0 ] || [[ " ${want[*]} " == *" $n "* ]]; then
+  if [ ${#want[@]} -eq 0 ] || [[ " ${want[*]+"${want[*]}"} " == *" $n "* ]]; then
     echo "remote-matrix: case $n"
     "case_$n"
   fi
@@ -930,7 +930,7 @@ if [ "$ran_all" = 1 ]; then
 fi
 grep -q ' FAIL$' "$RM_PUT" && fails=1
 if [ "$ran_all" = 0 ]; then
-  rm_say RM-13 SKIP "only $(IFS=' '; echo "${want[*]}") ran"
+  rm_say RM-13 SKIP "only $(IFS=' '; echo "${want[*]+"${want[*]}"}") ran"
   exit $fails
 elif [ -n "$bad_ids" ]; then
   rm_say RM-13 FAIL "not ok:$bad_ids"

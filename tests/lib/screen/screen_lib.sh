@@ -640,7 +640,7 @@ PLAIN="order == ['c1','c2','c3','c4'] and all(cells[i] == base[i] for i in ['c1'
 run_cases() {
   local want=("$@") c todo=() i
   for c in $(declare -F | awk '{print $3}' | grep '^case_' | sort -t_ -k2 -n); do
-    if [ ${#want[@]} -eq 0 ] || [[ " ${want[*]} " == *" ${c#case_} "* ]]; then todo+=("$c"); fi
+    if [ ${#want[@]} -eq 0 ] || [[ " ${want[*]+"${want[*]}"} " == *" ${c#case_} "* ]]; then todo+=("$c"); fi
   done
   if ! jnv_shard_range "${#todo[@]}"; then
     echo "FAIL $(basename "$0"): JNV_SHARD=${JNV_SHARD:-} is not S/K"

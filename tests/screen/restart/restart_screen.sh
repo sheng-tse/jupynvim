@@ -513,8 +513,8 @@ case_1() {
     'row1_color "$WORK/after.ansi" "$RESTORED"'
   holds "the cell frames are intact with the notice above them" 'frames_aligned "$WORK/after.txt"'
   rec "vim.fn.execute('messages')" > "$WORK/msgs.txt"
-  holds "the screen shows none of the old errors" 'bad_words "$WORK/after.txt" "${BAD_WORDS[@]}"'
-  holds "messages hold none of the old errors" 'bad_words "$WORK/msgs.txt" "${BAD_WORDS[@]}"'
+  holds "the screen shows none of the old errors" 'bad_words "$WORK/after.txt" ${BAD_WORDS[@]+"${BAD_WORDS[@]}"}'
+  holds "messages hold none of the old errors" 'bad_words "$WORK/msgs.txt" ${BAD_WORDS[@]+"${BAD_WORDS[@]}"}'
   holds "the notice is on the screen once, on the first row only" \
     '[ "$(grep -cF "$RESTORED" "$WORK/after.txt")" -eq 1 ]'
   holds "messages do not hold the notice" '! grep -qF "$RESTORED" "$WORK/msgs.txt"'
@@ -528,8 +528,8 @@ case_1() {
   holds "the file on disk is the editor's model, byte for byte" '[ "$(rec "__file_is_model()")" = true ]'
   screen > "$WORK/saved.txt"
   rec "vim.fn.execute('messages')" > "$WORK/msgs.txt"
-  holds "the edits and :w left none of the old errors on the screen" 'bad_words "$WORK/saved.txt" "${BAD_WORDS[@]}"'
-  holds "the edits and :w left none of the old errors in messages" 'bad_words "$WORK/msgs.txt" "${BAD_WORDS[@]}"'
+  holds "the edits and :w left none of the old errors on the screen" 'bad_words "$WORK/saved.txt" ${BAD_WORDS[@]+"${BAD_WORDS[@]}"}'
+  holds "the edits and :w left none of the old errors in messages" 'bad_words "$WORK/msgs.txt" ${BAD_WORDS[@]+"${BAD_WORDS[@]}"}'
   k ":lua require('jupynvim.notebook.cellmode').goto_cell(0, 4)" Enter
   k ":lua require('jupynvim').clear_cell_output(0)" Enter
   holds "cell 4's output is cleared" '[ "$(ran)" -eq 0 ]'
@@ -613,7 +613,7 @@ case_2() {
   messages_of
   holds "messages hold the guard line once" '[ "$(grep -cF "$GUARD" "$WORK/msgs.txt")" -eq 1 ]'
   holds "messages hold the whole log path, once" 'known && [ "$(grep -cF -- "$LOGSHOWN" "$WORK/msgs.txt")" -eq 1 ]'
-  holds "messages hold none of the old errors" 'bad_words "$WORK/msgs.txt" "${BAD_WORDS[@]}"'
+  holds "messages hold none of the old errors" 'bad_words "$WORK/msgs.txt" ${BAD_WORDS[@]+"${BAD_WORDS[@]}"}'
   edit_cell 2 "  # while blocked"
   save
   check ":w while blocked writes the edit and keeps cell 1's output" \
@@ -1024,7 +1024,7 @@ reread_blocked() {
   holds "[$variant] the edit is on the screen" 'grep -qF "# through the read" "$WORK/after.txt"'
   messages_of
   holds "[$variant] the messages hold none of the old errors" \
-    'bad_words "$WORK/msgs.txt" "${BAD_WORDS[@]}" "E676" "open failed"'
+    'bad_words "$WORK/msgs.txt" ${BAD_WORDS[@]+"${BAD_WORDS[@]}"} "E676" "open failed"'
   save
   holds "[$variant] :w saves the edit" 'grep -qF "# through the read" "$WORK/nb.ipynb"'
   k ":JupynvimRecover" Enter
@@ -2412,7 +2412,7 @@ c21_ok() {
   fi
   [ "$C21_NUM" = 0 ] || c21_top "$WORK/c21.txt" "$top" "$C21_NUM" "$C21_SRC" "$w" > /dev/null || return 1
   c21_boxes "$WORK/c21.txt" "$w" "${C21_PARTIAL:-0}" > /dev/null || return 1
-  for f in "${C21_FGS[@]}"; do
+  for f in ${C21_FGS[@]+"${C21_FGS[@]}"}; do
     c21_fg "$WORK/c21.ansi" "${f%:*}" "${f#*:}" "$w" > /dev/null || return 1
   done
 }
@@ -2451,7 +2451,7 @@ c21_holds() {
       'c21_top "$WORK/c21.txt" "$top" "$C21_NUM" "$C21_SRC" "$w"'
   fi
   holds "$1: the right border is on every row of each cell box" 'c21_boxes "$WORK/c21.txt" "$w" "${C21_PARTIAL:-0}"'
-  for f in "${C21_FGS[@]}"; do
+  for f in ${C21_FGS[@]+"${C21_FGS[@]}"}; do
     holds "$1: the cells of '${f%:*}' are painted in a 24-bit ${f#*:}" '[ "$(c21_fg "$WORK/c21.ansi" "${f%:*}" "${f#*:}" "$w" | cut -c1-2)" = ok ]'
     if [ -n "${C21_COLORS[$i]:-}" ]; then
       holds "$1: and in the color they had before the crash" \
@@ -2464,7 +2464,7 @@ c21_holds() {
 c21_learn() {
   local f out i=0
   C21_COLORS=()
-  for f in "${C21_FGS[@]}"; do
+  for f in ${C21_FGS[@]+"${C21_FGS[@]}"}; do
     out="$(c21_fg "$WORK/c21.ansi" "${f%:*}" "${f#*:}" "${C21_W:-0}")"
     C21_COLORS[$i]="${out#ok }"
     [ "$out" != "${out#ok }" ] || C21_COLORS[$i]=""

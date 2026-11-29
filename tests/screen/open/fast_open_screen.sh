@@ -296,7 +296,7 @@ PY
     [ "${JNV_FASTOPEN_TARGET:-0}" = 1 ] && args+=(--target)
     [ "${JNV_FASTOPEN_DECIDE:-0}" = 1 ] && args+=(--decide)
     out="$WORK/verdict-$name-$more.txt"
-    python3 -I "$FO_PY" verdict "${args[@]}" > "$out" 2>&1
+    python3 -I "$FO_PY" verdict ${args[@]+"${args[@]}"} > "$out" 2>&1
     rc=$?
     sed "s/^/  $name /" "$out"
     if [ "$rc" -eq 3 ] && [ "$more" -lt "$FO_MORE" ]; then

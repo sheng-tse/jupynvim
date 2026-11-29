@@ -13,7 +13,7 @@
 LANE_PIDS=()
 LANES_DIR=
 lanes_stop() {
-  [ "${#LANE_PIDS[@]}" = 0 ] || kill -TERM "${LANE_PIDS[@]}" 2>/dev/null
+  [ "${#LANE_PIDS[@]}" = 0 ] || kill -TERM ${LANE_PIDS[@]+"${LANE_PIDS[@]}"} 2>/dev/null
   [ -z "$LANES_DIR" ] || rm -rf "$LANES_DIR"
 }
 run_lanes() {

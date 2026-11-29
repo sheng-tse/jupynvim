@@ -591,6 +591,6 @@ ms_case_numbers() {
 # (run_cases at the start of a line: tests/spec/suite/sections_spec.sh checks that every screen test split into blocks
 # calls it there)
 ms_case_numbers "$@"
-run_cases "${MS_ARGS[@]}"
+run_cases ${MS_ARGS[@]+"${MS_ARGS[@]}"}
 [ "$VK_RAN" -gt 0 ] || [ -n "${JNV_SHARD:-}" ] || fail_later "no case selected"
 ms_finish "medium screen"

@@ -90,9 +90,9 @@ check() {
   fi
 }
 
-"${ssh_words[@]}" "$slurm $program" < /dev/null > /dev/null 2> "$scratch/plain.err"
+${ssh_words[@]+"${ssh_words[@]}"} "$slurm $program" < /dev/null > /dev/null 2> "$scratch/plain.err"
 check plain $?
-"${ssh_words[@]}" "$wrapper" < /dev/null > /dev/null 2> "$scratch/wrapper.err"
+${ssh_words[@]+"${ssh_words[@]}"} "$wrapper" < /dev/null > /dev/null 2> "$scratch/wrapper.err"
 check wrapper $?
 
 if [ "$status" != 0 ]; then

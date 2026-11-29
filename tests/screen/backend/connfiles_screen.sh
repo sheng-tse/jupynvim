@@ -182,7 +182,7 @@ conn_arg() {
   local prev="" w words
   [ -n "$1" ] || return 1
   read -r -a words <<< "$1"
-  for w in "${words[@]}"; do
+  for w in ${words[@]+"${words[@]}"}; do
     case "$prev" in -f|--f) printf '%s\n' "$w"; return 0 ;; esac
     case "$w" in -f=*|--f=*) printf '%s\n' "${w#*=}"; return 0 ;; esac
     prev="$w"
@@ -229,13 +229,18 @@ record() {
 # in_use FILE: the file is below the dir of a backend that runs and is not the
 # recorded one: the editor started it after the recorded backend died (the
 # recovery), and its kernel's file is in use, not left over. The case that
-# quits the editor afterwards checks that those files go too.
+# quits the editor afterwards checks that those files go too. The dir is
+# core-TOKEN-PID-RAND12, read from the right as the backend reads it
+# (parse_backend_dir_name in core/src/kernel/connfile.rs): on Linux the token
+# is the machine id's start, '-' and the short hostname, so the field after
+# the first '-' is no pid there.
 in_use() {
   local dir name pid
   dir="${1%/kernel-*}"; name="${dir##*/}"
   case "$name" in core-*-*-*) ;; *) return 1 ;; esac
-  pid="${name#core-*-}"; pid="${pid%%-*}"
-  [ -n "$pid" ] && [ "$pid" != "$CORE" ] && alive "$pid" && is_core "$(cmd_of "$pid")"
+  pid="${name%-*}"; pid="${pid##*-}"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" != "$CORE" ] && alive "$pid" && is_core "$(cmd_of "$pid")"
 }
 
 # left: what of the recorded case is still there, one line each

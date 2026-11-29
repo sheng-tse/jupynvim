@@ -113,7 +113,7 @@ for _ in $(seq 1 150); do ssh_ready && { up=1; break; }; sleep 0.2; done
 [ "$up" = 1 ] || { echo "FAIL sshd did not come up"; docker logs "$NAME" | tail -5; exit 1; }
 NETEM="$(docker exec "$NAME" cat /run/netem-mode 2>/dev/null)"
 SSHO=(-p "$PORT" -i "$KEY" -o IdentitiesOnly=yes -o "UserKnownHostsFile=$KNOWN" -o StrictHostKeyChecking=yes -o BatchMode=yes)
-ssh "${SSHO[@]}" root@127.0.0.1 true || { echo "FAIL ssh to the container does not work"; exit 1; }
+ssh ${SSHO[@]+"${SSHO[@]}"} root@127.0.0.1 true || { echo "FAIL ssh to the container does not work"; exit 1; }
 
 # the link's round trip: ping from the container to its gateway (what it
 # sends is delayed by the link, and what it gets back too)
@@ -140,7 +140,7 @@ PY
 docker cp "$RUN/nb/." "$NAME:/root/nb/" >/dev/null || { echo "FAIL the notebooks were not copied"; exit 1; }
 
 # ── the master connection and the probe's environment ───────────────────
-(cd "$RUN" && ssh "${SSHO[@]}" -fN -o ControlMaster=yes -o "ControlPath=$CP" -o ControlPersist=30m root@127.0.0.1) \
+(cd "$RUN" && ssh ${SSHO[@]+"${SSHO[@]}"} -fN -o ControlMaster=yes -o "ControlPath=$CP" -o ControlPersist=30m root@127.0.0.1) \
   || { echo "FAIL the ssh master did not start"; exit 1; }
 MASTER_UP=1
 probe() {   # probe MODE WARMUP PATH...
@@ -162,7 +162,7 @@ DEPLOY_MS=$((t1 - t0))
 
 # warm: one editor, the backend running, one untimed open first
 paths=(); for i in $(seq 2 $((WARM + 1))); do paths+=("$(nbpath $i)"); done
-probe warm 1 "$(nbpath 2)" "${paths[@]}"
+probe warm 1 "$(nbpath 2)" ${paths[@]+"${paths[@]}"}
 # cold: a new editor each, the backend started by the open
 for i in $(seq 1 "$COLD"); do probe cold 0 "$(nbpath $((WARM + 2 + i)))"; done
 

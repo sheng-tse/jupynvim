@@ -307,7 +307,7 @@ PY
 }
 
 WANT=("$@")
-want() { [ ${#WANT[@]} -eq 0 ] || [[ " ${WANT[*]} " == *" $1 "* ]]; }
+want() { [ ${#WANT[@]} -eq 0 ] || [[ " ${WANT[*]+"${WANT[*]}"} " == *" $1 "* ]]; }
 want plot17960 && run_case plot17960 17960 dark
 want photo17960 && run_case photo17960 17960 dark
 want light && run_case light 17960 light

@@ -289,7 +289,7 @@ for rel in audit/y.sh e2e/y.sh screen/x/y.sh spec/x/z/y.sh; do
 done
 printf '%s\n' 'echo run' > "$d/tests/lib/sub/helper.sh"
 run_audit "$d"
-check "R4 and R7 read the kind folders of runnable tests, not tests/lib/" "${want[@]}"
+check "R4 and R7 read the kind folders of runnable tests, not tests/lib/" ${want[@]+"${want[@]}"}
 
 # 15. with no argument the audit reads the tree two folders above it, itself exempt
 d="$(mk_tree)" || tree_failed

@@ -143,7 +143,7 @@ holds "the placeholder was on screen before the cells in every try" '[ "$early_o
 holds "the editor took a command while the open waited, in every try" '[ "$responsive_ok" -eq "$TRIES" ]'
 holds "the cells came after the held answer" '[ "${CELLS_MS[0]}" -ge $((HOLD_MS - 50)) ]'
 median_of_decided() {
-  printf '%s\n' "${PLACEHOLDER_MS[@]}" | grep -v '^-1$' | sort -n | awk '{a[NR]=$1} END {if (NR) print a[int((NR + 1) / 2)]}'
+  printf '%s\n' ${PLACEHOLDER_MS[@]+"${PLACEHOLDER_MS[@]}"} | grep -v '^-1$' | sort -n | awk '{a[NR]=$1} END {if (NR) print a[int((NR + 1) / 2)]}'
 }
 med="$(median_of_decided)"
 if [ "$decided" -ge 3 ]; then
