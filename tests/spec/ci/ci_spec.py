@@ -2956,15 +2956,29 @@ def v16(src):
     need('HAVE_R=""\n    echo "provision: R $R_VERSION is not in $R_BIN' in t, "macOS with no R does not say it and go on")
 
 
+# What run_suite.sh reads of its caller's env beyond HOME and PATH: the part (JNV_SUITE_PART, which each
+# job of .github/workflows/ci.yml sets), the runner's temp folder and the cache and logs folders. The
+# harness of V10 and V15 starts from the caller's env without them, so the spec run inside a CI job of
+# one part tests run_suite.sh as it is, not as that job's settings make it (V17).
+RUN_SUITE_READS = ("JNV_SUITE_PART", "RUNNER_TEMP", "JNV_CI_CACHE", "JNV_CI_LOGS")
+
+
+def run_suite_env(caller, **given):
+    """`caller` (os.environ when None) without RUN_SUITE_READS, then `given`."""
+    env = {k: v for k, v in (os.environ if caller is None else caller).items() if k not in RUN_SUITE_READS}
+    env.update(given)
+    return env
+
+
 @check("V10", "run_suite.sh: a red suite fails the step and the suite's stderr reaches the log")
-def v10(src):
+def v10(src, caller=None):
     d = tempfile.mkdtemp(prefix="ci-spec-runsuite-")
     try:
         put(os.path.join(d, RUN_SUITE), src(RUN_SUITE))
         put(os.path.join(d, CHECK_LOG), src(CHECK_LOG))
         with open(os.path.join(d, "green.log"), "w", encoding="utf-8") as f:
             f.write(green_log())
-        env = dict(os.environ, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=os.path.join(d, "logs"))
+        env = run_suite_env(caller, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=os.path.join(d, "logs"))
         # the R the language servers' env recorded (run_suite.sh puts its folder on a Linux PATH)
         put(os.path.join(d, "cache", "lsp", "r", "R"), "/opt/R/9.9.9/bin/R\n", 0o644)
         # xvfb-run, which a Linux run is started under (the first folder of the suite's PATH): it
@@ -3009,13 +3023,13 @@ def v10(src):
 
 @check("V15", "run_suite.sh with JNV_SUITE_PART=K/N: the suite gets the part, its log is suite-partK.log with run_all.sh's "
               "status in suite-partK.rc, and the part's own check decides the step")
-def v15(src):
+def v15(src, caller=None):
     d = tempfile.mkdtemp(prefix="ci-spec-runsuite-")
     try:
         put(os.path.join(d, RUN_SUITE), src(RUN_SUITE))
         put(os.path.join(d, CHECK_LOG), src(CHECK_LOG))
         logs = os.path.join(d, "logs")
-        env = dict(os.environ, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=logs, JNV_SUITE_PART="2/2")
+        env = run_suite_env(caller, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=logs, JNV_SUITE_PART="2/2")
         put(os.path.join(d, "cache", "lsp", "r", "R"), "/opt/R/9.9.9/bin/R\n", 0o644)
         put(os.path.join(d, "cache", "nvim", "bin", "xvfb-run"), '#!/bin/sh\n[ "$1" != -a ] || shift\nexec "$@"\n')
 
@@ -3041,6 +3055,30 @@ def v15(src):
         rc, out, files = run(part_log(2, ran=ran_of(2, drop=("widget_e2e",))), "exit 0\n")
         need(rc != 0 and "widget_e2e is in part 2/2's plan and did not run" in out,
              "a part that left out a section of its own: rc %d, %s" % (rc, out[-300:]))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("V17", "V10 and V15 hold run inside a CI job of one part: the job's JNV_SUITE_PART, RUNNER_TEMP, "
+              "JNV_CI_CACHE and JNV_CI_LOGS do not reach the run_suite.sh they run, and those are all it reads")
+def v17(src):
+    d = tempfile.mkdtemp(prefix="ci-spec-jobenv-")
+    try:
+        job = dict(os.environ, JNV_SUITE_PART="1/2", RUNNER_TEMP=os.path.join(d, "runner"),
+                   JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=os.path.join(d, "logs"))
+        for name, fn in (("V10", v10), ("V15", v15)):
+            try:
+                fn(src, caller=job)
+            except Fail as e:
+                raise Fail("%s in a job of part 1/2: %s" % (name, e))
+            except OSError as e:  # the log it reads is not where the job's env put it
+                raise Fail("%s in a job of part 1/2: %s: %s" % (name, type(e).__name__, e))
+        left = sorted(os.listdir(d))
+        need(left == [], "the job's own folders got files: %r" % (left,))
+        # every variable run_suite.sh reads with a default or a test (${NAME:-...}, ${NAME-...}) is one the harness drops
+        reads = set(re.findall(r"\$\{([A-Za-z_]\w*):?[-+=?]", src(RUN_SUITE)))
+        need(reads <= set(RUN_SUITE_READS), "run_suite.sh reads %s, which the harness passes on from its caller"
+             % ", ".join(sorted(reads - set(RUN_SUITE_READS))))
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

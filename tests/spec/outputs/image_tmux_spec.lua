@@ -435,10 +435,21 @@ do
   T._img = stub_image()
   T.start()
   chk("hooks installed (5)", installed())
+  -- X1 is what the end removes, not how long it may take (X2, X6): the scripted tmux is a Python program, and a busy
+  -- host starts each of its two calls (the listing, the unset) in 200 to 300 ms, which the real tmux never takes, so
+  -- the end's own limit (EXIT_MS, 400 ms) would end it between them
+  local exit_ms = T.EXIT_MS
+  T.EXIT_MS = 30000
+  T.remove_hooks()
+  T.EXIT_MS = exit_ms
+  chk("X1 none of our entries is left", tagged("-g", MYPID, dir) == 0, vim.inspect(entries_of("-g", dir)))
+  T.stop()
+  T._img = stub_image()
+  T.start()
+  chk("hooks installed (5b)", installed())
   local t0 = vim.uv.hrtime()
   T.remove_hooks()
   local ms = (vim.uv.hrtime() - t0) / 1e6
-  chk("X1 none of our entries is left", tagged("-g", MYPID, dir) == 0, vim.inspect(entries_of("-g", dir)))
   chk("X2 it is waited for at most 500 ms", ms < 500, ("%.0f ms"):format(ms))
   local autos = vim.api.nvim_get_autocmds({ event = "VimLeavePre", group = "jupynvim_image_tmux" })
   chk("X3 the removal is registered for VimLeavePre", #autos == 1, vim.inspect(autos))

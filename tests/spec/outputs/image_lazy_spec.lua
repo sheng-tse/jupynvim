@@ -783,8 +783,12 @@ do
 end
 
 -- ── L14, L15: the library ready, the scale answered, the scale kept ────
--- (the open's own renders done first: its follow-up and the kernel's start; none for 700 ms)
-local function quiet()
+-- (the open's own renders done first: its follow-up and the kernel's start; none for 700 ms). The start the open
+-- carried ends with a render of its own (init.lua's start_kernel: the kernel's name in the footers), which a loaded
+-- host gives seconds after the open: the wait is for that end (the notebook's _start_waiter cleared), then the 700 ms
+local function quiet(buf)
+  local nb = NB.get(buf)
+  wait(function() return nb == nil or nb._start_waiter == nil end, 60000)
   local last, n = vim.uv.hrtime(), Render._render_n
   wait(function()
     if Render._render_n ~= n then n, last = Render._render_n, vim.uv.hrtime() end
@@ -802,7 +806,7 @@ do
   library_opening()
   watch(path)
   local buf = open(path)
-  quiet()
+  quiet(buf)
   local n0 = Render._render_n
   local first_rows = W.first and W.first.rows
   -- (who asks for a render, shown when the check fails)
@@ -825,7 +829,7 @@ do
   library_opening()
   watch(path)
   buf = open(path)
-  quiet()
+  quiet(buf)
   local k1 = key_of(buf, "c1")
   local b_first = Image.box(k1)
   asked = {}

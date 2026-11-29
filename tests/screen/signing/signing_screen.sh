@@ -748,12 +748,21 @@ tree_runs() {
 }
 # backend_runs LABEL NAME: the backend nvim spawned runs case NAME's remote
 # binary: a process under the one the mapping wrote (PID), whose command is
-# that binary. Its pids are kept for backend_gone.
+# that binary. Its pids are kept for backend_gone. A backend just spawned
+# (g24 looks as soon as the client has its pid) starts the binary a moment
+# later, from the remote's shell under ssh, which a busy host makes long
+# enough for one look to come first: the tree is looked at until the binary
+# shows, PID ends or LIM seconds pass.
 backend_runs() {
   PID="$(cat "$WORK/corepid" 2>/dev/null)"
   RBIN="$WORK/home-$2/.local/bin/jupynvim-core"
   BPIDS=""
-  [ -z "$PID" ] || BPIDS="$(tree_runs "$PID" "$RBIN" | tr '\n' ' ')"
+  local t_end=$(( SECONDS + LIM ))
+  while [ -n "$PID" ]; do
+    BPIDS="$(tree_runs "$PID" "$RBIN" | tr '\n' ' ')"
+    if [ -n "$BPIDS" ] || [ "$SECONDS" -ge "$t_end" ] || ! ps -p "$PID" >/dev/null 2>&1; then break; fi
+    sleep 0.05
+  done
   holds "$1 the backend runs the remote's binary (pid ${PID:-none}, the binary ${BPIDS:-none})" \
     '[ -n "$PID" ] && [ -n "$BPIDS" ]'
 }

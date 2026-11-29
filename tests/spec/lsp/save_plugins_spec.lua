@@ -148,7 +148,28 @@ local function make_child(notes)
   end
 
   function H.set(k, v) H.set_values[k] = v end
-  function H.wait(fn, ms) return vim.wait(ms or 8000, fn, 10) end
+  -- Waits for fn(), true when it was met. A run of the black of H.black (H.formatting) is waited for to its end,
+  -- however long it takes, up to H.HARD_MS: `ms` counts from that end, or from the call when none runs. Black
+  -- takes seconds on a slow machine or beside the suite's other sections (a macOS runner of the CI went past
+  -- the 8 s this waited from the call), and what a case waits for comes after it.
+  H.HARD_MS = 120000
+  function H.wait(fn, ms)
+    ms = ms or 8000
+    local function now() return vim.uv.hrtime() / 1e6 end
+    local from, met = now(), false
+    vim.wait(H.HARD_MS, function()
+      if fn() then
+        met = true
+        return true
+      end
+      if H.formatting and H.formatting() > 0 then
+        from = now()
+        return false
+      end
+      return now() - from >= ms
+    end, 10)
+    return met
+  end
   function H.pause(ms) vim.wait(ms, function() return false end, 10) end
 
   -- the source of each cell of the .ipynb at `path`, by cell id (nil when unreadable)
@@ -262,18 +283,41 @@ local function make_child(notes)
     return pb, p
   end
 
-  -- `black` first on PATH: a script that counts its runs (black.runs), waits `delay` seconds when asked and runs
-  -- the pinned black
+  -- `black` first on PATH: a script that counts its runs (black.runs, one line "run <pid>" each), waits `delay`
+  -- seconds when asked and runs the pinned black (exec: the pid is black's until it ends)
   function H.black(delay)
     local bin = dir .. "/bin"
     vim.fn.mkdir(bin, "p")
     local p = bin .. "/black"
     local f = assert(io.open(p, "w"))
-    f:write(("#!/bin/sh\necho run >> '%s/black.runs'\n%s\nexec '%s/py/bin/black' \"$@\"\n")
+    f:write(("#!/bin/sh\necho \"run $$\" >> '%s/black.runs'\n%s\nexec '%s/py/bin/black' \"$@\"\n")
       :format(dir, delay and ("sleep " .. delay) or "", ENV))
     f:close()
     vim.uv.fs_chmod(p, 493)
     vim.env.PATH = bin .. ":" .. vim.env.PATH
+  end
+
+  -- how many runs of the black of H.black are running now (a process that ended is reaped by this Neovim's loop,
+  -- which every wait runs)
+  function H.formatting()
+    local f = io.open(dir .. "/black.runs")
+    if not f then return 0 end
+    local n = 0
+    for l in f:lines() do
+      local pid = tonumber(l:match("^run (%d+)"))
+      if pid and vim.uv.kill(pid, 0) == 0 then n = n + 1 end
+    end
+    f:close()
+    return n
+  end
+
+  -- the warnings and errors said so far
+  function H.warnings()
+    local out = {}
+    for _, n in ipairs(notes) do
+      if (n[2] or 0) >= vim.log.levels.WARN then out[#out + 1] = n[1] end
+    end
+    return out
   end
 
   -- the buffers that are scratches of the notebook (named after it, with the language's extension)
@@ -432,6 +476,8 @@ local function make_child(notes)
     H.set("ok", ok)
     H.set("err", (not ok) and tostring(err) or nil)
     if cond then H.set("met", H.wait(cond, ms or 8000)) end
+    -- (a black of H.black that still runs ends first: the pause is the time after it for what it would do)
+    H.wait(function() return H.formatting() == 0 end, 0)
     H.pause(pause or 400)
     H.snapshot()
   end
@@ -1534,7 +1580,10 @@ for _, mode in ipairs(MODES) do
         vim.api.nvim_buf_set_text(buf, 9, 5, 9, 5, { "  # typed" })
       end)
       H.set("typed", rows_of(buf))
-      H.pause(2000)
+      -- the warning comes with the formatter's result (H.wait waits for its black to end), and a second one
+      -- would come right after it
+      H.wait(function() return #H.warnings() > 0 end, 2000)
+      H.pause(400)
       H.snapshot()
     end,
     verify = function(R, chk, dump)
@@ -1597,7 +1646,10 @@ for _, mode in ipairs(MODES) do
         vim.api.nvim_buf_set_text(buf, 9, 5, 9, 5, { "  # typed" })
       end)
       H.set("typed", rows_of(buf))
-      H.pause(2000)
+      -- the warning comes with the formatter's result (H.wait waits for its black to end), and a second one
+      -- would come right after it
+      H.wait(function() return #H.warnings() > 0 end, 2000)
+      H.pause(400)
       H.snapshot()
     end,
     verify = function(R, chk, dump)

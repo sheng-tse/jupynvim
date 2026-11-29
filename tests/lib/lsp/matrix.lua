@@ -25,7 +25,8 @@
 -- notebook's own folder (what this matrix did before C11 existed); any other
 -- value is a folder to start in (read only: nothing is written there).
 -- For debugging: MATRIX_FIXTURE=<name> opens another fixture first, MATRIX_WAIT_FIRST
--- sets the seconds to wait for the first answer, MATRIX_LSPLOG=1 keeps Neovim's LSP
+-- sets the seconds to wait for the attach (the server's answer to initialize) and then
+-- for its first diagnostics, MATRIX_LSPLOG=1 keeps Neovim's LSP
 -- log in <MATRIX_OUT>.lsplog, MATRIX_HARD_TIMEOUT sets the hard stop (default 1700 s),
 -- MATRIX_INDEX_WAIT the seconds the Julia run waits for the server's indexing (default 480).
 --
@@ -426,15 +427,39 @@ if vim.bo[buf].filetype ~= LANG then
   info(("filetype is %q, wanted %q"):format(vim.bo[buf].filetype, LANG))
 end
 
+-- The attach is the server's answer to initialize, waited for up to WAIT_FIRST seconds. The plugin starts the
+-- server first (its client is on the buffer from then on, not yet initialized: a Julia or R server once the
+-- kernel's probe has answered, at most lsp_env_timeout_ms, a Python one once the kernel has named its
+-- interpreter; a kernel on another environment restarts it), and the answer can take long: LanguageServer.jl
+-- loads its packages before it reads a message (3 s alone on an M-series Mac, 12 s alone on its efficiency
+-- cores, 49 s there beside the other runs of lsp_servers_spec), the R server languageserver's (18 s there), and
+-- on the CI runners beside the other sections of the suite both took past the 30 s this waited before.
 local client
-vim.wait(30000, function()
+local t_attach = vim.uv.hrtime()
+local function attach_secs() return (vim.uv.hrtime() - t_attach) / 1e9 end
+local started_ids, t_started = {}, nil
+vim.wait(WAIT_FIRST * 1000, function()
+  for _, c in ipairs(vim.lsp.get_clients({ bufnr = buf, name = SERVER, _uninitialized = true })) do
+    if not started_ids[c.id] then
+      started_ids[c.id] = c
+      t_started = t_started or attach_secs()
+    end
+  end
   client = vim.lsp.get_clients({ bufnr = buf, name = SERVER })[1]
   return client ~= nil
 end, 50)
 if not client then
-  check("ATTACH", "FAIL", SERVER .. " did not attach")
+  local n, live = 0, 0
+  for _, c in pairs(started_ids) do
+    n = n + 1
+    if not c:is_stopped() then live = live + 1 end
+  end
+  check("ATTACH", "FAIL", n == 0 and ("%s did not attach: the plugin started no client within %d s"):format(SERVER, WAIT_FIRST)
+    or ("%s did not attach: %d client(s) started (the first after %.1f s), %d still running, none initialized within %d s")
+      :format(SERVER, n, t_started, live, WAIT_FIRST))
   return finish()
 end
+info(("attach: the client started after %.1f s and initialized after %.1f s"):format(t_started or 0, attach_secs()))
 local caps = client.server_capabilities or {}
 info(("client %d attached (pull %s); notebookDocumentSync=%s sync=%s incr=%s pull=%s"):format(client.id, PULL and "advertised" or "not advertised",
   tostring(caps.notebookDocumentSync ~= nil), vim.inspect(caps.textDocumentSync and (type(caps.textDocumentSync) == "table"

@@ -220,7 +220,11 @@ end
 -- Two kernelspecs whose interpreter waits for a gate before it starts the
 -- kernel, found through JUPYTER_PATH (set before a backend spawns, which
 -- inherits it): a julia one, so a julia notebook never starts a julia of the
--- user's, and a python one for the cases that need a start in flight.
+-- user's, and a python one for the cases that need a start in flight. The
+-- wait ends too when the backend that started it is gone (JPY_PARENT_PID, which
+-- the backend gives every kernel), as the kernel it stands for ends then: F12
+-- kills the backend while its start waits, and the wrapper, a process group of
+-- its own, otherwise waited out its 30 s (longer on a busy host) after the run.
 local gate = tmp .. "/gate"
 local kroot = tmp .. "/jupyter"
 local gates = { gate }
@@ -230,7 +234,9 @@ local function gated(name, language, own_gate)
   local wrapper = kdir .. "/python"
   local g = own_gate or gate
   write(wrapper, table.concat({ "#!/bin/sh", "if [ \"$1\" = -m ]; then", "  : > '" .. g .. ".waiting'", "  i=0",
-    "  while [ ! -e '" .. g .. "' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done", "fi",
+    "  while [ ! -e '" .. g .. "' ] && [ $i -lt 600 ]; do",
+    "    [ -z \"$JPY_PARENT_PID\" ] || kill -0 \"$JPY_PARENT_PID\" 2>/dev/null || exit 0",
+    "    sleep 0.05; i=$((i+1))", "  done", "fi",
     "exec '" .. KP .. "' \"$@\"", "" }, "\n"))
   vim.fn.setfperm(wrapper, "rwxr-xr-x")
   write(kdir .. "/kernel.json", vim.json.encode({

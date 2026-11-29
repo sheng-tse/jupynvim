@@ -811,6 +811,22 @@ try("G", function()
     return
   end
   local function mib(b) return ("%.1f MiB"):format(b / MIB) end
+  -- The count before a frame holds no buffer of before. A reader an earlier section left unreachable is finalized
+  -- by the collector, and a finalized reader with a big buffer leaves it as the spare while another reader stays
+  -- (Frames' drop): left to the collector's steps (the build of the big frame below runs a cycle), that happens in
+  -- the minute before the count, which then holds it; the big frame takes it as its buffer, and it is given back a
+  -- second later (seen on a macOS runner: 3.1 MiB more in use after a 9.5 MB frame, then 8 MiB given back).
+  -- So the collector finishes them here, and a frame that fits, read by a reader of its own, gives back whatever
+  -- spare is held (Frames::next).
+  local function baseline()
+    collectgarbage(); collectgarbage()
+    local w = assert(N.frames())
+    w.push(frame("z"))
+    local z = w.next()
+    w.free()
+    assert(z == "z", "the frame that fits was not read back")
+    return in_use()
+  end
   -- what an earlier section left goes first
   collectgarbage(); collectgarbage()
   vim.wait(1300, function() return false end, 50)
@@ -824,7 +840,7 @@ try("G", function()
   local c = new_client(nil)
   local n = 0
   c._dispatch = function() n = n + 1 end
-  local h0 = in_use()
+  local h0 = baseline()
   local t0 = hrtime()
   for _, piece in ipairs(cut_every(big, 65536)) do feed(c, piece) end
   local read_ms = (hrtime() - t0) / 1e6
@@ -842,7 +858,7 @@ try("G", function()
   -- a reader that goes with a big frame half read, while another stays
   local other = assert(N.frames())
   local gone = assert(N.frames())
-  local h4 = in_use()
+  local h4 = baseline()
   for k, piece in ipairs(cut_every(big, 65536)) do
     if k > #big / 65536 / 2 then break end
     gone.push(piece)

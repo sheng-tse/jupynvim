@@ -187,9 +187,11 @@ def handle(idents, msg):
             status("idle", msg)
             idle_at = time.perf_counter()
             time.sleep(float(secs))
+            # the drain before the reply: once it is sent the run is over, and the next request may come at
+            # once (a drain after it, the process held a moment by a busy host, counted that one as an overlap)
+            drain()
             sess.send(shell, "execute_reply", {"status": "ok", "execution_count": count, "payload": [],
                                                "user_expressions": {}}, parent=msg, ident=idents)
-            drain()
             return
         goes_idle = run(code, silent, msg)
         sess.send(shell, "execute_reply", {"status": "ok", "execution_count": count, "payload": [],
