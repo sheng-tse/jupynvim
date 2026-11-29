@@ -1393,7 +1393,10 @@ do
   local t0 = vim.uv.hrtime()
   for _ = 1, 50 do J._guard_boundaries(nb) end
   local ms = (vim.uv.hrtime() - t0) / 1e6 / 50
-  chk("the boundary check on a 4400-line notebook costs under 2ms", ms < 2, ("%.2f ms"):format(ms))
+  -- (the 2 ms of the M3 Max it was set on, held at this machine's speed: times the run's machine factor)
+  local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
+  io.write(("  the boundary check on a 4400-line notebook: %.3f ms (limit %.2f ms%s)\n"):format(ms, MF.limit(2), MF.note()))
+  chk("the boundary check on a 4400-line notebook costs under 2ms", ms < MF.limit(2), ("%.2f ms, limit %.2f ms%s"):format(ms, MF.limit(2), MF.note()))
   os.remove(path); pcall(vim.api.nvim_buf_delete, b, { force = true })
 end
 

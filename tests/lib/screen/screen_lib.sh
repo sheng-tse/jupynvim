@@ -12,6 +12,8 @@ source "$ROOT/tests/lib/suite/proctree.sh"
 # JNV_SHARD=S/K: block S of K of the cases (tests/lib/suite/sections.sh splits a
 # long screen test over several runs this way)
 source "$ROOT/tests/lib/suite/shard.sh"
+# the machine factor of the timed checks (jnv_machine_factor, jnv_mf_scale): a time limit held at this machine's speed
+source "$ROOT/tests/lib/suite/machine_factor.sh"
 
 # Under the run's TMPDIR (macOS mktemp ignores TMPDIR for -t or no template)
 WORK="$(mktemp -d "$TMPDIR/jupynvim_screen.XXXXXX")"

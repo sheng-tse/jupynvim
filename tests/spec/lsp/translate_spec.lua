@@ -1854,6 +1854,9 @@ section("T10 budgets B3", function()
   -- run `measure` (returns a median in ms) up to four times while the load is over the CPU count;
   -- beside other sections (JNV_SECTION_QUIET) a run over its limit is deferred, not judged
   local function budgeted(label, limit, measure)
+    -- the limit held at this machine's speed: times the run's machine factor (tests/lib/suite/machine_factor.lua)
+    limit = (package.loaded.jnv_machine_factor or dofile((vim.env.JNV_REPO or vim.fn.getcwd())
+      .. "/tests/lib/suite/machine_factor.lua")).limit(limit)
     local last
     for _ = 1, 4 do
       local before = load1()

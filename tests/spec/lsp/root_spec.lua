@@ -106,6 +106,9 @@ local function real(p) return vim.uv.fs_realpath(p) or p end
 local cpus = vim.uv.available_parallelism()
 local function load1() return (vim.uv.loadavg()) end
 local function budgeted(label, limit, measure)
+  -- the limit held at this machine's speed: times the run's machine factor (tests/lib/suite/machine_factor.lua)
+  limit = (package.loaded.jnv_machine_factor or dofile((vim.env.JNV_REPO or vim.fn.getcwd())
+    .. "/tests/lib/suite/machine_factor.lua")).limit(limit)
   local lastv
   for _ = 1, 4 do
     local before = load1()

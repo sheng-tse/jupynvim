@@ -1,11 +1,9 @@
 -- The Lua side of tests/spec/outputs/image_measure.sh (the image pipeline's measured budgets).
 --
--- Three uses:
+-- Two uses:
 --   * run with IM_CASE=before_after (headless Neovim, IM_ROOT the tree under test): the numbers of the
 --     tree before the pipeline moved into the library, from exact copies of its functions, and the
 --     numbers of the tree under test (IP-01, IP-11);
---   * run with IM_CASE=fresh_memory (headless Neovim, IM_OUT a file): what fresh memory costs this machine
---     against memory already touched (open_time's calibration, M.fresh_memory below);
 --   * dofile'd by the init file of a screen case: M.hooks_* put the clocks into the editor that
 --     the case's checks read back (the time a plugin takes on the UI thread for one output, the jobs'
 --     times, a mark of arrival in the terminal's stream, the open time).
@@ -864,57 +862,6 @@ function M.hooks(o)
     end
   end
   if o.open then install() else vim.defer_fn(install, 0) end
-end
-
--- ---------------------------------------------------------------------------------- fresh memory
--- What the byte-scaled stages of an open pay this machine for memory never touched before (the strings of a
--- notebook's bytes in a new editor and a new backend): buffers of 1 MiB, each a new allocation (ffi.new, which
--- zeroes it, every page touched) with 1 MiB copied in, all kept, so every page of them is fresh; against the same
--- zeroing and copy into one buffer touched already, again and again. (Not Lua strings: LuaJIT keeps one string
--- of a given content, so strings of a few contents are a few allocations.) Their ratio is this machine's cost of
--- fresh pages over its own cost of the same work in warm memory: a slower CPU makes both slower and leaves it,
--- pages that cost more to hand out (a virtual machine's faults) raise it. The best of `rounds` rounds of `per`
--- MiB each, in ms a MiB, and what the fresh rounds grew Lua's heap by (MiB: `rounds` times `per` when every
--- buffer was new memory).
-function M.fresh_memory(rounds, per)
-  local ffi = require("ffi")
-  rounds, per = rounds or 5, per or 8
-  local MIB = 1048576
-  local src = ffi.new("uint8_t[?]", MIB)
-  ffi.fill(src, MIB, 0x5a)
-  local kept, fresh, warm = {}, math.huge, math.huge
-  collectgarbage()
-  local heap0 = collectgarbage("count")
-  for _ = 1, rounds do
-    local t0 = uv.hrtime()
-    for _ = 1, per do
-      local b = ffi.new("uint8_t[?]", MIB)
-      ffi.copy(b, src, MIB)
-      kept[#kept + 1] = b
-    end
-    fresh = math.min(fresh, (uv.hrtime() - t0) / 1e6 / per)
-  end
-  local grew = (collectgarbage("count") - heap0) / 1024
-  local w = ffi.new("uint8_t[?]", MIB)
-  ffi.copy(w, src, MIB)
-  for _ = 1, rounds do
-    local t0 = uv.hrtime()
-    for _ = 1, per do
-      ffi.fill(w, MIB, 0)
-      ffi.copy(w, src, MIB)
-    end
-    warm = math.min(warm, (uv.hrtime() - t0) / 1e6 / per)
-  end
-  kept = nil
-  return { fresh_ms = fresh, warm_ms = warm, ratio = fresh / warm, mib = rounds * per, grew_mib = grew }
-end
-
-if os.getenv("IM_CASE") == "fresh_memory" then
-  local r = M.fresh_memory()
-  local f = assert(io.open(assert(os.getenv("IM_OUT"), "IM_OUT names the file"), "w"))
-  f:write(vim.json.encode(r))
-  f:close()
-  vim.cmd("qa!")
 end
 
 if os.getenv("IM_CASE") == "before_after" then

@@ -319,6 +319,15 @@ local function client_of(buf, name, pred)
   return found
 end
 
+-- Every client stopped, and gone within `ms`: those still starting too (get_clients() alone skips a client whose
+-- server has not answered initialize, and a slow machine's fake server may not have yet). A client that is still
+-- there counts as the notebook's one client of its name, and the plugin starts no second one beside it.
+local function stop_all(ms)
+  local all = { _uninitialized = true }
+  for _, c in ipairs(vim.lsp.get_clients(all)) do pcall(c.stop, c, true) end
+  return poll_for(function() return #vim.lsp.get_clients(all) == 0 end, ms)
+end
+
 -- every notebook wiped, every server stopped, every answer forgotten
 local function reset()
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -327,8 +336,7 @@ local function reset()
       if NB.get(b) then NB.remove(b) end
     end
   end
-  for _, c in ipairs(vim.lsp.get_clients()) do pcall(c.stop, c, true) end
-  vim.wait(1500, function() return #vim.lsp.get_clients() == 0 end, 20)
+  stop_all(1500)
   vim.env.HOME = HOME0
   -- (timeout_ms nil: the probe's limit is setup's lsp_env_timeout_ms, 10000 by default; E5 sets one of its own)
   if EV then EV.timeout_ms, EV.ttl_ms = nil, 30000; EV._reset() end
@@ -1423,11 +1431,12 @@ section("E4 a remote notebook gets no probe and no injection", function()
   julia_kernel("jnv-e4", { "--project=" .. proj }, { JNV_PROBE_LOG = probe_log, JULIA_LOAD_PATH = "/a:/b" })
   local nbpath = write_nb(D .. "/nb/n.ipynb", "julia", "jnv-e4")
   local log = D .. "/server.log"
-  server("julials", { "julia" }, LSPCONFIG_JULIA, log, D .. "/nb")
+  -- (the server answers initialize 800 ms late, as a loaded machine's does: the client is stopped while it still
+  -- starts, and the notebook's one client of the name, which keeps a second from starting, must be gone with it)
+  server("julials", { "julia" }, LSPCONFIG_JULIA, log, D .. "/nb", 800)
   local buf = open(nbpath)
   wait_servers(log, 1)
-  for _, c in ipairs(vim.lsp.get_clients()) do pcall(c.stop, c, true) end
-  poll_for(function() return #vim.lsp.get_clients() == 0 end, 3000)
+  stop_all(3000)
   local first_probes = #probe_runs(probe_log)
   chk("E4 (control) the local notebook was probed", first_probes == 1, tostring(first_probes))
   -- the same notebook, now a remote one
@@ -1985,6 +1994,9 @@ section("E6 budget B5", function()
   local cpus = vim.uv.available_parallelism()
   local function load1() return (vim.uv.loadavg()) end
   local function budgeted(label, limit, measure)
+    -- the limit held at this machine's speed: times the run's machine factor (tests/lib/suite/machine_factor.lua)
+    limit = (package.loaded.jnv_machine_factor or dofile((vim.env.JNV_REPO or vim.fn.getcwd())
+      .. "/tests/lib/suite/machine_factor.lua")).limit(limit)
     local lastv
     for _ = 1, 4 do
       local before = load1()

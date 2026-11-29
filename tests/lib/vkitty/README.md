@@ -618,7 +618,10 @@ text written a cell at a time) is timed once a run, and on a machine where it ru
 its rate where the limits were set (an M3 Max, with the same Python version: `REF_RATES` has 3.12
 and 3.14) the limits are that share of the table's, never less than an eighth; a machine as fast or
 faster keeps them. The ubuntu runner of the CI ran the tokenizer at 0.69 and the replay at 0.48 of
-an M3 Max's rate on the same Python 3.14.
+an M3 Max's rate on the same Python 3.14. Every limit is also held at the run's machine factor
+(`tests/lib/suite/machine_factor.py`, one number for the whole suite run, 1.00 on that Mac at rest):
+an upper bound (`p50_verdict`, `tries_verdict`, `retry`) is the limit times it, and a rate limit is at
+most the limit over it.
 
 | Path | Budget |
 |---|---|

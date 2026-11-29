@@ -182,11 +182,21 @@ end
 -- how the clock judges made-up samples reads the same on every host (and when a run sets JNV_PC_LOAD to show a time check
 -- failing, or passing UNDECIDED, the section's own checks stay as they are).
 local function with_load(value, fn)
-  local env, was = vim.env.JNV_PC_LOAD, PC._load
+  local env, was, was_f = vim.env.JNV_PC_LOAD, PC._load, PC._factor
   vim.env.JNV_PC_LOAD = nil
   PC._load = function() return value end
+  -- (and the machine factor at 1: the made-up samples are judged against their limits as written on every machine)
+  PC._factor = 1
   local ok, err = pcall(fn)
-  PC._load, vim.env.JNV_PC_LOAD = was, env
+  PC._load, vim.env.JNV_PC_LOAD, PC._factor = was, env, was_f
+  if not ok then error(err, 0) end
+end
+-- The machine factor a section's checks read is fixed at `f` while `fn` runs (PC._factor), whatever the run measured.
+local function with_factor(f, fn)
+  local was = PC._factor
+  PC._factor = f
+  local ok, err = pcall(fn)
+  PC._factor = was
   if not ok then error(err, 0) end
 end
 -- the budget of fn per call, in us: samples of `calls` calls each (20 at least, more while undecided up to 3 s),
@@ -3364,7 +3374,7 @@ warm_section("R38c", function()
     if best <= 1 then break end
   end
   chk("R38c a pass takes more than one step", steps_n > 1, steps_n)
-  tchk("R38c the steps' p95 is at most 1 ms (best of 3 passes)", best <= 1, ("%.3f ms"):format(best))
+  tchk("R38c the steps' p95 is at most 1 ms (best of 3 passes)", best <= PC.limit(1), ("%.3f ms (limit %.3f ms)"):format(best, PC.limit(1)))
   io.write(("  R38c measured p95 %.3f ms over %d steps\n"):format(best, steps_n))
 end)
 
@@ -5284,13 +5294,31 @@ section("PC", function() with_load(0, function()
     and line:find("wall", 1, true) and line:find("all", 1, true) and line:find("100%%"), line)
   local busy_line = PC.report("probe", PC.verdict(made(20, 9 * ms, false), 1.5 * ms, 0.5), made(20, 9 * ms, false), 1.5 * ms, "ms")
   chk("PC report(): an undecided budget says UNDECIDED busy", busy_line:find("UNDECIDED busy", 1, true) ~= nil, busy_line)
+  -- the machine factor (tests/lib/suite/machine_factor.lua): a limit is held at this machine's speed, the limit times the
+  -- factor, in verdict() and tries(); at 1 it is the limit as written; report() gives the limit used and the factor
+  with_factor(2, function()
+    local within = PC.verdict(made(20, 2.8 * ms, true), 1.5 * ms, 0.5)
+    local over = PC.verdict(made(20, 3.2 * ms, true), 1.5 * ms, 0.5)
+    chk("PC machine factor 2: clean samples at 1.87 times a limit of 1.5 ms PASS, at 2.13 times it FAIL",
+      within.state == "PASS" and over.state == "FAIL", vim.inspect({ within.state, over.state }))
+    chk("PC machine factor 2: tries() holds its limit at twice it too (a clean 50 ms try within 30 ms x 2 passes, 70 ms fails)",
+      PC.tries({ { 50 * ms, true } }, 30 * ms).state == "PASS" and PC.tries({ { 70 * ms, true } }, 30 * ms).state == "FAIL")
+    local fline = PC.report("probe", over, made(20, 3.2 * ms, true), 1.5 * ms, "ms")
+    chk("PC machine factor 2: report() prints the limit used and the factor", fline:find("limit 3.000 ms (1.500 x2.00 for this machine)", 1, true) ~= nil, fline)
+  end)
+  with_factor(1, function()
+    chk("PC machine factor 1: the same samples at 1.87 times the limit FAIL (the limit as written)",
+      PC.verdict(made(20, 2.8 * ms, true), 1.5 * ms, 0.5).state == "FAIL")
+    local line1 = PC.report("probe", PC.verdict(made(20, 1 * ms, true), 1.5 * ms, 0.5), made(20, 1 * ms, true), 1.5 * ms, "ms")
+    chk("PC machine factor 1: report() names no factor", line1:find("for this machine", 1, true) == nil, line1)
+  end)
 end) end)
 
 -- ── the load rule of a time verdict (PC, D24) ─────────────────────────────────────────────────────────
 -- A time over its limit is a measurement only at a 1-minute load of at most the host's cores: above that it reads
 -- UNDECIDED with basis load, which passes and says so; a time within its limit is decided at any load; work (PC.work) does
 -- not read the load. The load is PC.load(): JNV_PC_LOAD, else PC._load, else the host's.
-section("PC D24", function()
+section("PC D24", function() with_factor(1, function()
   local ms = 1e6
   local function made(n, cpu, clean)
     local t = {}
@@ -5422,7 +5450,7 @@ section("PC D24", function()
   chk("PC D24 collect(): samples over the limit at a load of 99 are taken as asked (8 calls), not until the cap; at 1 too (it FAILs)",
     taken99 == 8 and taken1 == 8, ("%s %s"):format(taken99, taken1))
   chk("PC D24 work(): a figure over its limit FAILs at a load of 99 (work does not read the load)", st99 == "FAIL", tostring(st99))
-end)
+end) end)
 
 -- ── the work rule (PC, D20): a budget the plan added is judged on work, which the host cannot move ──────
 -- The thread's instructions (thread_selfcounts, else the process's through proc_pid_rusage; arm64 macOS only, checked

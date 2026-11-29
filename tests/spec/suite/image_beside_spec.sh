@@ -27,10 +27,10 @@
 #      ends 0 and writes one line naming its three, with JNV_IMAGE_FORCE_OVER=1 alone
 #      it ends 1 with a FAIL line for each; case 21 (local_file011, Neovim 0.11.5)
 #      defers its transmit check the same way where a Neovim 0.11.5 is found
-#   e  stream_writer_spec.lua's M8 (the cost of the probe of a cell in view) and H11f (the ps
+#   e  stream_writer_spec.lua's M8 (the cost of the probe of a cell in view), H11f (the ps
 #      way, which waits for ps: a host busy with other sections answers late and the answer is
-#      then no): with both variables it ends 0 and writes one line naming both, with
-#      JNV_IMAGE_FORCE_OVER=1 alone it ends 1 with a FAIL line for each
+#      then no) and W1's scan time: with both variables it ends 0 and writes one line naming
+#      the three, with JNV_IMAGE_FORCE_OVER=1 alone it ends 1 with a FAIL line for each
 #
 #   bash tests/spec/suite/image_beside_spec.sh
 #
@@ -150,20 +150,20 @@ chk "image_measure.sh: no case ran (no ok or FAIL line)" "$([ $? -ne 0 ]; echo $
 # e: stream_writer_spec.lua
 rc="$(cat "$D/e_quiet.rc" 2>/dev/null || echo none)"
 out="$(cat "$D/e_quiet.out" 2>/dev/null)"
-chk "stream_writer_spec: beside other sections with M8 and H11f over their limits the run ends 0" "$([ "$rc" = 0 ]; echo $?)" "rc $rc, last line: $(printf '%s\n' "$out" | tail -1)"
-for w in M8 H11f; do
+chk "stream_writer_spec: beside other sections with M8, H11f and W1 over their limits the run ends 0" "$([ "$rc" = 0 ]; echo $?)" "rc $rc, last line: $(printf '%s\n' "$out" | tail -1)"
+for w in M8 H11f W1; do
   printf '%s\n' "$out" | grep -qE "^  deferred $w "
   chk "stream_writer_spec: $w is named in a deferred line" $?
 done
 printf '%s\n' "$out" | grep -qE '^FAIL'
 chk "stream_writer_spec: and nothing failed" "$([ $? -ne 0 ]; echo $?)" "$(printf '%s\n' "$out" | grep -E '^FAIL' | head -3)"
 lines="$(wc -l < "$D/e.quiet" | tr -d ' ')"
-[ "$lines" = 1 ] && grep -qE '^2 timing check\(s\) over their limit beside other sections: M8 .*; H11f ' "$D/e.quiet"
-chk "stream_writer_spec: one line in JNV_SECTION_QUIET names M8 and H11f" $? "$lines lines: $(head -c 300 "$D/e.quiet")"
+[ "$lines" = 1 ] && grep -qE '^3 timing check\(s\) over their limit beside other sections: M8 .*; H11f .*; W1 ' "$D/e.quiet"
+chk "stream_writer_spec: one line in JNV_SECTION_QUIET names M8, H11f and W1" $? "$lines lines: $(head -c 300 "$D/e.quiet")"
 rc="$(cat "$D/e_judged.rc" 2>/dev/null || echo none)"
 out="$(cat "$D/e_judged.out" 2>/dev/null)"
-chk "stream_writer_spec: with no JNV_SECTION_QUIET and M8 and H11f over their limits the run ends 1" "$([ "$rc" = 1 ]; echo $?)" "rc $rc, last line: $(printf '%s\n' "$out" | tail -1)"
-for w in M8 H11f; do
+chk "stream_writer_spec: with no JNV_SECTION_QUIET and M8, H11f and W1 over their limits the run ends 1" "$([ "$rc" = 1 ]; echo $?)" "rc $rc, last line: $(printf '%s\n' "$out" | tail -1)"
+for w in M8 H11f W1; do
   printf '%s\n' "$out" | grep -qE "^FAIL $w "
   chk "stream_writer_spec: and $w is a FAIL line" $?
 done

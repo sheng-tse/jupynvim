@@ -81,6 +81,7 @@ BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_backlog: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
 source "$(dirname "$0")/../../lib/vkitty/python.sh"
+source "$(dirname "$0")/../../lib/suite/machine_factor.sh"
 GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_backlog: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
 HOLD="${JNV_STREAM_HOLD:-12}"
@@ -245,8 +246,35 @@ phase 1 0 "$HOLD" 0 --read 4096 --delay-ms 4
 phase 2 1 10 10 --read 1024 --delay-ms 40 --pace-log "$(q "$WORK/2/pace")"
 phase 3 1 10 10 --read 1024 --delay-ms 40 --hold-answers-ms 20000 --hold-until-frame-request \
   --hold-log "$(q "$WORK/3/release")" --pace-log "$(q "$WORK/3/pace")"
-phase 4 1 10 10 --read 1024 --delay-ms 40 --hold-answers-ms 40000 --hold-from-marker \
-  --hold-log "$(q "$WORK/4/release")"
+# Phase 4 asks for a marker answered after the late one by s2. The marker request rides the same link, behind a frame of
+# about 106 KB, so s1 and s2 are each 10 s apart at the relay's set pace (1 KB every 40 ms) plus the time the relay's
+# slower pace in this run took for a frame's bytes, as phases 2 and 3 hold their frame gaps: the slower of the paces
+# their relays measured (--pace-log; on GitHub's macOS runner 127 ms a KB, three times the set pace, and the request
+# was still in the link 27 s after the first answer). With no pace line from either, the set pace times the run's
+# machine factor (tests/lib/suite/machine_factor.sh).
+p4_wait() {
+  local f line ms="" m
+  for f in "$WORK/2/pace" "$WORK/3/pace"; do
+    [ -s "$f" ] || continue
+    line="$(grep '^pace ' "$f" | tail -n 1)"
+    m="$(printf '%s\n' "$line" | awk '{ for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+      if (v["full"] + 0 >= 1 && v["bytes"] + 0 >= 1 && v["read"] + 0 >= 1) printf "%.3f", v["s"] / v["bytes"] * 1024 * 1000 }')"
+    [ -n "$m" ] || continue
+    if [ -z "$ms" ] || awk -v a="$m" -v b="$ms" 'BEGIN { exit !(a > b) }'; then ms="$m"; fi
+  done
+  if [ -n "$ms" ]; then
+    awk -v m="$ms" 'BEGIN { over = m - 40; if (over < 0) over = 0; w = 10 + 106 * over / 1000; printf "%d %.1f\n", int(w) + (w > int(w)), m }'
+  else
+    jnv_machine_factor
+    echo "$(jnv_mf_scale 10) -"
+  fi
+}
+read -r P4_WAIT P4_PACE <<EOF_P4
+$(p4_wait)
+EOF_P4
+echo "phase 4 samples s1 and s2 ${P4_WAIT} s apart (the relays of phases 2 and 3 kept ${P4_PACE} ms a KB, set 40$( [ "$P4_PACE" != - ] || jnv_mf_note))"
+phase 4 1 "$P4_WAIT" "$P4_WAIT" --read 1024 --delay-ms 40 --hold-answers-ms 40000 --hold-from-marker \
+  --hold-log "$(q "$WORK/4/release")" --pace-log "$(q "$WORK/4/pace")"
 leak=0
 { [ -e "$WORK/1/leak" ] || [ -e "$WORK/2/leak" ] || [ -e "$WORK/3/leak" ] || [ -e "$WORK/4/leak" ]; } && leak=1
 jnv_tmux_stop || leak=1

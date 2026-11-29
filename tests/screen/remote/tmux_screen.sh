@@ -415,10 +415,15 @@ ts_gets_them() {
 }
 
 # ts_b5 CLIENT FROM [IDS]: B5 from a mark of the terminal's recording
+# (500 ms and 2 s on the M3 Max they were set on, held at this machine's speed: times the run's machine factor, which a
+# macOS runner clamped below the default QoS reads from its timers' lateness)
 ts_b5() {
-  local name="$1" from="$2" ids="${3:-}"
-  ts_py b5 "$WORK/rec_$name" "$from" 500 2000 "$ids" \
-    || fail_later "tmux $name: B5 does not hold after $from (the first upload within 500 ms, the visible images within 2 s)"
+  local name="$1" from="$2" ids="${3:-}" first all
+  jnv_machine_factor
+  first="$(jnv_mf_scale 500)"
+  all="$(jnv_mf_scale 2000)"
+  ts_py b5 "$WORK/rec_$name" "$from" "$first" "$all" "$ids" \
+    || fail_later "tmux $name: B5 does not hold after $from (the first upload within $first ms, the visible images within $all ms$(jnv_mf_note))"
 }
 
 # ts_quit: :qa! and the recordings finish

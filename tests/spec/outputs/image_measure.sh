@@ -36,13 +36,13 @@
 #                    editor's and the backend's time on the efficiency cores and the performance cores' clock, from
 #                    the system's counters on macOS), and every figure is judged on the sessions that state left
 #                    clean (at most 5 % of the window plus 0.2 ms on the efficiency cores, at least 80 % of the
-#                    attempt's highest cold-open clock): at least nine of each kind, with more alternating pairs up
-#                    to 27; fewer is undecided and the attempt runs again; the limit is unchanged. The rule's own
-#                    check (image_measure.py open-rule-check, made-up sessions) runs first, then three readings of
-#                    what fresh memory costs this machine against warm memory (image_measure.lua M.fresh_memory).
-#                    Every figure is judged, each a median ratio at most 1.10 (on this Mac; where fresh memory costs
-#                    more against warm memory than here, the margin over 1 grows by as much: image_measure.py
-#                    open_limit, never narrower): to the first render (the notebook on the screen) and to the
+#                    attempt's highest cold-open clock; a window on the efficiency cores alone is the steady state
+#                    of a machine whose factor is above 1, a process clamped below the default QoS, and clean): at
+#                    least nine of each kind, with more alternating pairs up to 27; fewer is undecided and the
+#                    attempt runs again; the limit is unchanged. The rule's own check (image_measure.py
+#                    open-rule-check, made-up sessions) runs first. Every figure is judged, each a median ratio at
+#                    most 1.10 on this Mac (elsewhere the margin over 1 times the run's machine factor, at most 1.5:
+#                    image_measure.py open_limit, never narrower): to the first render (the notebook on the screen) and to the
 #                    last of the open, from the start of the session, from the read of the file and from the :edit. The
 #                    backend's pipe is read the way the editor reads it, and the editor's reader is linear (the Lua
 #                    reader of lua/jupynvim/rpc.lua joins the reads of a message once, and the library's reader takes
@@ -203,8 +203,8 @@ im_cargo() {
 RUST_LOG=""
 RUST_X=""
 RUST_OVER=""
-# im_rust: image_perf.rs run once. It scales each limit by how much slower the machine runs a fixed workload that has
-# nothing to do with images (the x column of its table), so a pass of its own can rest on a relaxed limit; the case
+# im_rust: image_perf.rs run once. It holds each limit at the run's machine factor (tests/lib/suite/machine_factor.rs:
+# the x column of its table), so a pass of its own can rest on a relaxed limit; the case
 # reads the table again against the limits as they are written (the budget column, the 100 Mpx lines), and a run with
 # a row over its written limit, or with the test failing on a slow host (x over 1.15), is run again (IM_TRIES times),
 # never accepted
@@ -232,7 +232,7 @@ case_8() {
   im_rust
   sed -n '/^case  *cpu ms/,/^$/p' "$RUST_LOG" | head -40
   if [ "$(cat "$WORK/image_perf.rc")" = 0 ] && im_rust_decided; then
-    echo "ok rust: every budget of image_perf.rs holds as written (x $RUST_X of the calibration workload)"
+    echo "ok rust: every budget of image_perf.rs holds as written (its limits at x $RUST_X, the run's machine factor)"
   else
     grep -E "over budget|FAILED|panicked|^error" "$RUST_LOG" | head -10
     [ -z "$RUST_OVER" ] || printf 'over its written limit: %s\n' "$RUST_OVER"
@@ -531,15 +531,6 @@ case_5() {
   local n
   # the session rule's own check first: made-up sessions through open-report (image_measure.py open-rule-check)
   IMPY open-rule-check || { fail_later "image_measure open_time: the session rule's own check failed (lines above)"; return 0; }
-  # what fresh memory costs this machine against warm memory, in three new editors (image_measure.lua M.fresh_memory):
-  # open-report holds the figures' margin over 1 at it (image_measure.py open_limit; this Mac's limit is 1.10 exactly)
-  local i
-  rm -f "$WORK"/fresh_memory_*.json
-  for i in 1 2 3; do
-    IM_CASE=fresh_memory IM_OUT="$WORK/fresh_memory_$i.json" \
-      perl -e 'alarm 60; exec @ARGV' nvim --headless -u NONE -c "luafile $IMLIB/image_measure.lua" > /dev/null 2>&1 \
-      || { fail_later "image_measure open_time: the fresh memory reading $i did not run"; return 0; }
-  done
   for n in $IM_OPEN_COUNTS; do
     IMPY nb-open "$WORK/nb_plots_$n.ipynb" "$IMG" "$n" plots a && IMPY nb-open "$WORK/nb_text_$n.ipynb" "$IMG" "$n" text a \
       && IMPY nb-open "$WORK/nb_plots_${n}_e.ipynb" "$IMG" "$n" plots e && IMPY nb-open "$WORK/nb_text_${n}_e.ipynb" "$IMG" "$n" text e \

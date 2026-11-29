@@ -768,6 +768,8 @@ source "$ROOT/tests/lib/suite/test_env.sh"
 source "$ROOT/tests/lib/suite/sections.sh"
 # The parts the long restart specs run in, and their commands in the table.
 source "$ROOT/tests/lib/restart/restart_parts.sh"
+# The machine factor of the timed checks (jnv_machine_factor below, once for the whole run).
+source "$ROOT/tests/lib/suite/machine_factor.sh"
 
 PASS=0
 FAIL=0
@@ -1173,10 +1175,14 @@ esac
 # table holds the sections of that part alone from here on
 jnv_sec_jobs
 jnv_sec_part
+# How much slower this machine runs than the M3 Max the timed checks' limits were set on, measured once here, before
+# anything else runs, and exported to every section (tests/lib/suite/machine_factor.lua): 1.00 on that Mac at rest.
+jnv_machine_factor
 
 echo "==================================================="
 echo "  jupynvim: comprehensive test suite"
 echo "  run dir:  $JNV_RUN_ROOT"
+echo "  machine:  x$JNV_MACHINE_INFO"
 echo "  kernel:   python3 = $JNV_KERNEL_PYTHON ($JNV_KERNEL_SPEC_SRC)"
 echo "  parsers:  ${JNV_TS_SITE:-none}"
 echo "  jobs:     $JNV_SEC_JOBS at a time ($JNV_SEC_JOBS_WHY)"

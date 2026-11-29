@@ -1,4 +1,4 @@
--- The timed checks of the image specs (and the one check of stream_writer_spec that waits for ps, H11f) beside other
+-- The timed checks of the image specs (and stream_writer_spec's H11f, which waits for ps, and W1's scan time) beside other
 -- sections of a parallel suite.
 --
 -- In a suite that runs several sections at once a section's first run has others running beside it, so a

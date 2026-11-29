@@ -97,6 +97,10 @@ end
 local concat = real_concat
 
 -- ── the load rule ────────────────────────────────────────────────────────
+-- (an absolute limit is held at this machine's speed: L(ms) is it times the run's machine factor,
+-- tests/lib/suite/machine_factor.lua, 1.00 on the M3 Max the limits were set on)
+local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
+local function L(ms) return MF.limit(ms) end
 local NCPU = vim.uv.available_parallelism()
 local DECIDE = vim.env.JNV_COALESCE_DECIDE == "1"
 local function load1() return (vim.uv.loadavg()) end
@@ -927,9 +931,10 @@ do
     table.sort(bs)
     local med, p95 = percentile(fs, 0.5), percentile(fs, 0.95)
     local bmed, bp95 = percentile(bs, 0.5), percentile(bs, 0.95)
-    local ok = med <= 2 and p95 <= 2 and bmed <= 2 and bp95 <= 2
-    return ok, ("frame median %.3f ms p95 %.3f ms max %.3f ms, worker wait median %.3f p95 %.3f ms (limit 2 ms each; first build of the loaded text %.1f ms)")
-      :format(med, p95, fs[#fs], bmed, bp95, first_ms)
+    local lim = L(2)
+    local ok = med <= lim and p95 <= lim and bmed <= lim and bp95 <= lim
+    return ok, ("frame median %.3f ms p95 %.3f ms max %.3f ms, worker wait median %.3f p95 %.3f ms (limit %g ms each%s; first build of the loaded text %.1f ms)")
+      :format(med, p95, fs[#fs], bmed, bp95, lim, MF.note(), first_ms)
   end
   budget("D1 B4(a) a 50 MB stream growing by 4 KiB appends: the time per frame and the worker time per build", measure_a)
   chk("D1 B4(a) no frame joined a megabyte of text or made a Lua doc of it", appended and appended.joins == 0, appended and appended.joins)
@@ -974,7 +979,7 @@ do
     settle()
     NB.output_lines(cell)
     local med, max = rebuild_ms(cell)
-    return med <= 2, ("median %.3f ms of 21 rebuilds (max %.3f ms), limit 2 ms"):format(med, max)
+    return med <= L(2), ("median %.3f ms of 21 rebuilds (max %.3f ms), limit %g ms%s"):format(med, max, L(2), MF.note())
   end
   budget("D2 B4(b) a loaded 50 MB stream: the cell's lines with its doc arrived (a string text)", measure_b_string)
   local pieces = {}
@@ -1006,9 +1011,9 @@ do
     for _ = 1, 20 do NB._stream_rows(nil, { head = 500, tail = 5, fit = 506 }, function() return false end, cell.outputs[1]) end
     local rows_ms = (hrtime() - rows) / 1e6 / 20
     local later = BIG_JOINS - j1
-    local ok = med <= 2 and joins <= 1 and later == 0 and pre_ms <= 1 and more_ms <= 1 and rows_ms <= 2 and more == true
-    return ok, ("lines median %.3f ms (max %.3f), the first request joined %d time(s) in %.1f ms, later joins %d, prefetch %.3f ms, _more_after %.3f ms, _stream_rows %.3f ms (limits 2, 1, 1, 2 ms)")
-      :format(med, max, joins, first_ms, later, pre_ms, more_ms, rows_ms)
+    local ok = med <= L(2) and joins <= 1 and later == 0 and pre_ms <= L(1) and more_ms <= L(1) and rows_ms <= L(2) and more == true
+    return ok, ("lines median %.3f ms (max %.3f), the first request joined %d time(s) in %.1f ms, later joins %d, prefetch %.3f ms, _more_after %.3f ms, _stream_rows %.3f ms (limits %g, %g, %g, %g ms%s)")
+      :format(med, max, joins, first_ms, later, pre_ms, more_ms, rows_ms, L(2), L(1), L(1), L(2), MF.note())
   end
   budget("D2 B4(b) a loaded 50 MB stream as a list of 4 KiB chunks: joined once, then no whole-text read per frame", measure_b_list)
   pieces = nil

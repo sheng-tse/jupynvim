@@ -2167,7 +2167,7 @@ local v = PC.verdict(reds, 4 * PC.ms, 0.5, "cpu")
 __rec(("cost %.3f walk %.3f skip %d"):format(cpu[5] / 1e6, walks[5] / 1e6, skip))
 __rec("pcv cpu " .. v.state .. " " .. PC.report("p50", v, reds, 4 * PC.ms, "ms"))
 -- under 2 ms more than the one walk of the line a view inside it needs (D24: an upper bound on a time, compared by hand)
-local more_ok, more_note = PC.time_ok((cpu[5] - walks[5]) / 1e6 < 2)
+local more_ok, more_note = PC.time_ok((cpu[5] - walks[5]) / 1e6 < PC.limit(2))
 __rec(("costmore %s %.3f ms over the walk%s"):format(more_ok and "ok" or "over", (cpu[5] - walks[5]) / 1e6, more_note and ("  " .. more_note) or ""))
 LUA
   } > "$WORK/rbcost.lua"
@@ -2755,6 +2755,8 @@ rb_retry_wanted() {
 rb_retry_check() {
   cat > "$WORK/retry_lines.lua" <<LUA
 local PC = dofile("$ROOT/tests/lib/cells/perfclock.lua")
+-- (the limits as written: made-up samples read the same whatever the machine factor of the run)
+PC._factor = 1
 local ms = 1e6
 local function made(cpu, clean)
   local t = {}
@@ -2797,7 +2799,7 @@ c = [l.split(None, 3) for l in lines if l.startswith("pcv ")]
 last = {}
 for r in c:
     last[(r[1], r[3].split(":")[0] if len(r) > 3 else "")] = r
-ok = sorted(last) == [("cpu", "p95"), ("wall", "p95")] and all(r[2] != "FAIL" and "limit 1.000 ms" in r[3] for r in last.values())
+ok = sorted(last) == [("cpu", "p95"), ("wall", "p95")] and all(r[2] != "FAIL" and ("limit 1.000 ms" in r[3] or "(1.000 x" in r[3]) for r in last.values())
 detail = "\n".join(" ".join(r) for r in last.values()) or "no verdict recorded"
 PY
 }

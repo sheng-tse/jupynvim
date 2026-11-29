@@ -33,7 +33,6 @@ import base64
 import importlib.util
 import json
 import os
-import platform
 import statistics
 import sys
 
@@ -41,6 +40,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.normpath(os.path.join(HERE, ".."))
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
+
+
+def _machine_factor():
+    """tests/lib/suite/machine_factor.py: the run's machine factor (how much slower this machine runs than the M3 Max
+    the limits were set on; 1.00 there at rest)."""
+    path = os.path.join(LIB, "suite", "machine_factor.py")
+    spec = importlib.util.spec_from_file_location("jnv_machine_factor", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MF = _machine_factor()
 
 
 def _stream_measure():
@@ -249,17 +261,20 @@ def cmd_nb_open(argv):
 
 
 # --------------------------------------------------------------------------------------- the clock
-def host_busy(run, a, b):
+def host_busy(run, a, b, factor=1.0):
     sm = _stream_measure()
     procs = sm.load_procs(run)
-    return sm, sm.host_window(procs, a, b) if procs else {"known": False, "busy": False}
+    return sm, sm.host_window(procs, a, b, factor) if procs else {"known": False, "busy": False}
 
 
-def decide(ok, detail, run, a, b):
-    """(state, line): ok, fail or undecided, by the stream measure's rule."""
+def decide(ok, detail, run, a, b, scaled=False):
+    """(state, line): ok, fail or undecided, by the stream measure's rule. SCALED says the check's limit is held at the
+    machine factor (MF.limit, MF.ratio): the host's waits for a CPU are then held at it too (stream_measure.host_window),
+    so that a machine that is slower or clamped, and steady, decides the check rather than leaving it undecided every
+    time (a 3 vCPU macOS runner's processes waited 2.3 % of a window for a CPU, against the 2.1 % an M3 Max allows)."""
     if ok:
         return "ok", "ok %s" % detail
-    sm, w = host_busy(run, a, b)
+    sm, w = host_busy(run, a, b, MF.factor() if scaled else 1.0)
     if w.get("busy"):
         return "undecided", ("UNDECIDED %s; the host was busy: %s-%s waited %.0f ms for a CPU in %.1f s "
                              "(limit %.0f ms)%s" % (detail, a, b, w["wait"] * 1000, w["wall"], w["limit"] * 1000,
@@ -387,16 +402,20 @@ def cmd_big_report(argv):
           "paid inside it), RPC frame read %.1f ms; garbage collected first: arrival to the screen %.1f ms, UI thread "
           "%.2f ms" % (n // 2, med["asis"][0], med["asis"][1], med["asis"][2], med["settled"][0], med["settled"][1]))
     states = []
+    # (each limit held at this machine's speed: times the run's machine factor, 1.00 on the M3 Max they were set on)
+    l2, l7, l40, note = MF.limit(2.0), MF.limit(7.0), MF.limit(40.0), MF.note()
     for ok, detail in (
-            (med["settled"][1] < 2.0, "big_png: the UI thread's Lua time for a 5 MB PNG output (the reader's garbage "
-             "collected first), median of %d: %.2f ms (limit 2 ms)" % (n // 2, med["settled"][1])),
-            (med["asis"][1] < 2.0, "big_png: the UI thread's Lua time for a 5 MB PNG output as the editor is (the "
-             "reader's garbage paid inside it), median of %d: %.2f ms (limit 2 ms)" % (n // 2, med["asis"][1])),
-            (med["asis"][2] <= 7.0, "big_png: the pipe's reads of the 5 MB PNG output as the editor is (the reader's "
-             "copies and decoding of the frame), median of %d: %.1f ms (limit 7 ms)" % (n // 2, med["asis"][2])),
-            (med["asis"][0] < 40.0, "big_png: from the arrival of the 5 MB PNG output in Lua to its placement on "
-             "the screen, median of %d: %.1f ms (limit 40 ms)" % (n // 2, med["asis"][0]))):
-        state, line = decide(ok, detail, run, "a0", "a1")
+            (med["settled"][1] < l2, "big_png: the UI thread's Lua time for a 5 MB PNG output (the reader's garbage "
+             "collected first), median of %d: %.2f ms (limit %g ms%s)" % (n // 2, med["settled"][1], l2, note)),
+            (med["asis"][1] < l2, "big_png: the UI thread's Lua time for a 5 MB PNG output as the editor is (the "
+             "reader's garbage paid inside it), median of %d: %.2f ms (limit %g ms%s)" % (n // 2, med["asis"][1], l2,
+                                                                                         note)),
+            (med["asis"][2] <= l7, "big_png: the pipe's reads of the 5 MB PNG output as the editor is (the reader's "
+             "copies and decoding of the frame), median of %d: %.1f ms (limit %g ms%s)" % (n // 2, med["asis"][2], l7,
+                                                                                          note)),
+            (med["asis"][0] < l40, "big_png: from the arrival of the 5 MB PNG output in Lua to its placement on "
+             "the screen, median of %d: %.1f ms (limit %g ms%s)" % (n // 2, med["asis"][0], l40, note))):
+        state, line = decide(ok, detail, run, "a0", "a1", scaled=True)
         print(line)
         states.append(state)
     return finish(states)
@@ -470,60 +489,18 @@ OPEN_CLEAN, OPEN_MAX_PAIRS = 9, 27
 
 # The limit of every open_time figure is the median ratio OPEN_LIMIT, plots against text, on the machine it was set on
 # (an M3 Max). What plots add to an open is mostly work that scales with the notebook's bytes (its line count, the
-# backend's read of 2.6 or 10.5 MB, the early render), whose strings are fresh memory in a new editor and a new backend;
-# the text twin's open is mostly the editor's own work. A machine whose fresh pages cost more than its own work on
-# memory already touched (a virtual machine's page faults: the ubuntu runner read plots 1.111 to 1.154 against text
-# where an M3 Max under the same Linux reads 0.93 to 1.08) makes that share larger with nothing changed in the code. So,
-# as the Rust budgets' Calibration does (core/native/tests/image_perf.rs), the run measures that cost first
-# (image_measure.lua M.fresh_memory: fresh pages over warm ones, in new editors, the least of FRESH_RUNS) and the margin
-# over 1 is multiplied by how much higher that ratio is than the M3 Max's under the same system (FRESH_NOMINALS),
-# never by less than 1 and at most FRESH_MAX (a limit of 1.30 at most, about twice the excess of the runner's figures):
-# on that Mac the limit is OPEN_LIMIT exactly, under macOS and under Linux. A uniformly slower machine leaves the ratio
-# as it is, and the limit too.
-OPEN_LIMIT, FRESH_MAX, FRESH_RUNS = 1.10, 3.0, 3
-# What fresh memory costs the M3 Max against its warm memory, by the system the run is on (platform.system()): the
-# highest least of three readings seen there (fifteen readings under macOS; under Linux twenty-one, and the three of a
-# run of the suite's own, whose least read 9.62), rounded up. Linux is Docker Desktop's virtual machine on that Mac
-# (tests/ci/container.sh), where the figures read 0.93 to 1.08 against the limit 1.10: fresh pages cost a Linux guest
-# more than macOS itself (7.4 to 11.2 against 3.2 to 3.9) with no more of the figures for it, so a reference from
-# another system would widen the limit for nothing. A system with no reference keeps the limit.
-FRESH_NOMINALS = {"Darwin": 3.75, "Linux": 10.0}
+# backend's read of 2.6 or 10.5 MB, the early render); the text twin's open is mostly the editor's own work. A slower
+# machine slows those kinds of work by more or less than each other (the ubuntu runner read plots 1.111 to 1.230
+# against text where an M3 Max under the same Linux reads 0.93 to 1.08), so the margin over 1 is held at the run's
+# machine factor (tests/lib/suite/machine_factor.py ratio: 1 + 0.10 times the factor, at most 1.5): on that Mac at rest
+# the limit is OPEN_LIMIT exactly. (A reading of what fresh memory costs against warm memory stood here before; on the
+# ubuntu runner it read 8.6 against the 10.0 of Docker's Linux on the M3 Max and widened nothing.)
+OPEN_LIMIT = 1.10
 
 
-def fresh_nominal(system=None):
-    """The reference reading of `system` (this one by default), or None."""
-    return FRESH_NOMINALS.get(system or platform.system())
-
-
-def system_name():
-    """This system as the lines name it."""
-    return {"Darwin": "macOS"}.get(platform.system(), platform.system())
-
-
-def fresh_factor(work, system=None):
-    """(factor, the least ratio read, how many readings, the reference) from the fresh_memory_*.json files of `work`
-    (image_measure.sh case 5 writes FRESH_RUNS of them) against the reference of `system` (this one by default);
-    factor 1 when there are none or the system has no reference."""
-    ratios = []
-    for name in sorted(os.listdir(work)) if os.path.isdir(work) else []:
-        if name.startswith("fresh_memory_") and name.endswith(".json"):
-            try:
-                with open(os.path.join(work, name)) as fh:
-                    ratios.append(float(json.load(fh)["ratio"]))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-    nominal = fresh_nominal(system)
-    if not ratios:
-        return 1.0, None, 0, nominal
-    least = min(ratios)
-    if nominal is None:
-        return 1.0, least, len(ratios), None
-    return min(FRESH_MAX, max(1.0, least / nominal)), least, len(ratios), nominal
-
-
-def open_limit(factor):
-    """The median ratio a figure is held to on a machine whose fresh memory costs `factor` times the reference's."""
-    return 1.0 + (OPEN_LIMIT - 1.0) * factor
+def open_limit():
+    """The median ratio a figure is held to on this machine."""
+    return MF.ratio(OPEN_LIMIT)
 
 
 def ghz(st):
@@ -531,6 +508,15 @@ def ghz(st):
     if not st or st.get("ptime") is None or st["ptime"] < STATE_MIN_P:
         return None
     return st["pcyc"] / (st["ptime"] * 1e6)
+
+
+def steady_offcore(one):
+    """Whether a window's process ran on the efficiency cores alone (at most STATE_MIN_P ms on the performance cores)
+    on a machine the run's factor says is slower than the M3 Max (above 1): a process clamped below the default QoS (the
+    jobs of the 3 vCPU macOS runner) runs there in every window, so such a window is the machine's steady state, not a
+    disturbance, and its figures are judged at the factor. A window split between the two kinds of cores still is one;
+    on the M3 Max at rest (factor 1) every window on efficiency cores is."""
+    return MF.factor() > 1.0 and one.get("ptime") is not None and one["ptime"] < STATE_MIN_P
 
 
 def window_faults(st, wall, ref, where):
@@ -542,7 +528,7 @@ def window_faults(st, wall, ref, where):
         one = st.get(key)
         if not one:
             continue
-        if one["ecore"] > STATE_SHARE * wall + STATE_SLACK:
+        if one["ecore"] > STATE_SHARE * wall + STATE_SLACK and not steady_offcore(one):
             faults.append("%s %s: %.1f ms on efficiency cores" % (who, where, one["ecore"]))
         g = ghz(one)
         if ref is not None and g is not None and g < STATE_FLOOR * ref:
@@ -720,7 +706,7 @@ def cmd_open_report(argv):
     COUNT cells (open_<kind>_<count>_<tag>.json and edit_<kind>_<count>_<tag>.json), read with the linear reader, one
     line each with the CPU's state of its windows. Every figure is judged on the sessions that state left clean (D36,
     above; OPEN_CLEAN of each kind at least, else every figure is undecided), each the median ratio of the notebook of
-    plots to the one with text outputs, at most 1.10 (OPEN_LIMIT, held at this machine's fresh memory: open_limit): the
+    plots to the one with text outputs, at most 1.10 (OPEN_LIMIT, held at the machine factor: open_limit): the
     first render (the notebook on the screen) and the last render
     of the open (the moment the notebook stands as it will stay: the follow-up render a notebook gets, the rows of its
     images and the first transmissions are all done), each from the start of the session (`nvim notebook.ipynb`), from
@@ -778,25 +764,20 @@ def cmd_open_report(argv):
         # pipe-read line. The bytes term proves the hook timed the answer to open. The window is the as-is sessions'
         # own (marks o1 to the end of the run)
         floor = 100 * count
+        l7 = MF.limit(7.0)
         for rf, bf, what in (("reader_ms", "reader_bytes", "from the read"),
                              ("edit_reader_ms", "edit_reader_bytes", "from :edit")):
             got = min(r[bf] for r in akinds["plots"])
-            ok = amed["plots"][rf] <= 7.0 and got >= floor
+            ok = amed["plots"][rf] <= l7 and got >= floor
             state, line = decide(ok, "open_time %d as is: the pipe's reads %s to the first render with plots, median of "
-                                 "%d: %.1f ms for at least %.1f kB (limit 7 ms, at least %.1f kB)"
-                                 % (count, what, asis_n, amed["plots"][rf], got / 1e3, floor / 1e3), run, "o1", "e")
+                                 "%d: %.1f ms for at least %.1f kB (limit %g ms%s, at least %.1f kB)"
+                                 % (count, what, asis_n, amed["plots"][rf], got / 1e3, l7, MF.note(), floor / 1e3),
+                                 run, "o1", "e", scaled=True)
             print(line)
             states.append(state)
-    factor, least, nfresh, nominal = fresh_factor(work)
-    limit = open_limit(factor)
-    if nfresh:
-        print("open_time %d: fresh memory costs this machine %.3f times its warm memory (the least of %d readings; "
-              "%s): the figures' limit %.3f"
-              % (count, least, nfresh, "an M3 Max under %s %.2f" % (system_name(), nominal) if nominal is not None
-                 else "no reference for %s, so the limit stays" % system_name(), limit))
-    limit_text = ("limit %.2f" % OPEN_LIMIT if factor == 1.0
-                  else "limit %.3f: %.2f at this machine's fresh memory, x%.2f of the reference's"
-                  % (limit, OPEN_LIMIT, factor))
+    limit = open_limit()
+    limit_text = ("limit %.2f" % OPEN_LIMIT if limit == OPEN_LIMIT
+                  else "limit %.3f: %.2f at x%.2f for this machine" % (limit, OPEN_LIMIT, MF.factor()))
     for f, what in OPEN_FIGURES:
         if not decided:
             print("UNDECIDED open_time %d %s: %d clean sessions of plots and %d of text, %d needed (the CPU's state "
@@ -806,7 +787,8 @@ def cmd_open_report(argv):
         p, t = med["plots"], med["text"]
         ratio = p[f] / t[f]
         state, line = decide(ratio <= limit, "open_time %d %s: median ratio of %d and %d clean sessions %.3f "
-                             "(%+.1f ms; %s)" % (count, what, pc, tc, ratio, p[f] - t[f], limit_text), run, "o0", "o1")
+                             "(%+.1f ms; %s)" % (count, what, pc, tc, ratio, p[f] - t[f], limit_text), run, "o0", "o1",
+                             scaled=True)
         print(line)
         states.append(state)
     if missing:
@@ -822,6 +804,9 @@ def _rule_session(work, kind, tag, edit_first, e_open=(0.0, 3.6), e_edit=(0.0, 3
     the performance cores' GHz) over 10 ms on the performance cores; STAGES, the stage fields of both windows; READER,
     the pipe's reads to the first render in both windows (ms, bytes)."""
     def st(ecore, g):
+        # (g None: the window ran on the efficiency cores alone)
+        if g is None:
+            return {"cpu": ecore, "ecore": ecore, "ptime": 0.0, "pcyc": 0.0}
         return {"cpu": 10.0 + ecore, "ecore": ecore, "ptime": 10.0, "pcyc": 10.0 * 1e6 * g}
     rows = {"open": {"first_ms": 50.0, "last_ms": 300.0, "renders": 5, "cpu_ms": 80.0, "reader_ms": reader[0],
                      "reader_reads": 3, "reader_bytes": reader[1], "open_rpc_ms": 6.0, "reader_linear": True,
@@ -852,11 +837,19 @@ def cmd_open_rule_check(argv):
                     "image_ms": 1.25}
     text_stages = {"count_ms": 0.1, "render_ms": 2.0, "core_open_ms": 1.0, "core_stand_ins": 0}
 
-    def build(work, plots_clean_ms=15.0, plots9_bad=False, case_c=False, state=True, unstaged=(), asis=None):
+    def build(work, plots_clean_ms=15.0, plots9_bad=False, case_c=False, state=True, unstaged=(), asis=None,
+              offcore=False):
         # (asis: the pipe's reads (ms, bytes) of three as-is pairs, read by the editor's own reader)
         for tag in ("asis1", "asis2", "asis3") if asis else ():
             _rule_session(work, "plots", tag, 50.0, state=state, stages=plots_stages, reader=asis)
             _rule_session(work, "text", tag, 50.0, state=state, stages=text_stages, reader=(1.0, 40000))
+        if offcore:
+            # (every window on the efficiency cores alone, as a clamped process runs: no time on the performance cores)
+            for tag in range(1, 13):
+                for kind, ms_ in (("text", 17.0), ("plots", plots_clean_ms)):
+                    _rule_session(work, kind, tag, ms_, e_open=(12.0, None), e_edit=(12.0, None), b_edit=(3.0, None),
+                                  stages=text_stages if kind == "text" else plots_stages)
+            return
         for tag in range(1, 13):
             _rule_session(work, "text", tag, 17.0, state=state, stages=text_stages)
             if tag <= 9 and not (plots9_bad and tag == 9):
@@ -886,8 +879,8 @@ def cmd_open_rule_check(argv):
     def asis_reads(what, ms, kb):
         return "open_time 160 as is: the pipe's reads %s to the first render with plots, median of 3: %.1f ms for " \
                "at least %.1f kB (limit 7 ms, at least 16.0 kB)" % (what, ms, kb)
-    # the reference of this system (cases k and l; macOS's where the system has none, which leaves k failing)
-    NOM = fresh_nominal() or FRESH_NOMINALS["Darwin"]
+    # (every case at the machine factor it names, 1 unless it says: the figures are made up, so they read the same on
+    # every machine)
     cases = (
         ("a: three disturbed sessions of plots left out, the figures judged on 9 and 12 clean ones", {}, 0,
          [session("plots", t, ": clean") for t in range(1, 10)] + [session("plots", t, left) for t in (10, 11, 12)]
@@ -943,16 +936,30 @@ def cmd_open_rule_check(argv):
         ("j: an answer of under 100 bytes a plot (nothing of it timed) fails both lines", {"asis": (0.1, 8000)}, 1,
          [has("FAIL " + asis_reads("from the read", 0.1, 8.0) + "; no host numbers"),
           has("FAIL " + asis_reads("from :edit", 0.1, 8.0) + "; no host numbers")]),
-        ("k: plots 1.176 against text on a machine whose fresh memory reads twice the reference: the limit 1.20 "
-         "passes it",
-         {"plots_clean_ms": 20.0, "fresh": (NOM * 2, NOM * 3, NOM * 2.5)}, 0,
-         [has("ok " + edit_first + "9 and 12 clean sessions 1.176 (+3.0 ms; limit 1.200: 1.10 at this machine's fresh "
-              "memory, x2.00 of the reference's)"),
-          has("fresh memory costs this machine %.3f times its warm memory (the least of 3 readings; an M3 Max under %s "
-              "%.2f): the figures' limit 1.200" % (NOM * 2, system_name(), NOM))]),
-        ("l: the same with readings at the reference: the limit 1.10 fails it",
-         {"plots_clean_ms": 20.0, "fresh": (NOM, NOM * 0.9, NOM * 1.1)}, 1,
+        ("k: plots 1.176 against text at a machine factor of 2: the limit 1.20 passes it",
+         {"plots_clean_ms": 20.0, "factor": 2.0}, 0,
+         [has("ok " + edit_first + "9 and 12 clean sessions 1.176 (+3.0 ms; limit 1.200: 1.10 at x2.00 for this "
+              "machine)")]),
+        ("l: the same at a factor of 1: the limit 1.10 fails it",
+         {"plots_clean_ms": 20.0}, 1,
          [has("FAIL " + edit_first + "9 and 12 clean sessions 1.176 (+3.0 ms; limit 1.10)")]),
+        ("m: every window on the efficiency cores alone at a factor of 3 (a clamped, steady machine): every session "
+         "clean, the figures judged at 1.30", {"offcore": True, "plots_clean_ms": 20.0, "factor": 3.0}, 0,
+         [has("judged on 12 of 12 sessions of plots and 12 of 12 of text that the CPU's state left clean"),
+          has("ok " + edit_first + "12 and 12 clean sessions 1.176 (+3.0 ms; limit 1.300: 1.10 at x3.00 for this "
+              "machine)")]),
+        ("n: the same windows at a factor of 1 (on the M3 Max, a window on the efficiency cores is a disturbance): "
+         "every figure undecided", {"offcore": True, "plots_clean_ms": 20.0}, 3,
+         [has("judged on 0 of 12 sessions of plots and 0 of 12 of text"),
+          session("plots", 1, ": left out (editor at the read: 12.0 ms on efficiency cores; editor at :edit: 12.0 ms "
+                              "on efficiency cores; backend at :edit: 3.0 ms on efficiency cores)")]),
+        ("o: a window split between the two kinds of cores is still left out at a factor of 3",
+         {"case_c": True, "factor": 3.0}, 0,
+         [session("plots", 12, ": left out (editor at the read: 12.0 ms on efficiency cores)")]),
+        ("p: the as-is pipe reads at a factor of 2: 13 ms is within the 7 ms held at it", {"asis": (13.0, 40000),
+                                                                                         "factor": 2.0}, 0,
+         [has("ok open_time 160 as is: the pipe's reads from the read to the first render with plots, median of 3: "
+              "13.0 ms for at least 40.0 kB (limit 14 ms (x2.00 for this machine), at least 16.0 kB)")]),
     )
     bad = 0
     for what, opts, want, checks in cases:
@@ -962,12 +969,10 @@ def cmd_open_rule_check(argv):
             os.makedirs(work)
             os.makedirs(run)
             opts = dict(opts)
-            for i, ratio in enumerate(opts.pop("fresh", ())):
-                with open(os.path.join(work, "fresh_memory_%d.json" % (i + 1)), "w") as fh:
-                    json.dump({"ratio": ratio}, fh)
+            factor = opts.pop("factor", 1.0)
             build(work, **opts)
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf), MF.pinned(factor):
                 rc = cmd_open_report([work, run, "160", "3" if opts.get("asis") else "0"]
                                      + [str(t) for t in range(1, 13)])
             out = buf.getvalue()
@@ -980,38 +985,18 @@ def cmd_open_rule_check(argv):
             print("\n".join("  | " + ln for ln in out.splitlines()))
         else:
             print("ok open rule: %s" % what)
-    # the calibration itself: no readings, readings under the reference (never narrower), the least of several, the
-    # cap, and the reference of the system the run is on
-    def factor_of(ratios, system=None):
-        d = tempfile.mkdtemp(prefix="jnv_open_fresh_")
-        try:
-            for i, ratio in enumerate(ratios):
-                with open(os.path.join(d, "fresh_memory_%d.json" % (i + 1)), "w") as fh:
-                    json.dump({"ratio": ratio}, fh)
-            return fresh_factor(d, system)
-        finally:
-            shutil.rmtree(d, ignore_errors=True)
+    # the limit itself: OPEN_LIMIT at a factor of 1, the margin times the factor above it, at most the ratio cap
     near = lambda a, b: abs(a - b) < 1e-9
-    lx, mac = FRESH_NOMINALS["Linux"], FRESH_NOMINALS["Darwin"]
-    for what, ok in (
-            ("m: no readings: factor 1, the limit 1.10",
-             factor_of([])[:3] == (1.0, None, 0) and near(open_limit(1.0), 1.10)),
-            ("n: readings under the reference: factor 1, the limit never narrower than 1.10",
-             factor_of([NOM * 0.5, NOM])[0] == 1.0),
-            ("o: the least reading decides: three and two times the reference give factor 2, the limit 1.20",
-             near(factor_of([NOM * 3, NOM * 2])[0], 2.0) and near(open_limit(2.0), 1.20)),
-            ("p: past the cap: factor FRESH_MAX, the limit at most %.2f" % open_limit(FRESH_MAX),
-             factor_of([NOM * 100])[0] == FRESH_MAX and near(open_limit(FRESH_MAX), 1.0 + 0.10 * FRESH_MAX)),
-            ("q: the reference is the run's system's: the Linux reference read under Linux gives factor 1, under macOS "
-             "%.2f" % min(FRESH_MAX, lx / mac),
-             factor_of([lx], "Linux")[0] == 1.0 and near(factor_of([lx], "Darwin")[0], min(FRESH_MAX, lx / mac))),
-            ("r: a system with no reference keeps the limit: factor 1 whatever it reads",
-             factor_of([lx * 10], "Plan9")[:2] == (1.0, lx * 10) and fresh_nominal("Plan9") is None)):
-        if ok:
+    for what, f, want in (("q: at a factor of 1 the limit is 1.10", 1.0, 1.10),
+                          ("r: at a factor of 2.5 the limit is 1.25", 2.5, 1.25),
+                          ("s: at a factor of 8 the limit is the cap, %.2f" % MF.RATIO_CAP, 8.0, MF.RATIO_CAP)):
+        with MF.pinned(f):
+            got = open_limit()
+        if near(got, want):
             print("ok open rule: %s" % what)
         else:
             bad += 1
-            print("FAIL open rule: %s" % what)
+            print("FAIL open rule: %s -- %r" % (what, got))
     return 1 if bad else 0
 
 
@@ -1094,11 +1079,14 @@ def cmd_latency_report(argv):
           % (statistics.median(with_gif), statistics.median(without), d50, pct(with_gif, 0.9), pct(without, 0.9),
              d90))
     states = []
-    for ok, detail in ((d50 <= 40.0, "latency_60k: the echo's median is %+.0f ms beyond the same keys with no GIF "
-                        "(limit +40 ms)" % d50),
-                       (d90 <= 80.0, "latency_60k: the echo's 90th percentile is %+.0f ms beyond the same keys "
-                        "with no GIF (limit +80 ms)" % d90)):
-        state, line = decide(ok, detail, run, "k0", "k1")
+    # (+40 and +80 ms on the M3 Max they were set on, held at this machine's speed: times the run's machine factor; the
+    # GIF's frames are paced by timers, which a macOS runner clamped below the default QoS wakes up to five times late)
+    l40, l80, note = MF.limit(40.0), MF.limit(80.0), MF.note()
+    for ok, detail in ((d50 <= l40, "latency_60k: the echo's median is %+.0f ms beyond the same keys with no GIF "
+                        "(limit +%g ms%s)" % (d50, l40, note)),
+                       (d90 <= l80, "latency_60k: the echo's 90th percentile is %+.0f ms beyond the same keys "
+                        "with no GIF (limit +%g ms%s)" % (d90, l80, note))):
+        state, line = decide(ok, detail, run, "k0", "k1", scaled=True)
         print(line)
         states.append(state)
     return finish(states)
@@ -1231,9 +1219,10 @@ def cmd_prepare_report(argv):
               % len(rows))
         return 1
     worst = max(r["ms"] for r in gifs)
+    limit = MF.limit(limit)
     detail = "prepare: the PREPARE of the %s (%d frames, %d bytes) took %.1f ms from its submit to its " \
-        "answer (limit %g ms)" % (what.upper(), gifs[0]["frames"], gifs[0]["bytes"], worst, limit)
-    state, line = decide(worst < limit, detail, run, a, b)
+        "answer (limit %g ms%s)" % (what.upper(), gifs[0]["frames"], gifs[0]["bytes"], worst, limit, MF.note())
+    state, line = decide(worst < limit, detail, run, a, b, scaled=True)
     print(line)
     return finish([state])
 

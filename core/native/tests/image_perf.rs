@@ -24,10 +24,11 @@
 //! the moments the thread waits for a core). A number is the minimum of
 //! several runs; a number over its limit is measured again in more rounds
 //! (a real regression stays over the limit in every round). The budgets are
-//! for a release build on the machine they were measured on; another
-//! machine gets them multiplied by how much slower it runs a fixed workload
-//! that has nothing to do with images (`Calibration`), never by less than 1,
-//! and a debug build three times as much.
+//! for a release build on the machine they were measured on (an M3 Max);
+//! another machine gets them multiplied by the run's machine factor
+//! (`tests/lib/suite/machine_factor.rs`: how much slower it runs the suite's
+//! fixed kinds of work, or how late its timers wake, never less than 1, at
+//! most 8; 1.00 on that Mac at rest), and a debug build three times as much.
 
 use std::hint::black_box;
 use std::sync::atomic::AtomicBool;
@@ -36,17 +37,17 @@ use std::time::Instant;
 use jupynvim::image::{encode, isolate};
 use jupynvim::runtime::jobs::{run, JobCx};
 
+#[allow(dead_code)]
+#[path = "../../../tests/lib/suite/machine_factor.rs"]
+mod machine_factor;
+use machine_factor::machine_factor;
+
 const PROBE: u32 = 1280;
 const PREPARE: u32 = 1281;
 const UNLINK: u32 = 1282;
 
 const ROUNDS: usize = 5;
 const RUNS: usize = 7;
-const MAX_FACTOR: f64 = 8.0;
-/// The calibration workload's time on the machine the budgets were measured
-/// on (an Apple silicon Mac, release build), in milliseconds: five readings
-/// of `calibration_time` gave 1.189 to 1.193.
-const NOMINAL_CALIBRATION_MS: f64 = 1.19;
 
 fn scale() -> f64 {
     if cfg!(debug_assertions) {
@@ -95,55 +96,6 @@ fn time_ms<F: FnMut()>(f: &mut F) -> f64 {
     let t = now_ms();
     f();
     now_ms() - t
-}
-
-/// A fixed workload that has nothing to do with images: a scan over bytes with
-/// a data dependent branch, a copy and a table of counts.
-fn calibration_workload(bytes: &[u8], copy: &mut Vec<u8>) -> u64 {
-    let mut counts = [0u64; 256];
-    let mut x = 0u64;
-    for &b in bytes {
-        counts[b as usize] += 1;
-        if b > 200 {
-            x = x.wrapping_mul(31).wrapping_add(b as u64);
-        }
-    }
-    copy.clear();
-    copy.extend_from_slice(bytes);
-    counts.iter().enumerate().fold(x, |a, (i, &c)| a.wrapping_add(c.wrapping_mul(i as u64)))
-}
-
-fn calibration_best_ms() -> f64 {
-    let mut s = 0x2545_f491_4f6c_dd1du64;
-    let bytes: Vec<u8> = (0..1 << 20)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s as u8
-        })
-        .collect();
-    let mut copy = Vec::with_capacity(bytes.len());
-    let mut best = f64::MAX;
-    for _ in 0..25 {
-        best = best.min(time_ms(&mut || {
-            black_box(calibration_workload(black_box(&bytes), &mut copy));
-        }));
-    }
-    best
-}
-
-fn calibration_factor() -> f64 {
-    (calibration_best_ms() / NOMINAL_CALIBRATION_MS).clamp(1.0, MAX_FACTOR)
-}
-
-/// Prints the workload's time on this machine (run with --ignored --nocapture
-/// to set `NOMINAL_CALIBRATION_MS` on a quiet machine).
-#[test]
-#[ignore]
-fn calibration_time() {
-    let v: Vec<f64> = (0..5).map(|_| calibration_best_ms()).collect();
-    println!("calibration workload, best of 25, five times: {v:?}");
 }
 
 struct Row {
@@ -293,7 +245,7 @@ fn scatter_50k() -> Vec<u8> {
 
 #[test]
 fn image_budgets() {
-    let k = calibration_factor() * scale();
+    let k = machine_factor() * scale();
     let mut rows: Vec<Row> = Vec::new();
     let mut fails: Vec<String> = Vec::new();
     let add = |name: &str, budget: Option<f64>, ms: f64, rows: &mut Vec<Row>, fails: &mut Vec<String>| {
@@ -701,11 +653,11 @@ fn photo_row(y: u32, w: u32, h: u32, s: &mut u64) -> Vec<u8> {
 /// MiB beyond the source (the limit is enforced there, by the counting allocator: a job that needed more ends
 /// with the memory error), a JPEG of 100 million pixels within 2 s. The wall clock of the whole job on a worker
 /// (the fork, the decode, the draw of the canvas): the median of three runs, measured again in more rounds when
-/// over its limit (`wall_ms`), with the limit of this machine's calibration.
+/// over its limit (`wall_ms`), with the limit held at the run's machine factor.
 #[test]
 fn large_pictures_decode_within_their_budgets() {
     use std::io::Write;
-    let k = calibration_factor() * scale();
+    let k = machine_factor() * scale();
     // a PNG of 11520 x 8700 (100.2 million pixels) from the png crate's stream writer, noise and all
     let (w, h) = (11520u32, 8700u32);
     let mut s = 0x9e37_79b9_7f4a_7c15u64;

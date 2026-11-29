@@ -10712,6 +10712,16 @@ def _pc_expect(got, state, basis, share=None, what=""):
 @case("perfclock", "verdicts")
 def _perfclock_verdicts():
     from vkitty import perfclock as pc
+    saved = pc._factor
+    # (the made-up samples against their limits as written, whatever the run's machine factor)
+    pc._factor = 1.0
+    try:
+        return _perfclock_verdicts_at_1(pc)
+    finally:
+        pc._factor = saved
+
+
+def _perfclock_verdicts_at_1(pc):
     # rates, larger is better, limit 10 units per second
     got = pc.rate_verdict(_pc_rate_samples(20, 20.0, 0, 1.0), 10.0)
     _pc_expect(got, pc.PASS, "all", 1.0, "every sample within the limit")
@@ -10803,11 +10813,21 @@ def _perfclock_scaled():
     """A rate limit held at the machine's speed: the share its speed gives on a slower machine, the
     limit itself on one as fast or faster, never under an eighth; the speed is measured once."""
     from vkitty import perfclock as pc
-    saved = pc._speed
+    saved, saved_f = pc._speed, pc._factor
     try:
+        pc._factor = 1.0
         for sp, want in ((0.5, 5.0), (1.0, 10.0), (1.7, 10.0), (pc.MIN_SPEED, 10.0 / 8)):
             pc._speed = sp
             eq(pc.scaled(10.0), want, "scaled(10) at speed %r" % sp)
+        # the machine factor: a rate at most the limit over it, the speed's share when that is less
+        pc._factor = 2.0
+        for sp, want in ((1.0, 5.0), (0.25, 2.5)):
+            pc._speed = sp
+            eq(pc.scaled(10.0), want, "scaled(10) at speed %r and machine factor 2" % sp)
+        eq(pc.p50_verdict(_pc_value_samples(200, 3.0, 0, 0.0), 2.0).state, pc.PASS,
+           "a median of 3 within a limit of 2 held at machine factor 2")
+        eq(pc.tries_verdict([(5.0, True)], 2.0).state, pc.FAIL, "a clean try of 5 beyond a limit of 2 held at 2")
+        pc._factor = 1.0
         pc._speed = None
         first = pc.speed()
         check(pc.MIN_SPEED <= first, "the speed %r is at least MIN_SPEED" % first)
@@ -10819,7 +10839,7 @@ def _perfclock_scaled():
                               ((3, 10, 0), rates[min(rates)])):
             eq(pc.ref_rate(version), want, "the reference rate of Python %d.%d" % version[:2])
     finally:
-        pc._speed = saved
+        pc._speed, pc._factor = saved, saved_f
     return "this machine's speed %.2f" % pc.speed()
 
 

@@ -193,6 +193,9 @@ local function median(t)
   return t[math.ceil(#t / 2)]
 end
 local function budgeted(label, limit, measure)
+  -- the limit held at this machine's speed: times the run's machine factor (tests/lib/suite/machine_factor.lua)
+  limit = (package.loaded.jnv_machine_factor or dofile((vim.env.JNV_REPO or vim.fn.getcwd())
+    .. "/tests/lib/suite/machine_factor.lua")).limit(limit)
   local last
   for _ = 1, 4 do
     local before = load1()

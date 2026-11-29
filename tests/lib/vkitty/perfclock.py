@@ -21,9 +21,16 @@ cores. This module decides a limit on the measurements the host did not disturb.
 
 Off core time is read on macOS only (proc_pid_rusage, flavor 6). Elsewhere it is unknown (None),
 and the rule rests on involuntary switches and lost time.
+
+Every limit is a number for the M3 Max it was set on, and is held at the run's machine factor
+(tests/lib/suite/machine_factor.py: how much slower this machine runs, or how late its timers wake;
+1.00 on that Mac at rest, where every limit is as written): an upper bound (p50_verdict,
+tries_verdict, retry) times it, a rate (scaled) at most the limit over it. `_factor`, when a test
+sets it, stands for the factor (a case that proves the rules on made-up samples sets 1).
 """
 import collections
 import ctypes
+import importlib.util
 import os
 import resource
 import sys
@@ -38,6 +45,23 @@ MIN_SHARE, MIN_CLEAN, MIN_CLEAN_READS, TRIES = 0.2, 8, 100, 3
 PASS, FAIL, UNDECIDED = "pass", "fail", "undecided"
 
 Verdict = collections.namedtuple("Verdict", "state value basis share")
+
+
+def _load_machine_factor():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "suite", "machine_factor.py")
+    spec = importlib.util.spec_from_file_location("jnv_machine_factor", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MF = _load_machine_factor()
+_factor = None
+
+
+def machine_factor():
+    """The factor the limits are held at: _factor when a test sets it, else the run's."""
+    return _factor if _factor is not None else MF.factor()
 
 
 class Sample:
@@ -298,7 +322,9 @@ def rate_verdict(samples, limit):
 
 
 def p50_verdict(samples, limit):
-    """The median of the samples' values against a limit that is an upper bound."""
+    """The median of the samples' values against a limit that is an upper bound (held at the machine
+    factor)."""
+    limit = limit * machine_factor()
     values = sorted(s.value for s in samples)
     median = values[len(values) // 2]
     if median <= limit:
@@ -312,8 +338,10 @@ def p50_verdict(samples, limit):
 
 
 def tries_verdict(tries, limit):
-    """Whole measurements, [(value, clean)], against an upper bound: any try within the limit
-    passes; else a clean try beyond it fails; else the host left nothing to decide with."""
+    """Whole measurements, [(value, clean)], against an upper bound (held at the machine factor): any
+    try within the limit passes; else a clean try beyond it fails; else the host left nothing to
+    decide with."""
+    limit = limit * machine_factor()
     within = [value for value, _clean in tries if value <= limit]
     if within:
         return Verdict(PASS, min(within), "all", 1.0)
@@ -328,10 +356,11 @@ def retry(measure, limit, tries=TRIES):
     the limit or the first clean one (a clean try beyond the limit is a decided failure). Returns
     (the verdict, the tries made)."""
     made = []
+    held = limit * machine_factor()
     for _ in range(tries):
         value, clean = measure()
         made.append((value, clean))
-        if value <= limit or clean:
+        if value <= held or clean:
             break
     return tries_verdict(made, limit), made
 
@@ -433,5 +462,6 @@ def speed():
 
 
 def scaled(limit):
-    """A lower bound on a rate held at this machine's speed: limit * speed(), at most limit."""
-    return limit * min(1.0, speed())
+    """A lower bound on a rate held at this machine's speed: limit * speed(), at most limit, and at
+    most the limit over the machine factor."""
+    return limit * min(1.0, speed(), 1.0 / machine_factor())

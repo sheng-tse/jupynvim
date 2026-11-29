@@ -5238,8 +5238,15 @@ do
   end
   local took = (vim.uv.hrtime() - t0) / 1e6
   chk("W1 the plugin's source reaches the terminal only in the functions meant for it (image.lua tty_write, send_marker, drain_acks; the palette's M._send; the three install helper processes; the terminal's path named for the backend)",
-    #files > 0 and #stray == 0 and took < 200,
+    #files > 0 and #stray == 0,
     ("%d files in %.0f ms; not allowed: %s"):format(#files, took, table.concat(stray, "; ")))
+  -- the scan's time: 200 ms on the M3 Max it was set on, held at the run's machine factor
+  -- (tests/lib/suite/machine_factor.lua), and beside other sections of a parallel suite one over its limit is not judged
+  -- but deferred to the suite's run of this spec alone (tests/lib/outputs/timed_beside.lua): the ubuntu runner read
+  -- 364 ms and the macOS one 1339 ms beside other sections
+  local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
+  require("timed_beside").check(chk, ("W1 the scan of the plugin's %d files takes under %g ms%s"):format(#files, MF.limit(200), MF.note()),
+    took < MF.limit(200), ("%.0f ms"):format(took))
   -- the places of image.lua hold what they are allowed for: a rename cannot
   -- empty the scan
   local img = found[IMG] or {}
