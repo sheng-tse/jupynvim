@@ -530,9 +530,10 @@ end
 M._osc_timeout_ms = 1000
 
 -- How long the window stays open after an answer when the DSR answer that
--- would close it does not come (Neovim 0.11 hands none over), and after the
--- last DSR answer while an OSC 11 answer is still owed (a terminal chain that
--- answers out of order). Tests set it.
+-- would close it does not come (Neovim 0.11 hands none over), and at least
+-- that long after the last DSR answer while an OSC 11 answer is still owed (a
+-- terminal chain that answers out of order), which is waited for up to the
+-- question's limit (see window_left). Tests set it.
 M._grace_ms = 100
 
 local QUERY = "\027]11;?\007\027[5n" -- OSC 11 query, then a DSR (ESC [ 5 n)
@@ -718,6 +719,22 @@ local function end_window()
   if S.term.muted then vim.schedule(unmute_neovim) end
 end
 
+-- How long the window stays open from now once an answer has come and more of ours may follow. While an OSC 11
+-- answer of ours is still owed (a terminal chain that answers the DSR first, a second terminal UI that has not
+-- answered yet), until the question's limit runs out (S.term.limit_due, counted from when the terminal reached the
+-- question): such an answer is the question's, however late inside its limit, and one taken for another's goes to
+-- Neovim's handler, which undoes a 'background' the user chose that the terminal does not share. A fixed moment
+-- after the DSR (M._grace_ms, 100 ms) was too short for a busy host: a chain that held the OSC 11 answer 60 ms
+-- brought it more than 100 ms after the DSR. Else (only DSR answers are to come, or Neovim 0.11, which hands none
+-- over) a moment, M._grace_ms.
+local function window_left()
+  if S.term.owed > 0 and S.term.limit_due then
+    local left = (S.term.limit_due - hrtime()) / 1e6
+    if left > M._grace_ms then return left end
+  end
+  return M._grace_ms
+end
+
 -- Forget a query in flight (its answer, if it still comes, is read as any other).
 local function cancel_query()
   S.term.pending = false
@@ -739,6 +756,8 @@ end
 local function arm_limit()
   local limit = M._osc_timeout_ms
   stats.limits = stats.limits + 1
+  -- (when the limit runs out: the window waits until then for an OSC 11 answer still owed, see window_left)
+  S.term.limit_due = hrtime() + limit * 1e6
   arm(limit, function()
     -- The terminal has not read what was written before our question yet
     -- (frames in flight, see M._fence): it cannot have answered, and its
@@ -878,9 +897,10 @@ end
 -- of our questions. One that had no OSC 11 answer before it was most likely not
 -- answered by a terminal that does not report its background, and the canvas
 -- falls back at once; but a terminal chain may answer out of order (Neovim's own
--- handler allows for it), so the window stays open a moment for the OSC 11
--- answer that is still owed, which is ours if it comes, and the canvas is
--- derived again from it. The last DSR ends the window, else that moment does.
+-- handler allows for it), so the window stays open for the OSC 11 answer that
+-- is still owed, up to the question's limit (window_left), which is ours if it
+-- comes, and the canvas is derived again from it. The last DSR ends the window,
+-- else that answer or the limit does.
 -- Anything else is none of our business.
 local function on_term_response(ev)
   local seq = ev and ev.data
@@ -914,7 +934,7 @@ local function on_term_response(ev)
       local silent = S.term.owed >= S.term.open
       S.term.open = S.term.open - 1
       if S.term.open == 0 then
-        if S.term.owed > 0 then arm(M._grace_ms, end_window) else end_window() end
+        if S.term.owed > 0 then arm(window_left(), end_window) else end_window() end
       end
       if silent and S.term.pending then
         S.term.pending = false
@@ -937,8 +957,9 @@ local function on_term_response(ev)
   local was = S.term.bg
   S.term.bg, S.term.failed = color, nil
   -- more of ours may follow (the DSR, the answer of another terminal): the
-  -- window stays open for them for a moment, not for the whole limit
-  if S.term.open > 0 then arm(M._grace_ms, end_window) end
+  -- window stays open for them, for a moment when only DSR answers are to
+  -- come, until the limit while an OSC 11 answer is still owed (window_left)
+  if S.term.open > 0 then arm(window_left(), end_window) end
   if S.term.pending then
     S.term.ms = (hrtime() - (S.term.sent_at or hrtime())) / 1e6
     S.term.pending = false

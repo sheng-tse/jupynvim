@@ -43,7 +43,10 @@
 #              COLORTERM) is not touched by the questions: one TermResponse
 #              autocmd is left in nvim.tty a few seconds in, not two.
 #   ooo        a terminal chain that answers the DSR before the OSC 11 question
-#              (tests/lib/palette/reorder_pty.py holds the OSC 11 answers back 60 ms):
+#              (tests/lib/palette/reorder_pty.py holds the OSC 11 answers back 300 ms,
+#              well inside the question's limit of 1 s, and longer than the
+#              moment the window used to stay open after the DSR, 100 ms,
+#              which a busy host stretched a hold of 60 ms past):
 #              the answer that follows the DSR is still the palette's, and
 #              must not undo a 'background' the user set. (Neovim 0.12; 0.11
 #              hands over no DSR answer.)
@@ -722,16 +725,18 @@ probe
 # ── ooo: the DSR answer comes before the OSC 11 answer ─────────────────
 # Neovim's own handler allows for a terminal chain that answers out of order,
 # and so does the palette: a DSR answer with no OSC 11 answer before it makes
-# the canvas fall back at once, but the window stays open a moment for the
-# OSC 11 answer, which is the palette's when it comes. Here every OSC 11
-# answer is held back 60 ms (the palette keeps the window open for 100) by a
-# pty between tmux and Neovim. The user sets 'background' to light in a dark
-# terminal after start-up.
+# the canvas fall back at once, but the window stays open for the OSC 11
+# answer still owed, which is the palette's when it comes, up to the
+# question's limit. Here every OSC 11 answer is held back 300 ms by a pty
+# between tmux and Neovim: longer than the fixed moment of 100 ms the window
+# used to wait after the DSR, which a busy host stretched a hold of 60 ms past
+# (the answer then came after the window and undid the user's choice). The
+# user sets 'background' to light in a dark terminal after start-up.
 ooo() {
   local name="ooo"
   DIR="$WORK/$name"; mkdir -p "$DIR"
   write_init transp '' '' 'require("jupynvim").setup({})'
-  NVENV="python3 -I $ROOT/tests/lib/palette/reorder_pty.py 60 --" NVNOUP=1 begin "$name" '#222436' || return 0
+  NVENV="python3 -I $ROOT/tests/lib/palette/reorder_pty.py 300 --" NVNOUP=1 begin "$name" '#222436' || return 0
   cmd ":lua __wait_since_start(1000)"
   nv_sync
   # the answers seen from here on are those to the question the change asks
