@@ -14,6 +14,10 @@
 #      + image_docs_audit.py (each image option, command and claim of the
 #      README against the code it describes; no tool the pipeline replaced
 #      is named but by the old name of the text renderer and the proofs)
+#      + shell_portability_audit.py (every shell script parses with bash 3.2
+#      and its sh scripts with dash, where the machine has them; no plain
+#      ${a[@]} or ${a[*]}, which set -u in a bash before 4.4 calls unbound
+#      for an empty array: the guarded ${a[@]+"${a[@]}"} instead)
 #   1. cargo test (Rust unit tests; the web engine's are in step 1b), then
 #      cargo build --release
 #      + the fake libraries the native tests load (cargo build --release --examples)
@@ -697,8 +701,25 @@
 # run's; a first run that fails is never run again (tests/lib/suite/sections.sh).
 # This script drops a JNV_SECTION_QUIET it was started with.
 #
+# A suite in parts, for CI jobs that run side by side: JNV_SUITE_PART=K/N runs
+# part K of N. Every step (the jnv_sec_step lines below) and every section of
+# the table is in exactly one part, or in every part (the build every section
+# needs, the leftover check of the part's own run), split by their costs so the
+# parts cost about the same, and the same way on every run and every machine
+# (tests/lib/suite/sections.sh). A part's run is a suite as above with only its
+# own steps and sections: its RESULTS line counts them and its exit status is
+# theirs; its summary ends with the PART line and the part of every step and
+# section of the whole suite, which tests/ci/check_log.py reads to check the
+# parts' logs as one run. JNV_SUITE_PART unset or empty is the whole suite; a
+# value that is not K/N (1 <= K <= N <= 99) stops the suite before anything
+# runs (exit 2). The section runs never get the variable.
+#
 #   bash tests/run_all.sh                   the suite
-#   bash tests/run_all.sh --list            the sections after the build
+#   bash tests/run_all.sh --list            the sections after the build (of
+#                                           part K with JNV_SUITE_PART=K/N)
+#   bash tests/run_all.sh --parts N         the split into N parts: the part
+#                                           (or every), name and cost of every
+#                                           step and section, in print order
 #   bash tests/run_all.sh --section NAME    one of them, in a run of its own
 #                                           (the backend integration needs
 #                                           the conda env jupynvim active)
@@ -890,6 +911,31 @@ remote_matrix_spec() {
   "$py" -I "$ROOT/tests/spec/remote/remote_matrix_spec.py" 2>&1 | grep -E '^(FAIL|REMOTE MATRIX|ALL REMOTE MATRIX|Traceback)'
   return "${PIPESTATUS[0]}"
 }
+
+# ── the steps this script's own shell runs ─────────────
+# Sections 0, 1 and 6 below, in print order, as the split of a suite in parts
+# (JNV_SUITE_PART) weighs them: a step that a run in parts leaves to one part
+# runs there only (its code is in an `if jnv_sec_on NAME` block), and `every`
+# is a step each part runs (the build every later section needs, and the
+# leftover check, which is the part's own run's). A step runs alone, holding up
+# its part for its whole time, so its cost is in the table's seconds of
+# sections that time stands for on the macos-15 runner, the slowest CI machine:
+# that runner runs 3 sections at once, each 1.4 times the cost below (the
+# beta.2 run), so a step costs 2.1 times its seconds there (cargo test 952 s,
+# web engine 1683 s, web timing 245 s, the audits 0.2 to 11 s each). A new
+# step is one line here and its `section` call in such a block.
+jnv_sec_step "isolation audit" 23
+jnv_sec_step "gitignore spec" 1
+jnv_sec_step "ci spec" 17
+jnv_sec_step "audit rules spec" 5
+jnv_sec_step "layout audit" 1
+jnv_sec_step "module names audit" 1
+jnv_sec_step "image docs audit" 13
+jnv_sec_step "shell portability audit" 6
+jnv_sec_step "cargo test" 2000
+jnv_sec_step "cargo build" every
+jnv_sec_step "web engine" 3534
+jnv_sec_step "web timing" 515
 
 # ── the sections after the build, in print order ───────
 # A new section is one jnv_sec_add line: group, name, the whole seconds it
@@ -1110,17 +1156,23 @@ jnv_sec_add 5 "stream-remote screen" 19 1 bash "$ROOT/tests/screen/stream/stream
 jnv_sec_add 5 "stream-palette screen" 150 1 bash "$ROOT/tests/screen/stream/stream_palette_screen.sh"
 jnv_sec_add 5 "restart screen" 840 22 bash "$ROOT/tests/screen/restart/restart_screen.sh"
 jnv_sec_add 5 "web screen" 13 1 bash "$ROOT/tests/screen/web/web_screen.sh"
+# the last step, after the table (section 6 below)
+jnv_sec_step "no leftover processes" every
 
 case "${1:-}" in
   "") ;;
-  --list) jnv_sec_list; exit 0 ;;
+  # (of part K alone with JNV_SUITE_PART=K/N, which is checked first)
+  --list) jnv_sec_part; jnv_sec_list; exit 0 ;;
+  --parts) jnv_sec_parts "${2:-}"; exit 0 ;;
   # One section in this run (made fresh by test_env.sh above), then this
   # run's leftover check; the conda env comes from the caller.
   --section) jnv_sec_child "${2:-}" ;;
-  *) echo "usage: bash tests/run_all.sh [--list | --section NAME]" >&2; exit 2 ;;
+  *) echo "usage: bash tests/run_all.sh [--list | --parts N | --section NAME]" >&2; exit 2 ;;
 esac
-# JNV_JOBS checked before anything runs
+# JNV_JOBS and JNV_SUITE_PART checked before anything runs; with a part, the
+# table holds the sections of that part alone from here on
 jnv_sec_jobs
+jnv_sec_part
 
 echo "==================================================="
 echo "  jupynvim: comprehensive test suite"
@@ -1128,6 +1180,7 @@ echo "  run dir:  $JNV_RUN_ROOT"
 echo "  kernel:   python3 = $JNV_KERNEL_PYTHON ($JNV_KERNEL_SPEC_SRC)"
 echo "  parsers:  ${JNV_TS_SITE:-none}"
 echo "  jobs:     $JNV_SEC_JOBS at a time ($JNV_SEC_JOBS_WHY)"
+if [ -n "$JNV_SEC_PART" ]; then echo "  part:     $JNV_SEC_PART (JNV_SUITE_PART): $JNV_SEC_PART_WHY"; fi
 echo "==================================================="
 
 # conda's activate functions reference unset vars, so they abort under
@@ -1152,35 +1205,61 @@ fi
 set -u
 
 # ── 0. Isolation audit ──────────────────────────────────
-echo
-echo "── 0/6 isolation audit (static) ─"
-python3 -I "$ROOT/tests/audit/isolation_audit.py" "$ROOT"
-section "isolation audit" "$?"
-bash "$ROOT/tests/audit/gitignore_spec.sh"
-section "gitignore spec" "$?"
-python3 -I "$ROOT/tests/spec/ci/ci_spec.py"
-section "ci spec" "$?"
-bash "$ROOT/tests/audit/audit_rules_spec.sh"
-section "audit rules spec" "$?"
+# (each step of a run in parts runs in its own part alone: jnv_sec_step above)
+if jnv_sec_any "isolation audit" "gitignore spec" "ci spec" "audit rules spec" "layout audit" \
+  "module names audit" "image docs audit" "shell portability audit"; then
+  echo
+  echo "── 0/6 isolation audit (static) ─"
+fi
+if jnv_sec_on "isolation audit"; then
+  python3 -I "$ROOT/tests/audit/isolation_audit.py" "$ROOT"
+  section "isolation audit" "$?"
+fi
+if jnv_sec_on "gitignore spec"; then
+  bash "$ROOT/tests/audit/gitignore_spec.sh"
+  section "gitignore spec" "$?"
+fi
+if jnv_sec_on "ci spec"; then
+  python3 -I "$ROOT/tests/spec/ci/ci_spec.py"
+  section "ci spec" "$?"
+fi
+if jnv_sec_on "audit rules spec"; then
+  bash "$ROOT/tests/audit/audit_rules_spec.sh"
+  section "audit rules spec" "$?"
+fi
 # the layout: every file in the folder for its kind and area (tests/README.md)
-python3 -I "$ROOT/tests/audit/layout_audit.py" "$ROOT"
-section "layout audit" "$?"
+if jnv_sec_on "layout audit"; then
+  python3 -I "$ROOT/tests/audit/layout_audit.py" "$ROOT"
+  section "layout audit" "$?"
+fi
 # the module table: init.lua's M gets functions from the modules it installs
 # itself into, and a name two of them define is silently replaced by one
-python3 -I "$ROOT/tests/audit/module_names_audit.py" "$ROOT"
-section "module names audit" "$?"
+if jnv_sec_on "module names audit"; then
+  python3 -I "$ROOT/tests/audit/module_names_audit.py" "$ROOT"
+  section "module names audit" "$?"
+fi
 # the README's sentences about images against the code they describe, and the names of the tools the
 # pipeline replaced (tests/audit/image_docs_audit.py)
-python3 -I "$ROOT/tests/audit/image_docs_audit.py" "$ROOT"
-section "image docs audit" "$?"
+if jnv_sec_on "image docs audit"; then
+  python3 -I "$ROOT/tests/audit/image_docs_audit.py" "$ROOT"
+  section "image docs audit" "$?"
+fi
+# the shell scripts against the oldest shells the suite meets: bash 3.2 (/bin/bash on macOS, the bash the GitHub
+# runner starts every section with) and dash (/bin/sh on Debian and Ubuntu) (tests/audit/shell_portability_audit.py)
+if jnv_sec_on "shell portability audit"; then
+  python3 -I "$ROOT/tests/audit/shell_portability_audit.py" "$ROOT"
+  section "shell portability audit" "$?"
+fi
 
 # ── 1. Rust ─────────────────────────────────────────────
 # The exit status is taken inside the subshell: outside it, PIPESTATUS only
 # holds the subshell's own status, which is tail's, which is always 0.
 echo
 echo "── 1/6 cargo test + build (Rust) ─"
-( cd core && cargo test --release --workspace --exclude jupynvim-web 2>&1 | tail -20; exit "${PIPESTATUS[0]}" )
-section "cargo test" "$?"
+if jnv_sec_on "cargo test"; then
+  ( cd core && cargo test --release --workspace --exclude jupynvim-web 2>&1 | tail -20; exit "${PIPESTATUS[0]}" )
+  section "cargo test" "$?"
+fi
 # Always build, so every later section drives the binary the source describes
 # rather than whatever was built last. A no-op when nothing changed. The
 # workspace builds libjupynvim next to jupynvim-core; the second build adds
@@ -1192,10 +1271,14 @@ section "cargo test" "$?"
                cargo build --release --examples 2>&1 | tail -3; s2=${PIPESTATUS[0]}
                exit $(( s1 || s2 )); } )
 section "cargo build" "$?"
-bash "$ROOT/tests/spec/web/web_engines.sh" --cases
-section "web engine" "$?"
-bash "$ROOT/tests/spec/web/web_engines.sh" --timing
-section "web timing" "$?"
+if jnv_sec_on "web engine"; then
+  bash "$ROOT/tests/spec/web/web_engines.sh" --cases
+  section "web engine" "$?"
+fi
+if jnv_sec_on "web timing"; then
+  bash "$ROOT/tests/spec/web/web_engines.sh" --timing
+  section "web timing" "$?"
+fi
 
 # Now the conda env, for the Python deps; every section's run inherits it.
 set +u
@@ -1239,7 +1322,9 @@ section "no leftover processes" "$leak"
 echo
 echo "==================================================="
 echo "  RESULTS: $PASS passed, $FAIL failed"
-for s in "${SECTIONS[@]}"; do echo "    $s"; done
+for s in ${SECTIONS[@]+"${SECTIONS[@]}"}; do echo "    $s"; done
+# a part of the suite: the PART line and where every step and section of the whole suite runs
+jnv_sec_plan_lines
 echo "==================================================="
 
 # The exit hook from tests/lib/suite/test_env.sh keeps this status and removes the

@@ -3,6 +3,14 @@ name: ci
 # The whole test suite on every push and pull request, on Linux and macOS.
 # Everything after the toolchain and the caches is a script under tests/ci, so
 # tests/ci/container.sh runs these same steps in a clean Ubuntu container.
+#
+# The suite runs in two parts, a job each, side by side on each system: every
+# step and section of tests/run_all.sh is in one part or in both (the build and
+# the leftover check of the part's own run), split by their costs so each part
+# takes about half the time (JNV_SUITE_PART, tests/lib/suite/sections.sh), and
+# each job holds the 180 minutes alone. The job whole then checks both parts'
+# logs as one run: every part green, every step and section run exactly once,
+# the required sections passed, no SKIP line but the one allowed on macOS.
 
 on:
   push:
@@ -13,16 +21,19 @@ permissions:
 
 jobs:
   suite:
-    name: suite ${{ matrix.os }}
+    name: suite ${{ matrix.os }}, part ${{ matrix.part }} of 2
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
+    env:
+      JNV_SUITE_PART: ${{ matrix.part }}/2
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
+        part: [1, 2]
     steps:
       - uses: actions/checkout@v7
 
@@ -34,15 +45,18 @@ jobs:
         with:
           workspaces: core
 
-      # The kernel environment (tests/ci/provision.sh): restored whole while
-      # its spec is unchanged, so nothing is downloaded, and saved right after
-      # it is made, so a red suite does not make the next run build it again.
+      # The kernel environment (tests/ci/provision.sh), with the language
+      # servers' env it makes (tests/lib/lsp/provision.sh and its fixtures):
+      # restored whole while its spec is unchanged, so nothing is downloaded,
+      # and saved right after it is made, so a red suite does not make the next
+      # run build it again. Both parts of a system have the same key: what one
+      # saves the other restores.
       - name: restore the kernel environment
         id: kenv
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/jupynvim-ci
-          key: jupynvim-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh') }}
+          key: jupynvim-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh', 'tests/lib/lsp/provision.sh', 'tests/fixtures/lsp/**') }}
 
       - name: provision
         run: bash tests/ci/provision.sh
@@ -57,10 +71,44 @@ jobs:
       - name: run the suite
         run: bash tests/ci/run_suite.sh
 
+      # The part's log and run_all.sh's exit status, green or red, for the job whole.
+      - name: keep the part's log for the check of the whole run
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: part-log-${{ matrix.os }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/jupynvim-ci-logs/suite-part${{ matrix.part }}.*
+          if-no-files-found: ignore
+
       - name: keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: suite-logs-${{ matrix.os }}
+          name: suite-logs-${{ matrix.os }}-part${{ matrix.part }}
           path: ${{ runner.temp }}/jupynvim-ci-logs
           if-no-files-found: ignore
+
+  whole:
+    name: suite ${{ matrix.os }}, both parts as one run
+    needs: suite
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: fetch both parts' logs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: part-log-${{ matrix.os }}-*
+          path: ${{ runner.temp }}/suite-parts
+
+      - name: check both parts as one run
+        run: python3 -I tests/ci/check_log.py --dir "$RUNNER_TEMP/suite-parts"

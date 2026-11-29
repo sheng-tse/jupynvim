@@ -2,16 +2,25 @@
 # The steps of .github/workflows/ci.yml in a clean Ubuntu container, for the
 # proof that the workflow works when nothing can run on GitHub:
 #
-#   bash tests/ci/container.sh LABEL [--platform P] [--second] [--steps K] [--out DIR]
+#   bash tests/ci/container.sh LABEL [--platform P] [--second] [--steps K] [--part K/N] [--out DIR]
 #
 # P is linux/amd64 (the default, what the runner is) or linux/arm64. K runs only
-# the first K steps (the default is all of them). The first run of a LABEL
+# the first K steps (the default is all of them). --part K/N is the job of part
+# K of the workflow's suite in N parts: every step gets JNV_SUITE_PART=K/N, as
+# the workflow's suite job gives each of its steps (its env); with no --part
+# the steps run the whole suite. The first run of a LABEL
 # starts from tests/ci/Dockerfile with its four volumes removed, as a CI run
 # with no cache does. What the actions do on a runner is done here: the files
 # tests/ci/tree_files.sh lists for this copy (what git add -A would stage, with
 # every exclude of the person's git; with no .git, the .gitignore files alone)
 # are laid out as a checkout, nothing is committed, rust-toolchain is in the
-# image, and named volumes stand in for rust-cache and actions/cache. A green
+# image, and named volumes stand in for rust-cache and actions/cache. On
+# Docker Desktop's engine (`docker info` names it), which is a VM as a runner
+# is, the container runs with no seccomp or AppArmor profile of Docker's and
+# its system paths unmasked, as a runner runs its processes: WebKit's sandbox
+# (bubblewrap, for the web sections' WebKitGTK) makes namespaces and mounts in
+# them. On any other engine the container keeps Docker's defaults (see SANDBOX
+# below), and WebKit's sandbox cannot start in it. A green
 # first run is saved with docker commit. --second is the next CI run: a new
 # container from what the first run's system step left, the same volumes, and
 # no network at all, so anything that would download fails. Every `run:` of
@@ -24,18 +33,19 @@
 # Needs docker.
 set -u
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)"
-USAGE='usage: container.sh LABEL [--platform P] [--second] [--steps K] [--out DIR]'
+USAGE='usage: container.sh LABEL [--platform P] [--second] [--steps K] [--part K/N] [--out DIR]'
 [ "$#" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
 LABEL="$1"; shift
-PLATFORM=linux/amd64; SECOND=""; STEPS=""; OUT="$ROOT/ci-out-$LABEL"
+PLATFORM=linux/amd64; SECOND=""; STEPS=""; PART=""; OUT="$ROOT/ci-out-$LABEL"
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --platform|--steps|--out) [ "$#" -ge 2 ] || { echo "container.sh: $1 needs a value" >&2; exit 2; } ;;
+    --platform|--steps|--part|--out) [ "$#" -ge 2 ] || { echo "container.sh: $1 needs a value" >&2; exit 2; } ;;
   esac
   case "$1" in
     --platform) PLATFORM="$2"; shift 2 ;;
     --second) SECOND=1; shift ;;
     --steps) STEPS="$2"; shift 2 ;;
+    --part) PART="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     *) echo "container.sh: unknown argument $1" >&2; echo "$USAGE" >&2; exit 2 ;;
   esac
@@ -46,6 +56,19 @@ esac
 case "$STEPS" in
   *[!0-9]*|0*) echo "container.sh: --steps K is a whole number from 1" >&2; exit 2 ;;
 esac
+# --part K/N: whole numbers from 1, K at most N, as tests/run_all.sh takes JNV_SUITE_PART
+PART_ENV=()
+if [ -n "$PART" ]; then
+  case "$PART" in
+    [1-9]/[1-9]|[1-9]/[1-9][0-9]|[1-9][0-9]/[1-9][0-9]) ;;
+    *) PART=bad ;;
+  esac
+  if [ "$PART" = bad ] || [ "${PART%/*}" -gt "${PART#*/}" ]; then
+    echo "container.sh: --part K/N takes whole numbers with 1 <= K <= N <= 99" >&2
+    exit 2
+  fi
+  PART_ENV=(-e "JNV_SUITE_PART=$PART")
+fi
 C="jnv-ci-$LABEL"
 IMAGE="jnv-ci-image:$LABEL"
 AFTER="jnv-ci-image:$LABEL-after"
@@ -127,8 +150,23 @@ else
   bgrun docker build --platform "$PLATFORM" -q -t "$IMAGE" "$ROOT/tests/ci" \
     || { echo "container.sh: docker build failed" | tee -a "$OUT/steps.log" >&2; bye 1; }
 fi
+# What WebKit's sandbox needs of the container (seccomp and AppArmor
+# unconfined, the system paths unmasked) also hands the steps' root (sudo, as
+# on a runner) the kernel's /proc/sys and /proc/sysrq-trigger. That is a VM's
+# on Docker Desktop, as it is a runner's; any other engine may be this
+# machine's own kernel, so there the container keeps Docker's defaults, WebKit's
+# sandbox cannot start in it, and the web sections' WebKitGTK cases fail with
+# that reason.
+ENGINE="$(perl -e 'alarm 30; exec @ARGV' docker info --format '{{.OperatingSystem}}' 2>/dev/null)"
+if [ "$ENGINE" = "Docker Desktop" ]; then
+  SANDBOX=(--security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined)
+  echo "container.sh: the engine is Docker Desktop's VM: the container gets what WebKit's sandbox needs" | tee -a "$OUT/steps.log"
+else
+  SANDBOX=()
+  echo "container.sh: the engine is ${ENGINE:-unknown}, not Docker Desktop's VM: Docker's default security, so WebKit's sandbox cannot start and the web sections' WebKitGTK cases fail" | tee -a "$OUT/steps.log"
+fi
 bgrun docker run -d --init --platform "$PLATFORM" --name "$C" "${NET[@]+"${NET[@]}"}" \
-  --cpus=4 --memory=7g --shm-size=1g \
+  --cpus=4 --memory=7g --shm-size=1g "${SANDBOX[@]+"${SANDBOX[@]}"}" \
   -v "$ROOT:/src:ro" \
   -v "$C-cache:$H/.cache/jupynvim-ci" -v "$C-registry:$H/.cargo/registry" \
   -v "$C-gitdeps:$H/.cargo/git" -v "$C-target:$T/core/target" \
@@ -180,7 +218,7 @@ while [ -z "$STEPS" ] || [ "$n" -lt "$STEPS" ]; do
   echo "== step $n: $step" | tee -a "$OUT/steps.log"
   began=$SECONDS
   logged docker exec -w "$T" -e CI=true -e GITHUB_ACTIONS=true -e RUNNER_OS=Linux -e RUNNER_TEMP="$H/work/_temp" \
-    "$C" bash --noprofile --norc -eo pipefail -c "$step"
+    "${PART_ENV[@]+"${PART_ENV[@]}"}" "$C" bash --noprofile --norc -eo pipefail -c "$step"
   rc=$?
   echo "== step $n rc=$rc after $((SECONDS - began)) s" | tee -a "$OUT/steps.log"
   [ "$rc" = 0 ] || { echo "== step $n failed (rc $rc)" | tee -a "$OUT/steps.log"; break; }

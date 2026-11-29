@@ -179,61 +179,86 @@ jobs:
     name: linux (webkitgtk, wpe, chromium in debian 13)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container:
-      image: debian:trixie-slim
-      # The least WebKit's sandbox (bubblewrap) needs in a container, and an
-      # init that reaps orphans (a helper's engine processes outlive it for
-      # a moment), as every host has.
-      options: --init --security-opt seccomp=unconfined --security-opt systempaths=unconfined
+    # Debian 13 runs in a container this job starts on the runner, not as
+    # the job's container, because WebKit's sandbox (bubblewrap) needs two
+    # things of the host. Ubuntu 24.04 lets only programs with an AppArmor
+    # profile make user namespaces, and only the host can lift that; and
+    # Docker's own AppArmor profile denies mount, which bubblewrap does in
+    # its namespace ("bwrap: Failed to make / slave: Permission denied"),
+    # so the container runs without an AppArmor profile. Besides, the least
+    # the sandbox needs in a container (seccomp and the system paths
+    # unconfined), and an init that reaps orphans (a helper's engine
+    # processes outlive it for a moment), as every host has. The checkout is
+    # mounted at its own path, and the tests' user has the runner's uid, so
+    # every file stays the runner's. The container ends by itself with the
+    # job's time.
+    env:
+      CT: jnv-debian13
     steps:
+      - uses: actions/checkout@v7
+
+      - name: let WebKit's sandbox start on the host
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: start debian 13
+        run: |
+          docker run -d --name "$CT" --init --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+            --security-opt apparmor=unconfined -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -e W="$GITHUB_WORKSPACE" \
+            -e JNV_UID="$(id -u)" debian:trixie-slim sleep 5400
+
       - name: install the engines and a build environment
         run: |
+          docker exec -i "$CT" sh -e <<'EOF'
           apt-get update
           apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libwpewebkit-2.0-1 libwpebackend-fdo-1.0-1 chromium \
             xvfb xauth bubblewrap fonts-dejavu-core libegl-mesa0 libgl1-mesa-dri ca-certificates procps \
-            curl build-essential pkg-config git
-
-      - uses: actions/checkout@v7
+            curl build-essential pkg-config
+          EOF
 
       # The tests run as a normal user: WebKit's sandbox makes its user
       # namespace as one.
       - name: make the test user and its rust
         run: |
-          useradd -m jnv
-          chown -R jnv "$GITHUB_WORKSPACE"
+          docker exec -i "$CT" sh -e <<'EOF'
+          useradd -m -u "$JNV_UID" jnv
           su jnv -s /bin/sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95.0'
+          EOF
 
       - name: build the tests
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && cargo test --release -p jupynvim-web --no-run'
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && cargo test --release -p jupynvim-web --no-run'
 
       - name: the job's own name server
         run: |
+          docker exec -i "$CT" sh -e <<'EOF'
           cp /etc/resolv.conf /tmp/jnv-resolv.conf.keep
           : > /tmp/jnv-dns.log
           chmod 0644 /tmp/jnv-dns.log
           echo "nameserver 127.0.0.1" > /etc/resolv.conf
-          JNV_DNS_SECS=3600 nohup perl "$GITHUB_WORKSPACE/tests/container/web/resolver.pl" /tmp/jnv-dns.log > /tmp/jnv-resolver.out 2>&1 &
+          JNV_DNS_SECS=3600 nohup perl "$W/tests/container/web/resolver.pl" /tmp/jnv-dns.log > /tmp/jnv-resolver.out 2>&1 &
           echo $! > /tmp/jnv-resolver.pid
+          EOF
 
       - name: engine suite
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web'
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web'
 
       - name: E45 with the job's name server
         shell: bash
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && xvfb-run -a env JNV_WEB_ENGINES=webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web --test engines -- --exact webkitgtk::e45_network_false_asks_no_name wpe::e45_network_false_asks_no_name chrome::e45_network_false_asks_no_name --nocapture' | tee /tmp/jnv-e45.log
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && xvfb-run -a env JNV_WEB_ENGINES=webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web --test engines -- --exact webkitgtk::e45_network_false_asks_no_name wpe::e45_network_false_asks_no_name chrome::e45_network_false_asks_no_name --nocapture' | tee "$RUNNER_TEMP/e45.log"
           for e in webkitgtk wpe chrome; do
-            grep -qE "^E45 $e DNS observed \(resolver\): view 0, render 0, control [1-9][0-9]*$" /tmp/jnv-e45.log \
+            grep -qE "^E45 $e DNS observed \(resolver\): view 0, render 0, control [1-9][0-9]*$" "$RUNNER_TEMP/e45.log" \
               || { echo "$e: no E45 line with the resolver seeing the control's names and nothing else"; exit 1; }
           done
 
       - name: the system's name server again
         if: always()
         run: |
+          docker exec -i "$CT" sh <<'EOF' || true
           if [ -f /tmp/jnv-resolver.pid ]; then kill "$(cat /tmp/jnv-resolver.pid)" 2> /dev/null || true; fi
           if [ -f /tmp/jnv-resolv.conf.keep ]; then cp /tmp/jnv-resolv.conf.keep /etc/resolv.conf; fi
+          EOF
 
       # No display at all, WPE installed: auto picks WPE; on a Wayland
       # session without XWayland, and with an X display forwarded by ssh
@@ -241,7 +266,11 @@ jobs:
       # helper's own (the three headless:: tests).
       - name: headless pass (wpe)
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && env -u DISPLAY -u WAYLAND_DISPLAY JNV_WEB_HEADLESS_EXPECT=wpe JUPYNVIM_CHROME=/usr/bin/chromium cargo test --release -p jupynvim-web --test engines -- --ignored headless::'
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && env -u DISPLAY -u WAYLAND_DISPLAY JNV_WEB_HEADLESS_EXPECT=wpe JUPYNVIM_CHROME=/usr/bin/chromium cargo test --release -p jupynvim-web --test engines -- --ignored headless::'
+
+      - name: stop debian 13
+        if: always()
+        run: docker rm -f "$CT" || true
 
   macos:
     name: macos (wkwebview, chrome)

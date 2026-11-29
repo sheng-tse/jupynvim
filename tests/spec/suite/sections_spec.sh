@@ -225,6 +225,21 @@
 #    jnv_life (a nested run's tmux server, JNV_WATCH): no stop of the run finds it, it stops its target once its owner
 #    is gone or on a TERM, it ends with its target, and it never signals a process with another start. The cases that
 #    start a nested run's tmux server (HUNG, PANEORPH) check that its watcher ends with it.
+# B14 PARTS, a suite in parts (JNV_SUITE_PART=K/N): tests/run_all.sh --parts 2 and 3 put every step and section of the
+#    whole suite (its --list and its jnv_sec_step lines) in exactly one part or in every part (the build and the
+#    leftover check, nothing else), the parts' costs within one step's or section's (the split's own bound) and the
+#    workflow's two parts within 2% of the suite, the same split on every run and under macOS's bash 3.2, a part's
+#    --list its sections of the table in print order, an empty JNV_SUITE_PART the whole suite and one that is not K/N
+#    (or a --parts with no 1 to 99) refused with exit 2 and nothing listed; the split itself on made-up tables (the
+#    costliest first to the part that costs least, ties in print order, an empty part when there is too little, the
+#    bound on 60 made-up costs in 2, 3, 4 and 7 parts, a bad COST refused); every step run_all.sh reports from its own
+#    shell declared and, but for every part's, inside its own `if jnv_sec_on` block (made-up copies prove the check
+#    names each fault); JNV_SUITE_PART checked before the first step, the plan lines at the end of the summary, no
+#    section's run given the variable. Last, a made-up suite built as run_all.sh is, run in its two parts and whole on
+#    the real runner: each part runs its own and every part's steps and sections once (a split section's blocks in
+#    its part), its summary ends with its PART line and the one plan, the whole run says nothing of parts, a part of 3
+#    of 2 stops before anything runs, and the real tests/ci/check_log.py finds the two parts' logs one whole run, one
+#    part's log that part, the whole log as before, and names a section that fell out of its part's run.
 #
 # Every program this spec starts from the code it checks (a fake suite, the
 # fake screen test, run_all.sh --list) has a deadline, as run_all.sh gives
@@ -317,8 +332,18 @@ fi
 # later (one at a time, a TERM waits for the section in the foreground), TERM
 # to it and every process under it, and 15 s after that KILL to what is left
 # of those (same pid and start). Until it fires the watchdog is one sleeping
-# perl, stopped at once when the program ends in time.
+# perl, stopped at once when the program ends in time. The deadline is a hang
+# guard, not a budget: a fake suite's time is the host's cost of its process
+# starts, and this spec starts dozens of fake suites at once (B3, B5 to B7,
+# B11), so a 3-vCPU CI VM beside two other sections took 40 s for a wait of
+# 100 polls meant to take 10 s and ran the 'again2' suite past 120 s while
+# every step of it still came (its log has a line every 5 to 40 s). So a
+# program whose files (bounded's: its output and the case's log) still grow
+# goes on past DEADLINE: the watchdog fires once nothing of them changed for
+# DEADLINE_QUIET s, or at 3 x DEADLINE whatever they do. A hung program
+# changes nothing and is stopped DEADLINE_QUIET s after the deadline.
 DEADLINE=120
+DEADLINE_QUIET=60
 cat > "$W/watchdog.sh" <<'WATCHDOG'
 #!/usr/bin/env bash
 # watchdog.sh REPO PID START MARK: PID (START is "pid start", as
@@ -357,18 +382,33 @@ pids="$(left "$snap" | tr '\n' ' ')"
 kill -KILL $pids 2>/dev/null
 WATCHDOG
 WATCHDOG_SH="$W/watchdog.sh"
-# deadline_start PID: the watchdog for PID (a child of this shell). It
-# takes PID's start in the background, then becomes the sleeping perl, which
-# becomes watchdog.sh when the deadline comes. INT and QUIT at their
+# deadline_start PID [FILE...]: the watchdog for PID (a child of this shell).
+# It takes PID's start in the background, then becomes the sleeping perl,
+# which becomes watchdog.sh when the deadline comes: DEADLINE s, then as long
+# as the size or the time of a FILE changed in the last DEADLINE_QUIET s, at
+# most 3 x DEADLINE s (no FILE: at DEADLINE s). INT and QUIT at their
 # defaults, as in bounded: a Ctrl-C that ends this spec ends it too.
 deadline_start() {
   : > "$W/deadline"
   ( start="$(jnv_proc_starts "$1")"
+    pid="$1"
+    shift
     exec perl -e '$SIG{$_} = "DEFAULT" for qw(INT QUIT); $SIG{TERM} = sub { exit 0 };
-        my $o = $ENV{JNV_SPEC_OWNER} || 0; my $end = time + shift @ARGV;
-        while (time < $end) { select undef, undef, undef, 0.5; exit 0 if $o > 1 && !kill("ZERO", $o) }
+        my $o = $ENV{JNV_SPEC_OWNER} || 0;
+        my ($dl, $quiet, $nf) = splice @ARGV, 0, 3;
+        my @f = splice @ARGV, 0, $nf;
+        my $t0 = time; my ($seen, $grew) = ("", $t0);
+        while (1) {
+          select undef, undef, undef, 0.5;
+          exit 0 if $o > 1 && !kill("ZERO", $o);
+          my $now = time;
+          my $s = join ",", map { my @st = stat $_; @st ? "$st[7]:$st[9]" : "-" } @f;
+          ($seen, $grew) = ($s, $now) if $s ne $seen;
+          last if $now - $t0 >= 3 * $dl;
+          last if $now - $t0 >= $dl && (!@f || $now - $grew >= $quiet);
+        }
         exec @ARGV or exit 127' \
-      "$DEADLINE" "$BASH" "$WATCHDOG_SH" "$REPO" "$1" "$start" "$W/deadline"
+      "$DEADLINE" "$DEADLINE_QUIET" "$#" "$@" "$BASH" "$WATCHDOG_SH" "$REPO" "$pid" "$start" "$W/deadline"
   ) < /dev/null >> "$W/watchdog.out" 2>&1 &
   DL_PID=$!
 }
@@ -378,7 +418,7 @@ deadline_start() {
 deadline_end() {
   if [ -s "$W/deadline" ]; then
     wait "$DL_PID" 2>/dev/null
-    echo "FAIL $1 ran past its $DEADLINE s deadline and was stopped"
+    echo "FAIL $1 ran past its $DEADLINE s deadline (then nothing it writes changed for $DEADLINE_QUIET s, or it ran $((3 * DEADLINE)) s) and was stopped"
     FAILS=$((FAILS + 1))
   else
     kill -TERM "$DL_PID" 2>/dev/null
@@ -395,7 +435,7 @@ bounded() {
   perl -e '$SIG{$_} = "DEFAULT" for qw(INT QUIT); exec @ARGV or exit 127' "$@" \
     > "$out" 2>&1 < /dev/null &
   sp=$!
-  deadline_start "$sp"
+  deadline_start "$sp" "$out" "$W/log"
   wait "$sp" 2>/dev/null
   rc=$?
   deadline_end "$label"
@@ -1043,7 +1083,7 @@ jnv_sec_hygiene || leak=1
 python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" scan --grace 15 --kill || leak=1
 section "no leftover processes" "$leak"
 echo "RESULTS: $PASS passed, $FAIL failed"
-for s in "${SECTIONS[@]}"; do echo "    $s"; done
+for s in ${SECTIONS[@]+"${SECTIONS[@]}"}; do echo "    $s"; done
 exit $FAIL
 SUITE
 SUITE_PATH="$W/suite.sh"
@@ -5141,6 +5181,230 @@ case_bg RCHELD b12_held
 CASE_RUNS_B12="$CASE_RUNS"
 CASE_RUNS=""
 
+# ── B14's cases (started with B12's) ───────────────────
+# PARTSRA: tests/run_all.sh itself, read through its listings (--parts N and --list, of a part with JNV_SUITE_PART):
+# never the suite. b14_ra OUT [NAME=VALUE...] -- WORDS...: run_all.sh WORDS as a program of its own (the run variables
+# and a JNV_SUITE_PART of the caller dropped, NAME=VALUE given), its output in OUT, under a deadline. A listing needs no
+# treesitter parsers, so its run seeds none (JUPYNVIM_TEST_TS_SITE=none: no copy of them for each of its runs).
+b14_ra() {
+  local out="$1" e rc
+  e=()
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do e[${#e[@]}]="$1"; shift; done
+  shift
+  bounded "$out" "run_all.sh $*" env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SUITE_PART \
+    JUPYNVIM_TEST_TS_SITE=none ${e[@]+"${e[@]}"} "${B14_BASH:-$BASH}" "$REPO/tests/run_all.sh" "$@"
+  rc=$?
+  # (a run made fresh may say what it set up: a line of its own, no line of a listing)
+  grep -v '^test env: ' "$out" > "$out.x"
+  mv -f "$out.x" "$out"
+  return "$rc"
+}
+# b14_names FILE: the names of a --list (its second column), one per line, in order
+b14_names() { cut -f 2 "$1"; }
+b14_ra_case() {
+  local k bad n v out c1 c2
+  b14_ra "$W/parts2" -- --parts 2 > /dev/null 2>&1 || :
+  b14_ra "$W/parts2b" -- --parts 2 > /dev/null 2>&1 || :
+  b14_ra "$W/parts3" -- --parts 3 > /dev/null 2>&1 || :
+  b14_ra "$W/list" -- --list > /dev/null 2>&1 || :
+  # every row: a part 1 to N or every, a name, a cost (- for every); every name once
+  b14_rows_ok() {
+    awk -F '\t' -v n="$2" '
+      NF != 3 { print "    not 3 columns: " $0; bad = 1; next }
+      ($1 == "every" && $3 != "-") || ($1 != "every" && ($1 !~ /^[0-9]+$/ || $1 < 1 || $1 > n || $3 !~ /^[0-9]+$/)) {
+        print "    a row with no part of " n ": " $0; bad = 1 }
+      seen[$2]++ { print "    twice: " $2; bad = 1 }
+      { rows++ }
+      END { if (rows < 2) { print "    " rows " rows"; bad = 1 }; exit bad }' "$1"
+  }
+  chk "PARTS (1) run_all.sh --parts 2 and --parts 3: every step and section once, each in a part 1 to N or in every part" \
+    eval 'b14_rows_ok "$W/parts2" 2 && b14_rows_ok "$W/parts3" 3'
+  # the whole suite: the table (--list) and the steps of the script's own shell, the build and the leftover check in every part
+  b14_whole() {
+    local f="$1" want
+    want="$( { b14_names "$W/list"; sed -n 's/^jnv_sec_step "\([^"]*\)".*/\1/p' "$REPO/tests/run_all.sh"; } | LC_ALL=C sort)"
+    [ -s "$W/list" ] && [ "$(cut -f 2 "$f" | LC_ALL=C sort)" = "$want" ] \
+      || { echo "    $f is not the table and the steps:"; diff <(cut -f 2 "$f" | LC_ALL=C sort) <(printf '%s\n' "$want") | head -n 5 | sed 's/^/      /'; return 1; }
+    [ "$(awk -F '\t' '$1 == "every" { print $2 }' "$f" | tr '\n' '|')" = "cargo build|no leftover processes|" ] \
+      || { echo "    every part runs: $(awk -F '\t' '$1 == "every" { print $2 }' "$f" | tr '\n' '|')"; return 1; }
+  }
+  chk "PARTS (2) the parts of --parts 2 and of --parts 3 together are the whole suite: the sections of --list and the jnv_sec_step steps, the build and the leftover check in every part" \
+    eval 'b14_whole "$W/parts2" && b14_whole "$W/parts3"'
+  # each part's cost: within the cost of one step or section of the others (the split's own bound), and for the two
+  # parts of the workflow within 2% of the whole suite's cost
+  b14_balance() {
+    awk -F '\t' -v n="$2" -v pct="$3" '
+      $1 != "every" { c[$1] += $3; t += $3; if ($3 > big) big = $3 }
+      END { lo = -1; for (k = 1; k <= n; k++) { if (!(k in c)) c[k] = 0; if (c[k] > hi) hi = c[k]; if (lo < 0 || c[k] < lo) lo = c[k] }
+            printf "    the parts of %d cost", n; for (k = 1; k <= n; k++) printf " %d", c[k]; printf " of %d (the largest one %d)\n", t, big
+            exit !(lo > 0 && hi - lo <= big && (pct == "" || (hi - lo) * 100 <= pct * t)) }' "$1"
+  }
+  chk "PARTS (3) balanced: the parts' costs differ by at most one step's or section's (2 and 3 parts), and the workflow's 2 parts by at most 2% of the suite" \
+    eval 'b14_balance "$W/parts2" 2 2 && b14_balance "$W/parts3" 3 ""'
+  chk "PARTS (4) deterministic: --parts 2 twice gives the same split, row for row" \
+    eval 'b14_rows_ok "$W/parts2" 2 > /dev/null && cmp -s "$W/parts2" "$W/parts2b"'
+  # the bash of macOS (3.2, which the GitHub runner starts every section with) splits the same way as this one
+  if [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" != "${BASH_VERSINFO[0]}" ]; then
+    B14_BASH=/bin/bash b14_ra "$W/parts2c" -- --parts 2 > /dev/null 2>&1 || :
+    chk "PARTS (4) the same split under /bin/bash $(/bin/bash -c 'echo $BASH_VERSION')" \
+      eval 'b14_rows_ok "$W/parts2" 2 > /dev/null && cmp -s "$W/parts2" "$W/parts2c"'
+  fi
+  # a part's --list: its sections of the table, in print order, what --parts 2 puts in that part
+  for k in 1 2; do
+    b14_ra "$W/list$k" JNV_SUITE_PART="$k/2" -- --list > /dev/null 2>&1 || :
+    awk -F '\t' -v k="$k" 'NR == FNR { if ($1 == k) want[$2] = 1; next } ($2 in want) { print }' "$W/parts2" "$W/list" > "$W/want$k"
+  done
+  b14_ra "$W/list0" JNV_SUITE_PART= -- --list > /dev/null 2>&1 || :
+  chk "PARTS (5) JNV_SUITE_PART=K/2 --list: the sections of part K in print order, as the table lists them, each in one of the two; an empty JNV_SUITE_PART lists the whole suite, as none does" \
+    eval '[ -s "$W/list1" ] && [ -s "$W/list2" ] && cmp -s "$W/list1" "$W/want1" && cmp -s "$W/list2" "$W/want2" \
+      && [ -z "$(cat "$W/list1" "$W/list2" | cut -f 2 | sort | uniq -d)" ] \
+      && [ "$(cat "$W/list1" "$W/list2" | LC_ALL=C sort)" = "$(LC_ALL=C sort "$W/list")" ] && cmp -s "$W/list0" "$W/list"'
+  bad=""
+  for v in 0/2 3/2 1/0 a/2 1/2/3 1/100 " 1/2" 2; do
+    b14_ra "$W/bad" JNV_SUITE_PART="$v" -- --list > /dev/null 2>&1
+    n=$?
+    if [ "$n" != 2 ] || ! grep -qF "JNV_SUITE_PART must be K/N" "$W/bad" || grep -q "$(printf '\t')" "$W/bad"; then
+      bad="$bad '$v' (rc $n)"
+    fi
+  done
+  for v in 0 100 x; do
+    b14_ra "$W/bad" -- --parts "$v" > /dev/null 2>&1
+    n=$?
+    if [ "$n" != 2 ] || ! grep -qF -- "--parts N takes" "$W/bad"; then bad="$bad --parts '$v' (rc $n)"; fi
+  done
+  chk "PARTS (6) a JNV_SUITE_PART that is not K/N with 1 <= K <= N <= 99 is refused, exit 2, nothing listed; so is --parts with no 1 to 99${bad:+:$bad}" \
+    test -z "$bad"
+}
+
+# PARTSRUN: a suite in parts as tests/run_all.sh is one, on the real runner: steps of its own shell in their
+# `if jnv_sec_on` blocks, the build in every part, a table of the sections check_log.py requires (one of them split in
+# two blocks) and styler screen, the leftover check, the summary and its plan lines. Each part's log and the whole one
+# are then read by the real tests/ci/check_log.py.
+b14_suite() {
+  cat > "$W/parts_suite.sh" <<'PSUITE'
+#!/usr/bin/env bash
+set -u
+source "$FAKE_REPO/tests/lib/suite/test_env.sh"
+source "$FAKE_REPO/tests/lib/suite/sections.sh"
+PASS=0
+FAIL=0
+SECTIONS=()
+section() {
+  if [ "$2" -eq 0 ]; then PASS=$((PASS + 1)); SECTIONS+=("PASS: $1"); echo; echo "✓ $1"
+  else FAIL=$((FAIL + 1)); SECTIONS+=("FAIL: $1 (rc=$2)"); echo; echo "✗ $1 (rc=$2)"; fi
+}
+say() { echo "ran $1 part=${JNV_SUITE_PART-unset}${JNV_SHARD:+ block $JNV_SHARD}"; }
+jnv_sec_step "cargo test" 7
+jnv_sec_step "audit" 1
+jnv_sec_step "cargo build" every
+jnv_sec_group 2 "── 2/2 the table ─"
+jnv_sec_add 2 "backend integration" 6 1 say "backend integration"
+jnv_sec_add 2 "lua e2e" 5 1 say "lua e2e"
+jnv_sec_add 2 "cell-ui spec" 4 1 say "cell-ui spec"
+jnv_sec_add 2 "frame layout" 4 2 say "frame layout"
+jnv_sec_add 2 "widget protocol" 3 1 say "widget protocol"
+jnv_sec_add 2 "widget_spec" 2 1 say "widget_spec"
+jnv_sec_add 2 "widget_e2e" 2 1 say "widget_e2e"
+jnv_sec_add 2 "widget screen" 1 1 say "widget screen"
+jnv_sec_step "no leftover processes" every
+case "${1:-}" in
+  "") ;;
+  --list) jnv_sec_part; jnv_sec_list; exit 0 ;;
+  --parts) jnv_sec_parts "${2:-}"; exit 0 ;;
+  --section) jnv_sec_child "${2:-}" ;;
+esac
+jnv_sec_jobs
+jnv_sec_part
+echo "==================================================="
+echo "  parsers:  /fake"
+[ -z "$JNV_SEC_PART" ] || echo "  part:     $JNV_SEC_PART (JNV_SUITE_PART): $JNV_SEC_PART_WHY"
+echo "==================================================="
+if jnv_sec_on "cargo test"; then
+  say "cargo test"
+  section "cargo test" 0
+fi
+if jnv_sec_on "audit"; then
+  say "audit"
+  section "audit" 0
+fi
+say "cargo build"
+section "cargo build" 0
+jnv_sec_run "$FAKE_SELF" section
+leak=0
+jnv_sec_hygiene || leak=1
+python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" scan --grace 15 --kill || leak=1
+section "no leftover processes" "$leak"
+echo
+echo "==================================================="
+echo "  RESULTS: $PASS passed, $FAIL failed"
+for s in ${SECTIONS[@]+"${SECTIONS[@]}"}; do echo "    $s"; done
+jnv_sec_plan_lines
+echo "==================================================="
+exit $FAIL
+PSUITE
+}
+# b14_run OUT [NAME=VALUE...]: the suite in parts above as a suite of its own (the run variables dropped), 2 at a time,
+# with no treesitter parsers seeded (its sections need none)
+b14_run() {
+  local out="$1"
+  shift
+  bounded "$out" "the suite in parts (${out##*/})" \
+    env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_KEEP_RUN -u JNV_SECTION_REC \
+    -u JNV_SECTION_QUIET -u JUPYNVIM_TEST_KERNEL_PYTHON -u JNV_SEED_LINK -u JNV_SUITE_PART JUPYNVIM_TEST_TS_SITE=none \
+    FAKE_REPO="$REPO" FAKE_SELF="$W/parts_suite.sh" JNV_JOBS=2 "$@" "$BASH" "$W/parts_suite.sh"
+}
+# b14_ran OUT: the "ran" lines of OUT, sorted
+b14_ran() { grep '^ran ' "$1" | LC_ALL=C sort; }
+b14_run_case() {
+  local r1 r2 rw c rc
+  b14_suite
+  b14_run "$W/p1" JNV_SUITE_PART=1/2; r1=$?
+  b14_run "$W/p2" JNV_SUITE_PART=2/2; r2=$?
+  b14_run "$W/pw"; rw=$?
+  # the split of the made-up table, worked out by hand: costliest first, each to the cheaper part (the first of two equal)
+  chk "PARTS (7) a run of part 1 runs its own and every part's, nothing else, the steps in its shell (which has the part) and the sections in runs of their own (which do not), the split section's two blocks in its part (rc $r1)" \
+    eval '[ "$r1" = 0 ] && [ "$(b14_ran "$W/p1" | tr "\n" "|")" = "ran cargo build part=1/2|ran cargo test part=1/2|ran cell-ui spec part=unset|ran frame layout part=unset block 1/2|ran frame layout part=unset block 2/2|ran widget screen part=unset|ran widget_e2e part=unset|" ] \
+      && grep -q "^  RESULTS: 7 passed, 0 failed$" "$W/p1"'
+  chk "PARTS (7) a run of part 2 runs the others (rc $r2)" \
+    eval '[ "$r2" = 0 ] && [ "$(b14_ran "$W/p2" | tr "\n" "|")" = "ran audit part=2/2|ran backend integration part=unset|ran cargo build part=2/2|ran lua e2e part=unset|ran widget protocol part=unset|ran widget_spec part=unset|" ] \
+      && grep -q "^  RESULTS: 7 passed, 0 failed$" "$W/p2"'
+  chk "PARTS (7) with no JNV_SUITE_PART the suite runs whole and says nothing of parts (rc $rw)" \
+    eval '[ "$rw" = 0 ] && [ "$(b14_ran "$W/pw" | wc -l | tr -d " ")" = 12 ] && grep -q "^  RESULTS: 12 passed, 0 failed$" "$W/pw" \
+      && ! grep -q "PART\|^  part:\|in every part\|in part " "$W/pw"'
+  chk "PARTS (8) each part's summary ends with its PART line and the same plan, every step and section of the whole suite in its part" \
+    eval 'grep -qF "  PART 1/2 of the suite (JNV_SUITE_PART): where each of its 12 steps and sections runs" "$W/p1" \
+      && grep -qF "  PART 2/2 of the suite (JNV_SUITE_PART): where each of its 12 steps and sections runs" "$W/p2" \
+      && [ "$(grep "^    in " "$W/p1")" = "$(grep "^    in " "$W/p2")" ] \
+      && [ "$(grep "^    in " "$W/p1" | tr "\n" "|")" = "    in part 1/2: cargo test|    in part 2/2: audit|    in every part: cargo build|    in part 2/2: backend integration|    in part 2/2: lua e2e|    in part 1/2: cell-ui spec|    in part 1/2: frame layout|    in part 2/2: widget protocol|    in part 2/2: widget_spec|    in part 1/2: widget_e2e|    in part 1/2: widget screen|    in every part: no leftover processes|" ]'
+  rc=0
+  c="$(python3 -I "$REPO/tests/ci/check_log.py" --system Linux "$W/p1" "$r1" "$W/p2" "$r2" 2>&1)" || rc=$?
+  chk "PARTS (9) tests/ci/check_log.py reads both parts' logs as one whole run (rc $rc: $(printf '%s\n' "$c" | tail -n 1))" \
+    eval '[ "$rc" = 0 ] && printf "%s\n" "$c" | tail -n 1 | grep -q "^the suite ran whole in 2 parts: "'
+  rc=0
+  c="$(python3 -I "$REPO/tests/ci/check_log.py" --system Linux "$W/p1" "$r1" 2>&1)" || rc=$?
+  chk "PARTS (9) and part 1's log alone as part 1 (rc $rc)" \
+    eval '[ "$rc" = 0 ] && printf "%s\n" "$c" | tail -n 1 | grep -q "^part 1/2 of the suite ran whole: RESULTS: 7 passed, 0 failed "'
+  rc=0
+  c="$(python3 -I "$REPO/tests/ci/check_log.py" --system Linux "$W/pw" "$rw" 2>&1)" || rc=$?
+  chk "PARTS (9) and the whole run's log as before (rc $rc)" \
+    eval '[ "$rc" = 0 ] && printf "%s\n" "$c" | tail -n 1 | grep -q "^the suite ran whole: RESULTS: 12 passed, 0 failed"'
+  # a part whose plan says a section is its own and that did not run it: check_log.py names it
+  grep -v "PASS: widget screen" "$W/p1" | sed "s/RESULTS: 7 passed/RESULTS: 6 passed/" > "$W/p1x"
+  rc=0
+  c="$(python3 -I "$REPO/tests/ci/check_log.py" --system Linux "$W/p1x" 0 "$W/p2" "$r2" 2>&1)" || rc=$?
+  chk "PARTS (9) a section that fell out of its part's run is named" \
+    eval '[ "$rc" = 1 ] && printf "%s\n" "$c" | grep -q "widget screen is in part 1/2.s plan and did not run"'
+  b14_run "$W/pbad" JNV_SUITE_PART=3/2; rc=$?
+  chk "PARTS (10) a suite given JNV_SUITE_PART=3/2 stops before anything runs (rc $rc)" \
+    eval '[ "$rc" = 2 ] && grep -qF "JNV_SUITE_PART must be K/N" "$W/pbad" && ! grep -q "^ran " "$W/pbad"'
+}
+# (B14's two cases run beside B8 to B10 too, and are printed under B14's header at the end)
+case_bg PARTSRA b14_ra_case
+case_bg PARTSRUN b14_run_case
+CASE_RUNS_B14="$CASE_RUNS"
+CASE_RUNS=""
+
 # ── B8 tests/run_all.sh ─────────────────────────────────
 echo "B8 the sections of tests/run_all.sh"
 # (only a run_all.sh that knows --list is started: an older one would run
@@ -5210,7 +5474,7 @@ ra_defines_only() {
       if ($0 !~ /\}[ \t]*$/) body = 1
       next
     }
-    /^jnv_sec_(group|add)[ \t]/ { next }
+    /^jnv_sec_(group|add|step)[ \t]/ { next }
     /^(set|shopt|cd|export|unset|declare|typeset|readonly)[ \t]/ || /^[A-Za-z_][A-Za-z0-9_]*\+?=/ ||
     /^(source|\.)[ \t]+"?\$\{?ROOT\}?\/tests\/lib\// {
       if (chained($0)) bad()
@@ -5290,7 +5554,7 @@ ra_in_order() {
   [ -s "$W/list" ] || return 1
   awk -v texts="$(printf '%s\t' "$@")" '
     BEGIN { n = split(texts, t, "\t") - 1 }
-    { for (i = 1; i <= n; i++) if (!at[i] && index($0, t[i]) == 1) at[i] = NR }
+    { line = $0; sub(/^[ \t]+/, "", line); for (i = 1; i <= n; i++) if (!at[i] && index(line, t[i]) == 1) at[i] = NR }
     END { for (i = 1; i <= n; i++) if (!at[i] || (i > 1 && at[i] <= at[i - 1])) exit 1 }' \
     "$REPO/tests/run_all.sh"
 }
@@ -5401,7 +5665,7 @@ CP_GIT=1
 command -v git > /dev/null 2>&1 || CP_GIT=0
 
 # cp_git DIR ARGS...: git in DIR under the case's config
-cp_git() { local d="$1"; shift; "${CP_ENV[@]}" git -C "$d" "$@"; }
+cp_git() { local d="$1"; shift; ${CP_ENV[@]+"${CP_ENV[@]}"} git -C "$d" "$@"; }
 # cp_fixture DIR GIT: the tree the copy decides on, as a git repository with
 # one commit when GIT is 1 (gone.txt is tracked and then removed from disk)
 cp_fixture() {
@@ -5476,7 +5740,7 @@ cp_lacks() {
 cp_copy() {
   local tag="$1" src="$2"
   shift 2
-  bounded "$CP/$tag.out" "copy_tree.py ($tag)" "${CP_ENV[@]}" "$@" "$CP_PY" -I "$REPO/tests/lib/suite/copy_tree.py" "$src" "$CP/$tag"
+  bounded "$CP/$tag.out" "copy_tree.py ($tag)" ${CP_ENV[@]+"${CP_ENV[@]}"} "$@" "$CP_PY" -I "$REPO/tests/lib/suite/copy_tree.py" "$src" "$CP/$tag"
   cp_rc=$?
 }
 
@@ -5510,7 +5774,7 @@ else
   # (5) run_concurrent.sh's copy_tree: its text from the script, run alone with the script's SRC set to this tree
   sed -n '/^copy_tree() {$/,/^}$/p' "$REPO/tests/run_concurrent.sh" > "$CP/rc_copy_tree.fn"
   { printf 'SRC=%q\n' "$REPO"; cat "$CP/rc_copy_tree.fn"; printf 'copy_tree "$@"\n'; } > "$CP/rc_copy_tree.sh"
-  bounded "$CP/rc.out" "run_concurrent.sh copy_tree" "${CP_ENV[@]}" bash "$CP/rc_copy_tree.sh" "$CP/repo" "$CP/rc"
+  bounded "$CP/rc.out" "run_concurrent.sh copy_tree" ${CP_ENV[@]+"${CP_ENV[@]}"} bash "$CP/rc_copy_tree.sh" "$CP/repo" "$CP/rc"
   rc5=$?
   chk "COPY (5) run_concurrent.sh's copy_tree makes the copy copy_tree.py makes (rc $rc5)" \
     eval '[ "$rc5" = 0 ] && [ "$(cp_lst "$CP/rc")" = "$(cp_lst "$CP/t1")" ]'
@@ -5652,7 +5916,7 @@ except subprocess.TimeoutExpired:
     rc = -9
 print("rc=%s secs=%d" % (rc, time.time() - t0))
 DRIVER
-  bounded "$CP/t19.out" "copy_tree.py with an open stdin" "${CP_ENV[@]}" PATH="$CP/modegit:$PATH" FAKEGIT_MODE=stdin FAKEGIT_REAL="$CP_REALGIT" \
+  bounded "$CP/t19.out" "copy_tree.py with an open stdin" ${CP_ENV[@]+"${CP_ENV[@]}"} PATH="$CP/modegit:$PATH" FAKEGIT_MODE=stdin FAKEGIT_REAL="$CP_REALGIT" \
     JNV_COPY_GIT_SECONDS=30 "$CP_PY" "$CP/stdin_driver.py" "$REPO/tests/lib/suite/copy_tree.py" "$CP/repo" "$CP/t19"
   chk "COPY (19) a git that waits for input gets none while the copy's stdin is open: no wait for JNV_COPY_GIT_SECONDS, the same copy ($(tr '\n' ' ' < "$CP/t19.out"))" \
     eval 'grep -Eq "^rc=0 secs=([0-9]|1[0-4])$" "$CP/t19.out" && [ "$(cp_lst "$CP/t19")" = "$(cp_lst "$CP/t1")" ]'
@@ -5670,13 +5934,13 @@ DRIVER
   cp_git "$CP/names" init -q .
   CP_NAMES_OUT=("sp ace.local" 'q"uote.local' $'caf\xc3\xa9.local' $'\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e.local' -dash.local $'new\nline.local' $'d\xc3\xbcr/in ner.local')
   CP_NAMES_IN=("my notebook.ipynb" $'caf\xc3\xa9 au lait.ipynb' $'\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e.ipynb' -d.txt $'new\nline.txt' 'q"u.txt' $'d\xc3\xbcr/in ner.ipynb')
-  for cp_n in "${CP_NAMES_OUT[@]}" "${CP_NAMES_IN[@]}"; do
+  for cp_n in ${CP_NAMES_OUT[@]+"${CP_NAMES_OUT[@]}"} ${CP_NAMES_IN[@]+"${CP_NAMES_IN[@]}"}; do
     mkdir -p "$(dirname -- "$CP/names/$cp_n")"
     printf 'x\n' > "$CP/names/$cp_n"
   done
   cp_copy t21 "$CP/names"
   chk "COPY (21) names with a space, a quote, an accent, CJK, a newline or a leading dash: those the excludes file names stay out, the others come over (rc $cp_rc)" \
-    eval '[ "$cp_rc" = 0 ] && cp_has "$CP/t21" "${CP_NAMES_IN[@]}" && cp_lacks "$CP/t21" "${CP_NAMES_OUT[@]}"'
+    eval '[ "$cp_rc" = 0 ] && cp_has "$CP/t21" ${CP_NAMES_IN[@]+"${CP_NAMES_IN[@]}"} && cp_lacks "$CP/t21" ${CP_NAMES_OUT[@]+"${CP_NAMES_OUT[@]}"}'
   # git's default global ignore file ($XDG_CONFIG_HOME/git/ignore), read when core.excludesFile is not set
   mkdir -p "$CP/xdg/git" "$CP/xdgrepo"
   printf '*.xdg\n' > "$CP/xdg/git/ignore"
@@ -5737,7 +6001,7 @@ rc8a=$cp_rc
 mkdir -p "$CP/t8b"
 cp_copy t8b "$CP/plain"
 rc8b=$cp_rc
-bounded "$CP/t8c.out" "copy_tree.py (t8c)" "${CP_ENV[@]}" "$CP_PY" -I "$REPO/tests/lib/suite/copy_tree.py" "$CP/plain"
+bounded "$CP/t8c.out" "copy_tree.py (t8c)" ${CP_ENV[@]+"${CP_ENV[@]}"} "$CP_PY" -I "$REPO/tests/lib/suite/copy_tree.py" "$CP/plain"
 rc8c=$?
 # (13) git is never started for a tree with no .git (a Mac without developer tools would show its install prompt)
 if [ "$CP_GIT" = 1 ]; then
@@ -5989,6 +6253,92 @@ life_text_case() {
   [ -z "$bad" ] || { printf '%s\n' "$bad" | head -n 5 | cut -c1-160 | sed 's/^/    /'; return 1; }
 }
 chk "life: this spec holds no sleep of 10 s or more outside a call of jnv_life, and no sleep that never ends (the check finds the planted ones)" life_text_case
+
+# ── B14 PARTS: a suite in parts ─────────────────────────
+echo "B14 PARTS: a suite in parts (JNV_SUITE_PART=K/N): the split of tests/run_all.sh, a suite run in parts"
+CASE_RUNS="$CASE_RUNS_B14"
+case_wait
+# b14_split N LINE...: "PART:NAME|" for each row of jnv_sec_parts N, in a shell that sources the runner and runs the
+# jnv_sec_step and jnv_sec_add LINEs (and its status, after a last "rc=N|")
+b14_split() {
+  local n="$1"
+  shift
+  ( set -u
+    source "$REPO/tests/lib/suite/sections.sh"
+    for l in "$@"; do eval "$l"; done
+    jnv_sec_parts "$n" ) 2>&1 | cut -f 1,2 | tr '\t\n' ':|'
+  printf 'rc=%s|' "${PIPESTATUS[0]}"
+}
+B14_TABLE=('jnv_sec_step "cargo test" 7' 'jnv_sec_step audit 1' 'jnv_sec_step "cargo build" every'
+  'jnv_sec_add 2 B 6 1 true' 'jnv_sec_add 2 L 5 1 true' 'jnv_sec_add 2 C 4 1 true' 'jnv_sec_add 2 F 4 2 true'
+  'jnv_sec_add 2 W 3 1 true' 'jnv_sec_add 2 S 2 1 true' 'jnv_sec_add 2 E 2 1 true' 'jnv_sec_add 2 X 1 1 true'
+  'jnv_sec_step "no leftover processes" every')
+chk "PARTS (11) the split: the costliest first, each to the part that costs least so far (the first of equal ones), steps and sections alike, every part's in every part, in print order" \
+  eval '[ "$(b14_split 2 ${B14_TABLE[@]+"${B14_TABLE[@]}"})" = "1:cargo test|2:audit|every:cargo build|2:B|2:L|1:C|1:F|2:W|2:S|1:E|1:X|every:no leftover processes|rc=0|" ]'
+chk "PARTS (11) equal costs alternate in print order, and a section that cannot fill a part leaves it empty" \
+  eval '[ "$(b14_split 2 "jnv_sec_step a 3" "jnv_sec_step b 3" "jnv_sec_step c 3" "jnv_sec_step d 3")" = "1:a|2:b|1:c|2:d|rc=0|" ] \
+    && [ "$(b14_split 5 "jnv_sec_step a 3" "jnv_sec_add 1 b 2 1 true" "jnv_sec_step c every")" = "1:a|2:b|every:c|rc=0|" ]'
+# a table of 60 made up costs (a fixed sequence), split into 2, 3, 4 and 7 parts: every row once, and the parts' costs
+# within the largest cost of a row, the split's own bound
+b14_bound() {
+  local n i=0 c=7 out lines
+  lines=()
+  while [ "$i" -lt 60 ]; do
+    c=$(( (c * 1103 + 12345) % 3001 ))
+    lines[$i]="jnv_sec_step s$i $(( c % 977 + 1 ))"
+    i=$((i + 1))
+  done
+  for n in 2 3 4 7; do
+    out="$( ( set -u; source "$REPO/tests/lib/suite/sections.sh"; for l in ${lines[@]+"${lines[@]}"}; do eval "$l"; done; jnv_sec_parts "$n" ) )"
+    printf '%s\n' "$out" | awk -F '\t' -v n="$n" '
+      { c[$1] += $3; if ($3 > big) big = $3; rows++; if (seen[$2]++) bad = 1 }
+      END { lo = -1; for (k = 1; k <= n; k++) { if (c[k] > hi) hi = c[k]; if (lo < 0 || c[k] < lo) lo = c[k] }
+            if (rows != 60 || bad || hi - lo > big) { printf "    %d parts: %d rows, costs from %d to %d, the largest row %d\n", n, rows, lo, hi, big; exit 1 } }' \
+      || return 1
+  done
+}
+chk "PARTS (12) on 60 made-up costs in 2, 3, 4 and 7 parts every row is in one part and the parts' costs differ by at most the largest row's" b14_bound
+chk "PARTS (12) a step with a COST that is no whole number or every, or with no name, stops the table (exit 2)" \
+  eval 'case "$(b14_split 2 "jnv_sec_step x abc")" in *"COST must be whole seconds or every"*"rc=2|") ;; *) false ;; esac \
+    && case "$(b14_split 2 "jnv_sec_step \"\" 3")" in *"no name"*"rc=2|") ;; *) false ;; esac'
+# b14_guarded FILE: every step tests/run_all.sh reports from its own shell (`section "NAME" "$..."`, code lines) is a
+# jnv_sec_step, one of a single part inside its own `if jnv_sec_on "NAME"; then ... fi` block, and every jnv_sec_step
+# is reported; each line that breaks this is printed. (Read, not run.)
+b14_guarded() {
+  awk '
+    /^[ \t]*#/ { next }
+    /^jnv_sec_step "[^"]+" [^ \t]+/ { s = $0; sub(/^jnv_sec_step "/, "", s); name = s; sub(/".*$/, "", name)
+      cost = s; sub(/^[^"]*" /, "", cost); sub(/[ \t].*$/, "", cost); step[name] = cost; order[++n] = name; next }
+    /^[ \t]*if jnv_sec_on "[^"]+"; then[ \t]*$/ { s = $0; sub(/^[ \t]*if jnv_sec_on "/, "", s); sub(/".*$/, "", s)
+      ind = $0; sub(/[^ \t].*$/, "", ind); open[++sp] = s; at[sp] = length(ind); next }
+    /^[ \t]*fi[ \t]*$/ { ind = $0; sub(/[^ \t].*$/, "", ind); if (sp > 0 && at[sp] == length(ind)) sp--; next }
+    /^[ \t]*section "[^"]+" "\$/ { s = $0; sub(/^[ \t]*section "/, "", s); sub(/".*$/, "", s); called[s] = NR
+      g = 0; for (i = 1; i <= sp; i++) if (open[i] == s) g = 1
+      if (!(s in step)) { printf "    line %d: section \"%s\" is no jnv_sec_step\n", NR, s; bad = 1 }
+      else if (step[s] != "every" && !g) { printf "    line %d: section \"%s\" is not in its if jnv_sec_on block\n", NR, s; bad = 1 } }
+    END { for (i = 1; i <= n; i++) if (!(order[i] in called)) { printf "    jnv_sec_step \"%s\" is never reported\n", order[i]; bad = 1 }
+          if (n < 2) { print "    no jnv_sec_step lines"; bad = 1 }
+          exit bad }' "$1"
+}
+chk "PARTS (13) run_all.sh: each step it reports is a jnv_sec_step, each of one part inside its if jnv_sec_on block, and each jnv_sec_step is reported" \
+  b14_guarded "$REPO/tests/run_all.sh"
+# b14_refused LABEL WANT SED: a copy of run_all.sh edited by SED fails b14_guarded, naming WANT
+b14_refused() {
+  sed "$3" "$REPO/tests/run_all.sh" > "$W/ra_parts.$1"
+  if b14_guarded "$W/ra_parts.$1" > "$W/ra_parts.$1.out"; then echo "    the copy passed"; return 1; fi
+  grep -qF -- "$2" "$W/ra_parts.$1.out" && return 0
+  sed 's/^/  /' "$W/ra_parts.$1.out"
+  return 1
+}
+chk "PARTS (13) b14_guarded names a step run outside its block, a block of another step, a step not in the split and a jnv_sec_step never reported" \
+  eval 'b14_refused open "\"web timing\" is not in its if jnv_sec_on block" "s/^if jnv_sec_on \"web timing\"; then\$/if true; then/" \
+    && b14_refused other "\"web timing\" is not in its if jnv_sec_on block" "s/^if jnv_sec_on \"web timing\"; then\$/if jnv_sec_on \"web engine\"; then/" \
+    && b14_refused undeclared "section \"web timing\" is no jnv_sec_step" "/^jnv_sec_step \"web timing\" /d" \
+    && b14_refused ghost "jnv_sec_step \"ghost\" is never reported" "s/^jnv_sec_step \"web timing\" 515\$/&\\
+jnv_sec_step \"ghost\" 5/"'
+chk "PARTS (14) run_all.sh checks JNV_SUITE_PART before its first step, and its summary ends with the plan lines" \
+  eval 'ra_in_order "jnv_sec_jobs" "jnv_sec_part" "section \"isolation audit\"" && ra_in_order "for s in " "jnv_sec_plan_lines" "exit \$FAIL"'
+chk "PARTS (14) a section's run never gets JNV_SUITE_PART" grep -q -- '-u JNV_SUITE_PART ' "$REPO/tests/lib/suite/sections.sh"
 
 echo
 [ -z "$HUP_NOTE" ] || echo "$HUP_NOTE"

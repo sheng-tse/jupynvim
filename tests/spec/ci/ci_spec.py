@@ -20,12 +20,16 @@ named check to notice it. Stdlib only.
 """
 import ast
 import atexit
+import collections
 import concurrent.futures
+import fnmatch
 import functools
 import hashlib
 import importlib.util
 import os
+import platform
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -260,30 +264,49 @@ def w3(src):
     need(p == {"contents": "read"}, "permissions is %r" % (p,))
 
 
-@check("W4", "one job suite on ubuntu-24.04 and macos-15")
+@check("W4", "the job suite on ubuntu-24.04 and macos-15 in parts, a job each, then the job whole")
 def w4(src):
     d = ci(src)
-    need(list(d["jobs"]) == ["suite"], "jobs are %r, not [suite]" % (list(d["jobs"]),))
+    need(list(d["jobs"]) == ["suite", "whole"], "jobs are %r, not [suite, whole]" % (list(d["jobs"]),))
     j = d["jobs"]["suite"]
     need(j.get("runs-on") == "${{ matrix.os }}", "runs-on is %r" % (j.get("runs-on"),))
     st = j.get("strategy")
     need(isinstance(st, dict) and set(st) == {"fail-fast", "matrix"}, "strategy is %r" % (st,))
     need(st["fail-fast"] is False, "fail-fast is %r, not false" % (st["fail-fast"],))
-    need(st["matrix"] == {"os": ["ubuntu-24.04", "macos-15"]}, "matrix is %r" % (st["matrix"],))
+    m = st["matrix"]
+    need(isinstance(m, dict) and list(m) == ["os", "part"], "the matrix is %r, not os by part" % (m,))
+    need(m["os"] == ["ubuntu-24.04", "macos-15"], "the matrix's os is %r" % (m["os"],))
+    n = parts_of(src)
+    need(n >= 2, "the matrix's part is %r, not the parts 1 to N of two or more" % (m["part"],))
+    # each job runs its own part of the suite (tests/run_all.sh reads JNV_SUITE_PART), every step of it
+    need(j.get("env") == {"JNV_SUITE_PART": "${{ matrix.part }}/%d" % n},
+         "the job's env is %r, not JNV_SUITE_PART: ${{ matrix.part }}/%d" % (j.get("env"), n))
     t = j.get("timeout-minutes")
     need(isinstance(t, int) and not isinstance(t, bool) and t >= 180,
-         "timeout-minutes is %r, under the 180 the job needs" % (t,))
+         "timeout-minutes is %r, under the 180 each part's job needs" % (t,))
     need(j.get("defaults") == {"run": {"shell": "bash"}}, "defaults is %r" % (j.get("defaults"),))
-    # The showcase's two whole container runs are capped at the workflow's own limit, in seconds.
+    # The showcase's container runs of each part (a loop over its PARTS, a line for the first runs and one for the
+    # second) are capped at the workflow's own limit, in seconds, and it runs as many parts as the workflow.
     caps = re.findall(r'^\s*run_container "\$ARM" "[^"]*" (\d+) ', src(SHOWCASE), re.M)
     need(len(caps) == 2, "%s has %d run_container \"$ARM\" lines with a cap, not 2" % (SHOWCASE, len(caps)))
     for cap in caps:
         need(int(cap) == t * 60, "a run_container \"$ARM\" cap in %s is %s s, not timeout-minutes (%d) times 60" % (SHOWCASE, cap, t))
+    got = re.findall(r"^PARTS=(\d+)$", src(SHOWCASE), re.M)
+    need(got == [str(n)], "%s has PARTS=%r, not the workflow's %d parts" % (SHOWCASE, got, n))
+
+
+def parts_of(src):
+    """N, of the suite job's matrix part: [1, 2, ..., N]; 0 when it is not that list."""
+    p = suite_job(src).get("strategy", {}).get("matrix", {}).get("part")
+    if isinstance(p, list) and p and p == list(range(1, len(p) + 1)):
+        return len(p)
+    return 0
 
 
 CACHE_PATH = "~/.cache/jupynvim-ci"
 CACHE_KEY_PARTS = ("${{ runner.os }}", "${{ runner.arch }}",
-                   "${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh') }}")
+                   "${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh', 'tests/lib/lsp/provision.sh', "
+                   "'tests/fixtures/lsp/**') }}")
 
 
 @check("W5", "the steps, in order, with the keys the plan fixes")
@@ -293,9 +316,9 @@ def w5(src):
     shape = [s.get("uses") or ("run" if "run" in s else "?") for s in steps]
     want = ["actions/checkout@v7", "dtolnay/rust-toolchain@stable", "Swatinem/rust-cache@v2",
             "actions/cache/restore@v6", "run", "actions/cache/save@v6", "run",
-            "actions/upload-artifact@v7"]
+            "actions/upload-artifact@v7", "actions/upload-artifact@v7"]
     need(shape == want, "the steps are %r, want %r" % (shape, want))
-    checkout, rust, cache, restore, provision, save, suite, upload = steps
+    checkout, rust, cache, restore, provision, save, suite, part_log, upload = steps
 
     def keys(s, *want_keys):
         got = set(s) - {"name"}
@@ -314,6 +337,8 @@ def w5(src):
     need(w["path"] == CACHE_PATH, "restore path is %r" % (w["path"],))
     for part in CACHE_KEY_PARTS:
         need(part in w["key"], "the cache key %r lacks %s" % (w["key"], part))
+    # (both parts of a system restore and save the one key: no matrix value of the job is in it)
+    need("matrix." not in w["key"], "the cache key %r names a matrix value: the parts would not share it" % (w["key"],))
     keys(provision, "run")
     need(provision["run"] == "bash tests/ci/provision.sh", "provision runs %r" % (provision["run"],))
     keys(save, "if", "uses", "with")
@@ -323,11 +348,35 @@ def w5(src):
          "save with is %r" % (save["with"],))
     keys(suite, "run")
     need(suite["run"] == "bash tests/ci/run_suite.sh", "the suite step runs %r" % (suite["run"],))
+    # the part's log and status, green or red, for the job whole
+    keys(part_log, "if", "uses", "with")
+    need(part_log["if"] == "always()", "the part's log is uploaded when %r, not always()" % (part_log["if"],))
+    need(part_log["with"] == {"name": PART_LOG_NAME, "path": PART_LOG_PATH, "if-no-files-found": "ignore"},
+         "the part's log upload is %r" % (part_log["with"],))
     keys(upload, "if", "uses", "with")
     need(upload["if"] == "failure()", "the upload runs when %r" % (upload["if"],))
     uw = upload["with"]
     need(uw.get("path") == "${{ runner.temp }}/jupynvim-ci-logs", "upload path is %r" % (uw.get("path"),))
     need(set(uw) <= {"name", "path", "if-no-files-found"}, "upload with keys are %r" % (sorted(uw),))
+    # an artifact's name is the run's alone: each job of the matrix uploads under a name of its own
+    need(all(v in str(uw.get("name")) for v in ("${{ matrix.os }}", "${{ matrix.part }}")),
+         "the failed run's logs are named %r, which the other part's job uploads too" % (uw.get("name"),))
+
+
+# The part's log (tests/ci/run_suite.sh: suite-partK.log and suite-partK.rc), uploaded always, and the
+# job whole's download of both parts' of its system.
+PART_LOG_NAME = "part-log-${{ matrix.os }}-${{ matrix.part }}"
+PART_LOG_PATH = "${{ runner.temp }}/jupynvim-ci-logs/suite-part${{ matrix.part }}.*"
+WHOLE_PATTERN = "part-log-${{ matrix.os }}-*"
+WHOLE_DIR = "${{ runner.temp }}/suite-parts"
+WHOLE_RUN = 'python3 -I tests/ci/check_log.py --dir "$RUNNER_TEMP/suite-parts"'
+
+
+def expand(text, **values):
+    """`text` with each ${{ matrix.KEY }} and ${{ runner.temp }} given its value."""
+    for k, v in values.items():
+        text = text.replace("${{ matrix.%s }}" % k, str(v))
+    return text.replace("${{ runner.temp }}", "/T")
 
 
 HIDING_RUN = (r"\|\|\s*true\b", r"\|\|\s*:(\s|$)", r"set\s+\+e\b", r"exit\s+0\b")
@@ -348,15 +397,150 @@ def w6(src):
     d = ci(src)
     for k, v in walk(d):
         need(k != "continue-on-error", "continue-on-error is set (" + repr(v) + ")")
-    job = d["jobs"]["suite"]
-    need("if" not in job, "the job has an if: " + repr(job.get("if")))
-    for s in job["steps"]:
-        what = s.get("uses") or s.get("run")
-        if "if" in s:
-            need(str(s.get("uses", "")).startswith(("actions/cache/save@", "actions/upload-artifact@")),
-                 "step %s has an if: %r" % (what, s["if"]))
-        for pat in HIDING_RUN:
-            need(not re.search(pat, s.get("run", "")), "run text %r matches %s" % (s.get("run"), pat))
+    for name, job in d["jobs"].items():
+        # the job whole runs after both parts whatever they ended with: its check is what fails then
+        if name == "whole":
+            need(job.get("if") == "always()", "the job whole runs when %r, not always()" % (job.get("if"),))
+        else:
+            need("if" not in job, "the job %s has an if: %r" % (name, job.get("if")))
+        for s in job.get("steps") or ():
+            what = s.get("uses") or s.get("run")
+            if "if" in s:
+                need(str(s.get("uses", "")).startswith(("actions/cache/save@", "actions/upload-artifact@")),
+                     "step %s has an if: %r" % (what, s["if"]))
+            for pat in HIDING_RUN:
+                need(not re.search(pat, s.get("run", "")), "run text %r matches %s" % (s.get("run"), pat))
+
+
+@check("W10", "the job whole: after every part of each system, always, their logs fetched and checked as one run")
+def w10(src):
+    d = ci(src)
+    j = d["jobs"].get("whole")
+    need(isinstance(j, dict), "no job whole")
+    need(j.get("needs") in ("suite", ["suite"]), "the job whole needs %r, not the job suite" % (j.get("needs"),))
+    need(j.get("if") == "always()", "the job whole runs when %r, not always(): a red part would skip it" % (j.get("if"),))
+    need(j.get("runs-on") == "${{ matrix.os }}", "the job whole runs on %r, not on each system: check_log.py "
+         "allows what it allows on the system it runs on" % (j.get("runs-on"),))
+    st = j.get("strategy")
+    oses = suite_job(src)["strategy"]["matrix"]["os"]
+    need(st == {"fail-fast": False, "matrix": {"os": oses}}, "the job whole's strategy is %r, not fail-fast false on "
+         "the suite's systems %r" % (st, oses))
+    need(j.get("defaults") == {"run": {"shell": "bash"}}, "the job whole's defaults are %r" % (j.get("defaults"),))
+    t = j.get("timeout-minutes")
+    need(isinstance(t, int) and not isinstance(t, bool) and 0 < t <= 30, "the job whole's timeout-minutes is %r" % (t,))
+    steps = j.get("steps")
+    shape = [s.get("uses") or ("run" if "run" in s else "?") for s in steps or ()]
+    need(shape == ["actions/checkout@v7", "actions/download-artifact@v8", "run"],
+         "the job whole's steps are %r" % (shape,))
+    checkout, fetch, check_run = steps
+    need(set(checkout) - {"name"} == {"uses"}, "the checkout step is %r" % (checkout,))
+    need(set(fetch) - {"name"} == {"uses", "with"} and fetch["with"] == {"pattern": WHOLE_PATTERN, "path": WHOLE_DIR},
+         "the download step is %r" % (fetch,))
+    need(set(check_run) - {"name"} == {"run"} and check_run["run"] == WHOLE_RUN, "the check step is %r" % (check_run,))
+    # what the pattern takes, system by system: the log of every part of that system and nothing else
+    upload = [s for s in suite_job(src)["steps"] if s.get("if") == "always()"]
+    need(len(upload) == 1, "%d steps of the job suite upload always, not the one of the part's log" % len(upload))
+    up = upload[0]["with"]
+    failed = [s for s in suite_job(src)["steps"] if s.get("if") == "failure()"]
+    n = parts_of(src)
+    for os_ in oses:
+        pattern = expand(WHOLE_PATTERN, os=os_)
+        for other in oses:
+            for k in range(1, n + 1):
+                name = expand(up["name"], os=other, part=k)
+                need(fnmatch.fnmatchcase(name, pattern) == (other == os_),
+                     "the job whole of %s %s the part's log %s" % (os_, "takes" if other != os_ else "misses", name))
+                for s in failed:
+                    name = expand(s["with"]["name"], os=other, part=k)
+                    need(not fnmatch.fnmatchcase(name, pattern), "the job whole of %s takes the logs %s" % (os_, name))
+    # the upload takes the files run_suite.sh writes for part K, and --dir reads the folder the download fills
+    for k in range(1, n + 1):
+        for f in ("suite-part%d.log" % k, "suite-part%d.rc" % k):
+            need(fnmatch.fnmatchcase("/T/jupynvim-ci-logs/" + f, expand(up["path"], part=k)),
+                 "the part's upload %r does not take %s" % (up["path"], f))
+    rs = src(RUN_SUITE)
+    for line in ('[ -z "$PART" ] || LOG="$L/suite-part${PART%%/*}.log"', '[ -z "$PART" ] || echo "$rc" > "${LOG%.log}.rc"'):
+        need(line in rs, "%s no longer has: %s" % (RUN_SUITE, line))
+    need(WHOLE_RUN.endswith('"$RUNNER_TEMP/suite-parts"') and expand(WHOLE_DIR) == "/T/suite-parts",
+         "the check reads another folder than the download fills")
+
+
+# ── the split of the suite into parts ─────────────────
+
+SECTIONS_LIB = "tests/lib/suite/sections.sh"
+PROCTREE = "tests/lib/suite/proctree.sh"
+# what every part runs: the build every later section needs, and the leftover check of the part's own run
+SPLIT_EVERY = {"cargo build", "no leftover processes"}
+
+
+def table_lines(text):
+    """run_all.sh's jnv_sec_group, jnv_sec_add and jnv_sec_step lines, in order, a line a backslash continues joined."""
+    out, cur = [], ""
+    for line in text.split("\n"):
+        if cur or re.match(r"^jnv_sec_(group|add|step)\s", line):
+            if line.endswith("\\"):
+                cur += line[:-1] + " "
+                continue
+            out.append(cur + line)
+            cur = ""
+    return out
+
+
+def split_of(src, n):
+    """(plan, table): run_all.sh's steps and sections split into n parts by tests/lib/suite/sections.sh (the rows of
+    jnv_sec_parts: part or every, name, cost) and the names of its table as jnv_sec_list prints them. Only the table
+    lines of run_all.sh run, beside the runner's library, each as `src` gives it."""
+    d = tempfile.mkdtemp(prefix="ci-spec-split-")
+    try:
+        for rel in (SECTIONS_LIB, PROCTREE):
+            put(os.path.join(d, rel), src(rel), 0o644)
+        script = "set -u\nROOT=/nowhere\nsource %s\n%s\njnv_sec_parts %d\necho ---\njnv_sec_list\n" % (
+            shlex.quote(os.path.join(d, SECTIONS_LIB)), "\n".join(table_lines(src(RUN_ALL))), n)
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        need(p.returncode == 0, "the split into %d parts: rc %d, %s" % (n, p.returncode, p.stderr[-300:]))
+        head, _, tail = p.stdout.partition("---\n")
+        plan = [tuple(line.split("\t")) for line in head.split("\n") if line]
+        table = [line.split("\t")[1] for line in tail.split("\n") if line]
+        return plan, table
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("W11", "the split into the workflow's parts: every step and section of run_all.sh in exactly one part or "
+              "in every part (the build, the leftover check), the parts' costs within 2% of the suite's")
+def w11(src):
+    n = parts_of(src)
+    need(n >= 2, "the workflow's matrix has no parts 1 to N of two or more")
+    plan, table = split_of(src, n)
+    need(plan and all(len(r) == 3 for r in plan), "the split gives %r" % (plan[:3],))
+    names = [r[1] for r in plan]
+    twice = sorted({x for x in names if names.count(x) > 1})
+    need(not twice, "in the split more than once: %r" % (twice,))
+    # the steps the script's own shell reports (its `section "NAME" "$?"` lines) and the table are the whole suite
+    code = "\n".join(line for line in src(RUN_ALL).split("\n") if not line.lstrip().startswith("#"))
+    steps = re.findall(r'^\s*section "([^"]+)" "\$', code, re.M)
+    need(len(steps) >= len(SPLIT_EVERY), "run_all.sh reports %r of its own steps" % (steps,))
+    whole = set(table) | set(steps)
+    need(set(names) == whole, "the split lacks %r of the suite and has %r that it does not run"
+         % (sorted(whole - set(names)), sorted(set(names) - whole)))
+    every = {r[1] for r in plan if r[0] == "every"}
+    need(every == SPLIT_EVERY, "every part runs %r, not %r" % (sorted(every), sorted(SPLIT_EVERY)))
+    cost = collections.Counter()
+    for p, name, c in plan:
+        if p == "every":
+            continue
+        need(p.isdigit() and 1 <= int(p) <= n and c.isdigit(), "%s is in part %r of %d, cost %r" % (name, p, n, c))
+        cost[int(p)] += int(c)
+    for k in range(1, n + 1):
+        need(cost[k] > 0, "part %d/%d runs nothing of its own" % (k, n))
+    total = sum(cost.values())
+    spread = max(cost.values()) - min(cost.values())
+    biggest = max(int(c) for p, _, c in plan if p != "every")
+    # (the split's own guarantee: no more than the cost of one step or section; and on this suite, 2% of the whole)
+    need(spread <= biggest and spread * 50 <= total, "the parts cost %s: they differ by %d, over 2%% of the "
+         "suite's %d" % (", ".join("%d" % cost[k] for k in range(1, n + 1)), spread, total))
+    missing = [x for x in load_check_log(src).REQUIRED if x not in names]
+    need(not missing, "check_log.py requires %r, which no part runs" % (missing,))
 
 
 @check("W7", "release.yml parses and keeps its tag trigger and jobs")
@@ -518,10 +702,14 @@ def e3(src):
 # where CI gets it: TOOLS is the tools env of tests/ci/provision.sh (node: it stays out of the
 # kernel env, whose PATH entry must not bring a second fontconfig),
 # LINUX_PACKAGES its system packages (LINUX_PACKAGE_OF names the package of each: macOS has its
-# own copies of those tools), environment.yml the kernel env, provision.sh the pinned Neovim,
-# "the runner" what a GitHub-hosted runner has before the workflow starts. A name asked for
-# that has no row fails E5 and says where to add it; the rows that name a source are checked
-# against it.
+# own copies of those tools), environment.yml the kernel env, provision.sh what that script
+# fetches or installs and run_suite.sh puts on the suite's PATH (PROVISION_PATH says where),
+# "the runner" what a GitHub-hosted runner has before the workflow starts, "run_suite.sh" a
+# tool a variable that script exports stands in for (RUN_SUITE_INSTEAD names it), "the Linux
+# runner" one that GitHub's macOS runners lack (DARWIN_SKIP is the one SKIP line check_log
+# allows there for it). Every row is one of these, each checked against its source: a tool
+# "not provided" was how julia and R skipped on CI with this check green. A name asked for that
+# has no row fails E5 and says where to add it.
 SUITE_TOOLS = {
     "node": "TOOLS",
     "ssh": "LINUX_PACKAGES", "ssh-keygen": "LINUX_PACKAGES", "sshd": "LINUX_PACKAGES",
@@ -530,11 +718,23 @@ SUITE_TOOLS = {
     "cc": "the runner", "cp": "the runner", "curl": "the runner", "dash": "the runner",
     "mktemp": "the runner", "perl": "the runner", "ps": "the runner", "sha256sum": "the runner",
     "shasum": "the runner", "sleep": "the runner", "tr": "the runner",
-    "conda": "not needed, JUPYNVIM_TEST_KERNEL_PYTHON is set",
-    "julia": "not provided, only tests/lib/lsp/provision.sh asks for it and no suite run calls that script; a real-server check skips a server the environment lacks",
-    "R": "not provided, only tests/lib/lsp/provision.sh asks for it and no suite run calls that script; a real-server check skips a server the environment lacks",
-    "Rscript": "not provided, only the real-plugin cases of tests/spec/lsp/save_plugins_spec.lua ask for it (they run with JUPYNVIM_TEST_LSP_ENV, which no CI run sets) and the R case skips when Rscript or styler is missing",
+    "conda": "run_suite.sh",
+    "julia": "provision.sh", "R": "provision.sh", "Rscript": "provision.sh",
+    "docker": "the Linux runner",
 }
+# provision.sh rows: the part of run_suite.sh's PATH that holds the tool, and a line of
+# provision.sh that puts it there (R: Posit's build in /opt/R on Linux, whose folder the language
+# servers' env records; CRAN's installer on macOS, which links R and Rscript into /usr/local/bin)
+R_LINES = ('fetch "$R_URL" "$R_SHA" "$C/$RP"', 'apt-get install -y -qq --no-install-recommends ${r_deb:+"$r_deb"}',
+           'sudo installer -pkg "$C/$RP" -target /')
+PROVISION_PATH = {
+    "nvim": ("$C/nvim/bin", ('tar -xzf "$C/nvim.tar.gz" --strip-components=1 -C "$C/nvim"',)),
+    "julia": ("$C/julia/bin", ('tar -xzf "$C/julia.tar.gz" --strip-components=1 -C "$C/julia"',)),
+    "R": ("$R_DIR", R_LINES),
+    "Rscript": ("$R_DIR", R_LINES),
+}
+RUN_SUITE_INSTEAD = {"conda": "JUPYNVIM_TEST_KERNEL_PYTHON"}
+DARWIN_SKIP = {"docker": "SKIP image_linux: no docker"}
 LINUX_PACKAGE_OF = {"ssh": "openssh-client", "ssh-keygen": "openssh-client", "sshd": "openssh-server"}
 # The kernel env makes tmux (tests/ci/environment.yml pins it). The key is built from an upper case
 # word, since the isolation audit reads the exact word as a program a Python test runs.
@@ -598,9 +798,20 @@ def tree_tests(root=REPO):
     return out
 
 
-def test_files(paths, outside):
-    """Of `paths` (files under tests/), the *.sh and *.lua files the suite runs: none under `outside`."""
-    return [p for p in paths if p.endswith((".sh", ".lua")) and not p.startswith(outside)]
+RUN_ALL = "tests/run_all.sh"
+
+
+def run_all_runs(src):
+    """The files under tests/ that run_all.sh runs with `bash "$ROOT/tests/..."` (outside comments; a
+    `bash -n` only parses one)."""
+    code = "\n".join(l for l in src(RUN_ALL).split("\n") if not l.lstrip().startswith("#"))
+    return set(re.findall(r'(?:^|\s)bash\s+"\$ROOT/(tests/[A-Za-z0-9_./-]+)"', code, re.M))
+
+
+def test_files(paths, outside, ran=frozenset()):
+    """Of `paths` (files under tests/), the *.sh and *.lua files the suite runs: none under `outside`
+    but those run_all.sh runs itself (`ran`: tests/container/outputs/image_linux.sh is one)."""
+    return [p for p in paths if p.endswith((".sh", ".lua")) and (not p.startswith(outside) or p in ran)]
 
 
 @functools.lru_cache(maxsize=None)
@@ -613,20 +824,146 @@ def tools_asked(text):
     return tuple(names)
 
 
-def suite_tools_provided(src, paths, outside):
-    """Every tool a test the suite runs (of `paths`, leaving out `outside`) asks for has a SUITE_TOOLS row."""
+def suite_tools_provided(src, paths, outside, SUITE_TOOLS=SUITE_TOOLS):
+    """Every tool a test the suite runs (of `paths`, leaving out `outside` but what run_all.sh runs
+    there) asks for has a SUITE_TOOLS row. Returns {tool: the first file that asks for it}."""
     asked = {}
-    for rel in test_files(paths, outside):
+    for rel in test_files(paths, outside, run_all_runs(src)):
         for name in tools_asked(src(rel)):
             asked.setdefault(name, rel)
     for name in sorted(asked):
         need(name in SUITE_TOOLS, "%s asks for %s: add it to TOOLS in tests/ci/provision.sh, environment.yml "
              "or LINUX_PACKAGES, then to SUITE_TOOLS" % (asked[name], name))
+    return asked
 
 
-@check("E5", "every tool a test the suite runs asks for is provided to the suite")
+# A folder a test needs is named by a variable, and the test prints a SKIP line that names the
+# variable when it is not set (JUPYNVIM_TEST_LSP_ENV, JNV_NVIM_0115): every JNV_ or JUPYNVIM_ name on a
+# line of a suite test that prints SKIP, or calls a skip helper with its reason, has a SUITE_ENV row.
+# "run_suite.sh": that script exports it; "run_all.sh": the suite sets it for the run it makes;
+# "a macOS host": only MAC_HOST_TEST asks for it, on a macOS host past docker (its cross build of the
+# library), so the CI's macOS job, which has no docker, never comes to it (check_log allows that one
+# SKIP line there, DARWIN_SKIP["docker"]).
+SUITE_ENV = {
+    "JUPYNVIM_TEST_LSP_ENV": "run_suite.sh", "JNV_NVIM_0115": "run_suite.sh",
+    "JNV_ANSWERS_SERVERS": "run_all.sh",
+    "JNV_NVIM_LINUX_ARM64": "a macOS host", "JNV_RUSTUP_CROSS": "a macOS host", "JNV_ZIG_VENV": "a macOS host",
+}
+MAC_HOST_TEST = "tests/container/outputs/image_linux.sh"
+SKIP_LINE = re.compile(r"^.*(?:\bSKIP\b|\bskip\s+[\"']|\bskip\([\"']).*$", re.M)
+ENV_NAME = re.compile(r"\b((?:JNV|JUPYNVIM)_[A-Z0-9_]+)\b")
+# A docker image a test needs: `docker image inspect "$VAR"`, VAR="${SOME_VAR:-IMAGE}" in the same file.
+ASK_IMAGE = re.compile(r'docker image inspect "\$(\w+)"')
+DIGEST = re.compile(r"^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
+
+
+@functools.lru_cache(maxsize=None)
+def env_asked(text):
+    """The JNV_ and JUPYNVIM_ names on the SKIP lines of one test file."""
+    names = []
+    for line in SKIP_LINE.findall(text):
+        names += ENV_NAME.findall(line)
+    return tuple(names)
+
+
+def images_asked(text):
+    """The default images of each `docker image inspect "$VAR"` of one test file (every VAR= line: a
+    test may name one per system)."""
+    out = []
+    for var in sorted(set(ASK_IMAGE.findall(text))):
+        found = re.findall(r'^\s*%s=(?:"\$\{\w+:-([^}]+)\}"|([^\s"$]+))$' % re.escape(var), text, re.M)
+        need(found, "docker image inspect \"$%s\" with no %s=\"${VAR:-image}\" or %s=image line to read the image from"
+             % (var, var, var))
+        out += [a or b for a, b in found]
+    return out
+
+
+def run_suite_path(src):
+    path = re.search(r'^export PATH="([^"]*)"$', src(RUN_SUITE), re.M)
+    need(path, "no export PATH line in " + RUN_SUITE)
+    return path.group(1)
+
+
+def exported(src, name):
+    """run_suite.sh exports `name` with a value."""
+    return re.search(r"^export (?:[A-Z_][A-Z0-9_]*=\S+ )*%s=\S" % re.escape(name), src(RUN_SUITE), re.M) is not None
+
+
+@check("E5", "every tool, folder variable and docker image a test the suite runs asks for is provided to the suite")
 def e5(src):
-    suite_tools_provided(src, tree_tests(), OUTSIDE_SUITE)
+    e5_with(src, SUITE_TOOLS, SUITE_ENV)
+
+
+def e5_with(src, SUITE_TOOLS, SUITE_ENV):
+    """E5 with these tables (E7 hands it others)."""
+    tests = test_files(tree_tests(), OUTSIDE_SUITE, run_all_runs(src))
+    need(MAC_HOST_TEST in tests, "%s, which run_all.sh runs, is not read as a test of the suite" % MAC_HOST_TEST)
+    asked = suite_tools_provided(src, tree_tests(), OUTSIDE_SUITE, SUITE_TOOLS)
+    prov, path = src(PROVISION), run_suite_path(src)
+    for name, where in sorted(SUITE_TOOLS.items()):
+        need(where in ("TOOLS", "LINUX_PACKAGES", "environment.yml", "provision.sh", "the runner", "run_suite.sh",
+                       "the Linux runner"),
+             "SUITE_TOOLS says %s is %r, which names no source this check can hold it to" % (name, where))
+        if where == "provision.sh":
+            part, lines = PROVISION_PATH[name]
+            need(part in path, "SUITE_TOOLS takes %s from provision.sh, but %s is not on the PATH of %s: %s"
+                 % (name, part, RUN_SUITE, path))
+            for line in lines:
+                need(line in prov, "SUITE_TOOLS takes %s from provision.sh, which has no %s" % (name, line))
+        elif where == "run_suite.sh":
+            need(exported(src, RUN_SUITE_INSTEAD[name]), "SUITE_TOOLS says %s is not needed as %s exports %s, which it does not"
+                 % (name, RUN_SUITE, RUN_SUITE_INSTEAD[name]))
+        elif where == "the Linux runner":
+            allowed = getattr(load_check_log(src), "ALLOWED", {})
+            line = DARWIN_SKIP[name]
+            need(set(allowed) == {"Darwin"} and line in allowed["Darwin"],
+                 "SUITE_TOOLS says only the Linux runner has %s, but %s does not allow %r on macOS alone: %r"
+                 % (name, CHECK_LOG, line, allowed))
+    # the tests that ask for docker: the one whose SKIP check_log allows on macOS, and provision.sh itself
+    docker = sorted({rel for rel in tests if "docker" in tools_asked(src(rel))})
+    need(docker == sorted({MAC_HOST_TEST, PROVISION}),
+         "these suite tests ask for docker, which GitHub's macOS runners lack: %s (check_log allows %r for %s only)"
+         % (", ".join(docker), DARWIN_SKIP["docker"], MAC_HOST_TEST))
+    need('skip "no docker"' in src(MAC_HOST_TEST) and 'skip() { echo "SKIP image_linux: $1"' in src(MAC_HOST_TEST),
+         "%s no longer prints %r when there is no docker" % (MAC_HOST_TEST, DARWIN_SKIP["docker"]))
+    # the variables that name a folder a test needs
+    envs = {}
+    for rel in tests:
+        for name in env_asked(src(rel)):
+            envs.setdefault(name, set()).add(rel)
+    need("JUPYNVIM_TEST_LSP_ENV" in envs and "JNV_NVIM_0115" in envs,
+         "the SKIP lines no longer show the variables of the language servers' env and of Neovim 0.11.5: %r" % sorted(envs))
+    for name in sorted(envs):
+        where = SUITE_ENV.get(name)
+        need(where is not None, "%s prints a SKIP line that names %s: export it in %s (from what %s makes), then add "
+             "it to SUITE_ENV" % (sorted(envs[name])[0], name, RUN_SUITE, PROVISION))
+        if where == "run_suite.sh":
+            need(exported(src, name), "SUITE_ENV takes %s from %s, which does not export it (%s asks for it)"
+                 % (name, RUN_SUITE, sorted(envs[name])[0]))
+        elif where == "run_all.sh":
+            code = "\n".join(l for l in src(RUN_ALL).split("\n") if not l.lstrip().startswith("#"))
+            need(re.search(r"\b%s=" % name, code), "SUITE_ENV says run_all.sh sets %s, which it does not" % name)
+        else:
+            need(where == "a macOS host", "SUITE_ENV says %s is %r, which names no source" % (name, where))
+            need(envs[name] == {MAC_HOST_TEST}, "%s is asked for by %s, not by %s alone"
+                 % (name, ", ".join(sorted(envs[name])), MAC_HOST_TEST))
+    # the docker images: each pinned by its digest; provision.sh pulls the one a Linux machine's
+    # test asks for, and any other is a macOS host's (MAC_HOST_TEST's cross-built case)
+    pin = re.search(r"^LINUX_IMAGE=(\S+)$", prov, re.M)
+    need(pin and DIGEST.match(pin.group(1)), "provision.sh pins no LINUX_IMAGE by its digest")
+    need('docker pull -q "$LINUX_IMAGE"' in prov, "provision.sh does not pull $LINUX_IMAGE")
+    images = {}
+    for rel in tests:
+        if rel == PROVISION:
+            continue
+        for image in images_asked(src(rel)):
+            need(DIGEST.match(image), "%s asks for the image %s, which no digest pins" % (rel, image))
+            images.setdefault(image, set()).add(rel)
+    need(pin.group(1) in images, "provision.sh pulls %s, which no test asks for (they ask for %s)"
+         % (pin.group(1), ", ".join(sorted(images)) or "none"))
+    for image, rels in sorted(images.items()):
+        need(image == pin.group(1) or rels == {MAC_HOST_TEST},
+             "%s ask for the image %s, which provision.sh does not pull" % (", ".join(sorted(rels)), image))
     line = re.search(r'^TOOLS="([^"]*)"$', src(PROVISION), re.M)
     need(line, "no TOOLS line in " + PROVISION)
     packages = [p.split("=")[0] for p in line.group(1).split()]
@@ -643,9 +980,10 @@ def e5(src):
                  "SUITE_TOOLS takes %s from LINUX_PACKAGES, whose line has no %s: %s" % (name, LINUX_PACKAGE_OF[name], system.group(1)))
 
 
-# A made-up test where tests/README.md puts container tests, asking for a tool CI never provides.
+# A made-up test where tests/README.md puts container tests, asking for a tool CI never provides
+# (zig: the release build's cross toolchain).
 DEMO_CONTAINER = "tests/container/demo/x_container.sh"
-DEMO_CONTAINER_TEXT = "#!/usr/bin/env bash\ncommand -v docker >/dev/null || exit 2\n"
+DEMO_CONTAINER_TEXT = "#!/usr/bin/env bash\ncommand -v zig >/dev/null || exit 2\n"
 
 
 def with_demo_container(src):
@@ -701,11 +1039,42 @@ def e5b(src):
         shutil.rmtree(d, ignore_errors=True)
 
 
-@check("E6", "a test under tests/container/<area>/ asks for docker and E5 leaves it out; OUTSIDE_SUITE names only "
-             "folders and files the layout has")
+@check("E6", "a test under tests/container/<area>/ that run_all.sh does not run asks for zig and E5 leaves it out, "
+             "one it runs is read; OUTSIDE_SUITE names only folders and files the layout has")
 def e6(src):
     suite_tools_provided(with_demo_container(src), tree_tests() + [DEMO_CONTAINER], OUTSIDE_SUITE)
+    ran = run_all_runs(src)
+    need(MAC_HOST_TEST in ran and "tests/container/remote/remote_container.sh" not in ran,
+         "run_all.sh's runs are read as %r: it runs %s and only parses remote_container.sh" % (sorted(ran), MAC_HOST_TEST))
     outside_suite_in_layout(src, OUTSIDE_SUITE)
+
+
+# The rows the CI's own run disproved: julia and R "not provided" (the suite ran with
+# JUPYNVIM_TEST_LSP_ENV unset, and its real-server sections printed SKIP), and a folder variable
+# with no source.
+OLD_ROWS = (
+    ("tools", "julia", "not provided, only tests/lib/lsp/provision.sh asks for it and no suite run calls that script"),
+    ("tools", "R", "not provided, only tests/lib/lsp/provision.sh asks for it and no suite run calls that script"),
+    ("env", "JNV_NVIM_0115", "a release run's own"),
+    ("env", "JUPYNVIM_TEST_LSP_ENV", None),
+)
+
+
+@check("E7", "E5 fails a tool or a folder variable whose row names no source it can check ('not provided', the rows "
+             "julia and R had), and one with no row")
+def e7(src):
+    for kind, name, row in OLD_ROWS:
+        tools, envs = dict(SUITE_TOOLS), dict(SUITE_ENV)
+        table = tools if kind == "tools" else envs
+        if row is None:
+            del table[name]
+        else:
+            table[name] = row
+        try:
+            e5_with(src, tools, envs)
+        except Fail:
+            continue
+        raise Fail("E5 passed with the %s row %s = %r" % (kind, name, row))
 
 
 # ── provision.sh and run_suite.sh ──────────────────────
@@ -714,6 +1083,12 @@ SHA = r"[0-9a-f]{64}"
 PLATFORMS = ("Linux-x86_64", "Linux-aarch64", "Darwin-arm64")
 LINUX_PACKAGES = ["fontconfig", "fonts-dejavu-core", "fonts-noto-cjk", "fonts-noto-color-emoji",
                   "openssh-client", "openssh-server", "lsof"]
+# what the R packages of the language servers' env load beside R (xml2, fs)
+R_SYSTEM = ["libxml2", "libuv1t64"]
+# WebKitGTK of the web sections, its display (xvfb-run), its sandbox and Mesa's drivers
+WEB_PACKAGES = ["libwebkit2gtk-4.1-0", "xvfb", "xauth", "bubblewrap", "libegl-mesa0", "libgl1-mesa-dri"]
+USERNS = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+USERNS_LIFT = "sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
 
 
 @check("P1", "provision.sh pins every download for the three platforms")
@@ -722,10 +1097,15 @@ def p1(src):
     for plat in PLATFORMS:
         m = re.search(r"^\s*" + re.escape(plat) + r"\)(.*?);;", t, re.M | re.S)
         need(m, "no case arm for " + plat)
-        for var in ("MM_SHA", "NV_SHA"):
+        for var in ("MM_SHA", "NV_SHA", "NV_OLD_SHA", "JL_SHA", "UV_SHA", "R_SHA"):
             need(re.search(r"(?:^|\s)" + var + "=" + SHA + r"(?![0-9A-Za-z])", m.group(1)),
                  "%s has no 64 hex %s" % (plat, var))
     need(re.search(r"^NVIM_VERSION=v0\.12\.\d+$", t, re.M), "NVIM_VERSION is not a pinned v0.12.x")
+    # the oldest Neovim the plugin supports, and the language servers' tools
+    need(re.search(r"^NVIM_OLD_VERSION=v0\.11\.5$", t, re.M), "NVIM_OLD_VERSION is not v0.11.5")
+    for var in ("UV_VERSION", "JULIA_VERSION", "R_VERSION"):
+        need(re.search(r"^%s=\d+\.\d+\.\d+$" % var, t, re.M), "%s is not a pinned x.y.z" % var)
+    need(re.search(r"^LINUX_IMAGE=\S+@sha256:[0-9a-f]{64}$", t, re.M), "LINUX_IMAGE is not pinned by its digest")
     need(re.search(r"^MM_VERSION=\d+\.\d+\.\d+(-\d+)?$", t, re.M), "MM_VERSION is not pinned")
     need(re.search(r"^TS_PY_SHA=" + SHA + "$", t, re.M), "TS_PY_SHA is not 64 hex")
     # A download that does not ask curl to fail on an HTTP error saves the error page as the file;
@@ -738,9 +1118,10 @@ def p1(src):
 
 @check("P2", "provision.sh installs the font packages and openssh, and lsof, on Linux and nothing else")
 def p2(src):
-    m = re.search(r'^LINUX_PACKAGES="([^"]*)"$', src(PROVISION), re.M)
-    need(m, "no LINUX_PACKAGES line")
-    need(m.group(1).split() == LINUX_PACKAGES, "LINUX_PACKAGES is %r" % (m.group(1),))
+    for var, want in (("LINUX_PACKAGES", LINUX_PACKAGES), ("R_SYSTEM_PACKAGES", R_SYSTEM), ("WEB_PACKAGES", WEB_PACKAGES)):
+        m = re.search(r'^%s="([^"]*)"$' % var, src(PROVISION), re.M)
+        need(m, "no %s line" % var)
+        need(m.group(1).split() == want, "%s is %r" % (var, m.group(1)))
 
 
 @check("P3", "run_suite.sh runs the suite and then the log check")
@@ -749,6 +1130,53 @@ def p3(src):
     a, b = t.find("tests/run_all.sh"), t.find("tests/ci/check_log.py")
     need(a >= 0, "run_suite.sh does not call tests/run_all.sh")
     need(b > a, "run_suite.sh does not call tests/ci/check_log.py after the suite")
+
+
+@check("P5", "provision.sh runs CRAN's R installer on macOS only on a runner, only when the pinned R is not there, "
+             "and only after its download is checked")
+def p5(src):
+    t = src(PROVISION)
+    m = re.search(r'^elif ! r_is "\$R_BIN/R"; then\n(.*?)^fi$', t, re.M | re.S)
+    need(m, "no `elif ! r_is \"$R_BIN/R\"; then` arm for macOS's R in " + PROVISION)
+    body = m.group(1)
+    guard = body.find('  if [ -n "$RUNNER" ]; then\n')
+    got = body.find('fetch "$R_URL" "$R_SHA" "$C/$RP"')
+    inst = body.find('sudo installer -pkg "$C/$RP" -target /')
+    other = body.find("  else\n    HAVE_R=\"\"")
+    need(guard >= 0, "the macOS R arm does not stop where this is no runner: a Mac's own R would be replaced")
+    need(0 <= guard < got < inst < other, "the macOS R arm does not check the runner, then fetch and check, then install, "
+         "and else leave the R part out")
+    need(re.search(r'^RUNNER=""\n\[ "\$\{GITHUB_ACTIONS:-\}" = true \] && RUNNER=1$', t, re.M),
+         "RUNNER is not set from GITHUB_ACTIONS=true alone")
+
+
+def runner_blocks(t):
+    """The line spans of provision.sh's `if [ -n "$RUNNER" ]; then` blocks (to the fi at that indent, else
+    included)."""
+    lines = t.split("\n")
+    spans = []
+    for i, l in enumerate(lines):
+        m = re.match(r'^(\s*)if \[ -n "\$RUNNER" \]; then$', l)
+        if not m:
+            continue
+        ind = m.group(1)
+        for j in range(i + 1, len(lines)):
+            if lines[j] == ind + "else":
+                spans.append((i, j))
+                break
+            if lines[j] == ind + "fi":
+                spans.append((i, j))
+                break
+    return lines, spans
+
+
+@check("P6", "provision.sh runs sudo (apt-get, sysctl, installer) inside an `if [ -n \"$RUNNER\" ]` block alone, before its else")
+def p6(src):
+    lines, spans = runner_blocks(src(PROVISION))
+    sudo = [i for i, l in enumerate(lines) if re.search(r"(^|\s)sudo\s", l) and not l.lstrip().startswith("#")]
+    need(sudo, "no sudo line in " + PROVISION)
+    for i in sudo:
+        need(any(a < i < b for a, b in spans), "line %d runs sudo outside a runner's block: %s" % (i + 1, lines[i].strip()))
 
 
 @check("P4", "provision.sh pins the tools env and links only node; run_suite.sh puts it before the kernel env")
@@ -817,9 +1245,11 @@ INSTALLERS = ("pip", "pip3", "pipx", "uv", "conda", "mamba", "micromamba", "apt"
 
 @check("D2", "the image installs none of the fonts, python3, tmux or Neovim, so the first run proves provisioning")
 def d2(src):
-    m = re.search(r'^LINUX_PACKAGES="([^"]*)"$', src(PROVISION), re.M)
-    need(m and m.group(1).split(), "no LINUX_PACKAGES in provision.sh")
-    exact = set(m.group(1).split())
+    exact = set()
+    for var in ("LINUX_PACKAGES", "R_SYSTEM_PACKAGES", "WEB_PACKAGES"):
+        m = re.search(r'^%s="([^"]*)"$' % var, src(PROVISION), re.M)
+        need(m and m.group(1).split(), "no %s in provision.sh" % var)
+        exact |= set(m.group(1).split())
     # tm[u]x: the character class keeps the isolation audit from reading the word as a program call
     tools = re.compile(r"python3|tm[u]x|neovim|nvim")
     installs = []
@@ -902,8 +1332,12 @@ BOX_DOCKER = r'''#!/bin/sh
 # here, in the container's working dir (-w, else the image's /home/runner), with
 # the container's paths under STUB_FS and /src as STUB_SRC, and with
 # STUB_EXEC_PATH as its PATH when that is set (the container's own tools).
+# info answers STUB_INFO (the engine's OperatingSystem) when it is set.
 { printf '%s\037' "$@"; printf '\036'; } >> "$STUB_LOG/docker.log"
 case "$1" in
+  info)
+    [ -n "${STUB_INFO:-}" ] || exit 1
+    echo "$STUB_INFO"; exit 0 ;;
   image)
     [ -n "${STUB_AFTER:-}" ] || exit 1
     echo "$STUB_AFTER"; exit 0 ;;
@@ -1771,6 +2205,44 @@ def d20(src):
              "%s: steps.log says %r" % (what, r.steps_log[-300:]))
         need(not step_calls(r) and not [c for c in calls(r, "exec") if c[1:2] == ["-i"]], "%s: something ran" % what)
 
+SANDBOX_OPTS = ["--security-opt", "seccomp=unconfined", "--security-opt", "systempaths=unconfined",
+                "--security-opt", "apparmor=unconfined"]
+
+
+@check("D21", "container.sh gives the container what WebKit's sandbox needs on Docker Desktop's VM only, "
+             "Docker's defaults on any other engine")
+def d21(src):
+    for info, want in (("Docker Desktop", True), ("Ubuntu 24.04.3 LTS", False), ("", False)):
+        what = "engine %r" % (info or "unknown")
+        r = box(src, ["L"], {"STUB_INFO": info} if info else None)
+        need(r.rc == 0, "%s: rc %d: %s" % (what, r.rc, r.out[-300:]))
+        need(calls(r, "info") == [["info", "--format", "{{.OperatingSystem}}"]], "%s: asks %r" % (what, calls(r, "info")))
+        run = calls(r, "run")
+        need(len(run) == 1, "%s: %d docker runs" % (what, len(run)))
+        got = [run[0][i + 1] for i, w in enumerate(run[0][:-1]) if w == "--security-opt"]
+        need(got == (SANDBOX_OPTS[1::2] if want else []), "%s: the run's security options are %r" % (what, got))
+        say = "gets what WebKit's sandbox needs" if want else "Docker's default security"
+        need(say in r.steps_log, "%s: steps.log does not say %r: %r" % (what, say, r.steps_log[:300]))
+
+
+@check("D22", "container.sh --part K/N gives every step JNV_SUITE_PART=K/N, as the workflow's job of part K gives its "
+              "steps; a part that is not K/N is refused before docker runs")
+def d22(src):
+    want = suite_job(src)["env"]["JNV_SUITE_PART"]
+    need(expand(want, part=2) == "2/%d" % parts_of(src), "the workflow gives part 2 %r" % (expand(want, part=2),))
+    r = box(src, ["L", "--part", "2/2"])
+    need(r.rc == 0, "rc %d: %s" % (r.rc, r.out[-300:]))
+    execs = step_calls(r)
+    need([c[-1] for c in execs] == r.steps, "ran %r, not %r" % ([c[-1] for c in execs], r.steps))
+    runner = {"CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_TEMP": "/home/runner/work/_temp"}
+    for c in execs:
+        need(env_of(c) == dict(runner, JNV_SUITE_PART="2/2"), "a step of part 2/2 runs with %r" % (env_of(c),))
+        need(c[-8:-1] == ["jnv-ci-L", "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"], "a step runs as %r" % (c[-8:-1],))
+    for bad in ("3/2", "0/2", "2"):
+        r = box(src, ["L", "--part", bad])
+        need(r.rc == 2 and not r.calls, "--part %s: rc %d, %d docker calls" % (bad, r.rc, len(r.calls)))
+
+
 # ── check_log.py ───────────────────────────────────────
 
 SECTIONS = ("cargo test", "backend integration", "lua e2e", "cell-ui spec", "frame layout",
@@ -1890,6 +2362,37 @@ def l10(src):
         expect_problem(src, log, 0, "section did not pass: " + gone)
 
 
+MAC_SKIP = "SKIP image_linux: no docker"
+
+
+def expect_problem_on(src, text, system, fragment):
+    got = load_check_log(src).problems(text, 0, system)
+    need(any(fragment in g for g in got), "on %s, no problem naming %r in %r" % (system, fragment, got))
+
+
+@check("L13", "check_log: image_linux's no-docker SKIP passes on macOS alone, once, and is named as allowed")
+def l13(src):
+    mod = load_check_log(src)
+    log = green_log(skip=[MAC_SKIP])
+    got = mod.problems(log, 0, "Darwin")
+    need(got == [], "on macOS the allowed SKIP gives %r" % (got,))
+    seen = mod.allowed_seen(log, "Darwin")
+    need(len(seen) == 1 and seen[0][0] == MAC_SKIP and "macOS runners cannot run docker" in seen[0][1],
+         "the allowed SKIP is named as %r" % (seen,))
+    for system in ("Linux", "FreeBSD"):
+        expect_problem_on(src, log, system, "skipped: " + MAC_SKIP)
+    need(set(mod.ALLOWED) == {"Darwin"} and list(mod.ALLOWED["Darwin"]) == [MAC_SKIP],
+         "check_log allows %r, not that one line on macOS" % (mod.ALLOWED,))
+
+
+@check("L14", "check_log: on macOS every other SKIP still fails, image_linux's others and a second no-docker line too")
+def l14(src):
+    for line in ("SKIP image_linux: docker does not answer", MAC_SKIP + " here", "  SKIP image_linux: no Neovim 0.11.5",
+                 "SKIP frame_layout: no docker"):
+        expect_problem_on(src, green_log(skip=[line]), "Darwin", "skipped: " + line.strip())
+    expect_problem_on(src, green_log(skip=[MAC_SKIP, MAC_SKIP]), "Darwin", "skipped: " + MAC_SKIP)
+
+
 @check("L11", "run_all.sh names every section check_log requires")
 def l11(src):
     code = "\n".join(l for l in src("tests/run_all.sh").split("\n") if not l.lstrip().startswith("#"))
@@ -1905,13 +2408,200 @@ def l12(src):
     expect_clean(src, green_log(skip=quoted))
 
 
+# ── check_log.py on the logs of a suite in parts ───────
+
+# A made-up plan of a run in 2 parts (None: every part), with every REQUIRED section, in print order.
+PLAN = ((1, "cargo test"), (None, "cargo build"), (2, "backend integration"), (1, "lua e2e"), (2, "cell-ui spec"),
+        (1, "frame layout"), (2, "widget protocol"), (1, "widget_spec"), (2, "widget_e2e"), (1, "widget screen"),
+        (2, "styler screen"), (None, "no leftover processes"))
+
+
+def part_log(k, n=2, plan=PLAN, ran=None, skip=(), results=None):
+    """The log tests/run_all.sh leaves of part k of n whose plan is `plan`: green, each step and section of part k and
+    of every part run once (`ran`: (PASS or FAIL, name) in its place), its summary as tests/lib/suite/sections.sh
+    ends it (jnv_sec_plan_lines)."""
+    if ran is None:
+        ran = [("PASS", x) for p, x in plan if p is None or p == k]
+    passed = sum(1 for s, _ in ran if s == "PASS")
+    out = ["=" * 51, "  jupynvim: comprehensive test suite", "  parsers:  /site", "=" * 51]
+    for s, x in ran:
+        out += ["", ("✓ " if s == "PASS" else "✗ ") + x]
+    out += list(skip) + ["", "=" * 51]
+    out += [results or "  RESULTS: %d passed, %d failed" % (passed, len(ran) - passed)]
+    out += ["    PASS: " + x if s == "PASS" else "    FAIL: %s (rc=1)" % x for s, x in ran]
+    out += ["  PART %d/%d of the suite (JNV_SUITE_PART): where each of its %d steps and sections runs" % (k, n, len(plan))]
+    out += ["    in every part: " + x if p is None else "    in part %d/%d: %s" % (p, n, x) for p, x in plan]
+    return "\n".join(out + ["=" * 51, ""])
+
+
+def both(one=None, two=None, rc1=0, rc2=0):
+    return [("part1.log", one if one is not None else part_log(1), rc1),
+            ("part2.log", two if two is not None else part_log(2), rc2)]
+
+
+def run_found(src, logs, system="Linux"):
+    return load_check_log(src).run_problems(logs, system)
+
+
+def expect_run_problem(src, logs, fragment, system="Linux"):
+    got = run_found(src, logs, system)
+    need(any(fragment in g for g in got), "no problem naming %r in %r" % (fragment, got))
+
+
+def ran_of(k, drop=(), add=()):
+    """part k's own steps and sections of PLAN, but `drop`, and `add` after them, all passed"""
+    return [("PASS", x) for p, x in PLAN if (p is None or p == k) and x not in drop] + [("PASS", x) for x in add]
+
+
+def cli_dir(src, files, *args):
+    """check_log.py, as `src` gives it, --dir on a folder of `files` {relative path: text}; (rc, stdout)"""
+    d = tempfile.mkdtemp(prefix="ci-spec-parts-")
+    try:
+        put(os.path.join(d, "bin", "check_log.py"), src(CHECK_LOG), 0o644)
+        for rel, text in files.items():
+            put(os.path.join(d, "logs", rel), text, 0o644)
+        p = subprocess.run([sys.executable, "-I", os.path.join(d, "bin", "check_log.py")] + list(args)
+                           + ["--dir", os.path.join(d, "logs")], capture_output=True, text=True)
+        return p.returncode, p.stdout
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def cli_logs(src, texts_rcs, *args):
+    """check_log.py, as `src` gives it, LOG RC ... on the logs `texts_rcs` [(text, rc)]; (rc, stdout)"""
+    d = tempfile.mkdtemp(prefix="ci-spec-parts-")
+    try:
+        put(os.path.join(d, "check_log.py"), src(CHECK_LOG), 0o644)
+        words = []
+        for i, (text, rc) in enumerate(texts_rcs):
+            put(os.path.join(d, "suite-part%d.log" % (i + 1)), text, 0o644)
+            words += [os.path.join(d, "suite-part%d.log" % (i + 1)), str(rc)]
+        p = subprocess.run([sys.executable, "-I", os.path.join(d, "check_log.py")] + list(args) + words,
+                           capture_output=True, text=True)
+        return p.returncode, p.stdout
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("L15", "check_log: the logs of both parts of a green run pass as one run, as LOG RC pairs and with --dir, "
+              "and a part's log alone passes as that part")
+def l15(src):
+    got = run_found(src, both())
+    need(got == [], "two green parts give %r" % (got,))
+    got = run_found(src, list(reversed(both())))
+    need(got == [], "two green parts in the other order give %r" % (got,))
+    rc, out = cli_logs(src, [(part_log(1), 0), (part_log(2), 0)])
+    last = out.strip().split("\n")[-1]
+    need(rc == 0 and last.startswith("the suite ran whole in 2 parts: ") and "(part 1/2)" in last and "(part 2/2)" in last,
+         "two parts through the cli: rc %d, %r" % (rc, out))
+    rc, out = cli_dir(src, {"a/suite-part1.log": part_log(1), "a/suite-part1.rc": "0\n",
+                       "b/suite-part2.log": part_log(2), "b/suite-part2.rc": "0\n"})
+    need(rc == 0 and out.strip().split("\n")[-1].startswith("the suite ran whole in 2 parts: "),
+         "--dir on both parts: rc %d, %r" % (rc, out))
+    rc, out = cli_logs(src, [(part_log(2), 0)])
+    need(rc == 0 and out.strip().split("\n")[-1].startswith("part 2/2 of the suite ran whole: RESULTS: 7 passed, 0 failed"),
+         "part 2's log alone: rc %d, %r" % (rc, out))
+    rc, out = cli_dir(src, {"x.txt": "x\n"})
+    need(rc == 1 and out.startswith("FAIL no suite-partK.log"), "--dir with no part's log: rc %d, %r" % (rc, out))
+
+
+@check("L16", "check_log: a step or section of the plan that ran in no part, or in two, fails the run")
+def l16(src):
+    two = part_log(2, ran=ran_of(2, drop=("styler screen",)))
+    expect_run_problem(src, both(two=two), "styler screen is in part 2/2's plan and did not run")
+    expect_run_problem(src, both(two=two), "styler screen ran 0 times in the run, not 1")
+    one = part_log(1, ran=ran_of(1, add=("styler screen",)))
+    expect_run_problem(src, both(one=one), "styler screen ran in part 1/2 and the plan puts it in part 2/2")
+    expect_run_problem(src, both(one=one), "styler screen ran 2 times in the run, not 1")
+    one = part_log(1, ran=ran_of(1, add=("frame layout",)))
+    expect_run_problem(src, both(one=one), "frame layout ran 2 times in part 1/2")
+    one = part_log(1, ran=ran_of(1, drop=("cargo build",)))
+    expect_run_problem(src, both(one=one), "cargo build ran 1 times in the run, not 2 (every part)")
+    one = part_log(1, ran=ran_of(1, add=("new screen",)))
+    expect_run_problem(src, both(one=one), "new screen ran in part 1/2 and is in no part of the plan")
+
+
+@check("L17", "check_log: the parts give one plan of the whole suite, each step and section in it once")
+def l17(src):
+    short = tuple(e for e in PLAN if e[1] != "styler screen")
+    expect_run_problem(src, both(one=part_log(1, plan=short)), "the parts give 2 plans of the whole suite, not one")
+    doubled = PLAN + ((1, "frame layout"),)
+    expect_run_problem(src, both(one=part_log(1, plan=doubled), two=part_log(2, plan=doubled)),
+                       "frame layout is in the plan 2 times")
+    wrong = PLAN[:-1] + ((3, "no leftover processes"),)
+    expect_run_problem(src, both(one=part_log(1, plan=wrong)), "which is no part of 2")
+
+
+@check("L18", "check_log: every part 1 to N has one log, all of one run in N parts, each a part")
+def l18(src):
+    expect_run_problem(src, both()[:1], "part 2/2 has no log")
+    expect_run_problem(src, both()[:1] + both()[:1], "part 1/2 has 2 logs")
+    three = (1, "cargo test"), (None, "cargo build")
+    expect_run_problem(src, both()[:1] + [("p3.log", part_log(2, n=3, plan=three, ran=[("PASS", "cargo build")]), 0)],
+                       "the logs are parts of runs in 2 and 3 parts")
+    expect_run_problem(src, both()[:1] + [("whole.log", green_log(), 0)], "whole.log: no PART line")
+
+
+@check("L19", "check_log: each part's exit status, RESULTS line and summary; a status --dir does not find fails")
+def l19(src):
+    expect_run_problem(src, both(rc2=1), "part2.log: run_all.sh exited 1")
+    expect_run_problem(src, both(rc1=None), "part1.log: no exit status of run_all.sh was kept")
+    ran = ran_of(2, drop=("cell-ui spec",)) + [("FAIL", "cell-ui spec")]
+    expect_run_problem(src, both(two=part_log(2, ran=ran)), "part2.log: 1 sections failed")
+    two = part_log(2, results="  RESULTS: 9 passed, 0 failed")
+    expect_run_problem(src, both(two=two), "its summary lists 7 passed and 0 failed, its RESULTS line 9 and 0")
+    rc, out = cli_dir(src, {"suite-part1.log": part_log(1), "suite-part1.rc": "0\n", "suite-part2.log": part_log(2),
+                       "suite-part2.rc": "1\n"})
+    need(rc == 1 and "suite-part2.log: run_all.sh exited 1" in out, "--dir with part 2's status 1: rc %d, %r" % (rc, out))
+    rc, out = cli_dir(src, {"suite-part1.log": part_log(1), "suite-part1.rc": "0\n", "suite-part2.log": part_log(2)})
+    need(rc == 1 and "suite-part2.log: no exit status" in out, "--dir with no status of part 2: rc %d, %r" % (rc, out))
+
+
+@check("L20", "check_log: a REQUIRED section passes in one of the parts; one that passes in none fails the run")
+def l20(src):
+    plan = tuple(e for e in PLAN if e[1] != "widget screen")
+    expect_run_problem(src, both(one=part_log(1, plan=plan), two=part_log(2, plan=plan)),
+                       "section did not pass: widget screen")
+    ran = ran_of(2, drop=("widget_e2e",)) + [("FAIL", "widget_e2e")]
+    expect_run_problem(src, both(two=part_log(2, ran=ran)), "section did not pass: widget_e2e")
+    # a part alone is not held to the sections of the other part
+    rc, out = cli_logs(src, [(part_log(1), 0)])
+    need(rc == 0, "part 1 alone, without part 2's REQUIRED sections: rc %d, %r" % (rc, out))
+
+
+@check("L21", "check_log: the no-docker SKIP is allowed once in the whole run on macOS, in either part, and twice fails")
+def l21(src):
+    one = part_log(1, skip=[MAC_SKIP])
+    got = run_found(src, both(one=one), "Darwin")
+    need(got == [], "on macOS the allowed SKIP in part 1 gives %r" % (got,))
+    got = run_found(src, both(two=part_log(2, skip=[MAC_SKIP])), "Darwin")
+    need(got == [], "on macOS the allowed SKIP in part 2 gives %r" % (got,))
+    expect_run_problem(src, both(one=one, two=part_log(2, skip=[MAC_SKIP])), "skipped: " + MAC_SKIP, "Darwin")
+    expect_run_problem(src, both(one=one), "skipped: " + MAC_SKIP, "Linux")
+    rc, out = cli_logs(src, [(one, 0), (part_log(2), 0)], "--system", "Darwin")
+    need(rc == 0 and ("allowed on Darwin: " + MAC_SKIP) in out, "--system Darwin: rc %d, %r" % (rc, out))
+    rc, out = cli_logs(src, [(one, 0), (part_log(2), 0)], "--system", "Linux")
+    need(rc == 1, "--system Linux took the macOS SKIP: rc %d, %r" % (rc, out))
+
+
+@check("L22", "check_log: a part's log alone fails on its own rules, the plan against what it ran")
+def l22(src):
+    for text, frag in ((part_log(1, ran=ran_of(1, drop=("lua e2e",))), "lua e2e is in part 1/2's plan and did not run"),
+                       (part_log(1, ran=ran_of(1, add=("styler screen",))), "the plan puts it in part 2/2"),
+                       (part_log(1, skip=["SKIP frame_layout: no tmux"]), "skipped: SKIP frame_layout: no tmux"),
+                       (part_log(1).replace("  parsers:  /site", "  parsers:  none"), "no treesitter parsers")):
+        rc, out = cli_logs(src, [(text, 0)])
+        need(rc == 1 and frag in out, "part 1 alone with a fault: rc %d, %r (want %r)" % (rc, out, frag))
+
+
 # ── provision.sh against stubbed tools ─────────────────
 
 STUBS = {
     "uname": '#!/bin/sh\ncase "$1" in -m) echo "${STUB_ARCH:-x86_64}" ;; *) echo Linux ;; esac\n',
     "curl": '#!/bin/sh\necho "$*" >> "$STUB_LOG/curl.log"\nwhile [ $# -gt 0 ]; do\n'
             '  if [ "$1" = -o ]; then printf junk > "$2"; fi\n  shift\ndone\n',
-    "dpkg": '#!/bin/sh\nexit "${STUB_DPKG:-0}"\n',
+    # R's own package (r-<version>) answers STUB_DPKG_R, every other STUB_DPKG
+    "dpkg": '#!/bin/sh\ncase " $* " in *" r-"[0-9]*) exit "${STUB_DPKG_R:-0}" ;; esac\nexit "${STUB_DPKG:-0}"\n',
     "sudo": '#!/bin/sh\necho "$*" >> "$STUB_LOG/sudo.log"\n',
     "cargo": '#!/bin/sh\necho "cargo 1.99.0"\n',
 }
@@ -1948,6 +2638,13 @@ def shared_tools():
         # (make_gif.py, the GIF check, answers STUB_GIF; the import check STUB_PY)
         put(os.path.join(d, "fakes", "python"), '#!/bin/sh\ncase "$*" in *make_gif.py*) exit "${STUB_GIF:-0}" ;; esac\nexit "${STUB_PY:-0}"\n')
         put(os.path.join(d, "fakes", "nvim"), '#!/bin/sh\necho "NVIM v0.12.6"\n')
+        put(os.path.join(d, "fakes", "nvim-old"), '#!/bin/sh\necho "${STUB_NVIM_OLD:-NVIM v0.11.5}"\n')
+        put(os.path.join(d, "fakes", "julia"), '#!/bin/sh\necho "julia version $STUB_JULIA_V"\n')
+        put(os.path.join(d, "fakes", "uv"), '#!/bin/sh\necho "uv $STUB_UV_V (stub)"\n')
+        # docker with an image store of one: pull and image inspect, each logged
+        put(os.path.join(d, "dockerstub", "docker"),
+            '#!/bin/sh\necho "$*" >> "$STUB_LOG/docker.log"\n'
+            'case "$1 $2" in "image inspect") echo "${STUB_IMAGE_ARCH:-amd64}" ;; esac\nexit 0\n')
         put(os.path.join(d, "fakes", "node"), '#!/bin/sh\necho v26.10.0\nexit "${STUB_NODE:-0}"\n')
         put(os.path.join(d, "box", "docker"), BOX_DOCKER)
         put(os.path.join(d, "nogit", "git"), "#!/bin/sh\necho 'fatal: the stub git does not run' >&2\nexit 1\n")
@@ -1958,14 +2655,50 @@ def shared_tools():
         put(os.path.join(d, "slowgit", "git"),
             "#!/bin/sh\n[ \"$1\" != rev-parse ] || exit 0\necho $$ > \"$STUB_PIDFILE\"\nexec sleep 0.4\n")
         put(os.path.join(d, "box", "python3"), BOX_PYTHON3)
+        # the system's own commands provision.sh runs, linked one by one: a PATH of this and the stubs
+        # reaches no docker, sudo or apt of the machine the spec runs on (GitHub's Ubuntu image has
+        # /usr/bin/docker)
+        os.makedirs(os.path.join(d, "sysbin"))
+        for name in SYS_TOOLS:
+            real = shutil.which(name, path="/usr/bin:/bin")
+            if real:
+                os.symlink(real, os.path.join(d, "sysbin", name))
         SHARED.append(d)
     return SHARED[0]
 
 
-def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc=0):
-    """Run the real tests/ci/provision.sh with stubbed uname, curl, dpkg, sudo and cargo
-    on a fake cache dir; `ready` is the stamp to leave there (None: no stamp), written
-    with one newline after it, so more newlines in it can show whether it was written again."""
+# The commands of the system provision.sh and the stubs run (the rest are bash builtins, or
+# STUBS): provision() puts links to these alone on the PATH, never /usr/bin itself.
+SYS_TOOLS = ("bash", "sh", "cat", "cut", "chmod", "mkdir", "rm", "grep", "head", "dirname", "sha256sum",
+             "shasum", "perl", "env", "sleep", "tar", "gzip", "cp", "ln", "tr", "sed")
+
+# tests/lib/lsp/provision.sh in the tree provision() runs: it logs its argument, PATH and
+# UV_PYTHON_PREFERENCE, exits STUB_LSP when that is set, else leaves a ready stamp and the
+# versions file of a language servers' env made with STUB_LSP_JULIA and STUB_LSP_R.
+LSP_STUB = (
+    '#!/bin/sh\necho "$1|$PATH|${UV_PYTHON_PREFERENCE:-}|${JNV_PROV_ONLY:-}" >> "$STUB_LOG/lsp.log"\n'
+    '[ -z "${STUB_LSP:-}" ] || exit "$STUB_LSP"\nmkdir -p "$1"\n'
+    'printf "julia %s\\nR %s\\n" "$STUB_LSP_JULIA" "$STUB_LSP_R" > "$1/versions.txt"\necho stamp > "$1/ready"\n'
+)
+LSP_PROVISION = "tests/lib/lsp/provision.sh"
+# What provision.sh removes from the cache before it is saved (it holds nothing the suite reads).
+PRUNED = ("micromamba", "tools/lib/node_modules", "julia/share/doc", "julia/share/julia/test", "lsp/uv-cache",
+          "lsp/home", "lsp/cache", "lsp/tmp")
+
+
+def pinned(src, var):
+    """The value of the `VAR=value` line of provision.sh."""
+    m = re.search(r"^%s=(\S+)$" % var, src(PROVISION), re.M)
+    need(m, "no %s= line in %s" % (var, PROVISION))
+    return m.group(1)
+
+
+def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc=0, dpkg_r=0, docker=True,
+              lsp_rc=None, lsp_julia=None, nvim_old=None, runner=True):
+    """Run the real tests/ci/provision.sh with stubbed uname, curl, dpkg, sudo, cargo and docker
+    (left out with docker=False), and LSP_STUB for tests/lib/lsp/provision.sh, on a fake cache dir;
+    `ready` is the stamp to leave there (None: no stamp), written with one newline after it, so
+    more newlines in it can show whether it was written again. dpkg_r is what dpkg answers for R."""
     bash = shutil.which("bash")
     need(bash, "no bash")
     tmp = tempfile.mkdtemp(prefix="ci-spec-prov-")
@@ -1976,11 +2709,17 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc
         r.cache, logs = (os.path.join(tmp, d) for d in ("cache", "logs"))
         os.makedirs(logs)
         os.makedirs(os.path.join(r.cache, "tools", "bin"))
-        for fake, where in (("python", ("env", "bin")), ("nvim", ("nvim", "bin")),
-                            ("node", ("tools-bin",))):
+        for fake, where, name in (("python", ("env", "bin"), "python"), ("nvim", ("nvim", "bin"), "nvim"),
+                                  ("node", ("tools-bin",), "node"), ("nvim-old", ("nvim-0.11.5", "bin"), "nvim"),
+                                  ("julia", ("julia", "bin"), "julia"), ("uv", ("uv",), "uv")):
             os.makedirs(os.path.join(r.cache, *where), exist_ok=True)
-            os.symlink(os.path.join(tools, "fakes", fake), os.path.join(r.cache, *where, fake))
+            os.symlink(os.path.join(tools, "fakes", fake), os.path.join(r.cache, *where, name))
         put(os.path.join(r.cache, "env", "conda-meta", "tmux-3.5a-0.json"), "{}\n", 0o644)
+        # a language servers' env of an earlier run, which a rebuild removes
+        put(os.path.join(r.cache, "lsp", "earlier"), "x\n", 0o644)
+        # what the suite never reads, which goes before the cache is saved
+        for rel in PRUNED:
+            put(os.path.join(r.cache, rel, "x"), "x\n", 0o644)
         if ready is not None:
             put(os.path.join(r.cache, "ready"), ready + "\n", 0o644)
         # the script is run from a copy of the repo's two spec files, so the
@@ -1988,9 +2727,19 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc
         tree = os.path.join(tmp, "tree")
         put(os.path.join(tree, PROVISION), src(PROVISION), 0o644)
         put(os.path.join(tree, ENVIRONMENT), src(ENVIRONMENT), 0o644)
-        env = {"PATH": stubs + ":/usr/bin:/bin", "HOME": os.path.join(tmp, "home"), "JNV_CI_CACHE": r.cache,
-               "STUB_LOG": logs, "STUB_DPKG": str(dpkg), "STUB_PY": str(python_rc), "STUB_NODE": str(node_rc),
-               "STUB_GIF": str(gif_rc), "LC_ALL": "C"}
+        put(os.path.join(tree, LSP_PROVISION), LSP_STUB, 0o755)
+        path = stubs + (":" + os.path.join(tools, "dockerstub") if docker else "") + ":" + os.path.join(tools, "sysbin")
+        env = {"PATH": path, "HOME": os.path.join(tmp, "home"), "JNV_CI_CACHE": r.cache,
+               "STUB_LOG": logs, "STUB_DPKG": str(dpkg), "STUB_DPKG_R": str(dpkg_r), "STUB_PY": str(python_rc),
+               "STUB_NODE": str(node_rc), "STUB_GIF": str(gif_rc), "LC_ALL": "C",
+               "STUB_JULIA_V": pinned(src, "JULIA_VERSION"), "STUB_UV_V": pinned(src, "UV_VERSION"),
+               "STUB_LSP_JULIA": lsp_julia or pinned(src, "JULIA_VERSION"), "STUB_LSP_R": pinned(src, "R_VERSION")}
+        if lsp_rc is not None:
+            env["STUB_LSP"] = str(lsp_rc)
+        if runner:
+            env["GITHUB_ACTIONS"] = "true"
+        if nvim_old is not None:
+            env["STUB_NVIM_OLD"] = nvim_old
         if arch:
             env["STUB_ARCH"] = arch
         p = subprocess.run([bash, os.path.join(tree, PROVISION)], env=env, capture_output=True, text=True, timeout=60)
@@ -2003,13 +2752,19 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc
         r.env_left = os.path.exists(os.path.join(r.cache, "env"))
         r.tools_left = os.path.exists(os.path.join(r.cache, "tools"))
         r.tools_bin_left = os.path.exists(os.path.join(r.cache, "tools-bin"))
-        for name in ("curl", "sudo"):
+        r.lsp_left = os.path.exists(os.path.join(r.cache, "lsp"))
+        r.pruned_left = [rel for rel in PRUNED if os.path.exists(os.path.join(r.cache, rel))]
+        for name in ("curl", "sudo", "lsp", "docker"):
             path = os.path.join(logs, name + ".log")
             lines = []
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as f:
                     lines = f.read().split("\n")[:-1]
             setattr(r, name, lines)
+        # the lift of the user namespace limit depends on the machine the spec runs on, not on
+        # the stubs: it is kept apart (V14 checks it)
+        r.userns = [l for l in r.sudo if l == USERNS_LIFT]
+        r.sudo = [l for l in r.sudo if l != USERNS_LIFT]
         return r
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2027,6 +2782,21 @@ def v1(src):
     need(r.ready == stamp(src) and r.env_left and r.tools_left and r.tools_bin_left,
          "the reused env, tools env or stamp changed")
     need(r.ready_raw == stamp(src) + "\n", "the stamp was not written again once the checks passed: %r" % (r.ready_raw,))
+    # the language servers' env is made or checked by its own script, once, in the cache, with the
+    # pinned Julia, uv and R first on its PATH and uv's own Pythons only
+    need(len(r.lsp) == 1, "tests/lib/lsp/provision.sh ran %d times: %r" % (len(r.lsp), r.lsp))
+    arg, path, pref, only = r.lsp[0].split("|")
+    need(only == "", "a runner's language servers' env is made in part: JNV_PROV_ONLY=%r" % (only,))
+    c = r.cache
+    need(arg == c + "/lsp", "tests/lib/lsp/provision.sh made %r, not %s/lsp" % (arg, c))
+    need(path.split(":")[:4] == [c + "/julia/bin", c + "/uv", "/opt/R/" + pinned(src, "R_VERSION") + "/bin", c + "/env/bin"],
+         "its PATH starts %r" % (path.split(":")[:4],))
+    need(pref == "only-managed", "UV_PYTHON_PREFERENCE is %r, not only-managed" % (pref,))
+    need(r.pruned_left == [], "left in the cache to be saved: %r" % (r.pruned_left,))
+    need("provision: the oldest supported Neovim, NVIM v0.11.5" in r.out, "no Neovim 0.11.5 line in %r" % (r.out,))
+    need(r.docker == ["pull -q " + pinned(src, "LINUX_IMAGE"),
+                      "image inspect %s --format {{.Architecture}}" % pinned(src, "LINUX_IMAGE")],
+         "docker was asked %r" % (r.docker,))
 
 
 @check("V2", "provision.sh: another stamp rebuilds, a wrong download is refused and leaves nothing ready")
@@ -2038,6 +2808,7 @@ def v2(src):
     need(r.ready is None, "a ready stamp is left: %r" % (r.ready,))
     need(not r.env_left, "the old env is still there")
     need(not r.tools_left and not r.tools_bin_left, "the old tools env or tools-bin is still there")
+    need(not r.lsp_left, "the old language servers' env is still there (it was made with the old pins)")
 
 
 @check("V3", "provision.sh: missing system packages are installed through sudo apt-get")
@@ -2049,6 +2820,13 @@ def v3(src):
     inst = r.sudo[1].split()
     need("apt-get" in inst and "install" in inst, "second sudo call is %r" % (r.sudo[1],))
     need(inst[-len(LINUX_PACKAGES):] == LINUX_PACKAGES, "installs %r" % (inst,))
+    need(inst[-len(LINUX_PACKAGES) - len(R_SYSTEM):-len(LINUX_PACKAGES)] == R_SYSTEM,
+         "installs %r, not the libraries the language servers' R packages load (%s) before them" % (inst, " ".join(R_SYSTEM)))
+    k = len(LINUX_PACKAGES) + len(R_SYSTEM)
+    need(inst[-k - len(WEB_PACKAGES):-k] == WEB_PACKAGES,
+         "installs %r, not the web sections' packages (%s) before them" % (inst, " ".join(WEB_PACKAGES)))
+    need(not [w for w in inst if w.endswith(".deb")], "R is installed again though dpkg has it: %r" % (inst,))
+    need(r.curl == [], "curl was called: %r" % (r.curl,))
 
 
 @check("V4", "provision.sh: an unknown machine is refused")
@@ -2073,7 +2851,10 @@ def v6(src):
     need(len(writes) == 1, "%d writes of the ready stamp" % len(writes))
     for what in ('"$C/env/bin/python" -c', '"$C/nvim/bin/nvim" --version', "conda-meta/tmux-3.5a",
                  '"$C/tools-bin/node" --version',
-                 '"$C/env/bin/python" -I "$ROOT/tests/lib/outputs/make_gif.py" "$C/probe.gif"'):
+                 '"$C/env/bin/python" -I "$ROOT/tests/lib/outputs/make_gif.py" "$C/probe.gif"',
+                 '"$C/nvim-0.11.5/bin/nvim" --version', 'bash "$ROOT/tests/lib/lsp/provision.sh" "$C/lsp"',
+                 '"$C/lsp/versions.txt"', "S.available(vim.env.JNV_LSP)", '"$C/julia/bin/julia" --version',
+                 '"$C/uv/uv" --version', 'docker image inspect "$LINUX_IMAGE"'):
         at = t.find(what)
         need(at >= 0, "no check " + what)
         need(at < writes[0], "the ready stamp is written before the check " + what)
@@ -2096,6 +2877,85 @@ def v9(src):
     need(r.ready_raw == stamp(src) + "\n\n", "the stamp was written again: %r" % (r.ready_raw,))
 
 
+@check("V11", "provision.sh: an R that is not installed on Linux is fetched from the pinned deb, which is refused "
+              "when it is not the pinned file, and nothing is installed or marked ready")
+def v11(src):
+    r = provision(src, ready=stamp(src) + "\n", dpkg_r=1)
+    need(r.rc == 1 and "is not the pinned file" in r.err, "rc %d, stderr %r" % (r.rc, r.err))
+    want = "https://cdn.posit.co/r/ubuntu-2404/pkgs/r-%s_1_amd64.deb" % pinned(src, "R_VERSION")
+    need(len(r.curl) == 1 and r.curl[0].endswith(" " + want), "curl was asked %r, not for %s" % (r.curl, want))
+    need(r.sudo == [], "sudo was called: %r" % (r.sudo,))
+    need(r.lsp == [], "the language servers' env was made without its R")
+    need(r.ready_raw == stamp(src) + "\n\n", "the stamp was written again: %r" % (r.ready_raw,))
+
+
+@check("V12", "provision.sh with no docker on Linux says so and goes on; image_linux's SKIP is left to the log check")
+def v12(src):
+    sysbin = os.path.join(shared_tools(), "sysbin")
+    need(not os.path.exists(os.path.join(sysbin, "docker")) and not os.path.exists(os.path.join(shared_tools(), "stubs", "docker")),
+         "the stubbed PATH holds a docker")
+    r = provision(src, ready=stamp(src) + "\n", docker=False)
+    need(r.rc == 0, "rc %d, stderr %r" % (r.rc, r.err))
+    need("no docker here" in r.out, "nothing says there is no docker: %r" % (r.out,))
+    need(r.docker == [], "docker was asked %r" % (r.docker,))
+
+
+@check("V13", "provision.sh: a language servers' env that cannot be made, or was made with another Julia, fails "
+              "the step and leaves the stamp alone; so does a Neovim 0.11.5 that is not 0.11.5")
+def v13(src):
+    for what, kw, msg in (("its script fails", {"lsp_rc": 3}, ""),
+                          ("another Julia", {"lsp_julia": "1.11.0"}, "was not made with julia"),
+                          ("a Neovim 0.11.5 that is another", {"nvim_old": "NVIM v0.11.4"}, "not NVIM v0.11.5")):
+        r = provision(src, ready=stamp(src) + "\n", **kw)
+        need(r.rc != 0, "%s: rc 0" % what)
+        need(msg in r.err, "%s: stderr %r has no %r" % (what, r.err, msg))
+        need(r.ready_raw == stamp(src) + "\n\n", "%s: the stamp was written again: %r" % (what, r.ready_raw))
+
+
+def host_userns():
+    """The user namespace limit of the machine the spec runs on: its /proc value on Linux, 0 elsewhere."""
+    try:
+        with open(USERNS, encoding="utf-8") as f:
+            return f.read().strip() or "0"
+    except OSError:
+        return "0"
+
+
+@check("V14", "provision.sh on a Linux runner lifts the user namespace limit WebKit's sandbox needs when it is set, "
+              "once, leaves a machine without it alone, and never lifts it on a machine that is no runner")
+def v14(src):
+    r = provision(src, ready=stamp(src) + "\n")
+    need(r.rc == 0, "rc %d, stderr %r" % (r.rc, r.err))
+    want = [] if host_userns() == "0" else [USERNS_LIFT]
+    need(r.userns == want, "with %s at %s, sudo ran %r" % (USERNS, host_userns(), r.userns))
+    r = provision(src, ready=stamp(src) + "\n", runner=False)
+    need(r.rc == 0 and r.userns == [], "no runner: rc %d, sudo ran %r" % (r.rc, r.userns))
+    if host_userns() != "0":
+        need("WebKit's sandbox cannot start" in r.out, "no runner: the limit is not said: %r" % (r.out,))
+    t = src(PROVISION)
+    at = t.find('sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 \\\n        || { echo "provision: ')
+    need(at >= 0, "the lift does not fail the step when it cannot be made")
+    need(t.find('userns="$(cat %s 2>/dev/null || echo 0)"' % USERNS) >= 0 and t.find('    if [ "$userns" != 0 ]; then\n      sudo sysctl') >= 0,
+         "the lift is not made only when %s is set" % USERNS)
+
+
+@check("V16", "provision.sh on a machine that is no runner changes nothing of the system: no sudo, no R download, "
+              "the missing packages, R and user namespace limit said, the language servers' env made without its R part")
+def v16(src):
+    r = provision(src, ready=stamp(src) + "\n", dpkg=1, dpkg_r=1, runner=False)
+    need(r.rc == 0, "rc %d, stderr %r" % (r.rc, r.err))
+    need(r.sudo == [] and r.userns == [], "sudo was called: %r" % (r.sudo + r.userns,))
+    need(r.curl == [], "curl was called: %r" % (r.curl,))
+    need("R %s is not installed here" % pinned(src, "R_VERSION") in r.out, "nothing says R is missing: %r" % (r.out,))
+    need("not installed here: " + " ".join(WEB_PACKAGES + R_SYSTEM + LINUX_PACKAGES) in r.out,
+         "the missing packages are not named: %r" % (r.out,))
+    need(len(r.lsp) == 1 and r.lsp[0].split("|")[3] == "py julia plugins",
+         "the language servers' env was not made without its R part: %r" % (r.lsp,))
+    # and on macOS with no R in place, the same: said, nothing installed (the stub uname says Darwin)
+    t = src(PROVISION)
+    need('HAVE_R=""\n    echo "provision: R $R_VERSION is not in $R_BIN' in t, "macOS with no R does not say it and go on")
+
+
 @check("V10", "run_suite.sh: a red suite fails the step and the suite's stderr reaches the log")
 def v10(src):
     d = tempfile.mkdtemp(prefix="ci-spec-runsuite-")
@@ -2105,6 +2965,13 @@ def v10(src):
         with open(os.path.join(d, "green.log"), "w", encoding="utf-8") as f:
             f.write(green_log())
         env = dict(os.environ, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=os.path.join(d, "logs"))
+        # the R the language servers' env recorded (run_suite.sh puts its folder on a Linux PATH)
+        put(os.path.join(d, "cache", "lsp", "r", "R"), "/opt/R/9.9.9/bin/R\n", 0o644)
+        # xvfb-run, which a Linux run is started under (the first folder of the suite's PATH): it
+        # notes that it ran and runs its command as it is, its stderr its own (the real one sends
+        # the command's stderr to its stdout, which would hide a suite step that drops it)
+        put(os.path.join(d, "cache", "nvim", "bin", "xvfb-run"),
+            '#!/bin/sh\necho "$*" >> "$JNV_CI_LOGS/xvfb-run.log"\n[ "$1" != -a ] || shift\nexec "$@"\n')
 
         def run(tail):  # run_suite.sh against a run_all.sh that prints a green log, then does `tail`
             put(os.path.join(d, "tests", "run_all.sh"), '#!/bin/sh\ncat "$(dirname "$0")/../green.log"\n' + tail)
@@ -2120,17 +2987,72 @@ def v10(src):
         rc, out, log = run("echo '%s' >&2\nexit 0\n" % skip)
         need(skip in log, "the suite's stderr is not in suite.log: %r" % (log[-300:],))
         need(rc != 0, "a SKIP line on stderr: rc 0, the step is green: %s" % (out[-300:],))
+        # what the suite is given: the language servers' env, the oldest Neovim, the Julia (and on Linux the R)
+        rc, out, log = run('echo "given $JUPYNVIM_TEST_LSP_ENV|$JNV_NVIM_0115|$PATH"\nexit 0\n')
+        c = os.path.join(d, "cache")
+        given = re.search(r"^given (.*)$", log, re.M)
+        need(given, "the suite printed nothing of what it was given: %r" % (log[-300:],))
+        lsp, old, path = given.group(1).split("|", 2)
+        need(lsp == c + "/lsp" and old == c + "/nvim-0.11.5/bin", "the suite was given %r and %r" % (lsp, old))
+        parts = path.split(":")
+        need(c + "/julia/bin" in parts, "the suite's PATH has no %s/julia/bin: %s" % (c, path))
+        need((platform.system() == "Linux") == ("/opt/R/9.9.9/bin" in parts),
+             "on %s the suite's PATH %s the recorded R's folder: %s"
+             % (platform.system(), "lacks" if platform.system() == "Linux" else "has", path))
+        xvfb = slurp(os.path.join(d, "logs", "xvfb-run.log"))
+        need((platform.system() == "Linux") == xvfb.startswith("-a bash tests/run_all.sh"),
+             "on %s the suite %s under xvfb-run -a: %r" % (platform.system(),
+             "did not run" if platform.system() == "Linux" else "ran", xvfb))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("V15", "run_suite.sh with JNV_SUITE_PART=K/N: the suite gets the part, its log is suite-partK.log with run_all.sh's "
+              "status in suite-partK.rc, and the part's own check decides the step")
+def v15(src):
+    d = tempfile.mkdtemp(prefix="ci-spec-runsuite-")
+    try:
+        put(os.path.join(d, RUN_SUITE), src(RUN_SUITE))
+        put(os.path.join(d, CHECK_LOG), src(CHECK_LOG))
+        logs = os.path.join(d, "logs")
+        env = dict(os.environ, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=logs, JNV_SUITE_PART="2/2")
+        put(os.path.join(d, "cache", "lsp", "r", "R"), "/opt/R/9.9.9/bin/R\n", 0o644)
+        put(os.path.join(d, "cache", "nvim", "bin", "xvfb-run"), '#!/bin/sh\n[ "$1" != -a ] || shift\nexec "$@"\n')
+
+        def run(log, tail):  # run_suite.sh against a run_all.sh that prints `log` and the part it was given, then `tail`
+            with open(os.path.join(d, "part.log"), "w", encoding="utf-8") as f:
+                f.write(log)
+            put(os.path.join(d, "tests", "run_all.sh"),
+                '#!/bin/sh\ncat "$(dirname "$0")/../part.log"\necho "given ${JNV_SUITE_PART-none}"\n' + tail)
+            shutil.rmtree(logs, ignore_errors=True)
+            p = subprocess.run(["bash", RUN_SUITE], cwd=d, env=env, capture_output=True, text=True, timeout=20)
+            return p.returncode, p.stdout + p.stderr, sorted(os.listdir(logs)) if os.path.isdir(logs) else []
+
+        rc, out, files = run(part_log(2), "exit 0\n")
+        need(rc == 0 and out.strip().split("\n")[-1].startswith("part 2/2 of the suite ran whole: "),
+             "a green part 2: rc %d, %s" % (rc, out[-300:]))
+        need(files == ["suite-part2.log", "suite-part2.rc"], "the logs folder holds %r" % (files,))
+        need(slurp(os.path.join(logs, "suite-part2.rc")) == "0\n", "the status kept is %r"
+             % (slurp(os.path.join(logs, "suite-part2.rc")),))
+        need("given 2/2" in slurp(os.path.join(logs, "suite-part2.log")), "the suite was not given JNV_SUITE_PART=2/2")
+        rc, out, files = run(part_log(2), "exit 3\n")
+        need(rc != 0 and slurp(os.path.join(logs, "suite-part2.rc")) == "3\n",
+             "a part that exits 3: rc %d, kept %r" % (rc, slurp(os.path.join(logs, "suite-part2.rc"))))
+        rc, out, files = run(part_log(2, ran=ran_of(2, drop=("widget_e2e",))), "exit 0\n")
+        need(rc != 0 and "widget_e2e is in part 2/2's plan and did not run" in out,
+             "a part that left out a section of its own: rc %d, %s" % (rc, out[-300:]))
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
 # ── mutations ──────────────────────────────────────────
 
-HASH = "-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh') }}"
+HASH = "-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh', 'tests/lib/lsp/provision.sh', 'tests/fixtures/lsp/**') }}"
 MUTATIONS = (
     ("M1", "drop pull_request:", "W2", WORKFLOW, "  pull_request:\n", ""),
     ("M2", "push: gains branches: [main]", "W2", WORKFLOW, "  push:\n", "  push:\n    branches: [main]\n"),
-    ("M3", "drop macos-15", "W4", WORKFLOW, "os: [ubuntu-24.04, macos-15]", "os: [ubuntu-24.04]"),
+    ("M3", "drop macos-15", "W4", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2]\n",
+     "        os: [ubuntu-24.04]\n        part: [1, 2]\n"),
     ("M4", "continue-on-error: true on the suite step", "W6", WORKFLOW,
      "        run: bash tests/ci/run_suite.sh\n", "        run: bash tests/ci/run_suite.sh\n        continue-on-error: true\n"),
     ("M5", "|| true after the suite command", "W6", WORKFLOW,
@@ -2153,8 +3075,8 @@ MUTATIONS = (
      "    sudo DEBIAN_FRONTEND=noninteractive apt-get install", "    : DEBIAN_FRONTEND=noninteractive apt-get install"),
     ("M16", "the python check allowed to fail", "V5", PROVISION, "tqdm.__version__)'\n", "tqdm.__version__)' || true\n"),
     ("M17", "check_log.py no longer run after the suite", "P3", RUN_SUITE,
-     'python3 -I tests/ci/check_log.py "$L/suite.log" "$rc"', "true"),
-    ("M18", "SKIP lines no longer reported", ("L6", "L7"), CHECK_LOG, 'out.append("skipped: " + line.strip())', "pass"),
+     'python3 -I tests/ci/check_log.py "$LOG" "$rc"', "true"),
+    ("M18", "SKIP lines no longer reported", ("L6", "L7"), CHECK_LOG, 'out.append("skipped: " + line)', "pass"),
     ("M19", "the exit status ignored", "L3", CHECK_LOG, "    if rc != 0:\n", "    if False:\n"),
     ("M20", "widget_e2e no longer required", "L10", CHECK_LOG, '"widget_spec", "widget_e2e", ', '"widget_spec", '),
     ("M21", "the parsers text matched anywhere in the log", "L12", CHECK_LOG,
@@ -2193,7 +3115,7 @@ MUTATIONS = (
     ("M41", "the list read at newlines, not at NUL", "D12", TREE_FILES, "while IFS= read -r -d '' p; do", "while IFS= read -r p; do"),
     # The tools env: node, and the guard that every tool a test asks for is provided.
     ("M42", "tools-bin after env/bin on the suite's PATH", "P4", RUN_SUITE,
-     'export PATH="$C/nvim/bin:$C/tools-bin:$C/env/bin:$PATH"', 'export PATH="$C/nvim/bin:$C/env/bin:$C/tools-bin:$PATH"'),
+     'export PATH="$C/nvim/bin:$C/tools-bin:$C/env/bin:', 'export PATH="$C/nvim/bin:$C/env/bin:$C/tools-bin:'),
     ("M43", "fontconfig added to the kernel env", "E4", ENVIRONMENT, "  - fribidi=1.0.17\n", "  - fribidi=1.0.17\n  - fontconfig=2.15.0\n"),
     ("M44", "a test run asks for a tool CI does not provide", "E5", RUN_SUITE, "set -u\n", "set -u\ncommand -v frobnicate >/dev/null\n"),
     ("M45", "nodejs unpinned in TOOLS", "P4", PROVISION, 'TOOLS="nodejs=26.10.0"', 'TOOLS="nodejs"'),
@@ -2207,7 +3129,7 @@ MUTATIONS = (
     ("M50", "a Lua test asks for a tool with executable()", "E5", "tests/spec/install/install_spec.lua", "",
      'local x = vim.fn.executable("frobnicate")\n'),
     ("M51", "the tools env's own bin on the suite's PATH", "P4", RUN_SUITE,
-     'export PATH="$C/nvim/bin:$C/tools-bin:$C/env/bin:$PATH"', 'export PATH="$C/nvim/bin:$C/tools/bin:$C/tools-bin:$C/env/bin:$PATH"'),
+     'export PATH="$C/nvim/bin:$C/tools-bin:', 'export PATH="$C/nvim/bin:$C/tools/bin:$C/tools-bin:'),
     ("M52", "a second command linked into tools-bin", "P4", PROVISION,
      '  ln -s ../tools/bin/node "$C/tools-bin/"\n',
      '  ln -s ../tools/bin/node "$C/tools-bin/"\n  ln -sf ../tools/bin/fc-match "$C/tools-bin/"\n'),
@@ -2217,9 +3139,10 @@ MUTATIONS = (
      '  || { echo "provision: tests/lib/outputs/make_gif.py cannot write a GIF with the kernel env" >&2; exit 1; }\n', ""),
     ("M55", "timeout-minutes: 120", "W4", WORKFLOW, "timeout-minutes: 180", "timeout-minutes: 120"),
     ("M56", "the first arm64 run's cap back to 9000", "W4", SHOWCASE,
-     'run_container "$ARM" "$OUT/arm-1" 10800 ', 'run_container "$ARM" "$OUT/arm-1" 9000 '),
+     'run_container "$ARM" "$OUT/arm-1/part$k" 10800 ', 'run_container "$ARM" "$OUT/arm-1/part$k" 9000 '),
     # A retired runner label, in the workflow that runs the suite and in both places the release builds on macOS.
-    ("M57", "ci.yml's matrix back to macos-14", "W9", WORKFLOW, "os: [ubuntu-24.04, macos-15]", "os: [ubuntu-24.04, macos-14]"),
+    ("M57", "ci.yml's matrix back to macos-14", "W9", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2]\n",
+     "        os: [ubuntu-24.04, macos-14]\n        part: [1, 2]\n"),
     ("M58", "build-lib's arm64 macOS entry back to macos-14", "W9", RELEASE,
      "- os: macos-15\n            target: aarch64-apple-darwin\n            ext: dylib",
      "- os: macos-14\n            target: aarch64-apple-darwin\n            ext: dylib"),
@@ -2228,7 +3151,7 @@ MUTATIONS = (
      "- os: macos-14\n            target: x86_64-apple-darwin\n            ext: dylib"),
     # The suite step's own exit status and log, the downloads, and the showcase's images.
     ("M60", "the log check is given status 0, not the suite's", "V10", RUN_SUITE,
-     '"$L/suite.log" "$rc"', '"$L/suite.log" 0'),
+     '"$LOG" "$rc"', '"$LOG" 0'),
     ("M61", "the suite's stderr kept out of the log", "V10", RUN_SUITE,
      "bash tests/run_all.sh 2>&1 | tee", "bash tests/run_all.sh | tee"),
     ("M62", "curl without -f", "P1", PROVISION, "curl -fsSL", "curl -sSL"),
@@ -2261,6 +3184,89 @@ MUTATIONS = (
     ("M76", "bye leaves the list folder", "D5", CONTAINER, '  if [ -n "$LISTDIR" ]; then rm -rf "$LISTDIR"; fi\n', ""),
     ("M77", "the person's core.fsmonitor program run for git's list", "D15", TREE_FILES,
      '"$ROOT" -c core.fsmonitor=false ls-files', '"$ROOT" ls-files'),
+    # What the CI runners lack: the language servers' env, the oldest Neovim, image_linux's image,
+    # and the one SKIP the macOS job cannot help.
+    ("M79", "run_suite.sh no longer names the language servers' env", ("E5", "V10"), RUN_SUITE,
+     ' JUPYNVIM_TEST_LSP_ENV="$C/lsp"', ""),
+    ("M80", "run_suite.sh no longer names Neovim 0.11.5", ("E5", "V10"), RUN_SUITE,
+     'export JNV_NVIM_0115="$C/nvim-0.11.5/bin" ', "export "),
+    ("M81", "provision.sh pulls no image", ("E5", "V1"), PROVISION, 'docker pull -q "$LINUX_IMAGE" >/dev/null', "true"),
+    ("M82", "image_linux.sh asks for macOS's image by its tag alone", "E5", "tests/container/outputs/image_linux.sh",
+     "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc}", "debian:bookworm-slim}"),
+    ("M96", "image_linux.sh asks a Linux machine for an image provision.sh does not pull", "E5",
+     "tests/container/outputs/image_linux.sh",
+     "ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}",
+     "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc}"),
+    ("M83", "the pinned Julia off the suite's PATH", ("E5", "V10"), RUN_SUITE,
+     '$C/env/bin:$C/julia/bin:$R_DIR$PATH', '$C/env/bin:$R_DIR$PATH'),
+    ("M84", "check_log allows the no-docker SKIP on Linux too", ("L13", "E5"), CHECK_LOG,
+     '    "Darwin": {\n', '    "Linux": {"SKIP image_linux: no docker": "x"},\n    "Darwin": {\n'),
+    ("M85", "check_log allows the no-docker SKIP any number of times", "L14", CHECK_LOG,
+     "if line in allowed and line not in seen:", "if line in allowed:"),
+    ("M86", "the Neovim 0.11.5 download of Linux x86_64 unchecked", "P1", PROVISION,
+     "NV_OLD_SHA=b2f91117be5b5ea39edd7297156dc2a4a8df4add6c95a90809a8df19e7ab6f52", "NV_OLD_SHA="),
+    ("M87", "the language servers' env taken whatever Julia made it", "V13", PROVISION,
+     'grep -qx "$want" "$C/lsp/versions.txt"', "true"),
+    ("M88", "the cache key without the language servers' script", "W5", WORKFLOW, ", 'tests/lib/lsp/provision.sh'", ""),
+    ("M89", "a rebuild keeps the language servers' env of the old pins", "V2", PROVISION,
+     '"$C/uv" "$C/lsp" "$C/site"', '"$C/uv" "$C/site"'),
+    ("M90", "the libraries the language servers' R packages load left out", "V3", PROVISION,
+     '${r_deb:+"$r_deb"} $WEB_PACKAGES $R_SYSTEM_PACKAGES $LINUX_PACKAGES', '${r_deb:+"$r_deb"} $WEB_PACKAGES $LINUX_PACKAGES'),
+    ("M93", "the web sections' packages left out", "V3", PROVISION,
+     '${r_deb:+"$r_deb"} $WEB_PACKAGES $R_SYSTEM_PACKAGES', '${r_deb:+"$r_deb"} $R_SYSTEM_PACKAGES'),
+    ("M94", "xvfb out of the web sections' packages", ("P2", "V3"), PROVISION, ' xvfb xauth ', ' xauth '),
+    ("M95", "the user namespace limit lifted whatever it is", "V14", PROVISION,
+     '    if [ "$userns" != 0 ]; then\n      sudo sysctl', '    if true; then\n      sudo sysctl'),
+    ("M91", "a Mac's own R replaced", "P5", PROVISION,
+     '  # A Mac\'s own R is never replaced: only a runner gets CRAN\'s installer.\n  if [ -n "$RUNNER" ]; then\n',
+     '  # A Mac\'s own R is never replaced: only a runner gets CRAN\'s installer.\n  if true; then\n'),
+    ("M123", "the leftovers saved with the cache", "V1", PROVISION, '"$C/lsp/uv-cache" "$C/lsp/home" "$C/lsp/cache" "$C/lsp/tmp"',
+     '"$C/lsp/home" "$C/lsp/cache" "$C/lsp/tmp"'),
+    ("M121", "a developer's Linux machine gets apt-get installs and its R", ("V16", "P6"), PROVISION,
+     '  if [ -n "$RUNNER" ]; then\n    r_deb=""\n', '  if true; then\n    r_deb=""\n'),
+    ("M122", "RUNNER set on any machine", "V16", PROVISION, '[ "${GITHUB_ACTIONS:-}" = true ] && RUNNER=1\n', "RUNNER=1\n"),
+    ("M92", "R installed again though dpkg has it", "V3", PROVISION, '  dpkg -s "r-$R_VERSION" >/dev/null 2>&1 || r_missing=1\n',
+     '  r_missing=1\n'),
+    ("M97", "the sandbox's options on every engine", "D21", CONTAINER,
+     'if [ "$ENGINE" = "Docker Desktop" ]; then', 'if true; then'),
+    ("M98", "the sandbox's options on no engine", "D21", CONTAINER,
+     '"${SANDBOX[@]+"${SANDBOX[@]}"}" \\\n', '\\\n'),
+    # The suite in parts: the workflow's matrix and jobs, the split, the logs of the parts and their check.
+    ("M99", "the part's log uploaded only when it failed", "W5", WORKFLOW,
+     "        if: always()\n        uses: actions/upload-artifact@v7", "        if: failure()\n        uses: actions/upload-artifact@v7"),
+    ("M100", "the job whole skipped when a part is red", ("W6", "W10"), WORKFLOW, "    needs: suite\n    if: always()\n", "    needs: suite\n"),
+    ("M101", "the suite in one part", "W4", WORKFLOW, "        part: [1, 2]\n", "        part: [1]\n"),
+    ("M102", "each job told it is a part of 3", "W4", WORKFLOW, "JNV_SUITE_PART: ${{ matrix.part }}/2", "JNV_SUITE_PART: ${{ matrix.part }}/3"),
+    ("M103", "the job whole fetches the logs of a failed run", "W10", WORKFLOW,
+     "pattern: part-log-${{ matrix.os }}-*", "pattern: suite-logs-${{ matrix.os }}-*"),
+    ("M104", "the job whole on Linux alone", "W10", WORKFLOW,
+     "    if: always()\n    runs-on: ${{ matrix.os }}\n", "    if: always()\n    runs-on: ubuntu-24.04\n"),
+    ("M105", "the failed run's logs of both parts under one name", "W5", WORKFLOW,
+     "name: suite-logs-${{ matrix.os }}-part${{ matrix.part }}", "name: suite-logs-${{ matrix.os }}"),
+    ("M106", "a step left out of the split", "W11", RUN_ALL, 'jnv_sec_step "web timing" 515\n', ""),
+    ("M107", "the build in one part only", "W11", RUN_ALL, 'jnv_sec_step "cargo build" every\n', 'jnv_sec_step "cargo build" 60\n'),
+    ("M108", "the split puts each step and section in the last part", "W11", SECTIONS_LIB,
+     'if [ "${_JP_COST[$k]}" -lt "${_JP_COST[$best]}" ]; then best="$k"; fi', 'best="$k"'),
+    ("M109", "the showcase runs another number of parts", "W4", SHOWCASE, "\nPARTS=2\n", "\nPARTS=3\n"),
+    ("M110", "a part's log kept as suite.log", ("V15", "W10"), RUN_SUITE,
+     '[ -z "$PART" ] || LOG="$L/suite-part${PART%%/*}.log"\n', ""),
+    ("M111", "a part's status not kept", ("V15", "W10"), RUN_SUITE, '[ -z "$PART" ] || echo "$rc" > "${LOG%.log}.rc"\n', ""),
+    ("M112", "the steps of a part not told the part", "D22", CONTAINER,
+     '"${PART_ENV[@]+"${PART_ENV[@]}"}" "$C" bash', '"$C" bash'),
+    ("M113", "the whole run's count of each step and section dropped", "L16", CHECK_LOG,
+     "        if ran[name] != want:\n", "        if False:\n"),
+    ("M114", "a REQUIRED section that passed in no part", "L20", CHECK_LOG,
+     '            out.append("section did not pass: " + name)\n    return out\n', "            pass\n    return out\n"),
+    ("M115", "the allowed SKIP once in each part, not in the run", "L21", CHECK_LOG,
+     "    seen = set()\n    for text in texts:\n", "    for text in texts:\n        seen = set()\n"),
+    ("M116", "a part's exit status not read", "L19", CHECK_LOG, "        out += status_problems(text, rc)\n",
+     "        out += status_problems(text, 0)\n"),
+    ("M117", "the parts' plans not compared", "L17", CHECK_LOG, "    if len(plans) > 1:\n", "    if False:\n"),
+    ("M118", "a missing part not named", "L18", CHECK_LOG, '            out.append("part %d/%d has no log" % (k, n))\n',
+     "            pass\n"),
+    ("M119", "--dir takes every status as 0", "L19", CHECK_LOG, 'status_in(path[:-len(".log")] + ".rc")', "0"),
+    ("M120", "a part's own sections not held to its plan", ("L16", "L22"), CHECK_LOG,
+     "        if (p is None or p[0] == k) and ran[name] == 0:\n", "        if False:\n"),
 )
 
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs inside the container of tests/container/outputs/image_linux.sh (a Debian with no fontconfig of its own):
+# Runs inside the container of tests/container/outputs/image_linux.sh (a Debian or an Ubuntu with no fontconfig of its own):
 # the questions the image library asks fontconfig (`fc-match`), in four states of the machine, inside the real
 # Neovim for Linux with the real library. The programs are stand-ins that record what they were asked and with which
 # LD_LIBRARY_PATH, so what the library does is read from their records:

@@ -45,6 +45,48 @@
 #                              (processes and connection files);
 #                              exits with CMD's status
 #
+# A suite in parts (JNV_SUITE_PART=K/N, one CI job per part): every step and
+# section of the whole suite is in exactly one of the N parts, or in every
+# part, and a run of part K runs its own and every part's, nothing else.
+#
+#   jnv_sec_step NAME COST     a step the suite's own shell runs, outside the
+#                              table (tests/run_all.sh's audits, its cargo
+#                              test, build and web engine steps, its leftover
+#                              check), in print order with the table's lines:
+#                              COST is its whole seconds as the split weighs
+#                              them (base 10), or `every` for a step that
+#                              every part runs; a bad COST or no NAME exits 2
+#   jnv_sec_part               JNV_SUITE_PART checked (unset or empty: the
+#                              whole suite, nothing changes; else K/N with
+#                              1 <= K <= N <= 99, at most two digits each,
+#                              or exit 2 before anything runs), the split
+#                              into N parts made and the table cut to the
+#                              sections of part K, in print order. Sets
+#                              JNV_SEC_PART (K/N, or "") and JNV_SEC_PART_WHY
+#                              (what the header says of it)
+#   jnv_sec_on NAME            0 when the step NAME runs in this run: always
+#                              in the whole suite, else when it is in part K
+#                              or in every part; a NAME no jnv_sec_step gave
+#                              runs in every part (and the log check finds it
+#                              in no plan)
+#   jnv_sec_any NAME...        0 when one of the steps runs in this run
+#   jnv_sec_parts N            the split into N parts, one line per step and
+#                              section in print order: its part (1 to N, or
+#                              every), name and cost (- for every), tab
+#                              separated; exit 2 when N is not 1 to 99
+#   jnv_sec_plan_lines         in a run in parts, the lines the summary ends
+#                              with: "PART K/N ..." and, for every step and
+#                              section of the whole suite, "in part J/N: NAME"
+#                              or "in every part: NAME"; nothing otherwise
+#
+# The split (_jnv_sec_plan): the steps and sections that are not in every
+# part go, the costliest first (equal costs in print order), each to the
+# part whose cost so far is the smallest (the first of equal ones). It reads
+# only the costs and the order of the lines, so it is the same on every run
+# and every machine, and the parts' costs differ by at most the cost of one
+# step or section. A section is never split across parts: its blocks
+# (SHARDS) run in its part.
+#
 # A section whose check is a timing that other sections running at once can
 # spoil (the stream-measure screen's frame gaps) cannot always decide. Each
 # first run, with more than one section at a time, gets JNV_SECTION_QUIET=FILE
@@ -181,6 +223,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/proctree.sh"
 
 _JS_N=0          # sections
+_JE_N=0          # steps and sections, in print order (what the split of a suite in parts reads)
 _JJ_N=0          # runs (a split section has one per block)
 _JS_PRINTED=()   # by section: 1 once its output is being printed
 _JS_DIR=""       # where the runs' output and leftover records go
@@ -208,6 +251,151 @@ jnv_sec_add() {
   for w in "$@"; do q="$q $(printf '%q' "$w")"; done
   _JS_CMD[$i]="${q# }"
   _JS_N=$((i + 1))
+  _JE_NAME[$_JE_N]="${_JS_NAME[$i]}"
+  _JE_COST[$_JE_N]="${_JS_COST[$i]}"
+  _JE_SEC[$_JE_N]="$i"
+  _JE_N=$((_JE_N + 1))
+}
+
+jnv_sec_step() {
+  local e="$_JE_N"
+  [ -n "${1:-}" ] || { echo "jnv_sec_step: no name" >&2; exit 2; }
+  case "${2:-}" in
+    every) _JE_COST[$e]=every ;;
+    ''|*[!0-9]*) echo "jnv_sec_step $1: COST must be whole seconds or every, not '${2:-}'" >&2; exit 2 ;;
+    *) _JE_COST[$e]=$((10#$2)) ;;
+  esac
+  _JE_NAME[$e]="$1"
+  _JE_SEC[$e]=""
+  _JE_N=$((e + 1))
+}
+
+# _jnv_sec_plan N: the split into N parts (1 to 99): _JE_PART[e] is the part
+# of step or section e (0 for every part) and _JP_COST[k] the cost of part k
+_jnv_sec_plan() {
+  local n="$1" e k best c
+  k=1
+  while [ "$k" -le "$n" ]; do _JP_COST[$k]=0; k=$((k + 1)); done
+  e=0
+  while [ "$e" -lt "$_JE_N" ]; do
+    [ "${_JE_COST[$e]}" != every ] || _JE_PART[$e]=0
+    e=$((e + 1))
+  done
+  while read -r c e; do
+    [ -n "${e:-}" ] || continue
+    best=1
+    k=2
+    while [ "$k" -le "$n" ]; do
+      if [ "${_JP_COST[$k]}" -lt "${_JP_COST[$best]}" ]; then best="$k"; fi
+      k=$((k + 1))
+    done
+    _JE_PART[$e]="$best"
+    _JP_COST[$best]=$(( ${_JP_COST[$best]} + c ))
+  done <<EOF
+$(e=0; while [ "$e" -lt "$_JE_N" ]; do
+    [ "${_JE_COST[$e]}" = every ] || printf '%s %s\n' "${_JE_COST[$e]}" "$e"
+    e=$((e + 1))
+  done | LC_ALL=C sort -k1,1nr -k2,2n)
+EOF
+}
+
+# _jnv_sec_count N: _JP_N, a whole number from 1 to 99 (at most two digits),
+# or 0 when N is not one
+_jnv_sec_count() {
+  case "${1:-}" in
+    [0-9]|[0-9][0-9]) _JP_N=$((10#$1)) ;;
+    *) _JP_N=0 ;;
+  esac
+}
+
+jnv_sec_part() {
+  local v="${JNV_SUITE_PART:-}" k n e i j here=0 all=0
+  JNV_SEC_PART=""
+  JNV_SEC_PART_WHY=""
+  _JP_K=0
+  [ -n "$v" ] || return 0
+  case "$v" in
+    */*) _jnv_sec_count "${v%%/*}"; k="$_JP_N"; _jnv_sec_count "${v#*/}"; n="$_JP_N" ;;
+    *) k=0; n=0 ;;
+  esac
+  if [ "$k" -lt 1 ] || [ "$k" -gt "$n" ]; then
+    echo "run_all: JNV_SUITE_PART must be K/N, whole numbers with 1 <= K <= N <= 99, not '$v'" >&2
+    exit 2
+  fi
+  _jnv_sec_plan "$n"
+  _JP_K="$k"
+  JNV_SEC_PART="$k/$n"
+  # the table: the sections of part K, in print order (a line only ever moves down to a place before it)
+  e=0
+  j=0
+  while [ "$e" -lt "$_JE_N" ]; do
+    if [ "${_JE_PART[$e]}" = 0 ] || [ "${_JE_PART[$e]}" = "$k" ]; then here=$((here + 1)); fi
+    if [ "${_JE_COST[$e]}" != every ]; then all=$((all + ${_JE_COST[$e]})); fi
+    i="${_JE_SEC[$e]}"
+    if [ -n "$i" ] && [ "${_JE_PART[$e]}" = "$k" ]; then
+      _JS_GROUP[$j]="${_JS_GROUP[$i]}"
+      _JS_NAME[$j]="${_JS_NAME[$i]}"
+      _JS_COST[$j]="${_JS_COST[$i]}"
+      _JS_SHARDS[$j]="${_JS_SHARDS[$i]}"
+      _JS_CMD[$j]="${_JS_CMD[$i]}"
+      j=$((j + 1))
+    fi
+    e=$((e + 1))
+  done
+  _JS_N="$j"
+  JNV_SEC_PART_WHY="$here of the suite's $_JE_N steps and sections, cost $(( ${_JP_COST[$k]} )) of $all"
+}
+
+jnv_sec_on() {
+  local e=0
+  [ -n "${JNV_SEC_PART:-}" ] || return 0
+  while [ "$e" -lt "$_JE_N" ]; do
+    if [ -z "${_JE_SEC[$e]}" ] && [ "${_JE_NAME[$e]}" = "$1" ]; then
+      [ "${_JE_PART[$e]}" = 0 ] || [ "${_JE_PART[$e]}" = "$_JP_K" ]
+      return
+    fi
+    e=$((e + 1))
+  done
+  return 0
+}
+
+jnv_sec_any() {
+  local s
+  for s in "$@"; do
+    if jnv_sec_on "$s"; then return 0; fi
+  done
+  return 1
+}
+
+jnv_sec_parts() {
+  local e=0 p c
+  _jnv_sec_count "${1:-}"
+  if [ "$_JP_N" -lt 1 ]; then
+    echo "run_all: --parts N takes a whole number from 1 to 99, not '${1:-}'" >&2
+    exit 2
+  fi
+  _jnv_sec_plan "$_JP_N"
+  while [ "$e" -lt "$_JE_N" ]; do
+    p="${_JE_PART[$e]}"
+    c="${_JE_COST[$e]}"
+    if [ "$p" = 0 ]; then p=every; c=-; fi
+    printf '%s\t%s\t%s\n' "$p" "${_JE_NAME[$e]}" "$c"
+    e=$((e + 1))
+  done
+}
+
+jnv_sec_plan_lines() {
+  local e=0 n="${JNV_SEC_PART#*/}"
+  [ -n "${JNV_SEC_PART:-}" ] || return 0
+  echo "  PART $JNV_SEC_PART of the suite (JNV_SUITE_PART): where each of its $_JE_N steps and sections runs"
+  while [ "$e" -lt "$_JE_N" ]; do
+    if [ "${_JE_PART[$e]}" = 0 ]; then
+      echo "    in every part: ${_JE_NAME[$e]}"
+    else
+      echo "    in part ${_JE_PART[$e]}/$n: ${_JE_NAME[$e]}"
+    fi
+    e=$((e + 1))
+  done
 }
 
 jnv_sec_list() {
@@ -401,8 +589,9 @@ EOF
 # _jnv_sec_env: the env(1) words that start a run of its own for run $1
 _jnv_sec_env() {
   local j="$1"
+  # (a section's run is the same whatever part of the suite it is in: JNV_SUITE_PART is the suite's alone)
   _JS_ENV=(env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SHARD -u JNV_SECTION_QUIET -u JNV_STOP_TRACE
-           "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
+           -u JNV_SUITE_PART "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
            "JNV_EXIT_STATUS=$_JS_DIR/$j.rc")
   # (the variable only for a first run with others running; the second run and JNV_JOBS=1 decide)
   if [ "$JNV_SEC_JOBS" -gt 1 ] && [ "${_JJ_TRY[$j]:-0}" = 0 ]; then
@@ -419,7 +608,7 @@ _jnv_sec_env() {
 _jnv_sec_start_bg() {
   local j="$1" i="${_JJ_SEC[$1]}" out="${2:-$_JS_DIR/$1.out}"
   _jnv_sec_env "$j"
-  "${_JS_ENV[@]}" perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 126;
+  ${_JS_ENV[@]+"${_JS_ENV[@]}"} perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 126;
       $SIG{$_} = "DEFAULT" for qw(INT QUIT);
       $SIG{$_} = "IGNORE" for qw(TTOU TTIN);
       exec @ARGV or exit 127' "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}" \
@@ -533,7 +722,7 @@ jnv_sec_run() {
       i="${_JJ_SEC[$j]}"
       _jnv_sec_header "$i"
       _jnv_sec_env "$j"
-      "${_JS_ENV[@]}" "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
+      ${_JS_ENV[@]+"${_JS_ENV[@]}"} "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
       _JJ_RC[$j]=$?
       _JJ_STATE[$j]=2
       "$donefn" "${_JS_NAME[$i]}" "${_JJ_RC[$j]}"
@@ -1109,7 +1298,7 @@ _jnv_sec_said() {
   done
   # (one grep for every run; -a: a run whose output holds a NUL byte is still
   # text to this; -h: no file names, as with one file)
-  if [ "${#files[@]}" -gt 0 ]; then grep -a -h '^test env: ' "${files[@]}" >&2 || :; fi
+  if [ "${#files[@]}" -gt 0 ]; then grep -a -h '^test env: ' ${files[@]+"${files[@]}"} >&2 || :; fi
   return 0
 }
 

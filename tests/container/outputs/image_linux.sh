@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The image library on Linux, in a container: the questions it asks fontconfig (`fc-match`) when an SVG with text is
-# drawn, inside Neovim 0.11.5 for Linux arm64 with the library built for aarch64-unknown-linux-gnu (glibc 2.17):
+# drawn, inside Neovim 0.11.5 for Linux with the real library. On macOS that is Neovim for Linux arm64 and the library
+# cross-built for aarch64-unknown-linux-gnu (glibc 2.17); on a Linux machine (the CI's Ubuntu job) it is this machine's
+# own: its Neovim 0.11.5 and the library the suite built (cargo build --release), in an image of its processor:
 #   a  the machine has /usr/bin/fc-match and LD_LIBRARY_PATH is set: it is asked 7 times, never with the variable
 #      (an environment's own libfontconfig would answer otherwise)
 #   b  another fc-match is first on PATH beside it: that one is not asked at all
@@ -8,16 +10,22 @@
 #   d  there is none anywhere: nothing is asked and the drawing still comes (the fixed lists decide)
 #   e  no child process of the editor is left in any of the four
 # The programs in the container are stand-ins that record what they are asked (tests/lib/outputs/image_fc_ask.sh), so
-# no fontconfig is needed in the image. It runs `--network none --pull never` on a Debian image the host already has.
+# no fontconfig is needed in the image. It runs `--network none --pull never` on an image the host already has (Debian or Ubuntu, below).
 #
 # What it needs on the host, each found in $JNV_ENV or the folder env/ of a parent of this tree, else the case prints one
-# SKIP line and the section passes with it:
-#   docker, with the image debian:bookworm-slim (arm64);
-#   a Neovim 0.11.5 for Linux arm64 unpacked (JNV_NVIM_LINUX_ARM64 names its nvim-linux-arm64 folder, else
-#     env/nvim-linux-arm64-0.11.5/nvim-linux-arm64);
-#   the cross toolchain of the release build (RUSTUP_HOME with the aarch64-unknown-linux-gnu standard library, cargo-zigbuild
-#     and zig in a venv: JNV_RUSTUP_CROSS and JNV_ZIG_VENV, else env/rustup-cross and env/w2lib-zig-venv).
-# The library is built into core/target/linux-test (ignored by git, kept between runs).
+# SKIP line and the section passes with it (tests/ci/check_log.py fails a CI run on any SKIP line but the macOS job's
+# "no docker", which GitHub's macOS runners cannot help):
+#   docker, with the image IMAGE names by its digest (JNV_LINUX_IMAGE names another): on macOS debian:bookworm-slim for
+#     arm64 (the cross-built library needs glibc 2.17 alone); on Linux ubuntu:24.04 for this machine's processor, the
+#     release of the CI's runner, where the library the suite built there loads (it needs that glibc, 2.39, which
+#     bookworm's 2.36 is not); tests/ci/provision.sh pulls it on the CI's Linux job;
+#   on macOS, a Neovim 0.11.5 for Linux arm64 unpacked (JNV_NVIM_LINUX_ARM64 names its nvim-linux-arm64 folder, else
+#     env/nvim-linux-arm64-0.11.5/nvim-linux-arm64), and the cross toolchain of the release build (RUSTUP_HOME with the
+#     aarch64-unknown-linux-gnu standard library, cargo-zigbuild and zig in a venv: JNV_RUSTUP_CROSS and JNV_ZIG_VENV,
+#     else env/rustup-cross and env/w2lib-zig-venv); the library is built into core/target/linux-test (ignored by
+#     git, kept between runs);
+#   on Linux, a Neovim 0.11.5 (JNV_NVIM_0115 names the folder of its nvim, as for the screen tests) and
+#     core/target/release/libjupynvim.so.
 #
 #   bash tests/container/outputs/image_linux.sh
 set -u
@@ -42,33 +50,53 @@ env_dir() {
 
 command -v docker > /dev/null 2>&1 || skip "no docker"
 docker info > /dev/null 2>&1 || skip "docker does not answer"
-IMAGE="${JNV_LINUX_IMAGE:-debian:bookworm-slim}"
+if [ "$(uname -s)" = Linux ]; then
+  IMAGE="${JNV_LINUX_IMAGE:-ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}"
+else
+  IMAGE="${JNV_LINUX_IMAGE:-debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc}"
+fi
 docker image inspect "$IMAGE" > /dev/null 2>&1 || skip "the image $IMAGE is not on this machine (docker pull $IMAGE)"
-[ "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = arm64 ] || skip "the image $IMAGE is not arm64"
-NV="${JNV_NVIM_LINUX_ARM64:-$(env_dir nvim-linux-arm64-0.11.5/nvim-linux-arm64)}" || NV=""
-[ -n "$NV" ] && [ -x "$NV/bin/nvim" ] || skip "no Neovim 0.11.5 for Linux arm64 (JNV_NVIM_LINUX_ARM64)"
-RU="${JNV_RUSTUP_CROSS:-$(env_dir rustup-cross)}" || RU=""
-VENV="${JNV_ZIG_VENV:-$(env_dir w2lib-zig-venv)}" || VENV=""
-[ -n "$RU" ] && [ -n "$VENV" ] && [ -x "$VENV/bin/cargo-zigbuild" ] || skip "no cross toolchain (JNV_RUSTUP_CROSS, JNV_ZIG_VENV)"
+ARCH=arm64
+if [ "$(uname -s)" = Linux ]; then
+  case "$(uname -m)" in
+    x86_64) ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) skip "no image for $(uname -m)" ;;
+  esac
+fi
+[ "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = "$ARCH" ] || skip "the image $IMAGE is not $ARCH"
+if [ "$(uname -s)" = Linux ]; then
+  NV="${JNV_NVIM_0115:+${JNV_NVIM_0115%/*}}"
+  [ -n "$NV" ] && [ -x "$NV/bin/nvim" ] || skip "no Neovim 0.11.5 (JNV_NVIM_0115 names its folder)"
+  SO="$ROOT/core/target/release"
+  [ -f "$SO/libjupynvim.so" ] || skip "build core first (cargo build --release)"
+  echo "the library of this Linux machine: $SO/libjupynvim.so, Neovim 0.11.5 from $NV"
+else
+  NV="${JNV_NVIM_LINUX_ARM64:-$(env_dir nvim-linux-arm64-0.11.5/nvim-linux-arm64)}" || NV=""
+  [ -n "$NV" ] && [ -x "$NV/bin/nvim" ] || skip "no Neovim 0.11.5 for Linux arm64 (JNV_NVIM_LINUX_ARM64)"
+  RU="${JNV_RUSTUP_CROSS:-$(env_dir rustup-cross)}" || RU=""
+  VENV="${JNV_ZIG_VENV:-$(env_dir w2lib-zig-venv)}" || VENV=""
+  [ -n "$RU" ] && [ -n "$VENV" ] && [ -x "$VENV/bin/cargo-zigbuild" ] || skip "no cross toolchain (JNV_RUSTUP_CROSS, JNV_ZIG_VENV)"
 
-TARGET=aarch64-unknown-linux-gnu
-TG="$ROOT/core/target/linux-test"
-LOG="$TMPDIR/image_linux_build.log"
-echo "building libjupynvim for $TARGET (glibc 2.17) into core/target/linux-test"
-(
-  cd "$ROOT/core" || exit 2
-  env -u CC -u CXX -u LD -u LDFLAGS -u CFLAGS -u CPPFLAGS -u SDKROOT -u CONDA_BUILD_SYSROOT -u ZIG \
-    PATH="$VENV/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" RUSTUP_HOME="$RU" \
-    RUSTUP_TOOLCHAIN="${JNV_CROSS_TOOLCHAIN:-1.95.0-aarch64-apple-darwin}" CARGO_TARGET_DIR="$TG" \
-    perl -e 'alarm 3000; exec @ARGV' cargo zigbuild --release -p libjupynvim --target "$TARGET.2.17"
-) > "$LOG" 2>&1 || { tail -n 15 "$LOG" >&2; fail "the library did not build for $TARGET ($LOG)"; echo "image linux: $FAILS FAILED"; exit 1; }
-SO="$TG/$TARGET/release"
-[ -f "$SO/libjupynvim.so" ] || { fail "no libjupynvim.so in $SO"; echo "image linux: $FAILS FAILED"; exit 1; }
+  TARGET=aarch64-unknown-linux-gnu
+  TG="$ROOT/core/target/linux-test"
+  LOG="$TMPDIR/image_linux_build.log"
+  echo "building libjupynvim for $TARGET (glibc 2.17) into core/target/linux-test"
+  (
+    cd "$ROOT/core" || exit 2
+    env -u CC -u CXX -u LD -u LDFLAGS -u CFLAGS -u CPPFLAGS -u SDKROOT -u CONDA_BUILD_SYSROOT -u ZIG \
+      PATH="$VENV/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin" RUSTUP_HOME="$RU" \
+      RUSTUP_TOOLCHAIN="${JNV_CROSS_TOOLCHAIN:-1.95.0-aarch64-apple-darwin}" CARGO_TARGET_DIR="$TG" \
+      perl -e 'alarm 3000; exec @ARGV' cargo zigbuild --release -p libjupynvim --target "$TARGET.2.17"
+  ) > "$LOG" 2>&1 || { tail -n 15 "$LOG" >&2; fail "the library did not build for $TARGET ($LOG)"; echo "image linux: $FAILS FAILED"; exit 1; }
+  SO="$TG/$TARGET/release"
+  [ -f "$SO/libjupynvim.so" ] || { fail "no libjupynvim.so in $SO"; echo "image linux: $FAILS FAILED"; exit 1; }
+fi
 
 NAME="jnv-image-linux-$$"
 jnv_on_exit "docker rm -f $NAME > /dev/null 2>&1 || true"
 OUT="$TMPDIR/image_linux.out"
-perl -e 'alarm 240; exec @ARGV' docker run --rm --network none --pull never --memory 2g --platform linux/arm64 --name "$NAME" --tmpfs /jnvtmp:rw,exec -e TMPDIR=/jnvtmp \
+perl -e 'alarm 240; exec @ARGV' docker run --rm --network none --pull never --memory 2g --platform "linux/$ARCH" --name "$NAME" --tmpfs /jnvtmp:rw,exec -e TMPDIR=/jnvtmp \
   -v "$ROOT/lua:/r/lua:ro" -v "$ROOT/core/Cargo.toml:/r/core/Cargo.toml:ro" -v "$SO:/so:ro" -v "$ROOT/tests/lib/outputs:/l:ro" -v "$NV:/n:ro" \
   "$IMAGE" sh /l/image_fc_ask.sh > "$OUT" 2>&1
 rc=$?

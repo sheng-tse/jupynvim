@@ -9,6 +9,8 @@ bash tests/run_all.sh                  # the whole suite, several sections at a 
 JNV_JOBS=4 bash tests/run_all.sh       # 4 sections at a time
 JNV_JOBS=1 bash tests/run_all.sh       # one section after another, each one's output as it comes
 bash tests/run_all.sh --list           # the sections after the build, one line each
+JNV_SUITE_PART=1/2 bash tests/run_all.sh   # part 1 of the suite in 2 parts (a CI job each)
+bash tests/run_all.sh --parts 2        # where each step and section runs when the suite is in 2 parts
 bash tests/run_all.sh --section NAME   # one of them, in a run of its own
 bash tests/run_concurrent.sh [N]       # the whole suite in N copies of the tree at once (default 2)
 ```
@@ -16,6 +18,8 @@ bash tests/run_concurrent.sh [N]       # the whole suite in N copies of the tree
 The suite first runs the static audits, `cargo test` and `cargo build --release` in its own shell. Every section after that, up to the last one (the check for leftover processes), is a run of its own, `bash tests/run_all.sh --section NAME`, and several run at once: `JNV_JOBS` of them, or by default 1 per CPU, at most 16. The CPUs are those the machine has, or fewer when a cgroup CPU quota allows fewer, as in a container. The header line `jobs:` says how many run at a time and why. `JNV_JOBS` must be a whole number of 1 or more; any other value stops the suite with status 2 before its first section.
 
 Each section's output is printed whole, in the order of the table in `run_all.sh`, as soon as it and every section before it are done, so a long section shows nothing until its turn. The summary and the exit status are those of a run of one section after another: the exit status is 0 only when every section passes. With more than one section at a time, a screen test whose cases go through `run_cases` (the undo and boundary screens, for example) is split into blocks of cases, each a run of its own. A section whose timing check other sections running at once can spoil (the stream-measure screen) may run once more alone at the end; its block then shows the line `run_all: NAME is run again alone: <why>`. `JNV_JOBS=1` runs the sections one after another in print order, splits no screen test and runs none again.
+
+CI runs the suite in two parts, a job each, side by side (`.github/workflows/ci.yml`). `JNV_SUITE_PART=K/N` runs part K of N: every step of the suite's own shell (the audits, `cargo test`, the web engine steps) and every section of the table is in exactly one part, split by their costs so the parts cost about the same and the split is the same on every run and machine; the build and the leftover check are in every part. A part's RESULTS line counts its own steps and sections, and its summary ends with a `PART K/N` line and the part of every step and section of the whole suite, which `tests/ci/check_log.py` reads to check the parts' logs as one run. Unset or empty, it is the whole suite; anything but K/N with 1 <= K <= N <= 99 stops the suite with status 2. `--parts N` prints the split (part or `every`, name, cost); `--list` with `JNV_SUITE_PART` set prints that part's sections. A new step of the suite's own shell is a `jnv_sec_step` line in `run_all.sh` and its code in an `if jnv_sec_on "NAME"` block (`tests/spec/suite/sections_spec.sh` B14 holds both).
 
 `--list` prints one line per section: its group, name, cost, shards and command, tab separated. `--section NAME` runs that section in a run of its own, the way the suite runs it, then the run's leftover check; it exits with the section's status, or with 1 when the section passed and the leftover check did not. It needs the binary the suite builds (`cd core && cargo build --release`), and a section that runs `python` (the backend integration, for one) needs the conda env `jupynvim` active, which the suite activates itself after the build:
 
@@ -43,7 +47,7 @@ bash -c 'source tests/lib/suite/test_env.sh; nvim --headless -u NONE -c "luafile
 
 | folder | holds |
 |---|---|
-| `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `module_names_audit.py`, `image_docs_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
+| `audit/` | static checks of the tree: `isolation_audit.py`, `layout_audit.py`, `module_names_audit.py`, `image_docs_audit.py`, `shell_portability_audit.py`, `audit_rules_spec.sh`, `gitignore_spec.sh` |
 | `spec/<area>/` | headless specs: `*_spec.lua` in headless Neovim, `*_spec.py`, `*_spec.sh` without tmux, and suite runners that `run_all.sh` runs as sections, such as `web_engines.sh` |
 | `screen/<area>/` | real-screen tests through a private tmux server: `*_screen.sh`, `frame_layout.sh` |
 | `e2e/` | end-to-end drivers of the real backend and kernel: `*_e2e.lua`, `backend_integration.py`, `widget_protocol.py`, `stream_batches.py`, `kernel_stall.py`, `connfiles_spec.py`, `reserved_execute_e2e.py`, `isolation_spec.py` |
@@ -222,4 +226,12 @@ python3 -I tests/audit/module_names_audit.py
 
 ```bash
 python3 -I tests/audit/image_docs_audit.py
+```
+
+## The shell portability audit
+
+`tests/audit/shell_portability_audit.py` runs as the suite's `shell portability audit` section. The suite also runs where `/bin/bash` is bash 3.2 (macOS, and the GitHub runner, which starts every section with it) and where `/bin/sh` is dash (Debian, Ubuntu), and a script a newer bash reads fine can stop there before its first case. S1: every shell script git lists (`*.sh`, `*.bash`, or a file with a `sh` or `bash` `#!` line) parses (`-n`) with `/bin/bash` when that is a bash before 4, and a script whose `#!` line names `sh` also parses with dash; a shell the machine lacks is skipped with a note. bash 3.2 reads the quotes of a here-document inside `$(...)`, so one apostrophe in such a body leaves the whole script unparsed: send the program's output to a file instead. S2: under `set -u` a bash before 4.4 calls an empty array unbound, so `"${a[@]}"` and `"${a[*]}"` stop the script. No script has a plain `${a[@]}` or `${a[*]}` anywhere but in a whole-line comment: write `${a[@]+"${a[@]}"}` (a `"${a[*]}"` of its own becomes `"${a[*]+"${a[*]}"}"`), which is the same expansion for an array with elements and gives what bash 4.4 gives for an empty one. Counts (`${#a[@]}`), elements (`${a[i]}`) and the other forms (`${a[@]:1}`, `${!a[@]}`) are fine. The rule has no exceptions and reads no flow, so it never has to guess whether an array can be empty. It runs its rules on a made-up tree first (`--self-test` stops there):
+
+```bash
+python3 -I tests/audit/shell_portability_audit.py
 ```

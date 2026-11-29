@@ -178,8 +178,11 @@ LanguageServer.runserver(stdin, stdout, %s, nothing, %q)
     return {
       cmd = { r_exe(dir) or "R", "--no-echo", "-e", "languageserver::run()" },
       cmd_env = { PATH = path,
-                  -- the library whose languageserver the server runs: 0.3.20 (lib) or 0.3.18 (lib-0.3.18)
-                  R_LIBS_USER = dir .. (name == "r_language_server" and "/r/lib" or "/r/lib-0.3.18"),
+                  -- the library whose languageserver the server runs: 0.3.20 (lib) or 0.3.18 (lib-0.3.18,
+                  -- which holds that package alone: what it imports comes from lib, as at its install,
+                  -- not from whatever R's own library has)
+                  R_LIBS_USER = name == "r_language_server" and (dir .. "/r/lib")
+                    or (dir .. "/r/lib-0.3.18:" .. dir .. "/r/lib"),
                   -- MATRIX_INJECT=1: the positive control, the kernel's library handed to the server
                   R_LIBS = vim.env.MATRIX_INJECT == "1" and (dir .. "/r/kernel-lib") or "" },
       filetypes = { "r", "rmd", "quarto" },

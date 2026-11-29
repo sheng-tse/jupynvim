@@ -17,7 +17,7 @@
 #   DIR/julia         depot, ls (LanguageServer.jl), kernelproj (the kernel's
 #                     project, which develops the JnvKernelOnly fixture) and
 #                     symstore (a seeded SymbolServer store)
-#   DIR/r             lib (languageserver) and kernel-lib (the jnvkernelonly
+#   DIR/r             lib (languageserver, styler) and kernel-lib (the jnvkernelonly
 #                     fixture, which only the kernel's library holds), and
 #                     R (the path of the R the packages were built for), and
 #                     lib-0.3.18 (languageserver 0.3.18, the release that
@@ -26,8 +26,7 @@
 #                     libraries)
 #   DIR/plugins       the editor plugins that format a notebook's code on save or make the folder of a
 #                     file on save, each at a pinned commit (formatter.nvim, neoformat, ale, lazy.nvim,
-#                     vim-mkdir, conform.nvim); the formatters they run are DIR/py/bin/black and R's styler (the
-#                     system library)
+#                     vim-mkdir, conform.nvim); the formatters they run are DIR/py/bin/black and DIR/r/lib's styler
 #   DIR/versions.txt  every tool and package version
 #   DIR/ready         the sha256 of this script and the fixtures; a rerun with
 #                     the same stamp does nothing
@@ -64,8 +63,11 @@ PIN_IPYKERNEL=7.4.0
 # LinearAlgebra in SymbolServer.LoadingBay).
 PIN_JL_LS=6.0.1
 PIN_JL_WORKSPACES=13.5.0
-# Linux only: the Posit Package Manager snapshot (a date) the R packages come from.
-PPM_DATE=2026-11-01
+# The R languageserver of the matrix, and the Posit Package Manager snapshot (a date) the R
+# packages come from on both systems (it keeps CRAN's macOS builds of each day too): the last
+# one whose languageserver is 0.3.20, which imports lintr and styler (0.3.21 suggests them).
+PIN_R_LS=0.3.20
+PPM_DATE=2026-10-29
 # languageserver 0.3.18 from the CRAN archive (a source package: it is compiled), checked
 # against this sha256 before it is installed
 PIN_R_LS_OLD=0.3.18
@@ -168,19 +170,34 @@ prov_r() {
   mkdir -p "$DIR/r/lib" "$DIR/r/kernel-lib"
   local repo type
   if [ "$(uname -s)" = Darwin ]; then
-    repo="https://cloud.r-project.org"; type=binary
+    repo="https://packagemanager.posit.co/cran/$PPM_DATE"; type=binary
   else
     local codename
     codename=$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-jammy}")
-    repo="https://packagemanager.posit.co/cran/__linux__/$codename/$PPM_DATE"; type=binary
+    # R on Linux has no binary type (install.packages stops at once with it): the Posit
+    # Package Manager answers a source request in R's own user agent with its build for
+    # this release
+    repo="https://packagemanager.posit.co/cran/__linux__/$codename/$PPM_DATE"; type=source
   fi
-  # a rerun after a failed run keeps what is installed
-  if [ ! -d "$DIR/r/lib/languageserver" ]; then
+  # a rerun after a failed run keeps what is installed, when it is the pinned release
+  if [ ! -d "$DIR/r/lib/languageserver" ] \
+    || [ "$(grep '^Version:' "$DIR/r/lib/languageserver/DESCRIPTION" | cut -d' ' -f2)" != "$PIN_R_LS" ]; then
     run Rscript --no-save --no-restore -e '
       args <- commandArgs(TRUE)
       options(repos = c(CRAN = args[1]), pkgType = args[2], Ncpus = 2L)
       install.packages("languageserver", lib = args[3])
-      stopifnot(requireNamespace("languageserver", lib.loc = args[3], quietly = TRUE))
+      stopifnot(requireNamespace("languageserver", lib.loc = args[3], quietly = TRUE),
+                as.character(packageVersion("languageserver", lib.loc = args[3])) == args[4])
+    ' "$repo" "$type" "$DIR/r/lib" "$PIN_R_LS"
+  fi
+  # styler, the R formatter of tests/spec/lsp/save_plugins_spec.lua's R case, from the same snapshot, into lib whatever R's
+  # own library holds (install.packages leaves out of lib what R's own library has, languageserver's imports too)
+  if [ ! -d "$DIR/r/lib/styler" ]; then
+    run Rscript --no-save --no-restore -e '
+      args <- commandArgs(TRUE)
+      options(repos = c(CRAN = args[1]), pkgType = args[2], Ncpus = 2L)
+      install.packages("styler", lib = args[3])
+      stopifnot(requireNamespace("styler", lib.loc = args[3], quietly = TRUE))
     ' "$repo" "$type" "$DIR/r/lib"
   fi
   # the R the packages were built for: the R server and the R kernels of the tests run this one, whatever R a later PATH
@@ -265,6 +282,7 @@ for m in re.finditer(r"\[\[deps\.(\w+)\]\]\n(?:.*\n)*?version = \"([^\"]+)\"", t
   command -v R >/dev/null && echo "R $(R --version | head -1 | cut -d' ' -f3)"
   [ -d "$DIR/r/lib/languageserver" ] && Rscript --no-save -e 'cat(sprintf("r-pkg languageserver %s\n", as.character(packageVersion("languageserver", lib.loc = commandArgs(TRUE)[1]))))' "$DIR/r/lib" 2>/dev/null || true
   [ -d "$DIR/r/lib-0.3.18/languageserver" ] && echo "r-pkg languageserver-0.3.18 $(grep '^Version:' "$DIR/r/lib-0.3.18/languageserver/DESCRIPTION" | cut -d' ' -f2)"
+  [ -d "$DIR/r/lib/styler" ] && echo "r-pkg styler $(grep '^Version:' "$DIR/r/lib/styler/DESCRIPTION" | cut -d' ' -f2)"
   while read -r name url sha; do
     if [ -n "$name" ] && [ -d "$DIR/plugins/$name/.git" ]; then echo "plugin $name $(git -C "$DIR/plugins/$name" rev-parse HEAD)"; fi
   done <<< "$PLUGIN_PINS"

@@ -2,22 +2,30 @@
 # Every comparison the CI workflow promises, in one run, without GitHub:
 #
 #   bash tests/ci/showcase.sh OUT
+#   bash tests/ci/showcase.sh --selftest OUT    (0) alone: no docker, minutes
 #
 # OUT is a new folder for the logs (steps.log and jupynvim-ci-logs/ of each
 # container run, and numbers.txt with the times and result lines). Needs docker
 # and python3, and takes as long as two whole suites. Not part of run_all.sh.
 #
+# The workflow runs the suite in PARTS parts, a job each (JNV_SUITE_PART), so a
+# pass below is one container run for each part (container.sh --part K/N, each
+# a job's steps, each capped at the workflow's timeout-minutes) and the check
+# of their logs as one run, as the workflow's job whole checks them.
+#
 #   (0) the log checks below catch what they claim (made-up logs, one fault each)
 #   (a) actionlint 1.7.12 finds nothing in either workflow
 #   (b) tests/spec/ci/ci_spec.py passes every time it runs, the fastest of up to three
 #       runs in under 3 s
-#   (c) the suite whole in a clean arm64 container: the kernel environment is
-#       made, ipywidgets 8.1.8 and tqdm 4.70.0 are in it, the tools env has
-#       node v26.10.0, the widget, math grammar, stream and ansi sections
-#       pass, and there is no SKIP line at all
-#   (d) the same container image run again with no network: the environment is
-#       reused and nothing is downloaded, the provision step takes under 10 s,
-#       the suite is whole again
+#   (c) the suite whole in clean arm64 containers, one for each part: the
+#       kernel environment is made, ipywidgets 8.1.8 and tqdm 4.70.0 are in it,
+#       the tools env has node v26.10.0, every part is green, the widget, math
+#       grammar, stream and ansi sections pass in one of them, there is no SKIP
+#       line at all, and tests/ci/check_log.py --dir finds the parts' logs one
+#       whole run (every step and section ran exactly once)
+#   (d) the same container image run again with no network for each part: the
+#       environment is reused and nothing is downloaded, the provision step
+#       takes under 10 s, the suite is whole again
 #   (e) the same on amd64 (the runner's architecture), provisioning only
 #   (f) the volumes and images these runs made are removed
 #
@@ -32,7 +40,9 @@
 # FAILED (exit 1).
 set -u
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)"
-[ "$#" -eq 1 ] || { echo "usage: bash tests/ci/showcase.sh OUT" >&2; exit 2; }
+SELFTEST=""
+if [ "$#" -eq 2 ] && [ "$1" = --selftest ]; then SELFTEST=1; shift; fi
+[ "$#" -eq 1 ] || { echo "usage: bash tests/ci/showcase.sh [--selftest] OUT" >&2; exit 2; }
 if ! mkdir -p "$1" || ! OUT="$(CDPATH='' cd "$1" && pwd -P)"; then
   echo "showcase.sh: cannot make $1" >&2
   exit 1
@@ -47,9 +57,11 @@ note() { echo "$*" | tee -a "$OUT/numbers.txt"; }
 
 PROVISION_MAX=10
 SPEC_MAX_MS=3000
-CACHE_MAX_KB=1572864
+CACHE_MAX_KB=3670016
 ARM=w1ci-arm
 AMD=w1ci-amd
+# the parts the workflow runs the suite in (its matrix's part list, 1 to PARTS; tests/spec/ci/ci_spec.py W4)
+PARTS=2
 
 has() { grep -q -F -- "$2" "$1"; }
 
@@ -176,7 +188,13 @@ SKIP_LINE='^[[:space:]]*SKIP([^[:alnum:]_]|$)'
 WIDGETS_LINE='^provision: python [^ ]+ ipykernel [^ ]+ jupyter_client [^ ]+ ipywidgets 8\.1\.8 tqdm 4\.70\.0$'
 NODE_LINE='^provision: node v26\.10\.0$'
 REUSED_LINE='^provision: kernel env reused \([0-9a-f]{64}\), nothing downloaded$'
-WHOLE_LINE='^the suite ran whole: RESULTS: [0-9]+ passed, 0 failed$'
+# the line tests/ci/check_log.py ends a part's own check with, in the suite step's output
+PART_TAIL='of the suite ran whole: RESULTS: [0-9]+ passed, 0 failed \(the whole run is checked with every part.s log\)$'
+# the line it ends the check of every part's log together with
+WHOLE_LINE='^the suite ran whole in [0-9]+ parts: '
+# a PASS of each widget, math grammar, stream and ansi section the tools env and the widget packages exist for, in
+# one of the parts
+WANT_PASS="widget protocol|widget_spec|widget_e2e|widget screen|math grammar spec|stream-order screen|stream-measure screen|ansi screen"
 
 # The lines the provision step prints from the two envs it made, or reused.
 tool_problems() { # STEPS.LOG
@@ -184,44 +202,39 @@ tool_problems() { # STEPS.LOG
   grep -q -E "$NODE_LINE" "$1" || echo "steps.log does not print node v26.10.0 from the tools env"
 }
 
-# tests/ci/run_suite.sh's log: one RESULTS line with no failed section, a PASS of
-# each widget, math grammar, stream and ansi section the tools env and the
-# widget packages exist for, and no SKIP line at all.
-suite_problems() {
-  local log="$1" n line sec
-  [ -f "$log" ] || { echo "no suite.log at $log"; return; }
+# The log tests/ci/run_suite.sh keeps of part K (suite-partK.log): one RESULTS line with no failed section, no SKIP
+# line at all, and parsers.
+part_log_problems() { # LOG
+  local log="$1" f="${1##*/}" n line
+  [ -f "$log" ] || { echo "no $f at $log"; return; }
   n="$(grep -c -E '^[[:space:]]*RESULTS: [0-9]+ passed, 0 failed[[:space:]]*$' "$log")"
-  [ "$n" = 1 ] || echo "suite.log has $n RESULTS lines with 0 failed, want exactly 1"
-  if grep -q -E '^[[:space:]]*RESULTS: [0-9]+ passed, [1-9][0-9]* failed' "$log"; then echo "suite.log has a RESULTS line with failed sections"; fi
-  for sec in "widget protocol" "widget_spec" "widget_e2e" "widget screen" "math grammar spec" "stream-order screen" \
-    "stream-measure screen" "ansi screen"; do
-    grep -q -E "^[[:space:]]*PASS: ${sec}[[:space:]]*\$" "$log" || echo "suite.log has no 'PASS: $sec'"
-  done
+  [ "$n" = 1 ] || echo "$f has $n RESULTS lines with 0 failed, want exactly 1"
+  if grep -q -E '^[[:space:]]*RESULTS: [0-9]+ passed, [1-9][0-9]* failed' "$log"; then echo "$f has a RESULTS line with failed sections"; fi
   grep -E "$SKIP_LINE" "$log" | while IFS= read -r line; do
-    echo "suite.log has a SKIP line: ${line#"${line%%[![:space:]]*}"}"
+    echo "$f has a SKIP line: ${line#"${line%%[![:space:]]*}"}"
   done
-  if grep -q -E '^[[:space:]]*(-- )?parsers:[[:space:]]+none[[:space:]]*$' "$log"; then echo "suite.log: the suite ran with no treesitter parsers"; fi
+  if grep -q -E '^[[:space:]]*(-- )?parsers:[[:space:]]+none[[:space:]]*$' "$log"; then echo "$f: the suite ran with no treesitter parsers"; fi
 }
 
-# The steps.log of the first run of LABEL; KIND is full (provision and suite)
+# The steps.log of the first run of LABEL; KIND is part (provision and part K of the suite, its log suite-partK.log)
 # or one (provision only).
-first_problems() {
-  local d="$1" label="$2" kind="$3" s="$1/steps.log"
+first_problems() { # DIR LABEL KIND [K]
+  local d="$1" label="$2" kind="$3" k="${4:-}" s="$1/steps.log"
   [ -f "$s" ] || { echo "no steps.log in $d"; return; }
   [ "$(tail -n 1 "$s")" = "container $label rc=0" ] || echo "the last line of steps.log is not 'container $label rc=0'"
   has "$s" 'provision: making the kernel env' || echo "steps.log has no 'provision: making the kernel env'"
   [ -n "$(step_seconds "$s" 0)" ] || echo "the provision step did not end green"
   tool_problems "$s"
-  if [ "$kind" = full ]; then
+  if [ "$kind" = part ]; then
     [ -n "$(step_seconds "$s" 1)" ] || echo "the suite step did not end green"
-    grep -q -E "$WHOLE_LINE" "$s" || echo "steps.log has no 'the suite ran whole' line"
-    suite_problems "$d/jupynvim-ci-logs/suite.log"
+    grep -q -E "^part $k/$PARTS $PART_TAIL" "$s" || echo "steps.log has no 'part $k/$PARTS of the suite ran whole' line"
+    part_log_problems "$d/jupynvim-ci-logs/suite-part$k.log"
   elif grep -q '^== step 1' "$s"; then echo "more than the provision step ran"; fi
 }
 
 # The steps.log of the second run of LABEL, which has no network.
-second_problems() {
-  local d="$1" label="$2" kind="$3" s="$1/steps.log" t
+second_problems() { # DIR LABEL KIND [K]
+  local d="$1" label="$2" kind="$3" k="${4:-}" s="$1/steps.log" t
   [ -f "$s" ] || { echo "no steps.log in $d"; return; }
   [ "$(tail -n 1 "$s")" = "container $label second rc=0" ] || echo "the last line of steps.log is not 'container $label second rc=0'"
   grep -q -E "$REUSED_LINE" "$s" || echo "steps.log has no 'provision: kernel env reused (STAMP), nothing downloaded'"
@@ -230,11 +243,31 @@ second_problems() {
   t="$(step_seconds "$s" 0)"
   if [ -z "$t" ]; then echo "the provision step did not end green"
   elif [ "$t" -gt "$PROVISION_MAX" ]; then echo "provision with a matching cache took $t s, over $PROVISION_MAX s"; fi
-  if [ "$kind" = full ]; then
+  if [ "$kind" = part ]; then
     [ -n "$(step_seconds "$s" 1)" ] || echo "the suite step did not end green"
-    grep -q -E "$WHOLE_LINE" "$s" || echo "steps.log has no 'the suite ran whole' line"
-    suite_problems "$d/jupynvim-ci-logs/suite.log"
+    grep -q -E "^part $k/$PARTS $PART_TAIL" "$s" || echo "steps.log has no 'part $k/$PARTS of the suite ran whole' line"
+    part_log_problems "$d/jupynvim-ci-logs/suite-part$k.log"
   elif grep -q '^== step 1' "$s"; then echo "more than the provision step ran"; fi
+}
+
+# A pass: the container runs of every part, PASS/part1 to PASS/partPARTS, each checked as WHICH (first or second)
+# runs are, then their logs as one run: a PASS of each of WANT_PASS in one of the parts, and tests/ci/check_log.py
+# --dir on them (every part green, every step and section of the plan run exactly once, its REQUIRED sections), with
+# Linux's rules, the containers' system.
+pass_problems() { # PASS LABEL WHICH
+  local d="$1" label="$2" which="$3" k=1 sec out
+  while [ "$k" -le "$PARTS" ]; do
+    "${which}_problems" "$d/part$k" "$label" part "$k" | sed "s/^/part $k: /"
+    k=$((k + 1))
+  done
+  printf '%s\n' "$WANT_PASS" | tr '|' '\n' | while IFS= read -r sec; do
+    cat "$d"/part*/jupynvim-ci-logs/suite-part*.log 2>/dev/null | grep -q -E "^[[:space:]]*PASS: ${sec}[[:space:]]*\$" \
+      || echo "no part's log has 'PASS: $sec'"
+  done
+  out="$(python3 -I "$ROOT/tests/ci/check_log.py" --system Linux --dir "$d" 2>&1)"
+  if [ "$?" != 0 ] || ! printf '%s\n' "$out" | grep -q -E "$WHOLE_LINE"; then
+    echo "check_log.py --dir does not find the parts one whole run: $(printf '%s\n' "$out" | grep -v '^allowed' | head -n 3 | tr '\n' ' ')"
+  fi
 }
 
 # --- (0) the checks above, on made-up logs
@@ -243,22 +276,32 @@ ST="$OUT/selftest"
 STAMP=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 mkdir -p "$ST"
 
-fake_suite() { # DIR: the suite.log a green run leaves
-  mkdir -p "$1/jupynvim-ci-logs"
+# The made-up run is in 2 parts, whose plan puts these in part 1 and part 2, and the build and the leftover check in
+# every part (styler screen is one that neither the checks above nor check_log.py require).
+FAKE_P1="cargo test|widget protocol|widget_spec|widget_e2e|widget screen|math grammar spec"
+FAKE_P2="backend integration|lua e2e|cell-ui spec|frame layout|stream-order screen|stream-measure screen|ansi screen|styler screen"
+fake_suite() { # DIR K: the suite-partK.log and suite-partK.rc a green part K leaves
+  local d="$1/jupynvim-ci-logs" k="$2" own n
+  mkdir -p "$d"
+  if [ "$k" = 1 ]; then own="$FAKE_P1"; else own="$FAKE_P2"; fi
+  n=$(( $(printf '%s\n' "$own" | tr '|' '\n' | wc -l) + 2 ))
   {
-    echo "  PASS: cargo test"
-    echo "  PASS: widget protocol"
-    echo "  PASS: widget_spec"
-    echo "  PASS: widget_e2e"
-    echo "  PASS: widget screen"
-    echo "  PASS: math grammar spec"
-    echo "  PASS: stream-order screen"
-    echo "  PASS: stream-measure screen"
-    echo "  PASS: ansi screen"
-    echo "RESULTS: 74 passed, 0 failed"
-  } > "$1/jupynvim-ci-logs/suite.log"
+    echo "  parsers:  /site"
+    echo "==================================================="
+    echo "  RESULTS: $n passed, 0 failed"
+    echo "    PASS: cargo build"
+    printf '%s\n' "$own" | tr '|' '\n' | sed 's/^/    PASS: /'
+    echo "    PASS: no leftover processes"
+    echo "  PART $k/2 of the suite (JNV_SUITE_PART): where each of its 16 steps and sections runs"
+    echo "    in every part: cargo build"
+    printf '%s\n' "$FAKE_P1" | tr '|' '\n' | sed 's|^|    in part 1/2: |'
+    printf '%s\n' "$FAKE_P2" | tr '|' '\n' | sed 's|^|    in part 2/2: |'
+    echo "    in every part: no leftover processes"
+    echo "==================================================="
+  } > "$d/suite-part$k.log"
+  echo 0 > "$d/suite-part$k.rc"
 }
-fake_first() { # DIR LABEL KIND
+fake_first() { # DIR LABEL KIND [K]
   mkdir -p "$1"
   {
     echo "== step 0: bash tests/ci/provision.sh"
@@ -266,16 +309,16 @@ fake_first() { # DIR LABEL KIND
     echo "provision: python 3.14.10 ipykernel 7.1.0 jupyter_client 8.6.3 ipywidgets 8.1.8 tqdm 4.70.0"
     echo "provision: node v26.10.0"
     echo "== step 0 rc=0 after 31 s"
-    if [ "$3" = full ]; then
+    if [ "$3" = part ]; then
       echo "== step 1: bash tests/ci/run_suite.sh"
-      echo "the suite ran whole: RESULTS: 74 passed, 0 failed"
+      echo "part $4/2 of the suite ran whole: RESULTS: 9 passed, 0 failed (the whole run is checked with every part's log)"
       echo "== step 1 rc=0 after 1384 s"
     fi
     echo "container $2 rc=0"
   } > "$1/steps.log"
-  if [ "$3" = full ]; then fake_suite "$1"; fi
+  if [ "$3" = part ]; then fake_suite "$1" "$4"; fi
 }
-fake_second() { # DIR LABEL KIND
+fake_second() { # DIR LABEL KIND [K]
   mkdir -p "$1"
   {
     echo "== step 0: bash tests/ci/provision.sh"
@@ -283,14 +326,18 @@ fake_second() { # DIR LABEL KIND
     echo "provision: python 3.14.10 ipykernel 7.1.0 jupyter_client 8.6.3 ipywidgets 8.1.8 tqdm 4.70.0"
     echo "provision: node v26.10.0"
     echo "== step 0 rc=0 after 3 s"
-    if [ "$3" = full ]; then
+    if [ "$3" = part ]; then
       echo "== step 1: bash tests/ci/run_suite.sh"
-      echo "the suite ran whole: RESULTS: 74 passed, 0 failed"
+      echo "part $4/2 of the suite ran whole: RESULTS: 9 passed, 0 failed (the whole run is checked with every part's log)"
       echo "== step 1 rc=0 after 1384 s"
     fi
     echo "container $2 second rc=0"
   } > "$1/steps.log"
-  if [ "$3" = full ]; then fake_suite "$1"; fi
+  if [ "$3" = part ]; then fake_suite "$1" "$4"; fi
+}
+fake_pass() { # DIR LABEL WHICH: the runs of both parts of a right pass
+  fake_"$3" "$1/part1" "$2" part 1
+  fake_"$3" "$1/part2" "$2" part 2
 }
 
 right() { # NAME CHECK...: the check finds nothing in a right log
@@ -307,13 +354,14 @@ caught() { # NAME CHECK...: the check names a problem in a log with one fault
   if [ -n "$got" ]; then ok "selftest $name: caught ($(printf '%s\n' "$got" | head -n 1))"
   else bad "selftest $name: the check let it pass"; fi
 }
-# fault KIND NAME FILE SED: a copy of the right log of KIND (first or second)
-# with FILE edited by SED
+# fault KIND NAME FILE SED: a copy of the right pass of KIND (first or second) with FILE (under the pass, partK/...)
+# edited by SED; an empty SED removes FILE
 fault() {
-  local kind="$1" name="$2" file="$3" script="$4" src="$ST/f1" check=first_problems
-  if [ "$kind" = second ]; then src="$ST/s2"; check=second_problems; fi
-  rm -rf "$ST/m" && cp -R "$src" "$ST/m" && sed "$script" "$src/$file" > "$ST/m/$file"
-  caught "$kind $name" "$check" "$ST/m" t full
+  local kind="$1" name="$2" file="$3" script="$4" src="$ST/f1"
+  if [ "$kind" = second ]; then src="$ST/s2"; fi
+  rm -rf "$ST/m" && cp -R "$src" "$ST/m" || return
+  if [ -z "$script" ]; then rm -f "$ST/m/$file"; else sed "$script" "$src/$file" > "$ST/m/$file"; fi
+  caught "$kind $name" pass_problems "$ST/m" t "$kind"
 }
 
 # ran_suite SRC CHECK NAME: a copy of the right log of a run that was to stop after the provision
@@ -325,49 +373,59 @@ ran_suite() {
 }
 
 rm -rf "$ST/f1" "$ST/o1" "$ST/s1" "$ST/s2"
-fake_first "$ST/f1" t full
+fake_pass "$ST/f1" t first
 fake_first "$ST/o1" t one
 fake_second "$ST/s1" t one
-fake_second "$ST/s2" t full
-right first-full first_problems "$ST/f1" t full
+fake_pass "$ST/s2" t second
+right first-pass pass_problems "$ST/f1" t first
 right first-one first_problems "$ST/o1" t one
 right second-one second_problems "$ST/s1" t one
-right second-full second_problems "$ST/s2" t full
+right second-pass pass_problems "$ST/s2" t second
 
-fault first "no making line" steps.log '/making the kernel env/d'
-fault first "old ipywidgets" steps.log 's/ipywidgets 8.1.8/ipywidgets 7.8.5/'
-fault first "old tqdm" steps.log 's/tqdm 4.70.0/tqdm 4.66.0/'
-fault first "no whole line" steps.log '/the suite ran whole/d'
-fault first "red container" steps.log 's/^container t rc=0$/container t rc=1/'
-fault first "provision not green" steps.log '/^== step 0 rc=0/d'
-fault first "suite not green" steps.log '/^== step 1 rc=0/d'
-fault first "no widget screen" jupynvim-ci-logs/suite.log '/PASS: widget screen/d'
-fault first "no widget protocol" jupynvim-ci-logs/suite.log '/PASS: widget protocol/d'
-fault first "a failed section" jupynvim-ci-logs/suite.log 's/74 passed, 0 failed/73 passed, 1 failed/'
-fault first "no RESULTS" jupynvim-ci-logs/suite.log '/RESULTS/d'
-fault first "a SKIP" jupynvim-ci-logs/suite.log 's/^RESULTS/SKIP stream_order_screen: no tmux\
-RESULTS/'
-fault first "no math grammar spec" jupynvim-ci-logs/suite.log '/PASS: math grammar spec/d'
-fault first "no stream-order screen" jupynvim-ci-logs/suite.log '/PASS: stream-order screen/d'
-fault first "no stream-measure screen" jupynvim-ci-logs/suite.log '/PASS: stream-measure screen/d'
-fault first "no ansi screen" jupynvim-ci-logs/suite.log '/PASS: ansi screen/d'
-fault first "no node line" steps.log '/^provision: node /d'
-fault first "an old node" steps.log 's/^provision: node v26.10.0$/provision: node v22.1.0/'
-fault first "no parsers" jupynvim-ci-logs/suite.log 's/^RESULTS/  parsers:  none\
-RESULTS/'
+L1=part1/jupynvim-ci-logs/suite-part1.log
+L2=part2/jupynvim-ci-logs/suite-part2.log
+fault first "no making line" part1/steps.log '/making the kernel env/d'
+fault first "old ipywidgets" part2/steps.log 's/ipywidgets 8.1.8/ipywidgets 7.8.5/'
+fault first "old tqdm" part1/steps.log 's/tqdm 4.70.0/tqdm 4.66.0/'
+fault first "no part line" part2/steps.log '/of the suite ran whole/d'
+fault first "the line of another part" part1/steps.log 's|^part 1/2 of the suite|part 2/2 of the suite|'
+fault first "red container" part2/steps.log 's/^container t rc=0$/container t rc=1/'
+fault first "provision not green" part1/steps.log '/^== step 0 rc=0/d'
+fault first "suite not green" part2/steps.log '/^== step 1 rc=0/d'
+fault first "no widget screen" "$L1" '/PASS: widget screen/d'
+fault first "no widget protocol" "$L1" '/PASS: widget protocol/d'
+fault first "a failed section" "$L2" 's/10 passed, 0 failed/9 passed, 1 failed/'
+fault first "no RESULTS" "$L1" '/RESULTS/d'
+fault first "a SKIP" "$L2" 's/^  RESULTS/SKIP stream_order_screen: no tmux\
+  RESULTS/'
+fault first "no math grammar spec" "$L1" '/PASS: math grammar spec/d'
+fault first "no stream-order screen" "$L2" '/PASS: stream-order screen/d'
+fault first "no stream-measure screen" "$L2" '/PASS: stream-measure screen/d'
+fault first "no ansi screen" "$L2" '/PASS: ansi screen/d'
+fault first "no node line" part2/steps.log '/^provision: node /d'
+fault first "an old node" part1/steps.log 's/^provision: node v26.10.0$/provision: node v22.1.0/'
+fault first "no parsers" "$L2" 's/^  RESULTS/  parsers:  none\
+  RESULTS/'
+fault first "a section that ran in no part" "$L2" '/PASS: styler screen/d; s/10 passed/9 passed/'
+fault first "a section that ran in both parts" "$L1" 's/^    PASS: cargo build$/    PASS: cargo build\
+    PASS: styler screen/; s/8 passed/9 passed/'
+fault first "the parts' plans differ" "$L1" '/in part 2\/2: styler screen/d'
+fault first "no log of part 2" "$L2" ''
+fault first "a red part's status" part1/jupynvim-ci-logs/suite-part1.rc 's/^0$/1/'
 ran_suite "$ST/o1" first_problems "first one: the suite step ran"
-fault second "not reused" steps.log 's/, nothing downloaded//'
-fault second "made again" steps.log 's/^provision: kernel env reused/provision: making the kernel env (x)\
+fault second "not reused" part1/steps.log 's/, nothing downloaded//'
+fault second "made again" part2/steps.log 's/^provision: kernel env reused/provision: making the kernel env (x)\
 provision: kernel env reused/'
-fault second "slow provision" steps.log 's/^== step 0 rc=0 after 3 s/== step 0 rc=0 after 11 s/'
-fault second "the label of a first run" steps.log 's/^container t second rc=0$/container t rc=0/'
-fault second "no widgets line" steps.log '/^provision: python/d'
-fault second "no node line" steps.log '/^provision: node /d'
-fault second "an old node" steps.log 's/^provision: node v26.10.0$/provision: node v22.1.0/'
-fault second "no ansi screen" jupynvim-ci-logs/suite.log '/PASS: ansi screen/d'
-fault second "no whole line" steps.log '/the suite ran whole/d'
-fault second "a SKIP" jupynvim-ci-logs/suite.log 's/^RESULTS/SKIP widget_e2e: no kernel\
-RESULTS/'
+fault second "slow provision" part1/steps.log 's/^== step 0 rc=0 after 3 s/== step 0 rc=0 after 11 s/'
+fault second "the label of a first run" part2/steps.log 's/^container t second rc=0$/container t rc=0/'
+fault second "no widgets line" part1/steps.log '/^provision: python/d'
+fault second "no node line" part2/steps.log '/^provision: node /d'
+fault second "an old node" part1/steps.log 's/^provision: node v26.10.0$/provision: node v22.1.0/'
+fault second "no ansi screen" "$L2" '/PASS: ansi screen/d'
+fault second "no part line" part1/steps.log '/of the suite ran whole/d'
+fault second "a SKIP" "$L1" 's/^  RESULTS/SKIP widget_e2e: no kernel\
+  RESULTS/'
+fault second "a section that ran in no part" "$L2" '/PASS: styler screen/d; s/10 passed/9 passed/'
 ran_suite "$ST/s1" second_problems "second one: the suite step ran"
 rm -rf "$ST/m"
 
@@ -824,6 +882,12 @@ if [ -z "$got" ] && [ "$left" = 4064 ]; then ok "selftest lock: the holder is re
 else bad "selftest lock: lock_holder on a first line of 4096 bytes named '$got' and left $left of them, want nobody and 4064"; fi
 rm -rf "$LK"
 
+if [ -n "$SELFTEST" ]; then
+  if [ "$FAILED" = 0 ]; then echo "ALL CI SHOWCASE SELFTEST CHECKS PASSED"; exit 0; fi
+  echo "$FAILED CI SHOWCASE SELFTEST CHECKS FAILED"
+  exit 1
+fi
+
 # --- docker is needed from here on
 
 if ! docker info >/dev/null 2>&1; then
@@ -899,18 +963,18 @@ while [ "$n" -lt 3 ]; do
     spec_ok=n
     break
   fi
-  case "$(spec_time_verdict "$SPEC_MAX_MS" "${runs[@]}")" in under*) break ;; esac
+  case "$(spec_time_verdict "$SPEC_MAX_MS" ${runs[@]+"${runs[@]}"})" in under*) break ;; esac
 done
 nok="$(grep -c '^ok ' "$OUT/ci_spec-$n.log")"
-verdict="$(spec_time_verdict "$SPEC_MAX_MS" "${runs[@]}")"
+verdict="$(spec_time_verdict "$SPEC_MAX_MS" ${runs[@]+"${runs[@]}"})"
 if [ "$spec_ok" = y ]; then
   ok "(b) CI-01 CI-02 CI-03 tests/spec/ci/ci_spec.py: $nok checks passed in every run"
   case "$verdict" in
-    under*) ok "(b) the spec took ${verdict#* } ms at best (runs: ${runs[*]}), under $SPEC_MAX_MS ms" ;;
-    *) bad "(b) the spec took ${verdict#* } ms at best (runs: ${runs[*]}), over $SPEC_MAX_MS ms" ;;
+    under*) ok "(b) the spec took ${verdict#* } ms at best (runs: ${runs[*]+"${runs[*]}"}), under $SPEC_MAX_MS ms" ;;
+    *) bad "(b) the spec took ${verdict#* } ms at best (runs: ${runs[*]+"${runs[*]}"}), over $SPEC_MAX_MS ms" ;;
   esac
 fi
-note "spec: $nok checks, runs in ms: ${runs[*]}"
+note "spec: $nok checks, runs in ms: ${runs[*]+"${runs[*]}"}"
 
 # --- the container runs
 
@@ -934,34 +998,54 @@ cache_kb() {
 report_numbers() { # NAME DIR
   local s="$2/steps.log" r
   [ -f "$s" ] || { note "$1: no steps.log"; return; }
-  r="$(grep -E '^the suite ran whole: ' "$s" | tail -n 1 | sed 's/^the suite ran whole: //')"
+  r="$(grep -E '^part [0-9]+/[0-9]+ of the suite ran whole: ' "$s" | tail -n 1 | sed -E 's/^part [0-9]+\/[0-9]+ of the suite ran whole: //')"
   note "$1: provision $(step_seconds "$s" 0) s${r:+, suite $(step_seconds "$s" 1) s, $r}"
 }
+# the line check_log.py ends the check of a pass's logs as one run with
+report_whole() { # NAME PASS
+  note "$1: $(python3 -I tests/ci/check_log.py --system Linux --dir "$2" 2>&1 | tail -n 1)"
+}
 
-# (c) arm64, the first run, the suite whole
-# capped at the workflow's timeout-minutes
-run_container "$ARM" "$OUT/arm-1" 10800 --platform linux/arm64
-c_rc=$?
-p="$(first_problems "$OUT/arm-1" "$ARM" full)"
+# (c) arm64, the first run of each part, the suite whole: each part's run starts cold, as both jobs of a run with no
+# cache do, and is capped at the workflow's timeout-minutes, as each part's job is
+mkdir -p "$OUT/arm-1"
+c_rc=0
+k=1
+while [ "$k" -le "$PARTS" ]; do
+  run_container "$ARM" "$OUT/arm-1/part$k" 10800 --platform linux/arm64 --part "$k/$PARTS"
+  r=$?
+  [ "$r" = 0 ] || c_rc="$r"
+  report_numbers "arm-1 part $k" "$OUT/arm-1/part$k"
+  k=$((k + 1))
+done
+p="$(pass_problems "$OUT/arm-1" "$ARM" first)"
 if [ "$c_rc" = 0 ] && [ -z "$p" ]; then
-  ok "(c) CI-01 CI-03 arm64 first run: kernel env and tools env made, ipywidgets 8.1.8, tqdm 4.70.0, node v26.10.0, the suite whole, the widget, math grammar, stream and ansi sections passed, no SKIP line"
-else bad "(c) arm64 first run rc=$c_rc: $p"; fi
-report_numbers arm-1 "$OUT/arm-1"
+  ok "(c) CI-01 CI-03 arm64 first runs, one for each of the $PARTS parts: kernel env and tools env made, ipywidgets 8.1.8, tqdm 4.70.0, node v26.10.0, every part green, the suite whole (every step and section exactly once), the widget, math grammar, stream and ansi sections passed, no SKIP line"
+else bad "(c) arm64 first runs rc=$c_rc: $p"; fi
+report_whole arm-1 "$OUT/arm-1"
 kb="$(cache_kb "$ARM" linux/arm64)"
-if [ -n "$kb" ] && [ "$kb" -le "$CACHE_MAX_KB" ]; then ok "(c) the cached dir is $((kb / 1024)) MB, under 1.5 GB"
-else bad "(c) the cached dir is '${kb:-unknown}' KB, over 1.5 GB or unreadable"; fi
+if [ -n "$kb" ] && [ "$kb" -le "$CACHE_MAX_KB" ]; then ok "(c) the cached dir is $((kb / 1024)) MB, under 3.5 GB"
+else bad "(c) the cached dir is '${kb:-unknown}' KB, over 3.5 GB or unreadable"; fi
 note "arm cache dir: ${kb:-unknown} KB"
 
 # (d) the same image again, no network
 if docker image inspect "jnv-ci-image:$ARM-after" >/dev/null 2>&1; then
-  # capped at the workflow's timeout-minutes
-  run_container "$ARM" "$OUT/arm-2" 10800 --platform linux/arm64 --second
-  d_rc=$?
-  p="$(second_problems "$OUT/arm-2" "$ARM" full)"
+  mkdir -p "$OUT/arm-2"
+  d_rc=0
+  k=1
+  while [ "$k" -le "$PARTS" ]; do
+    # each part capped at the workflow's timeout-minutes
+    run_container "$ARM" "$OUT/arm-2/part$k" 10800 --platform linux/arm64 --second --part "$k/$PARTS"
+    r=$?
+    [ "$r" = 0 ] || d_rc="$r"
+    report_numbers "arm-2 part $k" "$OUT/arm-2/part$k"
+    k=$((k + 1))
+  done
+  p="$(pass_problems "$OUT/arm-2" "$ARM" second)"
   if [ "$d_rc" = 0 ] && [ -z "$p" ]; then
-    ok "(d) CI-02 arm64 second run, no network: kernel env reused, nothing downloaded, provision under $PROVISION_MAX s, the suite whole"
-  else bad "(d) arm64 second run rc=$d_rc: $p"; fi
-  report_numbers arm-2 "$OUT/arm-2"
+    ok "(d) CI-02 arm64 second runs, one for each part, no network: kernel env reused, nothing downloaded, provision under $PROVISION_MAX s, the suite whole"
+  else bad "(d) arm64 second runs rc=$d_rc: $p"; fi
+  report_whole arm-2 "$OUT/arm-2"
 else
   bad "(d) arm64 second run: the first run left no image (see (c))"
 fi
@@ -974,8 +1058,8 @@ if [ "$e1_rc" = 0 ] && [ -z "$p" ]; then ok "(e) CI-02 amd64 first run, provisio
 else bad "(e) amd64 first run rc=$e1_rc: $p"; fi
 report_numbers amd-1 "$OUT/amd-1"
 kb="$(cache_kb "$AMD" linux/amd64)"
-if [ -n "$kb" ] && [ "$kb" -le "$CACHE_MAX_KB" ]; then ok "(e) the cached dir is $((kb / 1024)) MB, under 1.5 GB"
-else bad "(e) the cached dir is '${kb:-unknown}' KB, over 1.5 GB or unreadable"; fi
+if [ -n "$kb" ] && [ "$kb" -le "$CACHE_MAX_KB" ]; then ok "(e) the cached dir is $((kb / 1024)) MB, under 3.5 GB"
+else bad "(e) the cached dir is '${kb:-unknown}' KB, over 3.5 GB or unreadable"; fi
 note "amd cache dir: ${kb:-unknown} KB"
 if docker image inspect "jnv-ci-image:$AMD-after" >/dev/null 2>&1; then
   run_container "$AMD" "$OUT/amd-2" 3600 --platform linux/amd64 --steps 1 --second
