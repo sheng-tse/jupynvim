@@ -31,13 +31,23 @@
 #   C  the same at 25 KB/s: a frame needs 4.6 s, more than the 3 s a drain
 #      used to wait, so the drain follows the round trip it measured
 #   D  the same link and gif as C, but each stop comes right after the FIRST
-#      frame the editor sent after fg and after the reattach: the books start
-#      over at those, so the one round trip measured since is the version
-#      query's, short (little is written before it), while that frame needs
-#      4.6 s. The drain rests on what the session has seen of the link.
-# Each stop is sent right after the gif sent a frame, so in phases B, C and D
-# that whole frame is still on its way: longer than the second Neovim's UI
-# waits.
+#      request of the stream the editor sent after fg and after the reattach
+#      (a frame's, or the picture's, see E): the books start over at those, so
+#      the one round trip measured since is the version query's, short
+#      (little is written before it), while that write needs 4.6 s. The
+#      drain rests on what the session has seen of the link.
+#   E  the same link and gif, but each stop comes right after the picture
+#      went up again after fg and after the reattach: a UI that enters gets
+#      the gif's picture again (its upload is forgotten at the enter), about
+#      106 KB, whatever frame went before it. The picture goes as a frame
+#      does, behind the marker and with its own request, which the drain
+#      waits for. Written with no request (as it was), it was still on its
+#      way when the drain of a :detach ended at the answer before it, the
+#      UI's own DA1 came behind it after the UI's second, and its answer
+#      reached the shell.
+# Each stop is sent right after the gif sent a frame (in D and E right after
+# the first request, or the picture, as above), so in phases B to E that whole
+# write is still on its way: longer than the second Neovim's UI waits.
 # It fails when the shell got a terminal answer as input or shows one on
 # its screen after any stop, when no frame request was in flight when the UI
 # stopped (the run then proves nothing; in D also when the frame's answer had
@@ -153,9 +163,18 @@ require("jupynvim.notebook.image")._anim_mode = "replace"
 I = require("jupynvim.notebook.image")
 put("addr", vim.v.servername, "w")
 put("pid", tostring(vim.fn.getpid()), "w")
+-- the pictures the terminal holds as far as the editor knows (a UI that enters has them forgotten, and they go up
+-- again)
+function _G.__pictures_up()
+  local n = 0
+  for _, img in pairs(I._registry.imgs) do
+    if img.state == "up" and not img.text_rows then n = n + 1 end
+  end
+  return n
+end
 function _G.__stats(tag)
-  put("stats", string.format("%s frames_sent=%d acks_sent=%d acks_got=%d\n",
-    tag, I._frames_sent or 0, I._acks_sent or 0, I._acks_got or 0))
+  put("stats", string.format("%s frames_sent=%d acks_sent=%d acks_got=%d up=%d pics=%d\n",
+    tag, I._frames_sent or 0, I._acks_sent or 0, I._acks_got or 0, _G.__pictures_up(), I._pictures_sent or 0))
 end
 local ready = vim.uv.new_timer()
 ready:start(100, 100, vim.schedule_wrap(function()
@@ -173,8 +192,10 @@ q() { printf %q "$1"; }
 # phase NAME GIF PENDING PLAY RELAY_ARGS...: the scenario in a fresh pane;
 # PENDING is how long the shell reads pending input before each prompt, PLAY
 # how long the gif is given to play again after fg and after the reattach.
-# With FIRST set (phase D) the :detach and the :qa! come right after the
-# first frame the editor sent after fg and after the reattach instead
+# With FIRST set the :detach and the :qa! come right after the first request
+# of the stream the editor sent after fg and after the reattach instead
+# (FIRST=req, phase D), or right after the picture went up again then
+# (FIRST=pic, phase E)
 phase() {
   local name="$1" gif="$2" pend="$3" play="$4"; shift 4
   local P="$WORK/$name" S="jupy_stop_${name}_$$" n=0 p=0 addr
@@ -207,20 +228,33 @@ SH
       [ "$SECONDS" -ge "$end" ] && return 1; sleep 0.1
     done
   }
-  # first_frame N: the gif sent a frame since its count was N (at most 20 s)
-  first_frame() {
+  # first_request N: the stream sent a request (a frame's or the picture's) since its count was N (at most 20 s)
+  first_request() {
     local b end=$((SECONDS + 20))
     while [ "$SECONDS" -lt "$end" ]; do
-      b="$(frames)"
+      b="$(requests)"
       [ -n "$b" ] && [ "$b" != "$1" ] && return 0
       sleep 0.02
     done
-    echo "phase $name: no frame went out within 20 s of the resume (frames sent: '$1' then '$b')"
+    echo "phase $name: no request went out within 20 s of the resume (requests sent: '$1' then '$b')"
     echo "nofirst" >> "$P/nofirst"
+  }
+  # picture_up: the gif's picture is up again since the UI entered (its upload is written; at most 20 s)
+  picture_up() {
+    local b end=$((SECONDS + 20))
+    while [ "$SECONDS" -lt "$end" ]; do
+      b="$("$NVIM_BIN" --server "$addr" --remote-expr "luaeval('_G.__pictures_up()')" 2>/dev/null)"
+      [ -n "$b" ] && [ "$b" -ge 1 ] 2>/dev/null && return 0
+      sleep 0.02
+    done
+    echo "phase $name: the picture did not go up again within 20 s of the UI's enter ('$b' up)"
+    echo "nopic" >> "$P/nopic"
   }
   # fresh: the gif has just sent a frame (its count moved; at most 20 s), so
   # the stop that follows finds that frame still on its way
   frames() { "$NVIM_BIN" --server "$addr" --remote-expr "luaeval('require(\"jupynvim.notebook.image\")._frames_sent or 0')" 2>/dev/null; }
+  # the status requests of the stream sent so far (each frame's and each picture's, never a marker's)
+  requests() { "$NVIM_BIN" --server "$addr" --remote-expr "luaeval('require(\"jupynvim.notebook.image\")._acks_sent or 0')" 2>/dev/null; }
   fresh() {
     local a b end=$((SECONDS + 20))
     a="$(frames)"
@@ -245,11 +279,11 @@ SH
   tmux send-keys -t "=$S:" C-z
   prompt suspend
   local f0
-  if [ -n "${FIRST:-}" ]; then rstats pre_fg; f0="$(frames)"; fi
+  if [ -n "${FIRST:-}" ]; then rstats pre_fg; f0="$(requests)"; fi
   tmux send-keys -t "=$S:" "fg" Enter
   waitev UIEnter 2 || echo "phase $name: no UIEnter after fg"
   if [ -n "${FIRST:-}" ]; then
-    first_frame "$f0"; rstats resumed
+    if [ "$FIRST" = pic ]; then picture_up; else first_request "$f0"; fi; rstats resumed
   else
     sleep 1; rstats resumed; sleep "$play"; rstats post
   fi
@@ -257,11 +291,11 @@ SH
   [ -n "${FIRST:-}" ] || fresh
   tmux send-keys -t "=$S:" ":let g:jnv_detaching = 1 | detach" Enter
   prompt detach
-  if [ -n "${FIRST:-}" ]; then rstats pre_attach; f0="$(frames)"; fi
+  if [ -n "${FIRST:-}" ]; then rstats pre_attach; f0="$(requests)"; fi
   tmux send-keys -t "=$S:" "env TERM=xterm-256color XDG_STATE_HOME=$(q "$P/state") $(q "$NVIM_BIN") --remote-ui --server $(q "$addr")" Enter
   waitev UIEnter 3 || echo "phase $name: no UIEnter after --remote-ui"
   if [ -n "${FIRST:-}" ]; then
-    first_frame "$f0"; rstats back
+    if [ "$FIRST" = pic ]; then picture_up; else first_request "$f0"; fi; rstats back
   else
     sleep 1; rstats back; sleep "$play"; rstats back_post
   fi
@@ -294,9 +328,10 @@ SH
 phase A light 1.5 2.5 --answer-delay-ms 250 --answer-gap-ms 50
 phase B heavy 6 8 --out-rate 60
 phase C heavy 9 12 --out-rate 25
-FIRST=1 phase D heavy 9 0 --out-rate 25
+FIRST=req phase D heavy 9 0 --out-rate 25
+FIRST=pic phase E heavy 9 0 --out-rate 25
 leak=0
-{ [ -e "$WORK/A/leak" ] || [ -e "$WORK/B/leak" ] || [ -e "$WORK/C/leak" ] || [ -e "$WORK/D/leak" ]; } && leak=1
+{ [ -e "$WORK/A/leak" ] || [ -e "$WORK/B/leak" ] || [ -e "$WORK/C/leak" ] || [ -e "$WORK/D/leak" ] || [ -e "$WORK/E/leak" ]; } && leak=1
 jnv_tmux_stop || leak=1
 
 WORK="$WORK" LEAK="$leak" LIB="$ROOT/tests/lib/stream" python3 -I - <<'PY'
@@ -314,7 +349,8 @@ def chk(name, ok, detail=""):
 # prompt (nothing typed, nothing the shell took for typed)
 answer = re.compile(r"\^\[|\x1b|\[\?[\d;]*c|\[[03]n")
 for ph, what_ph in (("A", "answers late"), ("B", "a slow link"), ("C", "a slower link"),
-                    ("D", "a slower link, stopped at the first frame after fg and after the reattach")):
+                    ("D", "a slower link, stopped at the first request after fg and after the reattach"),
+                    ("E", "a slower link, stopped once the picture is up again after fg and after the reattach")):
     P = os.path.join(W, ph)
     def read(name):
         p = os.path.join(P, name)
@@ -354,19 +390,32 @@ for ph, what_ph in (("A", "answers late"), ("B", "a slow link"), ("C", "a slower
         chk("%s: after %s the shell's screen shows no terminal answer and an empty prompt" % (ph, what),
             bool(tail) and tail[-1] == "SH$" and not any(answer.search(l) for l in tail),
             "the screen's last lines:\n" + "\n".join("    | " + l for l in tail))
+    def asked(tag): return (st.get(tag) or {}).get("acks_sent") or 0
     if ph == "D":
-        # the stops came with the first frame after the resume and after the
-        # attach in flight, before its answer: the books had measured only
-        # the version query's round trip since they started over
-        chk("D: after fg the first frame went out", sent("resumed") > sent("pre_fg") and not read("nofirst"),
-            "frames sent %s -> %s" % (sent("pre_fg"), sent("resumed")))
-        chk("D: after nvim --remote-ui the first frame went out", sent("back") > sent("pre_attach") and not read("nofirst"),
-            "frames sent %s -> %s" % (sent("pre_attach"), sent("back")))
+        # the stops came with the first request of the stream after the resume
+        # and after the attach in flight, before its answer: the books had
+        # measured only the version query's round trip since they started over
+        chk("D: after fg the first request went out (a frame's or the picture's)",
+            asked("resumed") > asked("pre_fg") and not read("nofirst"),
+            "requests sent %s -> %s" % (asked("pre_fg"), asked("resumed")))
+        chk("D: after nvim --remote-ui the first request went out (a frame's or the picture's)",
+            asked("back") > asked("pre_attach") and not read("nofirst"),
+            "requests sent %s -> %s" % (asked("pre_attach"), asked("back")))
         for what, tag in ((":detach", "detach"), (":qa!", "quit")):
             quiet = [s.get("quiet", -1) for s in stops.get(tag, [])]
-            chk("D: at %s the frame's answer had not come (the link was measured only by the version query: %s ms)" % (what, quiet),
+            chk("D: at %s the answer had not come (the link was measured only by the version query: %s ms)" % (what, quiet),
                 bool(quiet) and 0 <= quiet[0] < 3000, "longest wait since the books started over: %s" % quiet)
-    else:
+    elif ph == "E":
+        # the stops came once the picture's upload after the enter was written
+        # (and the picture went up again after the enter: the count of pictures written moved since before it, so the
+        # one up at the stop is not one the enter never forgot)
+        for what, tag, pre in (("fg", "resumed", "pre_fg"), ("nvim --remote-ui", "back", "pre_attach")):
+            pics = lambda t: (st.get(t) or {}).get("pics")
+            chk("E: after %s the picture was written again and was up before the stop" % what,
+                ((st.get(tag) or {}).get("up") or 0) >= 1 and not read("nopic")
+                and pics(tag) is not None and pics(pre) is not None and pics(tag) > pics(pre),
+                "pictures up at the stop: %s, pictures written %s -> %s" % ((st.get(tag) or {}).get("up"), pics(pre), pics(tag)))
+    if ph not in ("D", "E"):
         chk("%s: after fg the gif played again" % ph, sent("post") > sent("resumed"),
             "frames sent %s -> %s" % (sent("resumed"), sent("post")))
         chk("%s: after nvim --remote-ui the gif played again" % ph, sent("back_post") > sent("back"),

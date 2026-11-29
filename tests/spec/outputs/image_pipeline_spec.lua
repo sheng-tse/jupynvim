@@ -130,6 +130,20 @@ local function read_shm(name, len, keep)
   return bytes
 end
 local function answer(seq) vim.api.nvim_exec_autocmds("TermResponse", { data = { sequence = seq } }) end
+-- A terminal that answers every status request it reads, as the uploads go, until `cond()` holds (at most `ms`): true,
+-- or false, -1 as vim.wait says. An upload of more than 64 KB is more than one segment, each with its own request, and
+-- an answer that comes more than R.up.slow_ms (200 ms) after its request halves the window (R.up.answer): on a loaded
+-- host the answers a spec gives after its look at what was written are that late, and the upload that waited then goes
+-- in more rounds than one, each waiting for its own answers.
+function fx.answer_until(cond, ms)
+  local t_end = vim.uv.hrtime() + (ms or 5000) * 1e6
+  while true do
+    for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
+    if cond() then return true end
+    if vim.uv.hrtime() > t_end then return false, -1 end
+    vim.wait(20)
+  end
+end
 -- The window of the direct uploads (R.up.win) holds one whole upload and a little more, which is what a window of room
 -- for one write at a time was before uploads went in segments: `fx.one_window(true)` has every answer of the library set
 -- it as the answer is taken in, `fx.one_window(false)` puts the library's call and the window back.
@@ -1817,6 +1831,49 @@ do
   fresh_state()
 end
 
+-- ══ HO5. inside an old tmux the first replace-mode picture does not wait for a marker nobody answers ═
+-- tmux before 3.2 answers status requests but not XTVERSION. With only remote notebooks (no local backend attached, so
+-- M.attach never asks the running tmux its version) and a medium set by hand (no medium question), the picture of a
+-- replace-mode GIF is the first write that wants a marker (R.send_picture). It asks the running tmux its version, as a
+-- frame and an upload do: 3.1c gives the marker up, and the picture goes at once, not after the lost limit (30 s).
+do
+  fresh_state()
+  local save = { Image._in_tmux, Image._tmux_server_version_cmd, Image._tmux_version_cmd, Image._mark_seen, Image._mark_off }
+  Image._mark_seen, Image._mark_off = false, false
+  term.xtv = false                               -- no XTVERSION answer, as from tmux 3.0 and 3.1
+  Image._anim_mode = "replace"
+  -- a marker is wanted before the first frame (the UI's enter), and the medium is set by hand: the question the enter
+  -- asks is not answered and is cancelled by the medium set, so it never turns markers off
+  term.auto = false
+  Image._ui_changed("enter")
+  Image.set_medium("direct")
+  term.auto = true
+  reset()
+  -- (inside tmux from here: the picture is the first write that may ask the running tmux, a stand-in that is 3.1c)
+  Image._in_tmux = true
+  Image._tmux_server_version_cmd = { "sh", "-c", "echo 3.1c" }
+  Image._tmux_version_cmd = { "sh", "-c", "echo tmux 3.1c" }
+  local info0 = Image._acks_info()
+  local wanted0 = info0.wanted == true or (info0.mark or 0) > 0   -- a marker wanted, or on its way unanswered
+  local t0 = vim.uv.hrtime()
+  Image.request("ho5", GIF, opts_for({ mime = "image/gif" }))
+  Image.sync_view()
+  -- (at once: the stand-in tmux answers its version within tens of ms, and the picture goes when it does, not at
+  -- up.arm's next look 3 s later)
+  local up5 = wait(function() return Image.image_state("ho5") == "up" end, 5000)
+  local ms5 = (vim.uv.hrtime() - t0) / 1e6
+  chk("HO5 inside tmux 3.1c, with no backend attached and the medium set by hand, a replace-mode GIF's picture goes at once, not after the lost limit",
+      wanted0 == true and up5 == true and ms5 < 1500 and count_out("a=t,") >= 1,
+      ("a marker wanted or on its way at the start %s (precondition); up %s after %.0f ms (state %s), markers off %s, %d transmissions"):format(
+        tostring(wanted0), tostring(up5), ms5, tostring(Image.image_state("ho5")), tostring(Image._mark_off), count_out("a=t,")))
+  Image.release("ho5")
+  Image._anim_mode = nil
+  term.xtv = nil
+  Image._in_tmux, Image._tmux_server_version_cmd, Image._tmux_version_cmd = save[1], save[2], save[3]
+  Image._mark_seen, Image._mark_off = save[4], save[5]
+  fresh_state()
+end
+
 -- ══ F. writes held: nothing, then only what is in view or near it (G3-109) ═
 do
   fresh_state()
@@ -1856,9 +1913,9 @@ do
   chk("F3 a direct upload waits for room in the terminal's window: of two, one is written and the other waits for its answer",
       first_writes == 1 and ups == 1, ("writes %d, up %d (f7 %s, f8 %s)"):format(first_writes, ups, tostring(Image.image_state("f7")),
         tostring(Image.image_state("f8"))))
-  -- (an upload of more than 64 KB is more than one segment, each with its own request: the terminal answers all of them)
-  for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
-  chk("F4 once the terminal answers, the other goes", wait(function() return Image.image_state("f7") == "up" and Image.image_state("f8") == "up" end, 5000))
+  -- (an upload of more than 64 KB is more than one segment, each with its own request: the terminal answers all of them,
+  -- and those of the other as it goes: fx.answer_until)
+  chk("F4 once the terminal answers, the other goes", fx.answer_until(function() return Image.image_state("f7") == "up" and Image.image_state("f8") == "up" end, 5000))
   -- an error while an upload that waited for room is taken in fails that
   -- image: it does not stay queued (here the counters are gone when it lands)
   Image.release("f7"); Image.release("f8")
@@ -5368,8 +5425,7 @@ vim.cmd("qa!")
   local up8 = (Image.image_state("z8a") == "up" and 1 or 0) + (Image.image_state("z8b") == "up" and 1 or 0)
   chk("Z8 an answer that names no object, asked in shared memory, waits for room in the terminal's window: one is written, the other waits",
       w8 == 1 and up8 == 1, ("writes %d, up %d"):format(w8, up8))
-  for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
-  chk("Z8a once the terminal answers, the other goes", wait(function() return Image.image_state("z8a") == "up" and Image.image_state("z8b") == "up" end, 5000))
+  chk("Z8a once the terminal answers, the other goes", fx.answer_until(function() return Image.image_state("z8a") == "up" and Image.image_state("z8b") == "up" end, 5000))
   answer("\27[0n")
   term.dsr = true
   Image._frame_window = 64 * 1024

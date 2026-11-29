@@ -1506,6 +1506,8 @@ function M._tmux_version(str)
   else
     M._mark_off, mark_wanted = true, false
   end
+  -- what waited behind the marker goes now (a picture in upload_q, a gif's frame), not at up.arm's next look
+  if M._catch_up then pcall(M._catch_up) end
 end
 local tmux_asked = false
 local function ask_tmux_version()
@@ -1757,14 +1759,21 @@ local function in_flight() return #acks > 0 or mark_due > 0 or #R.up.book > 0 en
 -- How long a drain waits: at least M._ack_timeout_ms, and on a slow link long
 -- enough for everything in flight to be read, each request taking as long as
 -- the longest wait for an answer seen in the session (M._link_quiet, kept
--- across the resets of the books) and the marker one more, at most the lost
+-- across the resets of the books) and the marker one more, and one more
+-- again for what was written after the last request (the UI's own screen:
+-- the command line of a :detach, the redraw) and for a request in flight
+-- that needs longer than any measured (a larger frame), at most the lost
 -- limit. A frame that needs seconds to reach the terminal (115 KB over a
 -- 25 KB/s link) is still read before the UI stops, also the first one after a
--- resume or an attach, so its answer does not reach the shell. A drain ends
--- with the last answer, so a faster link than the one measured costs nothing.
+-- resume or an attach, so its answer does not reach the shell. (With the
+-- requests alone the wait had no room: once the picture of a gif was in the
+-- books, the longest wait was one frame's, 4.4 s at 25 KB/s, and a frame in
+-- flight at a :detach that took 4.5 s left its answer and the UI's own DA1
+-- answer to the shell.) A drain ends with the last answer, so a faster link
+-- than the one measured costs nothing.
 local function drain_limit()
   local n = #acks + #R.up.book + (mark_due > 0 and 1 or 0)
-  return math.max(M._ack_timeout_ms, math.min(lost_limit(), n * M._link_quiet))
+  return math.max(M._ack_timeout_ms, math.min(lost_limit(), (n + 1) * M._link_quiet))
 end
 local function drain_acks(ask)
   if not expect_answers() then return end
@@ -3785,6 +3794,41 @@ local function send_upload(img, bytes, direct, job)
   return tty_write(bytes, "upload", { prewrapped = true, img = img })
 end
 
+-- The first frame of a replace-mode animation, its picture, on the paced stream (Neovim 0.12, the editor encodes): as
+-- large as a frame (106 KB for a 640 x 480 gif), so it goes as a frame goes (send_frame). The books are settled with a
+-- marker first, it is written only while the stream window has room for it (frame_room: no marker wanted or on its
+-- way, no upload open or unread, room for its bytes), and its status request goes in the frames' books right after it.
+-- So its request is answered in order: a status answer read while a marker is due pays nothing, a marker's answer
+-- pays only what was written before it, and no upload's request comes between. The frames after it wait for its
+-- answer, and a drain before the UI stops waits for it. Written with no request (as it was), the drain of a :detach
+-- ended at the answer of a frame written before it while the picture was still on its way over a slow link, and the
+-- UI's own DA1 came behind it, after the UI's wait: its answer reached the shell (a :detach soon after fg or an attach,
+-- which send the picture again). true: written; nil: it waits in upload_q for an answer (or the lost limit, up.arm)
+-- to make room; false: the writes are held.
+function R.send_picture(job)
+  local img = job.img
+  if writes_held() then return false end
+  -- (inside tmux the running tmux is asked its version first, as a frame and an upload ask it: before 3.2 it answers
+  -- no marker, and with no local backend attached and a medium set by hand nothing else would ask, so the picture
+  -- would wait for the marker's lost limit, 30 s)
+  ask_tmux_version()
+  if mark_wanted and not M._mark_off then
+    in_send = true; send_marker(); in_send = false
+  end
+  if not frame_room(#job.bytes) then
+    R.up.arm()
+    return nil
+  end
+  if img.renderer == "kitty" then
+    kitty_call_async("kitty_transmit_only", { image_id = img.image_id, png_b64 = job.bytes })
+  else
+    kitty_call_async("kitty_transmit_virtual", { image_id = img.image_id, png_b64 = job.bytes, cols = img.box.cols, rows = img.box.rows })
+  end
+  tty_write(DSR, "pace", { bytes = #job.bytes })
+  M._pictures_sent = (M._pictures_sent or 0) + 1   -- (for :JupynvimRenderStats and the screens, as M._frames_sent)
+  return true
+end
+
 -- ── placeholder text ──
 
 -- The placeholder rows of an image of `box` (cols x rows cells) with image
@@ -5484,7 +5528,17 @@ function M._on_prepared(img, res, m)
   end
   if res.kind == "replace" then
     -- replace mode: the first frame goes up as a PNG of the canvas (the kitty renderer places it at the
-    -- screen position it is given, so only the image goes: no virtual placement)
+    -- screen position it is given, so only the image goes: no virtual placement). On the paced stream it goes as a
+    -- frame does, and waits for room as one (send_picture)
+    if lua_encodes() and ui_send_target() and not writes_held() then
+      local job = { img = img, bytes = first.bytes, picture = true, after = placed }
+      local r = R.send_picture(job)
+      if r == nil then
+        upload_q[#upload_q + 1] = job
+        return
+      end
+      return placed(r)
+    end
     if img.renderer == "kitty" then
       kitty_call_async("kitty_transmit_only", { image_id = img.image_id, png_b64 = first.bytes })
     else
@@ -5504,9 +5558,9 @@ function M._on_prepared(img, res, m)
 end
 
 -- Uploads that waited for room go as the terminal makes it, in the order they were asked: a single direct
--- upload ({ img, bytes, after }) or an animation's frames ({ img, list, i, after }: each { bytes, direct },
--- the object ones at once, the direct ones when the window has room; after(true) when the last was
--- written, after(false) when the writes were held).
+-- upload ({ img, bytes, after }), an animation's frames ({ img, list, i, after }: each { bytes, direct },
+-- the object ones at once, the direct ones when the window has room) or a replace-mode picture ({ img, bytes,
+-- picture, after }, send_picture); after(true) when the last was written, after(false) when the writes were held).
 local function drain_upload_q()
   while upload_q[1] do
     local u = upload_q[1]
@@ -5515,6 +5569,11 @@ local function drain_upload_q()
       if R.up.cur and R.up.cur.job == u then R.up.cut("gone", true) end
       table.remove(upload_q, 1)
       if u.img.uploading == u then u.img.uploading = nil end
+    elseif u.picture then
+      local r = R.send_picture(u)
+      if r == nil then return end   -- no room yet: it waits, and what is behind it
+      table.remove(upload_q, 1)
+      guarded(u.img, u.after, r)
     elseif u.list then
       local r = true
       while u.i <= #u.list do
