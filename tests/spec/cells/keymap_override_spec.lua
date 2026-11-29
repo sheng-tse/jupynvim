@@ -62,7 +62,7 @@ local function open_with(keymaps, no_defaults)
   if ok and vim.api.nvim_buf_is_valid(buf) then
     for _, m in ipairs({ "n", "i" }) do
       for _, k in ipairs(vim.api.nvim_buf_get_keymap(buf, m)) do
-        maps[m][k.lhs] = true
+        maps[m][k.lhs] = k.desc or true
         if descs[k.desc] then acts[m .. ": " .. k.desc] = k.lhs end
       end
     end
@@ -118,6 +118,14 @@ do
   local r = open_with({ run_stay = { mode = "n" } })
   chk("mode without lhs keeps the default lhs", r.maps.n["<C-CR>"])
   chk("mode without lhs drops the other modes", not r.maps.i["<C-CR>"])
+  close(r)
+end
+
+do
+  local r = open_with({ run_stay = { desc = "运行 cell（停留）" } })
+  chk("desc override keeps the default lhs", r.maps.n["<C-CR>"] ~= nil)
+  chk("desc override replaces the description", r.maps.n["<C-CR>"] == "运行 cell（停留）",
+      tostring(r.maps.n["<C-CR>"]))
   close(r)
 end
 
