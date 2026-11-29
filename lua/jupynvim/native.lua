@@ -1740,6 +1740,11 @@ end
 -- until more is pushed; fr.free() frees the reader (the collector does
 -- when the table goes), after which push gives -1 and next nil. One
 -- thread, as every call into the library.
+--
+-- The buffer a frame over 4 MiB grew is kept by the library as its spare for
+-- the next big frame, and given back at the next frame that fits, by its own
+-- thread a second after it was left, or with the last reader
+-- (core/native/src/rpc/mod.rs): nothing here waits for that.
 function M.frames()
   if S.state ~= "ok" or not ffi or not S.lib then return nil end
   local lib = S.lib

@@ -534,13 +534,16 @@ end
 local function owned_nb(p, from)
   for buf, nb in pairs(Notebook.all()) do
     if nb.session_id == p.session_id then
-      -- Compared with the client registered for its backend, live or not:
-      -- the exit callback clears a client's job at once, while its last
-      -- events and its on_exit (which unregisters it) are still queued, and
-      -- those last events are its own.
+      -- Compared with the client registered for its backend. A backend that
+      -- exited has left routing by then (on_gone, in the exit callback, so
+      -- that nothing asks the dead one for anything), while what it wrote
+      -- before it exited is still being read and handled (rpc.lua, M.spawn):
+      -- those events are the notebook's own as long as its session lives on
+      -- that backend (nb.client, until a restore moves it to another one).
+      -- Session ids are a backend's own, so one from any other is foreign.
       local own
       if nb.alias then own = M.clients[nb.alias] else own = M.client end
-      if from and own ~= from then return nil, "foreign" end
+      if from and own ~= from and not (from.dead and nb.client == from) then return nil, "foreign" end
       return nb, buf
     end
   end

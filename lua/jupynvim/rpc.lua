@@ -140,6 +140,27 @@ end
 -- answered is not held back.
 M.STDERR_GRACE_MS = 250
 
+-- How long (milliseconds) with nothing read after the exit of a backend its
+-- stdout is still read for the end of file. What it wrote before it exited can
+-- still be in the pipe when the exit is seen (a slow editor, a busy machine:
+-- the exit and the last reads arrive in the same turn of the loop, the exit
+-- first): it is read and handled, and its events are still those of the
+-- notebooks whose sessions lived on it (init.lua, owned_nb). A process that
+-- inherited stdout keeps the pipe open, so end of file may never come: then
+-- the stream ends this long after the last read all the same (from the last
+-- read, so a big last frame still coming is read whole). Read at each exit.
+M.STDOUT_GRACE_MS = 250
+
+-- The end of a backend's stdout, once: the reader drops what it holds and
+-- lets go of the library's reader (Client:_on_eof), and the pipe is closed.
+local function end_stdout(c)
+  if c.stdout_eof then return end
+  c.stdout_eof = true
+  c:_on_eof()
+  local p = c.stdout
+  pcall(function() if p and not p:is_closing() then p:close() end end)
+end
+
 local TAIL_MAX = 400   -- bytes of client.stderr_tail
 
 -- s cut to at most n bytes, on a character boundary: a character the cut would
@@ -367,10 +388,33 @@ function M.spawn(opts)
     c._exit_go = go -- a spec asks twice
 
     pcall(function() if not stdin:is_closing() then stdin:close() end end)
-    pcall(function() if not stdout:is_closing() then stdout:close() end end)
     -- c.handle, not `handle`: a local is not in scope inside the call that
     -- declares it, so closing through that name never ran.
     pcall(function() if not c.handle:is_closing() then c.handle:close() end end)
+
+    -- stdout is read on: what the backend wrote before it exited can still be
+    -- in the pipe, and closing it here lost that and the end of file with it
+    -- (the library's reader was never freed). It ends at end of file or a read
+    -- error (the read callback), or M.STDOUT_GRACE_MS after the last read when
+    -- a process that inherited the pipe holds the end back. The client goes
+    -- all the same (below): the events read after it are still its notebooks'
+    -- own (init.lua, owned_nb).
+    if not c.stdout_eof then
+      local st = uv.new_timer()
+      if st then
+        local ms = math.max(0, math.floor(tonumber(M.STDOUT_GRACE_MS) or 250))
+        local function due()
+          c._stdout_grace = nil
+          if not st:is_closing() then st:stop(); st:close() end
+          end_stdout(c)
+        end
+        -- (started again at every read: the grace counts from the last one)
+        c._stdout_grace = function() if not st:is_closing() then st:start(ms, 0, due) end end
+        c._stdout_grace()
+      else
+        end_stdout(c)
+      end
+    end
 
     -- A backend that answered, or whose stderr is read to the end, is handled
     -- in this turn. One that never answered did not start, and its stderr
@@ -411,9 +455,16 @@ function M.spawn(opts)
   c.job = pid -- compat alias used elsewhere as a truthiness check
 
   stdout:read_start(function(err, chunk)
-    if err then log.error("stdout read: " .. err); return end
-    if not chunk then c:_on_eof(); return end -- EOF
+    -- end of file or a read error: nothing more will come
+    if err or not chunk then
+      if err then log.error("stdout read: " .. err) end
+      end_stdout(c)
+      return
+    end
     c:_on_bytes(chunk)
+    -- after the exit, the stream's end is waited for from the last read
+    local g = c._stdout_grace
+    if g then g() end
   end)
   stderr:read_start(function(err, chunk)
     if err or not chunk then
