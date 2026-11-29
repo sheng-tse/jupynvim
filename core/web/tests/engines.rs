@@ -473,7 +473,23 @@ fn the_load_factor_reads_the_load() {
     // Every other reading of the load happens with this lock held (a `Lib`
     // holds it), so none sees this test's fake readings.
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let saved = (std::env::var_os("JNV_LOAD_FAKE"), std::env::var_os("JNV_HOST_LOAD"));
+    // The two variables as they were, put back on every exit (a failed
+    // assertion included), so that no later reading in this process sees a
+    // fake load; and the machine factor at 1 meanwhile: these are the load
+    // factor's own figures.
+    struct Restore([(&'static str, Option<std::ffi::OsString>); 2]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore = Restore([("JNV_LOAD_FAKE", std::env::var_os("JNV_LOAD_FAKE")), ("JNV_HOST_LOAD", std::env::var_os("JNV_HOST_LOAD"))]);
+    let _machine = support::machine_factor::pin(1.0);
     std::env::remove_var("JNV_LOAD_FAKE");
     std::env::remove_var("JNV_HOST_LOAD");
     let (l1, n) = support::load_reading().expect("this machine's load average");
@@ -539,12 +555,6 @@ fn the_load_factor_reads_the_load() {
         }
     }
 
-    for (k, v) in [("JNV_LOAD_FAKE", saved.0), ("JNV_HOST_LOAD", saved.1)] {
-        match v {
-            Some(v) => std::env::set_var(k, v),
-            None => std::env::remove_var(k),
-        }
-    }
     assert_eq!(decided, [true, true], "20 runs of each wait, and this thread was never woken between 60 ms and its limit in one of them");
 }
 
@@ -712,8 +722,30 @@ fn finish(l: &mut Lib) {
     if let Some(pid) = pid {
         assert!(wait_gone(pid, 3000), "helper {pid} still running 3 s (read by the load) after close");
         let dirs = support::helper_tmpdirs(pid);
-        assert!(dirs.is_empty(), "the helper's temp dir is left: {dirs:?}\n{}", l.log_tail());
+        let trees: Vec<String> = dirs.iter().map(|d| format!("{} [{}]", d.display(), tree_of(d, 7, 40).join(", "))).collect();
+        assert!(dirs.is_empty(), "the helper's temp dir is left: {trees:?}\n{}", l.log_tail());
     }
+}
+
+/// The paths under `d`, `depth` levels down at most and the first `max` in
+/// order, relative to it (a directory's with a `/`): what kept a dir.
+fn tree_of(d: &std::path::Path, depth: usize, max: usize) -> Vec<String> {
+    fn walk(d: &std::path::Path, depth: usize, out: &mut Vec<String>, at: &str) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let name = format!("{at}{}", e.file_name().to_string_lossy());
+            let dir = e.file_type().is_ok_and(|t| t.is_dir());
+            out.push(if dir { format!("{name}/") } else { name.clone() });
+            if dir && depth > 1 {
+                walk(&e.path(), depth - 1, out, &format!("{name}/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(d, depth, &mut out, "");
+    out.sort();
+    out.truncate(max);
+    out
 }
 
 // ----- helpers -----
@@ -5136,29 +5168,12 @@ fn chrome_dirs(dir: &std::path::Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// [`chrome_dirs`] with what each holds, four levels down (the first 40
+/// [`chrome_dirs`] with what each holds, seven levels down (the first 40
 /// paths): what kept a Chrome's dir from going.
 fn chrome_trees(dir: &std::path::Path) -> String {
-    fn walk(d: &std::path::Path, depth: usize, out: &mut Vec<String>, at: &str) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let name = format!("{at}{}", e.file_name().to_string_lossy());
-            let dir = e.file_type().is_ok_and(|t| t.is_dir());
-            out.push(if dir { format!("{name}/") } else { name.clone() });
-            if dir && depth > 1 {
-                walk(&e.path(), depth - 1, out, &format!("{name}/"));
-            }
-        }
-    }
     chrome_dirs(dir)
         .into_iter()
-        .map(|n| {
-            let mut inside = Vec::new();
-            walk(&dir.join(&n), 4, &mut inside, "");
-            inside.sort();
-            inside.truncate(40);
-            format!("{n} [{}]", inside.join(", "))
-        })
+        .map(|n| format!("{n} [{}]", tree_of(&dir.join(&n), 7, 40).join(", ")))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -6173,10 +6188,19 @@ fn e45_network_false_asks_no_name(l: &mut Lib, e: &Eng) {
     let mut lim = support::Within::new(CONTROL_MS);
     let head = json!({ "width": 64, "scale": 2, "network": true, "base_url": format!("http://127.0.0.1:{}/doc", srv.port), "timeout_ms": 60_000 });
     let open = l.send(WEB_VIEW_OPEN, 450, 0, &head.to_string(), page(&nonces[2]).as_bytes());
+    // NetLog sees a name once Chrome's resolver logged a lookup of it, the
+    // event the verdict below judges: Chrome logs a request for a name
+    // (its URL job) before the lookup, and on a slow machine a control
+    // closed at the first mention of a name had no lookup logged yet.
     let in_netlog = |n: &str| {
         let Ok(rd) = std::fs::read_dir(&dir) else { return false };
+        let at = format!(".{n}.");
         let names = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.starts_with("netlog-")));
-        names.into_iter().any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains(&format!(".{n}."))))
+        names.into_iter().any(|p| {
+            std::fs::read_to_string(&p).is_ok_and(|t| t.contains(&at))
+                && support::netlog_events_so_far(&p)
+                    .is_ok_and(|evs| support::netlog_verdict("", &evs).wrong.iter().any(|w| w.contains(": HOST_RESOLVER_MANAGER_") && w.contains(&at)))
+        })
     };
     let mut first: Option<Instant> = None;
     loop {
@@ -7430,7 +7454,9 @@ fn e61_until(l: &mut Lib, view: u64, what: &str, want: &[&str], hover: bool) -> 
 /// select's list open, a move over another option marks that option (the
 /// list's band follows the pointer) and the page gets nothing of it, not
 /// even the enter and leave of the list itself; Enter then picks the option
-/// the pointer marked. The test engine records the move as it was sent.
+/// the pointer marked, and once the list closed the page's hover may move
+/// to what is under the pointer (its boundary events, never a move). The
+/// test engine records the move as it was sent.
 fn e61_a_mouse_move_without_a_button_reaches_the_page(l: &mut Lib, e: &Eng) {
     let view = 61;
     let o = open_view(l, view, E61_DOC.as_bytes(), json!({ "width": 300, "height": 200, "scale": 1 }));
@@ -7505,7 +7531,27 @@ fn e61_a_mouse_move_without_a_button_reaches_the_page(l: &mut Lib, e: &Eng) {
         l.pump(30);
     };
     assert_eq!(v["s"], "four", "E61: Enter picked the option the pointer marked: {v}");
-    assert_eq!(seen, [json!("input s"), json!("change s")], "E61: the page saw nothing of the moves over the open list: {v}");
+    // Up to the change, nothing but the pick. Once the list closed the
+    // pointer is over the page again, where the fourth option was: Chrome
+    // may then move the page's hover there (as a browser does when its list
+    // closes under the pointer), so the page may get the boundary events of
+    // that place (over and enter of what is under the pointer, out of what
+    // the hover left), never a move.
+    let picked = seen.iter().position(|s| s == "change s").map_or(seen.len(), |i| i + 1);
+    let (open, after) = seen.split_at(picked);
+    assert_eq!(open, [json!("input s"), json!("change s")], "E61: the page saw nothing of the moves over the open list: {v}");
+    let r = eval(l, view, &format!("(function () {{ var o = []; for (var n = document.elementFromPoint(205, {four}); n; n = n.parentNode) o.push(n.id || n.nodeName); return o; }})()"));
+    assert_eq!(r.status, OK, "{}", r.text);
+    let under: Vec<String> = r.json()["value"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    let hover_moved = |e: &Value| {
+        let w: Vec<&str> = e.as_str().unwrap_or("").split(' ').collect();
+        match w[..] {
+            ["mouseover" | "mouseenter", t, "0"] => under.iter().any(|u| u == t),
+            ["mouseout", _, "0"] => true,
+            _ => false,
+        }
+    };
+    assert!(after.iter().all(hover_moved), "E61: after the list closed the page saw only its hover move under the pointer ({under:?}): {v}");
     shot_until(l, view, clip, 215, "E61", "the list closed after Enter", |f| col(f) == (None, 0));
     close_view(l, view);
 }

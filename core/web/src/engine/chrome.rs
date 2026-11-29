@@ -949,21 +949,27 @@ pub struct ChromeEngine {
     retiring: Vec<JoinHandle<()>>,
 }
 
-/// How long `shutdown` waits for Chrome's crash handler to go after its
-/// SIGKILL (it goes in milliseconds).
+/// How long `shutdown` waits for Chrome's crash handler to end by itself
+/// once Chrome's process group is gone (it ends within milliseconds of
+/// Chrome, measured; seconds on a busy machine).
+const HANDLER_END: Duration = Duration::from_millis(700);
+/// How long `shutdown` waits for it to go after its SIGKILL, past that.
 const HANDLER_WAIT: Duration = Duration::from_millis(300);
 
-/// End Chrome's crash handler, the one process of a Chrome outside its
-/// process group: Chrome starts it in a process group of its own (so the
-/// group's SIGKILL misses it; launchd adopts it), with its database under
-/// `home`'s `Library`, and it
-/// ends by itself only once it sees Chrome gone. On a slow machine it is
-/// still there, writing to that database, when the home goes: the removal
-/// meets a file made behind it and fails, and the home stays until the
-/// helper exits (every retired Chrome's, on a GitHub macOS runner). It is
-/// this Chrome's alone (its arguments name this home; each Chrome has its
-/// own), so it gets SIGKILL (no crash report) and the home goes once it is
-/// gone. A pid is ended only while it still runs the process found (its
+/// Wait for Chrome's crash handler to end, the one process of a Chrome
+/// outside its process group: Chrome starts it in a process group of its
+/// own (so the group's SIGKILL misses it; launchd adopts it), with its
+/// database under `home`'s `Library`, and it ends by itself once its last
+/// client is gone, every process of this Chrome. So its end is the one
+/// sign that nothing of this Chrome still runs, and the home goes only
+/// after it: on a GitHub macOS runner a home removed while the handler
+/// still ran was left (the removal met a file made behind it), and one
+/// removed right after the handler got SIGKILL came back after the helper
+/// was gone (its `Library/Application Support/Google/Chrome`, and with it
+/// the helper's whole temp dir). A handler still running `HANDLER_END`
+/// after Chrome's group is gone gets SIGKILL (no crash report): it is this
+/// Chrome's alone (its arguments name this home; each Chrome has its own),
+/// and a pid is ended only while it still runs the process found (its
 /// start time unchanged).
 fn end_crash_handler(home: &Path) {
     let lib = home.join("Library");
@@ -972,20 +978,29 @@ fn end_crash_handler(home: &Path) {
         return;
     }
     let same = |&(p, start): &(i32, u64)| crate::proc_stat(p).is_some_and(|s| s.start == start);
+    let pids = || found.iter().map(|h| h.0).collect::<Vec<_>>();
+    let t = Instant::now();
+    while found.iter().any(same) && t.elapsed() < HANDLER_END {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !found.iter().any(same) {
+        log!(Level::Debug, "Chrome's crash handler {:?} ended by itself in {:.1} ms", pids(), t.elapsed().as_secs_f64() * 1000.0);
+        return;
+    }
     for h in found.iter().filter(|h| same(h)) {
         // SAFETY: one positive pid that names this Chrome's home and still
         // has the start time read with it.
         unsafe { libc::kill(h.0, libc::SIGKILL) };
     }
-    let t = Instant::now();
+    let k = Instant::now();
     while found.iter().any(same) {
-        if t.elapsed() >= HANDLER_WAIT {
-            log!(Level::Warn, "Chrome's crash handler {:?} still runs {} ms after SIGKILL", found, HANDLER_WAIT.as_millis());
+        if k.elapsed() >= HANDLER_WAIT {
+            log!(Level::Warn, "Chrome's crash handler {:?} still runs {} ms after SIGKILL", pids(), HANDLER_WAIT.as_millis());
             return;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    log!(Level::Debug, "Chrome's crash handler {:?} ended in {:.1} ms", found.iter().map(|h| h.0).collect::<Vec<_>>(), t.elapsed().as_secs_f64() * 1000.0);
+    log!(Level::Info, "Chrome's crash handler {:?} still ran {} ms after Chrome; ended it", pids(), HANDLER_END.as_millis());
 }
 
 /// Remove `d` and everything under it, again (at most four times, 5 ms
@@ -3539,6 +3554,43 @@ mod tests {
         assert_eq!(metrics(&spec, 1.0, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 2.0, "scale": 2.0, "mobile": false }));
         assert_eq!(metrics(&spec, 1.5, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 2.0, "scale": 2.0 / 1.5, "mobile": false }));
         assert!(!FLAGS.iter().any(|f| f.starts_with("--force-device-scale-factor")), "each process gets its own scale");
+    }
+
+    /// `end_crash_handler`: a process naming the home's `Library` (a stand
+    /// in for Chrome's crash handler) that ends by itself within
+    /// `HANDLER_END` is waited for, never signalled, and the call returns
+    /// once it is gone; one still running at `HANDLER_END` gets SIGKILL.
+    #[test]
+    fn a_crash_handler_is_left_to_end_by_itself_and_ended_past_its_bound() {
+        use std::os::unix::process::ExitStatusExt;
+        let home = std::env::temp_dir().join(format!("jnv-handler-{}-{}", std::process::id(), line!()));
+        let lib = home.join("Library").join("Crashpad");
+        // Its arguments name the home to the end (a lone command would let
+        // the shell exec it, and the arguments go).
+        let stand_in = |prog: &str, args: &[&str]| std::process::Command::new(prog).args(args).arg(&lib).spawn().expect("stand-in");
+        let wait_named = || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while crate::procs_naming(&home.join("Library")).is_empty() {
+                assert!(Instant::now() < end, "the stand-in never showed in the process table");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut quick = stand_in("/bin/sh", &["-c", "sleep 0.3; exit 0", "stand-in"]);
+        wait_named();
+        let t = Instant::now();
+        end_crash_handler(&home);
+        let took = t.elapsed();
+        let st = quick.wait().expect("reaped");
+        assert!(st.success() && st.signal().is_none(), "a handler that ends by itself is not signalled: {st}");
+        assert!(took >= Duration::from_millis(150), "the call returned after {took:?}, before the handler ended");
+        let mut slow = stand_in("perl", &["-e", "alarm 30; sleep 30"]);
+        wait_named();
+        let t = Instant::now();
+        end_crash_handler(&home);
+        let took = t.elapsed();
+        let st = slow.wait().expect("reaped");
+        assert_eq!(st.signal(), Some(libc::SIGKILL), "a handler past its bound gets SIGKILL: {st}");
+        assert!(took >= HANDLER_END && took < HANDLER_END + HANDLER_WAIT + Duration::from_millis(500), "ended after {took:?}");
     }
 
     /// Chrome's updater stays off (E37 is the real check): without the

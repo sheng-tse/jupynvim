@@ -5,6 +5,9 @@
 pub mod dns;
 pub mod fixtures;
 pub mod http;
+#[allow(dead_code)]
+#[path = "../../../../tests/lib/suite/machine_factor.rs"]
+pub mod machine_factor;
 pub mod raw;
 pub mod ssim;
 
@@ -569,26 +572,32 @@ pub fn chrome_hello(pad: u32, net_log: Option<&std::path::Path>) -> String {
 /// deserializer and the reading stops at the first incomplete one. A type
 /// the constants do not name is `"?<number>"`.
 pub fn netlog_events(path: &std::path::Path) -> Vec<(String, serde_json::Value)> {
+    netlog_events_so_far(path).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`netlog_events`] of a NetLog that may still be written (a Chrome that
+/// runs): why not, while it has no whole constants or no event list yet.
+pub fn netlog_events_so_far(path: &std::path::Path) -> Result<Vec<(String, serde_json::Value)>, String> {
     use serde_json::Value;
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("the NetLog {}: {e}", path.display()));
-    let after = |s: &str, key: &str| -> usize {
-        s.find(key).map(|i| i + key.len()).unwrap_or_else(|| panic!("the NetLog {} has no {key}", path.display()))
+    let text = std::fs::read_to_string(path).map_err(|e| format!("the NetLog {}: {e}", path.display()))?;
+    let after = |s: &str, key: &str| -> Result<usize, String> {
+        s.find(key).map(|i| i + key.len()).ok_or_else(|| format!("the NetLog {} has no {key}", path.display()))
     };
-    let at = after(&text, "\"constants\":");
+    let at = after(&text, "\"constants\":")?;
     let mut consts = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>();
     let constants = match consts.next() {
         Some(Ok(v)) => v,
-        other => panic!("the NetLog {} has no whole constants: {other:?}", path.display()),
+        other => return Err(format!("the NetLog {} has no whole constants: {other:?}", path.display())),
     };
     let rest = &text[at + consts.byte_offset()..];
     let names: std::collections::HashMap<u64, String> = constants["logEventTypes"]
         .as_object()
-        .unwrap_or_else(|| panic!("the NetLog {} names no event types", path.display()))
+        .ok_or_else(|| format!("the NetLog {} names no event types", path.display()))?
         .iter()
         .filter_map(|(k, v)| Some((v.as_u64()?, k.clone())))
         .collect();
-    let mut s = &rest[after(rest, "\"events\":")..];
-    s = s.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("the NetLog {}'s events are no list", path.display()));
+    let mut s = &rest[after(rest, "\"events\":")?..];
+    s = s.trim_start().strip_prefix('[').ok_or_else(|| format!("the NetLog {}'s events are no list", path.display()))?;
     let mut out = Vec::new();
     loop {
         s = s.trim_start();
@@ -602,7 +611,7 @@ pub fn netlog_events(path: &std::path::Path) -> Vec<(String, serde_json::Value)>
         let ty = ev["type"].as_u64().map(|t| names.get(&t).cloned().unwrap_or_else(|| format!("?{t}"))).unwrap_or_default();
         out.push((ty, ev));
     }
-    out
+    Ok(out)
 }
 
 /// Where the helper's Chromes send their sign-in, component and form
@@ -829,7 +838,11 @@ pub fn helper_tmpdirs(pid: i32) -> Vec<std::path::PathBuf> {
 // shared among. CPU-bound work with L runnable threads on N CPUs runs about
 // L / N times slower, and the load average is the system's own reading of
 // that: it adds no load, and in a container it is the whole machine's. At
-// rest the factor is 1.00, so the budget itself is asserted.
+// rest the factor is 1.00, so the budget itself is asserted. The gauge's
+// factor is also held at the run's machine factor (machine_factor.rs: how
+// much slower this machine runs than the M3 Max the budgets were set on, or
+// how late its timers wake; 1.00 on that Mac at rest): the two multiply, as
+// a slower machine at a load runs slower by both.
 
 /// A reading `<load1> <ncpu>` (the text of `JNV_LOAD_FAKE` and of the file
 /// `JNV_HOST_LOAD` names): the 1-minute load average and the logical CPUs.
@@ -890,7 +903,14 @@ impl LoadGauge {
         self.max = self.max.max(load_factor_now());
     }
 
+    /// The load factor times the run's machine factor: what a budget is
+    /// multiplied by.
     pub fn factor(&self) -> f64 {
+        self.max * machine_factor::machine_factor()
+    }
+
+    /// The load factor alone.
+    pub fn load(&self) -> f64 {
         self.max
     }
 }
@@ -900,9 +920,12 @@ pub fn limit(budget: f64, g: &LoadGauge) -> f64 {
     budget * g.factor()
 }
 
-/// "budget <b> ms, load factor <f>, limit <l> ms".
+/// "budget <b> ms, load factor <f>, limit <l> ms", with ", machine factor
+/// <m>" after the load factor when the machine factor is above 1.
 pub fn says(budget: f64, g: &LoadGauge) -> String {
-    format!("budget {budget} ms, load factor {:.2}, limit {:.2} ms", g.factor(), limit(budget, g))
+    let m = machine_factor::machine_factor();
+    let mf = if m > 1.0 { format!(", machine factor {m:.2}") } else { String::new() };
+    format!("budget {budget} ms, load factor {:.2}{mf}, limit {:.2} ms", g.load(), limit(budget, g))
 }
 
 /// Checks a measured time against its budget read by the load: samples the

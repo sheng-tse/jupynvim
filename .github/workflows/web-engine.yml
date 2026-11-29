@@ -93,8 +93,15 @@ jobs:
             "$RUNNER_TEMP/dns.log" "$RUNNER_TEMP/resolver.out" "$RUNNER_TEMP/resolver.pid"
           echo "JNV_DNS_LOG=$RUNNER_TEMP/dns.log" >> "$GITHUB_ENV"
 
+      # The whole step takes about 15 minutes (the same executables in
+      # Debian 13 on arm64: unit tests 2 s, client 30 s, engines 709 s,
+      # raw_protocol 12 s, timing 122 s). A case that hangs then fails this
+      # step at its own limit, well inside the job's, so the job ends
+      # normally and its log (each line timed, with the cases running over
+      # 60 seconds) is kept: a job cancelled at its limit keeps no log.
       - name: engine suite
         working-directory: core
+        timeout-minutes: 40
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web
