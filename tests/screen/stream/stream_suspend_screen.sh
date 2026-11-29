@@ -19,10 +19,10 @@
 # runs fg and checks that the gif plays again. Then :detach, the bytes the
 # terminal gets meanwhile, nvim --remote-ui in the same pane (the gif shows
 # again), :detach again, and nvim --remote-ui in a second session (another
-# pty, logged too). It fails when anything reached the terminal while nvim
-# was suspended or detached, when the editor's memory grew while suspended,
-# when the gif's clock stopped or it did not play after fg or after the
-# reattach in the same terminal, when anything reached the first terminal
+# pty behind the same relay, logged too). It fails when anything reached the
+# terminal while nvim was suspended or detached, when the editor's memory grew
+# while suspended, when the gif's clock stopped or it did not play after fg or
+# after the reattach in the same terminal, when anything reached the first terminal
 # while the UI was the other one, when that other terminal did not get the
 # gif with nvim_ui_send (Neovim 0.12+) or the writes were not held without
 # it (Neovim 0.11, where they could only reach the first terminal), or (with
@@ -258,9 +258,13 @@ tmux send-keys -t "=$S:" Escape ":detach" Enter
 waitev UILeave 3 || echo "no UILeave after the second :detach"
 settle
 e0="$(pane_bytes)"
+# (behind the relay too, as the first terminal is, which confirms the direct question: a pane that answers none
+# about pictures is a text terminal once the question's timeout passes, the gif shows there as text, and no frame goes;
+# only kitty frames sent before the editor knew showed it there before, as a frame waits for its picture now)
 cat > "$WORK/other.sh" <<SH
 while [ ! -e "$WORK/go_b" ]; do sleep 0.02; done
-exec env -u TMUX -u TMUX_PANE TERM=xterm-256color XDG_STATE_HOME="$WORK/state" "$NVIM_BIN" --remote-ui --server "$ADDR"
+exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct -- env -u TMUX -u TMUX_PANE TERM=xterm-256color \
+  XDG_STATE_HOME="$WORK/state" "$NVIM_BIN" --remote-ui --server "$ADDR"
 SH
 tmux new-session -d -s "${S}b" -x 160 -y 50 "sh $(q "$WORK/other.sh")"
 tmux pipe-pane -t "=${S}b:" -O "cat > $(q "$WORK/raw_b.bin")"

@@ -1874,6 +1874,58 @@ do
   fresh_state()
 end
 
+-- ══ HO6. a UI that enters gets a playing replace-mode GIF's picture first, then its frames ═
+-- The enter forgets what the terminal held (M._forget_uploads): the GIF's picture goes up again, behind a marker and with
+-- its own status request (R.send_picture), and its clock runs on. A frame of it written before the picture (the
+-- catch-up at the marker's answer, a tick) carries the whole picture, only for the picture, its first frame, to follow:
+-- on a slow link the picture then waited for that frame's answer and the next frame for the picture's, a round trip more
+-- before the GIF played again (stream_stop_screen.sh phase C: after fg no new frame for 12 s behind 25 KB/s on a busy
+-- host). Here the terminal answers no status request by itself (a slow link) and the frames' window holds one request
+-- (a frame as large as the window, as a 640 x 480 one is): the GIF waits for an answer when the UI enters, the picture
+-- is the first image write after the enter, no frame goes while its answer is out, and once it is answered the frames
+-- go on.
+do
+  fresh_state()
+  Image._anim_mode = "replace"
+  Image.request("ho6", GIF, opts_for({ mime = "image/gif" }))
+  Image.sync_view()
+  local up6 = up("ho6")
+  local f0 = Image._frames_sent or 0
+  local played = wait(function() return (Image._frames_sent or 0) >= f0 + 2 end, 5000)
+  -- a slow link from here: the status requests are answered by hand, one in flight at a time
+  Image._frame_window = 1
+  term.dsr = false
+  local h0 = Image._frames_held or 0
+  local waits = wait(function() return (Image._frames_held or 0) > h0 end, 3000)
+  Image._ui_changed("enter")
+  reset()
+  local frames0, pics0 = Image._frames_sent or 0, Image._pictures_sent or 0
+  local first   -- what the stream wrote first after the enter: "picture" or "frame"
+  wait(function()
+    if (Image._pictures_sent or 0) > pics0 then first = first or "picture" end
+    if (Image._frames_sent or 0) > frames0 then first = first or "frame" end
+    return first ~= nil
+  end, 3000)
+  -- (ticks of 80 ms go on meanwhile: a frame would go if one were let)
+  vim.wait(600, function() return false end, 10)
+  local frames_out = (Image._frames_sent or 0) - frames0
+  chk("HO6 after a UI enters, a playing replace-mode GIF's picture is its first write, and no frame goes while its answer is out",
+      up6 and played and waits and first == "picture" and frames_out == 0 and Image.image_state("ho6") == "up",
+      ("up %s, played %s, waiting at the enter %s; first %s, frames after the enter %d, pictures %d, state %s"):format(
+        tostring(up6), tostring(played), tostring(waits), tostring(first), frames_out, (Image._pictures_sent or 0) - pics0,
+        tostring(Image.image_state("ho6"))))
+  local on = wait(function()
+    if Image._acks_info().n > 0 then answer("\27[0n") end
+    return (Image._frames_sent or 0) > frames0 + frames_out
+  end, 3000)
+  chk("HO6 once the picture is answered the GIF plays on", on, ("frames after the enter %d"):format((Image._frames_sent or 0) - frames0))
+  term.dsr = nil
+  Image._frame_window = 64 * 1024
+  Image.release("ho6")
+  Image._anim_mode = nil
+  fresh_state()
+end
+
 -- ══ F. writes held: nothing, then only what is in view or near it (G3-109) ═
 do
   fresh_state()

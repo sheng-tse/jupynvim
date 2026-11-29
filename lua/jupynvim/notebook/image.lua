@@ -1994,6 +1994,17 @@ end
 -- (no ghost/double rendering).
 local function send_frame(p)
   local frame = p.frames[p.frame_idx]
+  -- A replace-mode GIF whose picture is not up (a UI that entered or a clear-all forgot it, M._forget_uploads): the
+  -- picture goes up again first, and the frames wait for it (its upload starts the clock again, placed in
+  -- M._on_prepared). A frame before it carries the whole picture only for the picture, the first frame, to follow: on
+  -- the paced stream the picture then waited for that frame's answer and the next frame for the picture's, a round trip
+  -- more before the GIF played again (after fg behind a 25 KB/s link, a frame of 115 KB: 6 s on a busy host), and the
+  -- GIF went back a step.
+  if p.kind == "replace" and p.state ~= "up" then
+    M._frames_held = (M._frames_held or 0) + 1
+    mark_waiting(p)
+    return
+  end
   -- an upload is open: nothing goes between its chunks, and the frame is not queued behind it (it waits, as for want of room)
   if R.up.cur then
     M._frames_held = (M._frames_held or 0) + 1
@@ -5840,8 +5851,8 @@ function M._forget_uploads(since)
     if ((img.state == "up" and not img.text_rows) or img.state == "queued")
         and (since == nil or img.state == "queued" or (img.up_at or 0) >= since) then
       if img.job then pcall(Job().cancel, img.job); img.job = nil end
-      -- (an animation's clock runs on: each of its frames carries the whole
-      -- picture, and the upload that follows puts the first one back)
+      -- (an animation's clock runs on, and its frames wait until the upload
+      -- that follows has put its picture back: send_frame)
       if img.state == "up" then note_used(img, -(img.bytes or 0)) end
       A.down(img)
       img.uploading = nil
