@@ -490,7 +490,10 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
 
   -- ── boxed editor: code cells always; markdown while being edited ──
   local bc = box_chars(selected)
-  local border_hl = busy and HL_BUSY or HL_BORDER   -- whole frame runs the busy color while executing
+  -- the whole frame runs the busy color while executing; otherwise the
+  -- selected cell's frame goes bright, the way VSCode lights the focused
+  -- cell's border. The statuscolumn's left edge follows the same rule.
+  local border_hl = busy and HL_BUSY or (selected and HL_BORDER_SEL or HL_BORDER)
   local label = cell.cell_type == "code" and Notebook.language_label(nb)
     or (cell.cell_type == "raw" and "Raw" or "Markdown")
   local hdr = header_line(total_w, gut, cellno, busy, bc)
@@ -504,8 +507,9 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
   -- spacer row inside the frame (its own mark, set below), then one leftcol
   -- mark for the rest (footer, gap row, images, the blank row between
   -- cells), where row order inside a single extmark is guaranteed.
-  -- No selection bars here: bars are statuscolumn-only (live), so these
-  -- rows are selection-independent and never re-render on j/k.
+  -- No selection BARS here: bars are statuscolumn-only (live). These rows do
+  -- take the frame color, so a selection change re-renders them (cheap,
+  -- image-free: cellmode's CursorMoved passes no_image).
   local lines_below = {}
   -- Bottom border carries the exec status inline (see footer_chunks); no
   -- separate "[n] ✓ 0.1s" line below the box anymore.
@@ -3919,9 +3923,9 @@ end
 
 function M.setup_highlights()
   local hl = vim.api.nvim_set_hl
-  -- Visible borders; the selected cell's border goes bright + heavy glyphs.
+  -- Visible borders; the selected cell's border goes bright.
   hl(0, HL_BORDER,     { default = true, link = "FloatBorder" })
-  hl(0, HL_BORDER_SEL, { default = true, link = "DiagnosticInfo" })   --unused
+  hl(0, HL_BORDER_SEL, { default = true, link = "DiagnosticInfo" })   -- selected cell's frame
   hl(0, HL_HEADER,     { default = true, link = "Comment" })
   hl(0, HL_BUSY,       { default = true, link = "DiagnosticWarn" })
   hl(0, HL_QUEUED,     { default = true, link = "Comment" })   -- waiting behind another cell

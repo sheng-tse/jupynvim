@@ -789,7 +789,8 @@ print("H. gutter independent of focused window ok")
 -- I. selection bars live ONLY in the statuscolumn. Extmark rows must
 --    never carry one (extmark bars wait on a re-render, so they lag j/k
 --    and linger over gif/image rows), and the gutter bar must follow the
---    selection immediately, with no extmark re-render involved.
+--    selection immediately, with no extmark re-render involved. The
+--    selected cell's FRAME (bar + all four borders) is the bright one.
 vim.api.nvim_win_set_cursor(win, { 1, 0 })       -- select md cell 1
 CellMode.move_selection(buf, 1)                  -- -> cell 2
 vim.wait(200)
@@ -801,6 +802,27 @@ for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, nb.border_ns, 0, -1, { det
 end
 assert(sc(Rng[2].start + 1):find("▌", 1, true), "gutter bar must be on the new selection")
 assert(not sc(1):find("▌", 1, true), "gutter bar must leave the previous cell")
+-- the SELECTED cell's whole frame is bright (JupynvimBorderSel): the
+-- statuscolumn's left border and the extmark top/bottom/right borders. The
+-- other cells keep the calm JupynvimBorder. On by default, no config.
+assert(sc(Rng[2].start + 1):find("JupynvimBorderSel", 1, true),
+  "selected cell's gutter border must be bright: " .. sc(Rng[2].start + 1))
+assert(sc(Rng[3].start + 1):find("#JupynvimBorder#", 1, true)
+  and not sc(Rng[3].start + 1):find("JupynvimBorderSel", 1, true),
+  "unselected cell's gutter border must stay calm: " .. sc(Rng[3].start + 1))
+Render.refresh_sync(nb, win, { no_image = true })
+local function right_hl(ln)
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, nb.border_ns,
+    { ln, 0 }, { ln, -1 }, { details = true })) do
+    if m[4].virt_text_pos == "right_align" and m[4].virt_text then
+      return m[4].virt_text[1][2]
+    end
+  end
+end
+assert(right_hl(Rng[2].start) == "JupynvimBorderSel",
+  "selected cell's right border must be bright, got " .. tostring(right_hl(Rng[2].start)))
+assert(right_hl(Rng[3].start) == "JupynvimBorder",
+  "unselected cell's right border must stay calm, got " .. tostring(right_hl(Rng[3].start)))
 print("I. statuscolumn-only selection bar ok")
 
 -- J. a source ending in "\n" must NOT create a phantom trailing empty

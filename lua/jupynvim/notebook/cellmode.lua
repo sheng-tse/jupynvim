@@ -3,12 +3,13 @@
 -- A notebook buffer is always in one of two modes:
 --
 --   COMMAND (default)  j/k select whole cells (thick gutter bar, like
---                      VSCode's blue selection bar; the text cursor is
---                      hidden). The buffer is non-modifiable so stray keys
---                      can't edit text. Enter (or i) dives into the
---                      selected cell, restoring the cursor where you last
---                      left it in that cell. a/b add cells, dd deletes,
---                      yy/p copy/paste cells, gg/G first/last.
+--                      VSCode's blue selection bar, and the selected
+--                      cell's frame drawn in JupynvimBorderSel; the text
+--                      cursor is hidden). The buffer is non-modifiable so
+--                      stray keys can't edit text. Enter (or i) dives into
+--                      the selected cell, restoring the cursor where you
+--                      last left it in that cell. a/b add cells, dd
+--                      deletes, yy/p copy/paste cells, gg/G first/last.
 --
 --   EDIT               normal vim INSIDE the cell: motions are confined to
 --                      the cell (G/gg go to the cell's last/first line and
@@ -21,7 +22,10 @@
 -- the selection bar, and the box's left border. Markdown cells and
 -- output rows get bar-only gutters, exactly like VSCode. Keeping the
 -- border out of the text area also means the insert cursor aligns
--- correctly on empty lines.
+-- correctly on empty lines. The selection bar and the selected cell's
+-- left border are re-evaluated with every statuscolumn draw, so they
+-- follow j/k without a render; the frame's other three sides are
+-- extmarks and catch up on a debounced, image-free re-render.
 
 local M = {}
 
@@ -191,13 +195,16 @@ function M._statuscol_for(buf, lnum, virtnum)
   local command = M.is_command(buf)
   local editing = (not command) and idx == ((st and st.edit_idx) or sel)
   local boxed = (cell and cell.cell_type == "code") or editing
-  -- selection indicator: far-left bar (VSCode), same for every cell type;
-  -- frames themselves stay calm and identical. Every row this function draws
-  -- has the bar: source and output lines, the blank row under a code cell's
-  -- last line, markdown's virtual rows (table borders, images). The rows
-  -- that cover the gutter (virt_lines_leftcol: the header and footer
-  -- borders, images, the gap before them) are never evaluated here and have
-  -- none; that is also why the blank row is not one of them.
+  -- selection indicator: far-left bar (VSCode) plus the selected cell's
+  -- frame in the brighter JupynvimBorderSel, the way VSCode lights the
+  -- focused cell's border (the frame glyphs stay identical otherwise);
+  -- frames themselves stay calm and identical for unselected cells. Every
+  -- row this function draws has the bar: source and output lines, the blank
+  -- row under a code cell's last line, markdown's virtual rows (table
+  -- borders, images). The rows that cover the gutter (virt_lines_leftcol:
+  -- the header and footer borders, images, the gap before them) are never
+  -- evaluated here and have none; that is also why the blank row is not one
+  -- of them.
   local bar = (idx == sel) and "%#JupynvimBarSel#▌%*" or " "
   local in_src = line0 < r.stop
   -- The blank row under the last line is the first filler row after it
@@ -208,11 +215,13 @@ function M._statuscol_for(buf, lnum, virtnum)
   end
   local cbusy = cell and nb.cell_state and nb.cell_state[cell.id]
     and nb.cell_state[cell.id].exec_state == "busy"
-  local edge = "%#" .. (cbusy and "JupynvimBusy" or "JupynvimBorder") .. "#│%* "
-  if virtnum ~= 0 then
-    -- wrap continuation rows (virtnum > 0) carry no number; the blank row
-    -- under the last line (virtnum < 0, the spacer) none either
-    return bar .. "    " .. edge
+  -- same rule as the extmark frame (render.lua): busy wins, else the
+  -- selected cell's left border lights up with the rest of its frame
+  local edge_hl = cbusy and "JupynvimBusy"
+    or ((idx == sel) and "JupynvimBorderSel" or "JupynvimBorder")
+  local edge = "%#" .. edge_hl .. "#│%* "
+  if virtnum > 0 then
+    return bar .. "    " .. edge  -- wrap continuation rows carry no number
   end
   -- RELATIVE numbering in EVERY cell, anchored on the cell's "current line",
   -- which is ALWAYS highlighted ORANGE. The current line is, in order: the live
@@ -444,16 +453,20 @@ local function select_cell(buf, idx)
   local r = ranges[idx]
   local win = vim.fn.bufwinid(buf)
   if win == -1 or not r then return end
-  -- Just move the cursor. NO extmark re-render (bars are statuscolumn-only,
-  -- redrawn live with the cursor) and NO reveal-scroll: forcing a layout
-  -- pass via line("w$") + normal! <C-e> on every j/k thrashed redraws
-  -- (badly, against the gif's continuous frame writes) and made cell
-  -- navigation laggy. nvim's own scrolloff keeps the cell in view. The one
-  -- exception is the arrival at the first cell, where a cursor move does not
-  -- bring its top border along: j and k elsewhere cost nothing, and a view
-  -- already there is left alone.
+  -- Just move the cursor. The bars and the left border are statuscolumn-only
+  -- and redrawn live with the cursor, but the frame's top/bottom/right
+  -- borders are extmarks, so the selection change needs a re-render for the
+  -- bright selected-cell frame to follow j/k. That render is debounced and
+  -- runs with no_image (borders only: kitty placements are not re-asserted),
+  -- so it stays off the perf path that made an earlier re-render-on-j/k
+  -- (with its layout pass and reveal-scroll) lag. NO reveal-scroll: nvim's
+  -- own scrolloff keeps the cell in view. The one exception is the arrival at
+  -- the first cell, where a cursor move does not bring its top border along.
   pcall(vim.api.nvim_win_set_cursor, win, { r.start + 1, 0 })
   if idx == 1 then M.reveal_first_border(buf, win, true) end
+  local st = state[buf]
+  if st then st.sel_seen = idx end
+  refresh_render(buf, { no_image = true })
 end
 
 function M.move_selection(buf, delta)
@@ -1213,10 +1226,21 @@ function M.attach(buf, api)
     callback = function()
       if not M.is_command(buf) then
         clamp_to_cell(buf)
+        return
       end
-      -- command-mode selection needs no re-render: extmarks are
-      -- selection-independent and the statuscolumn bar follows the
-      -- cursor on the same redraw
+      -- Command mode: the selection IS the cursor's cell. Any motion (j/k,
+      -- gg/G, a mouse click, a search) changes it here. The bar and left
+      -- border are statuscolumn-only and follow the cursor on the same
+      -- redraw, but the rest of the selected cell's frame is extmarks, so
+      -- re-render when the selection actually moved. Debounced and
+      -- image-free (see select_cell).
+      local st = state[buf]
+      if not st then return end
+      local sel = M.selected_idx(buf)
+      if st.sel_seen ~= sel then
+        st.sel_seen = sel
+        refresh_render(buf, { no_image = true })
+      end
     end,
   })
   -- cursor visibility follows window focus: hidden only while the notebook
