@@ -327,15 +327,32 @@ end
 chk("W1 setup() made no cache folder", not exists(CACHE_DIR))
 chk("W1 setup() loaded no library", N.status().state == "unloaded", N.status().state)
 chk("W1 web.state() has no pid", state().pid == nil, vim.inspect(state()))
-chk("W1 this Neovim has no child process", #vim.api.nvim_get_proc_children(vim.fn.getpid()) == 0,
-    vim.inspect(vim.api.nvim_get_proc_children(vim.fn.getpid())))
+-- The children of process p, those of each of its threads. Linux keeps a
+-- child under the thread that started it, and nvim_get_proc_children reads
+-- the main thread's list alone there (/proc/<p>/task/<p>/children), while
+-- the library starts the helper from a thread of its own; so where /proc
+-- has the thread lists they are all read. Other systems list a process's
+-- children whole.
+local function children_of(p)
+  if not vim.uv.fs_stat("/proc/self/task") then return vim.api.nvim_get_proc_children(p) or {} end
+  local out = {}
+  for tid in vim.fs.dir("/proc/" .. p .. "/task") do
+    local f = io.open(("/proc/%d/task/%s/children"):format(p, tid), "r")
+    if f then
+      for c in f:read("*a"):gmatch("%d+") do out[#out + 1] = tonumber(c) end
+      f:close()
+    end
+  end
+  return out
+end
+chk("W1 this Neovim has no child process", #children_of(vim.fn.getpid()) == 0, vim.inspect(children_of(vim.fn.getpid())))
 -- WG-27: no engine process before the first use. By name, at any depth
 -- below this Neovim (W4 checks that the same scan sees a running helper).
 local function descendants_named(name)
   local found, queue = {}, { vim.fn.getpid() }
   while #queue > 0 do
     local p = table.remove(queue)
-    for _, c in ipairs(vim.api.nvim_get_proc_children(p) or {}) do
+    for _, c in ipairs(children_of(p)) do
       local info = vim.api.nvim_get_proc(c)
       if type(info) == "table" and type(info.name) == "string" and info.name:find(name, 1, true) then
         table.insert(found, c)
@@ -1110,6 +1127,10 @@ if type(H._web) == "function" then
     local ch, wk = eline("chrome: "), eline("wkwebview: ") or eline("webkitgtk: ")
     chk(what .. "a line for each engine, the one it rules out too", ch ~= nil and wk ~= nil, pd)
     local mine = pref == "chrome" and ch or wk
+    -- on Linux the webkit preference is WebKitGTK, else WPE where that is
+    -- installed and WebKitGTK cannot run (no display, for one)
+    local wpe = eline("wpe: ")
+    if pref == "webkit" and wk and wk.lv ~= "ok" and wpe and wpe.lv == "ok" then mine = wpe end
     local name = mine and mine.msg:match("^(%S+):")
     if mine and mine.lv == "ok" then
       chk(what .. "the helper picks " .. tostring(name), line(pc, "ok", "the helper picks " .. tostring(name)) ~= nil
@@ -1123,7 +1144,8 @@ if type(H._web) == "function" then
   end
   -- The pick and the advice follow the preference. A stub helper answers
   -- --version and --probe as a machine where one engine cannot run would,
-  -- and logs how it was called.
+  -- and logs how it was called. It takes the probe's arguments as the
+  -- helper does, Linux's --start and --sandbox among them.
   local STUB_DIR = vim.fn.tempname() .. "-stub"
   vim.fn.mkdir(STUB_DIR, "p")
   local STUB, ARGS = STUB_DIR .. "/jupynvim-web", STUB_DIR .. "/args"
@@ -1144,7 +1166,8 @@ if type(H._web) == "function" then
       'if [ "$1" = --version ]; then echo "jupynvim-web ' .. VERSION .. '"; exit 0; fi',
       '[ "$1" = --probe ] || exit 2',
       "shift; e=auto",
-      'while [ $# -gt 0 ]; do case "$1" in --engine) e=$2; shift 2;; --chrome) shift 2;; *) exit 2;; esac; done',
+      'while [ $# -gt 0 ]; do case "$1" in --engine) e=$2; shift 2;; --chrome) shift 2;; --start) shift;;',
+      '  --sandbox) case "$2" in true|false) shift 2;; *) exit 2;; esac;; *) exit 2;; esac; done',
       'case "$e" in',
       "auto) echo '" .. out({ wk, ch }) .. "';;",
       "webkit) echo '" .. out({ wk }) .. "';;",
@@ -2121,7 +2144,21 @@ vim.env.XDG_CACHE_HOME = os.getenv("W28_CACHE_B")
 out.setup_ok, out.setup_err = pcall(J.setup, {})
 out.registered = #got
 out.kind = type(got[1])
-out.children = #vim.api.nvim_get_proc_children(vim.fn.getpid())
+-- every thread's children (as children_of in the spec: on Linux a child
+-- is listed under the thread that started it)
+local function children_of(p)
+  if not vim.uv.fs_stat("/proc/self/task") then return vim.api.nvim_get_proc_children(p) or {} end
+  local list = {}
+  for tid in vim.fs.dir("/proc/" .. p .. "/task") do
+    local f = io.open(("/proc/%d/task/%s/children"):format(p, tid), "r")
+    if f then
+      for c in f:read("*a"):gmatch("%d+") do list[#list + 1] = tonumber(c) end
+      f:close()
+    end
+  end
+  return list
+end
+out.children = #children_of(vim.fn.getpid())
 out.cache = vim.uv.fs_stat(vim.fn.stdpath("cache") .. "/jupynvim") ~= nil
 local N = require("jupynvim.native")
 out.lib = N.status().state

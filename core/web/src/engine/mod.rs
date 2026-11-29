@@ -434,8 +434,8 @@ pub fn page_script(transport: &str, paint_frames: u32) -> String {
 }
 
 /// [`page_script`] with the input acknowledgements on (`window.__jnvAck`:
-/// the Linux WebKit engines and Chrome keep their input order by them) for
-/// an engine that injects it into every frame.
+/// every real engine keeps its input order by them, the macOS one beside
+/// WebKit's own calls) for an engine that injects it into every frame.
 pub fn page_script_ack(transport: &str, paint_frames: u32) -> String {
     format!("window.__jnvAck = true;\n{}", page_script(transport, paint_frames))
 }

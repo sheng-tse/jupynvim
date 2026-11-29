@@ -186,7 +186,8 @@ suite!(
     wkwebview,
     e16_nothing_is_written_to_the_home,
     e24_the_engine_never_becomes_the_active_app,
-    e51_a_page_whose_viewport_never_comes_answers_at_its_timeout
+    e51_a_page_whose_viewport_never_comes_answers_at_its_timeout,
+    e72_a_view_closed_soon_after_a_wheel_is_released_once_its_scroll_timers_fired
 );
 suite!(
     chrome,
@@ -389,32 +390,77 @@ fn e29_a_utility_may_end_and_a_renderer_may_not() {
 }
 
 /// B17's readings are exact: a spinning child's CPU time read five times
-/// 5 ms apart moves by amounts that are not all whole milliseconds (the
-/// 10 ms ticks of Linux's `/proc/<pid>/stat` would make every one a
-/// multiple of 10 ms), and the four steps add up to what about 20 ms of
-/// spinning uses.
+/// about 5 ms apart moves by amounts that are not all whole milliseconds
+/// (the 10 ms ticks of Linux's `/proc/<pid>/stat` would make every one a
+/// multiple of 10 ms), and it is the time the system itself accounts. Read
+/// on until it passes 40 ms, it is never above the child's own total when
+/// it is reaped (`wait4`'s usage, in microseconds), which is never above
+/// the child's wall time (one thread spins), and that total is the last
+/// reading plus at most the wall time from that reading to the reap and
+/// [`CPU_STALE_MS`]: macOS accounts a thread that runs on another CPU at
+/// its context switches, a quantum apart (steps of 0 and of 10 ms between
+/// 5 ms reads, measured). Every bound is measured in the run, so a machine
+/// whose sleeps run long (a loaded or throttled one, where a 5 ms sleep
+/// takes 40) holds them as one whose sleeps are exact, while a reading in
+/// the wrong unit (Mach ticks not converted, 41.67 ns each on Apple
+/// silicon: 40 ms of spinning read as under 1) fails either way.
 #[test]
 fn cpu_time_reads_finer_than_a_millisecond() {
-    let mut child = std::process::Command::new("perl").args(["-e", "alarm 10; 1 while 1"]).spawn().expect("perl starts");
+    let spawned = Instant::now();
+    let child = std::process::Command::new("perl").args(["-e", "alarm 10; 1 while 1"]).spawn().expect("perl starts");
     let pid = child.id() as i32;
+    let read = || support::cpu_ns(pid).expect("the spinning child's CPU time");
     let mut reads = Vec::new();
     for i in 0..5 {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        reads.push(support::cpu_ns(pid));
+        reads.push(read());
+    }
+    let mut last = *reads.last().expect("five readings");
+    let mut last_at = Instant::now();
+    while last < 40_000_000 && spawned.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+        last_at = Instant::now();
+        last = read();
     }
     // SAFETY: the child this test started, not yet waited for, so its pid
-    // is still its own; SIGKILL makes no crash report.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    let _ = child.wait();
-    let reads: Vec<u64> = reads.into_iter().map(|r| r.expect("the spinning child's CPU time")).collect();
+    // is still its own; SIGKILL makes no crash report. wait4 reaps it
+    // (std's Child is never waited for after this) and fills its usage.
+    let (status, usage) = unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status = 0;
+        let mut usage: libc::rusage = std::mem::zeroed();
+        let r = libc::wait4(pid, &mut status, 0, &mut usage);
+        (if r == pid { Some(status) } else { None }, usage)
+    };
+    let reaped = Instant::now();
+    drop(child);
+    assert!(status.is_some(), "wait4 reaped the spinning child: {}", std::io::Error::last_os_error());
+    let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
+    let total_ms = (ns(usage.ru_utime) + ns(usage.ru_stime)) as f64 / 1e6;
     let steps: Vec<u64> = reads.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
-    let sum_ms = steps.iter().sum::<u64>() as f64 / 1e6;
-    println!("CPU time of a spinning child, 5 ms apart: steps {steps:?} ns, {sum_ms:.3} ms in all");
+    let last_ms = last as f64 / 1e6;
+    let life_ms = ms(reaped.duration_since(spawned));
+    let tail_ms = ms(reaped.duration_since(last_at));
+    println!(
+        "CPU time of a spinning child read 5 ms apart: steps {steps:?} ns; last reading {last_ms:.3} ms, its usage at the reap {total_ms:.3} ms, \
+         {tail_ms:.3} ms after that reading and {life_ms:.3} ms after its start"
+    );
     assert!(steps.iter().any(|d| d % 1_000_000 != 0), "every step is a whole number of milliseconds: {steps:?} ns");
-    assert!((1.0..=60.0).contains(&sum_ms), "four 5 ms steps of a spinning child used {sum_ms:.3} ms: {steps:?} ns");
+    // A millisecond more for the usage's microsecond rounding.
+    assert!(last_ms <= total_ms + 1.0, "the last reading {last_ms:.3} ms is above the child's whole usage {total_ms:.3} ms");
+    assert!(total_ms <= life_ms + 1.0, "the child used {total_ms:.3} ms of CPU in {life_ms:.3} ms of wall time with one thread");
+    assert!(
+        total_ms - last_ms <= tail_ms + CPU_STALE_MS + 1.0,
+        "the child's usage {total_ms:.3} ms is {:.3} ms past the last reading {last_ms:.3} ms, taken {tail_ms:.3} ms before the reap",
+        total_ms - last_ms
+    );
 }
+
+/// How far a CPU reading of a running process may lag its accounting: two
+/// scheduler quanta (macOS's is 10 ms).
+const CPU_STALE_MS: f64 = 20.0;
 
 /// The load factor every wall-clock limit is read by: max(1, L / N) of this
 /// machine's reading (`JNV_LOAD_FAKE` standing for it) and of the host's
@@ -432,10 +478,8 @@ fn the_load_factor_reads_the_load() {
     std::env::remove_var("JNV_HOST_LOAD");
     let (l1, n) = support::load_reading().expect("this machine's load average");
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
-    // The real load's gauge, for this test's own two waits (read again
-    // once the fake readings are gone).
-    let mut real = support::LoadGauge::start();
-    println!("this machine: load {l1:.2} on {n} CPUs, factor {:.2}", real.factor());
+    println!("this machine: load {l1:.2} on {n} CPUs, factor {:.2}", support::LoadGauge::start().factor());
+    println!("this process: {}", support::clamped().unwrap_or_else(|| "at the default QoS".into()));
     assert_eq!(n, cpus, "the CPUs this process may use");
     let at = |own: &str| {
         std::env::set_var("JNV_LOAD_FAKE", own);
@@ -464,34 +508,36 @@ fn the_load_factor_reads_the_load() {
     assert_eq!(g.factor(), 3.0, "the gauge keeps its largest");
     println!("gauge: {}", support::says(50.0, &g));
 
-    // A wait of 60 ms at a factor of 2: still waiting at 80 ms, out by
-    // 130 ms; one whose load rises from 1 to 3 while it waits runs out at
-    // about 180 ms, not 60.
-    std::env::set_var("JNV_LOAD_FAKE", "32 16");
-    let t = Instant::now();
-    let mut w = support::Within::new(60);
-    std::thread::sleep(Duration::from_millis(80));
-    assert!(!w.out(), "a 60 ms wait at a factor of 2 after 80 ms: {}", w.says());
-    while !w.out() {
-        std::thread::sleep(Duration::from_millis(1));
+    // A wait of 60 ms at a factor of 2 runs out at 120 ms, not before and
+    // not after: still waiting past 60, out from 120 on. One whose load
+    // rises from 1 to 3 before its 60 ms are up runs out at 180, not 60.
+    // Each look at the wait is timed on both sides, so it is judged by when
+    // it was taken, however late this thread was woken (a throttled
+    // machine's 1 ms sleep can take 40): a look out before its limit, or
+    // still waiting after it, fails. A run that had no look past 60 and
+    // before the limit (the thread slept through it) decides nothing and
+    // runs again.
+    let mut decided = [false, false];
+    for attempt in 1..=20 {
+        if !decided[0] {
+            std::env::set_var("JNV_LOAD_FAKE", "32 16");
+            let looks = timed_looks(60, |_| {}, |_| false);
+            decided[0] = judge_looks(&looks, &[(0, 120.0)], "a 60 ms wait at a factor of 2");
+            println!("a 60 ms wait at a factor of 2, run {attempt}: {}", says_looks(&looks));
+        }
+        if !decided[1] {
+            // The first look within the first 60 ms at a factor of 1, then
+            // the load rises to 3.
+            std::env::set_var("JNV_LOAD_FAKE", "8 16");
+            let looks = timed_looks(60, |i| if i == 1 { std::env::set_var("JNV_LOAD_FAKE", "48 16") }, |i| i == 0);
+            let first_early = looks.first().is_some_and(|l| !l.out && l.until_ms < 60.0);
+            decided[1] = first_early && judge_looks(&looks, &[(0, 60.0), (1, 180.0)], "a 60 ms wait whose load rose to 3");
+            println!("a 60 ms wait whose load rose to 3, run {attempt}: {}", says_looks(&looks));
+        }
+        if decided == [true, true] {
+            break;
+        }
     }
-    let el2 = ms(t.elapsed());
-    println!("a 60 ms wait at a factor of 2 ran out after {el2:.1} ms ({})", w.says());
-    assert!(el2 >= 120.0, "it ran out after {el2:.1} ms");
-    std::env::set_var("JNV_LOAD_FAKE", "8 16");
-    let t = Instant::now();
-    let mut w = support::Within::new(60);
-    std::thread::sleep(Duration::from_millis(30));
-    assert!(!w.out());
-    std::env::set_var("JNV_LOAD_FAKE", "48 16");
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(!w.out(), "the load rose to 3 while it waited: {}", w.says());
-    while !w.out() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let el3 = ms(t.elapsed());
-    println!("a 60 ms wait whose load rose to 3 ran out after {el3:.1} ms ({})", w.says());
-    assert!(el3 >= 180.0, "it ran out after {el3:.1} ms");
 
     for (k, v) in [("JNV_LOAD_FAKE", saved.0), ("JNV_HOST_LOAD", saved.1)] {
         match v {
@@ -499,9 +545,72 @@ fn the_load_factor_reads_the_load() {
             None => std::env::remove_var(k),
         }
     }
-    // Each ran out within 50 ms (read by the real load) of its limit.
-    support::assert_ms_within(el2 - 120.0, 50.0, &mut real, "the wait at a factor of 2, past its limit");
-    support::assert_ms_within(el3 - 180.0, 50.0, &mut real, "the wait whose load rose, past its limit");
+    assert_eq!(decided, [true, true], "20 runs of each wait, and this thread was never woken between 60 ms and its limit in one of them");
+}
+
+/// One look at a [`support::Within`]: whether it was out, and the bounds of
+/// the time since the wait's start when it was taken.
+struct Look {
+    out: bool,
+    from_ms: f64,
+    until_ms: f64,
+}
+
+/// The looks at a wait of `budget_ms` until it is out: `first` is taken at
+/// once, then one every millisecond; `before(i)` runs before look `i`
+/// (1 on), and `skip_sleep(i)` takes look `i + 1` without a sleep.
+fn timed_looks(budget_ms: u64, before: impl Fn(usize), skip_sleep: impl Fn(usize) -> bool) -> Vec<Look> {
+    let t = Instant::now();
+    let mut w = support::Within::new(budget_ms);
+    let t1 = Instant::now();
+    let mut looks = Vec::new();
+    for i in 0.. {
+        if i > 0 {
+            if !skip_sleep(i - 1) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            before(i);
+        }
+        let a = Instant::now();
+        let out = w.out();
+        let b = Instant::now();
+        looks.push(Look { out, from_ms: ms(a.saturating_duration_since(t1)), until_ms: ms(b.duration_since(t)) });
+        if out {
+            break;
+        }
+    }
+    looks
+}
+
+/// Whether `looks` decide their wait, failing on any look that breaks it:
+/// `limits` gives, from each look index on, the limit in force (a look out
+/// before it, or one still waiting once it was surely past it, fails). It
+/// decides once a look still waiting was surely past the budget of the
+/// first limit's start, the 60 ms: the load held it past them.
+fn judge_looks(looks: &[Look], limits: &[(usize, f64)], what: &str) -> bool {
+    let limit_at = |i: usize| limits.iter().rev().find(|(from, _)| *from <= i).map_or(f64::INFINITY, |l| l.1);
+    for (i, l) in looks.iter().enumerate() {
+        let limit = limit_at(i);
+        if l.out {
+            assert!(l.until_ms >= limit, "{what}: out at a look taken by {:.2} ms, before its limit {limit} ms: {}", l.until_ms, says_looks(looks));
+        } else {
+            assert!(l.from_ms < limit + 1.0, "{what}: still waiting at a look taken from {:.2} ms, past its limit {limit} ms: {}", l.from_ms, says_looks(looks));
+        }
+    }
+    looks.iter().any(|l| !l.out && l.from_ms > 61.0)
+}
+
+/// "<n> looks, waiting past 60 ms: <k>, the last one waiting at <a>..<b> ms,
+/// out at <a>..<b> ms".
+fn says_looks(looks: &[Look]) -> String {
+    let span = |l: Option<&Look>| l.map_or("none".to_string(), |l| format!("{:.1}..{:.1} ms", l.from_ms, l.until_ms));
+    let past = looks.iter().filter(|l| !l.out && l.from_ms > 61.0).count();
+    format!(
+        "{} looks, waiting past 60 ms: {past}, the last one waiting at {}, out at {}",
+        looks.len(),
+        span(looks.iter().rev().find(|l| !l.out)),
+        span(looks.iter().find(|l| l.out))
+    )
 }
 
 /// `support::args_of` (which tells Chrome's renderers apart) reads a
@@ -1059,42 +1168,101 @@ fn e10_live_frames_only_on_change(l: &mut Lib, e: &Eng) {
         let more = collect(l, 1500u64.saturating_sub(t0.elapsed().as_millis() as u64), |v| is_frame(v, view));
         assert!(more.is_empty(), "three frames, no more: {more:?}");
     }
-    // Idle: no frame and almost no CPU in the helper.
+    // Idle: no frame and almost no CPU in the helper: at most B8 over the
+    // 3 s after the last change. On a machine that throttles this process
+    // (`support::clamped`, below the default QoS as the GitHub macOS
+    // runner's jobs are, or one whose 5 ms waits take twice that and more
+    // beside the window) WebKit's own work on the helper's main thread for
+    // about 5 s after a change (a wake every 150 ms or so, measured at
+    // utility) costs what it costs nowhere else (13 ms in those 3 s at
+    // utility, against 0.5 at the default). There a window over B8 is read
+    // again once the helper is quiet (two 1 s readings in a row of at most
+    // B8 / 3 each, within B8_QUIET_MS, as E29's B20): it must hold B8 then,
+    // so work that goes on still fails.
+    const B8_MS: f64 = 20.0;
+    const B8_QUIET_MS: u64 = 15_000;
     let pid = l.pid();
-    let c0 = support::cpu_ns(pid).expect("helper CPU time");
-    let idle = collect(l, 3000, |v| is_frame(v, view));
-    let c1 = support::cpu_ns(pid).expect("helper CPU time");
-    let cpu_ms = (c1 - c0) as f64 / 1e6;
-    println!("E10 (B8): idle 3 s: {} frames, helper CPU {cpu_ms:.2} ms", idle.len());
-    assert!(idle.is_empty(), "frames while idle: {idle:?}");
-    assert!(cpu_ms <= 20.0, "B8: the idle helper used {cpu_ms:.2} ms of CPU in 3 s");
+    let window = |l: &mut Lib| {
+        let threads = ThreadSampler::start(&[pid]);
+        let timers = support::TimerGauge::start(5);
+        let c0 = support::cpu_ns(pid).expect("helper CPU time");
+        let idle = collect(l, 3000, |v| is_frame(v, view));
+        let c1 = support::cpu_ns(pid).expect("helper CPU time");
+        let busy = threads.stop().map(|b| if b.is_empty() { "none".to_string() } else { b.join("; ") });
+        let (tf, tsays) = timers.stop();
+        assert!(idle.is_empty(), "frames while idle: {idle:?}");
+        ((c1 - c0) as f64 / 1e6, busy.unwrap_or_default(), tf, tsays)
+    };
+    let (mut cpu_ms, mut busy, tf, tsays) = window(l);
+    println!("E10 (B8): idle 3 s after the last change: 0 frames, helper CPU {cpu_ms:.2} ms ({tsays}); the helper's threads of 1 ms or more: {busy}");
+    let throttled = support::clamped().or_else(|| (tf >= 2.0).then(|| format!("this machine's waits come late ({tsays})")));
+    let mut after = "after the last change";
+    if let (true, Some(why)) = (cpu_ms > B8_MS, &throttled) {
+        let mut w = support::Within::new(B8_QUIET_MS);
+        let t = Instant::now();
+        let mut samples: Vec<f64> = Vec::new();
+        let mut c = support::cpu_ns(pid).expect("helper CPU time");
+        loop {
+            let fr = collect(l, 1000, |v| is_frame(v, view));
+            assert!(fr.is_empty(), "frames while waiting for the helper to go quiet: {fr:?}");
+            let c1 = support::cpu_ns(pid).expect("helper CPU time");
+            samples.push((c1 - c) as f64 / 1e6);
+            c = c1;
+            let n = samples.len();
+            if n >= 2 && samples[n - 1] <= B8_MS / 3.0 && samples[n - 2] <= B8_MS / 3.0 {
+                break;
+            }
+            let shown = samples.iter().map(|s| format!("{s:.2}")).collect::<Vec<_>>().join(", ");
+            assert!(!w.out(), "B8: the helper was not quiet (two 1 s readings of at most {:.1} ms) within the limit ({}), {why}: [{shown}] ms", B8_MS / 3.0, w.says());
+        }
+        println!(
+            "E10 (B8): {why}: the helper quiet {:.0} ms later (1 s readings [{}] ms)",
+            ms(t.elapsed()),
+            samples.iter().map(|s| format!("{s:.2}")).collect::<Vec<_>>().join(", ")
+        );
+        (cpu_ms, busy, _, _) = window(l);
+        after = "once quiet";
+        println!("E10 (B8): idle 3 s once quiet: 0 frames, helper CPU {cpu_ms:.2} ms; the helper's threads of 1 ms or more: {busy}");
+    }
+    assert!(cpu_ms <= B8_MS, "B8: the idle helper used {cpu_ms:.2} ms of CPU in 3 s {after}; threads of 1 ms or more: {busy}");
     close_view(l, view);
 
     // A running animation at max_fps 20: at most 21 frames a second, and
     // at least 34 in 2 s from the test engine (its page changes on every
     // frame the pacer allows, 40 in 2 s) or 6 from a real one (its page's
     // own frames, which a busy machine spaces out), each floor divided by
-    // the load factor.
+    // the larger of the load factor and the timer factor of the same 2 s
+    // (`support::TimerGauge`: 50 ms waits beside them, as the pacer waits),
+    // since frames paced by a timer come as late as this machine's timers
+    // do.
     let view = 20;
     open_view(l, view, &fixture("anim.html"), json!({ "width": 100, "max_fps": 20 }));
     let interval = e.real.then(|| support::frame_interval(l, view));
     collect(l, 0, |v| is_frame(v, view));
     let mut g = support::LoadGauge::start();
+    let timers = support::TimerGauge::start(50);
     let t0 = Instant::now();
     let fr = collect(l, 2000, |v| is_frame(v, view));
     g.sample();
+    let (tf, tsays) = timers.stop();
+    let factor = g.factor().max(tf);
     let n = fr.len();
     let first = fr.iter().filter(|(at, _)| *at < t0 + Duration::from_secs(1)).count();
     let gaps: Vec<f64> = fr.windows(2).map(|w| ms(w[1].0.saturating_duration_since(w[0].0))).collect();
     let mean_gap = if gaps.is_empty() { f64::NAN } else { gaps.iter().sum::<f64>() / gaps.len() as f64 };
     let floor = if e.real { 6.0 } else { 34.0 };
-    let min = (floor / g.factor()).ceil() as usize;
+    let min = (floor / factor).ceil() as usize;
     let page = interval.map(|i| format!(", the page's frame interval {i:.2} ms")).unwrap_or_default();
     println!(
-        "E10 (B9): {n} frames in 2 s at max_fps 20 ({first} in the first second), mean gap {mean_gap:.1} ms{page}; floor {floor} (load factor {:.2}, at least {min})",
+        "E10 (B9): {n} frames in 2 s at max_fps 20 ({first} in the first second), mean gap {mean_gap:.1} ms{page}; floor {floor} (load factor {:.2}, {tsays}, at least {min})",
         g.factor()
     );
-    assert!(n >= min && n <= 42, "{n} frames in 2 s (at least {min}: the floor {floor} at load factor {:.2}): {:.1} a second", g.factor(), n as f64 / 2.0);
+    assert!(
+        n >= min && n <= 42,
+        "{n} frames in 2 s (at least {min}: the floor {floor} at load factor {:.2}, {tsays}): {:.1} a second",
+        g.factor(),
+        n as f64 / 2.0
+    );
     assert!(first <= 21 && n - first <= 21, "at most 21 a second: {first} then {}", n - first);
     close_view(l, view);
 }
@@ -1952,19 +2120,20 @@ fn e29_two_views_and_a_render_share_one_helper_and_idle(l: &mut Lib, e: &Eng) {
     println!("E29: jnv_close returned in {:.3} ms; every process gone {:.1} ms after it ({})", ms(d), ms(t.elapsed()), b10.says());
 }
 
-/// Linux: the CPU time of each thread of a set of processes read every
-/// 100 ms (`/proc/<pid>/task/<tid>/schedstat`'s first field, the
-/// scheduler's runtime in ns, and the thread's `comm`), so a reading over
-/// B17 names the thread that worked and when. Elsewhere it reads nothing.
+/// The CPU time of each thread of a set of processes read every 100 ms
+/// (Linux: `/proc/<pid>/task/<tid>/schedstat`'s first field, the
+/// scheduler's runtime in ns, and the thread's `comm`; macOS: each
+/// thread's `proc_pidinfo` times and name), so a reading over B17 or B8
+/// names the thread that worked and when. Elsewhere it reads nothing.
 struct ThreadSampler {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Vec<(Duration, std::collections::BTreeMap<(i32, i32), (String, u64)>)>>>,
+    thread: Option<std::thread::JoinHandle<Vec<(Duration, std::collections::BTreeMap<(i32, u64), (String, u64)>)>>>,
 }
 
 impl ThreadSampler {
     fn start(pids: &[i32]) -> ThreadSampler {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return ThreadSampler { stop, thread: None };
         }
         let (pids, st) = (pids.to_vec(), stop.clone());
@@ -2011,13 +2180,41 @@ impl ThreadSampler {
     }
 }
 
-/// Every thread of `pids` with its name and CPU time in ns (Linux).
-fn thread_cpu(pids: &[i32]) -> std::collections::BTreeMap<(i32, i32), (String, u64)> {
+/// Every thread of `pids` with its name and CPU time in ns, keyed by pid
+/// and thread (Linux: the tid; macOS: the thread's handle, and
+/// `proc_pidinfo`'s per-thread times, whole microseconds).
+#[cfg(target_os = "macos")]
+fn thread_cpu(pids: &[i32]) -> std::collections::BTreeMap<(i32, u64), (String, u64)> {
+    // libc has no name for it: <sys/proc_info.h>'s PROC_PIDLISTTHREADS.
+    const PROC_PIDLISTTHREADS: libc::c_int = 6;
+    let mut out = std::collections::BTreeMap::new();
+    for &p in pids {
+        let mut handles = vec![0u64; 1024];
+        // SAFETY: proc_pidinfo writes at most the given size: thread
+        // handles into the buffer, then one zeroed proc_threadinfo each.
+        unsafe {
+            let n = libc::proc_pidinfo(p, PROC_PIDLISTTHREADS, 0, handles.as_mut_ptr().cast(), (handles.len() * 8) as libc::c_int);
+            for &h in handles.iter().take(n.max(0) as usize / 8) {
+                let mut ti: libc::proc_threadinfo = std::mem::zeroed();
+                let size = std::mem::size_of::<libc::proc_threadinfo>() as libc::c_int;
+                if libc::proc_pidinfo(p, libc::PROC_PIDTHREADINFO, h, (&mut ti as *mut libc::proc_threadinfo).cast(), size) != size {
+                    continue;
+                }
+                let name: Vec<u8> = ti.pth_name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                out.insert((p, h), (String::from_utf8_lossy(&name).into_owned(), ti.pth_user_time + ti.pth_system_time));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn thread_cpu(pids: &[i32]) -> std::collections::BTreeMap<(i32, u64), (String, u64)> {
     let mut out = std::collections::BTreeMap::new();
     for &p in pids {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{p}/task")) else { continue };
         for e in rd.flatten() {
-            let Some(tid) = e.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) else { continue };
+            let Some(tid) = e.file_name().to_str().and_then(|t| t.parse::<u64>().ok()) else { continue };
             let dir = e.path();
             let ns = std::fs::read_to_string(dir.join("schedstat")).ok().and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok());
             let comm = std::fs::read_to_string(dir.join("comm")).map(|s| s.trim_end().to_string()).unwrap_or_default();
@@ -2525,6 +2722,61 @@ fn e50_a_page_is_measured_at_its_own_viewport(l: &mut Lib, e: &Eng) {
 /// a live view, no longer looks for its viewport once it timed out (a real
 /// engine's page: the test engine has none). Not on Chrome, whose pages
 /// are not held for a viewport (E50).
+/// E72 (macOS): a view closed within a second of its last wheel is hidden
+/// at once and its web view released only a second after that wheel, when
+/// the timer WebKit's scrolling thread starts 100 ms after each wheel (its
+/// scrollend timer: the WebKit of macOS 27, 22625, reaches the scrolling
+/// tree from it without checking the tree is still there) has long fired;
+/// tearing the web view down while that timer is pending crashed the
+/// helper (`mac/host.m`, `jnvw_mac_view_free`). Here the close comes 300
+/// ms after the page saw the wheel, once the timer surely fired, so the
+/// case itself never closes a view while one is pending: the helper logs the release
+/// with how long it held the view (to a second after the wheel), the view
+/// answers nothing more, and its page process goes within B10 of the
+/// release.
+#[cfg(target_os = "macos")]
+fn e72_a_view_closed_soon_after_a_wheel_is_released_once_its_scroll_timers_fired(l: &mut Lib, e: &Eng) {
+    let view = 72;
+    open_view(l, view, &fixture("order.html"), json!({ "width": 200 }));
+    let pages = if e.real { page_pids(l, e) } else { Vec::new() };
+    let t = Instant::now();
+    input(l, view, json!({ "type": "wheel", "x": 20, "y": 20, "dy": 40 }));
+    if e.real {
+        let (v, ok) = eval_until(l, view, "jnvOrder()", 5000, |v| v.as_array().is_some_and(|a| a.contains(&json!("wheel"))));
+        assert!(ok, "E72: the page saw the wheel: {v}");
+    }
+    // 300 ms after the page saw it: three times the timer's delay.
+    let seen = Instant::now();
+    while seen.elapsed() < Duration::from_millis(300) {
+        l.pump(10);
+    }
+    let closed = Instant::now();
+    close_view(l, view);
+    if !e.real {
+        return;
+    }
+    let mut w = support::Within::new(5000);
+    let line = loop {
+        if let Some(line) = l.log_text().lines().find(|x| x.contains("after its close, which came")).map(String::from) {
+            break line;
+        }
+        assert!(!w.out(), "E72: no deferred release logged within the limit ({})\n{}", w.says(), l.log_tail());
+        l.pump(10);
+    };
+    let released = Instant::now();
+    let held: f64 = line.split("released ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(-1.0);
+    let after: f64 = line.split("which came ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(-1.0);
+    println!("E72: {line} (the close {:.0} ms after the wheel was sent, the release seen {:.0} ms after the close)", ms(closed - t), ms(released - closed));
+    assert!(after >= 0.0 && after < 1000.0 && (held + after - 1000.0).abs() <= 2.0, "E72: held to a second after the wheel: {line}");
+    assert!(ms(released - closed) + 50.0 >= held, "E72: the release came {:.0} ms after the close, before its {held} ms: {line}", ms(released - closed));
+    let r = eval(l, view, "1");
+    assert_ne!(r.status, OK, "E72: the closed view answered an eval: {}", r.text);
+    let mut w = support::Within::new(B10_MS);
+    for &p in &pages {
+        assert!(wait_gone_within(p, &mut w), "E72: the closed view's page process {p} still runs within B10 of its release ({})", w.says());
+    }
+}
+
 fn e51_a_page_whose_viewport_never_comes_answers_at_its_timeout(l: &mut Lib, e: &Eng) {
     let text = String::from_utf8(fixture("stale_viewport.html")).expect("the fixture is UTF-8");
     assert!(text.contains("data-hold=\"12\"") && text.contains("\"stale_frames\":12"), "stale_viewport.html holds for 12 frames");
@@ -4586,12 +4838,20 @@ fn dns_observers_read_every_name_asked() {
 /// sees a lookup of this process on both of its sockets: a name under
 /// `.local` this test asks for (from a thread of its own, which the
 /// system holds until its lookup times out) is seen on IPv4 and IPv6
-/// within 3 s, and only by the watch of its nonce.
+/// within 3 s, and only by the watch of its nonce. A process the system
+/// keeps off the local network (local network privacy: a GitHub macOS
+/// runner's jobs) has no observer: its multicast send is refused, which
+/// the case says, and there is nothing to watch.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_mdns_observer_sees_a_lookup_on_both_families() {
     use std::net::ToSocketAddrs;
     use support::dns;
+    if let Some(why) = dns::local_network_refused() {
+        assert!(dns::DnsWatch::start(&dns::nonce()).is_none(), "an observer where {why}");
+        println!("no mDNS observer here: {why}");
+        return;
+    }
     let (nonce, other) = (dns::nonce(), dns::nonce());
     let w = dns::DnsWatch::start(&nonce).expect("an mDNS observer: port 5353 shared and its groups joined");
     let o = dns::DnsWatch::start(&other).expect("a second observer beside the first");
@@ -4829,6 +5089,32 @@ fn chromes(l: &mut Lib) -> Vec<f64> {
     d["chromes"].as_array().unwrap_or_else(|| panic!("no chromes in {d}")).iter().filter_map(Value::as_f64).collect()
 }
 
+/// Each helper's first Chrome's start to its first answer in a helper log
+/// (`<version> (pid <n>, <path>) ready in <ms> ms`), in ms. It panics when
+/// the log holds none: B19's cap stands on them, and a log whose line
+/// changed would drop the cap without a word.
+fn chrome_first_answers(log: &str) -> Vec<f64> {
+    let ready: Vec<f64> = log.lines().filter_map(|x| x.split(") ready in ").nth(1)?.trim().strip_suffix(" ms")?.parse().ok()).collect();
+    assert!(!ready.is_empty(), "B19: no Chrome's start to its first answer (\") ready in <ms> ms\") in the helper log, so no cap for B19:\n{log}");
+    ready
+}
+
+/// `chrome_first_answers` reads each helper's line, and fails a log with
+/// none (one whose wording changed among them).
+#[test]
+fn chrome_first_answers_are_read_and_their_absence_fails() {
+    let log = "[jupynvim-web 1 1.0 INFO] HeadlessChrome/156.0 (pid 12, /usr/bin/chromium) ready in 404.1 ms\n\
+               [jupynvim-web 1 1.1 INFO] Chrome started at scale 2 in 2.4 ms (pid 12)\n\
+               [jupynvim-web 2 2.0 INFO] HeadlessChrome/156.0 (pid 30, /usr/bin/chromium) ready in 271.3 ms\n";
+    assert_eq!(chrome_first_answers(log), [404.1, 271.3]);
+    let without = "[jupynvim-web 1 1.1 INFO] Chrome started at scale 2 in 2.4 ms (pid 12)\n\
+                   [jupynvim-web 1 1.2 INFO] HeadlessChrome/156.0 (pid 12, /usr/bin/chromium) answered in 404.1 ms\n";
+    let fired = std::panic::catch_unwind(|| chrome_first_answers(without));
+    let why = fired.expect_err("a log without the line panics");
+    let why = why.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(why.starts_with("B19: no Chrome's start to its first answer"), "{why}");
+}
+
 /// The helper log's lines of each Chrome's start: `(scale, ms)`.
 fn chrome_starts(l: &Lib) -> Vec<(f64, f64)> {
     l.log_text()
@@ -4850,6 +5136,33 @@ fn chrome_dirs(dir: &std::path::Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// [`chrome_dirs`] with what each holds, four levels down (the first 40
+/// paths): what kept a Chrome's dir from going.
+fn chrome_trees(dir: &std::path::Path) -> String {
+    fn walk(d: &std::path::Path, depth: usize, out: &mut Vec<String>, at: &str) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let name = format!("{at}{}", e.file_name().to_string_lossy());
+            let dir = e.file_type().is_ok_and(|t| t.is_dir());
+            out.push(if dir { format!("{name}/") } else { name.clone() });
+            if dir && depth > 1 {
+                walk(&e.path(), depth - 1, out, &format!("{name}/"));
+            }
+        }
+    }
+    chrome_dirs(dir)
+        .into_iter()
+        .map(|n| {
+            let mut inside = Vec::new();
+            walk(&dir.join(&n), 4, &mut inside, "");
+            inside.sort();
+            inside.truncate(40);
+            format!("{n} [{}]", inside.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// E35: a view's device scale is its Chrome's real one, so the helper runs
 /// one Chrome per scale in use: (1) the first request's
 /// scale is the first Chrome's, which is the only one; (2) a live view at
@@ -4858,16 +5171,26 @@ fn chrome_dirs(dir: &std::path::Path) -> BTreeSet<String> {
 /// drawn at its ratio (the page paints a color from it); (4) a VIEW_LOAD at
 /// another scale moves the view there: the page's ratio is that scale and
 /// a wheel far from the top left corner scrolls, also with a capture in
-/// flight at the move; (5) the last view of a
+/// flight at the move; (5) every Chrome closed so far left no dir behind
+/// (its crash handler, outside its process group, ended before its home
+/// went), and the last view of a
 /// Chrome closed while another has views: that Chrome's processes and dirs
 /// go within B10; (6) B19: the median of the Chrome starts takes the main
-/// loop at most 50 ms (a start that blocks shows in each of them; a busy
-/// machine in one).
+/// loop at most 50 ms times the larger of the load and work factors of the
+/// case, plus two wake latenesses (their 99th percentile): a start that
+/// blocks shows in each of them; a busy machine in one, or in the factors.
 fn e35_each_scale_in_use_has_one_chrome(l: &mut Lib, e: &Eng) {
     const B19_MS: f64 = 50.0;
     // The load over the Chrome starts B19 reads: from the case's start,
-    // between its parts and after them.
+    // between its parts and after them; and over the whole case, how late
+    // this machine's timed waits come and how much slower a fixed piece of
+    // CPU work runs than at its fastest (`support::TimerGauge`,
+    // `support::WorkGauge`): a busy container whose load average shows
+    // nothing (its lanes sharing its CPU quota: a median of 87.9 ms where
+    // alone it was 15.5 and 17.6) or a throttled machine shows in them.
     let mut b19 = support::LoadGauge::start();
+    let b19_timers = support::TimerGauge::start(50);
+    let b19_work = support::WorkGauge::start();
     let live = fixture("live.html");
     // (1)
     let r = render(l, &fixture("solid.html"), json!({ "width": 120, "scale": 2 }));
@@ -4953,6 +5276,14 @@ fn e35_each_scale_in_use_has_one_chrome(l: &mut Lib, e: &Eng) {
     let before: BTreeSet<i32> = engine_pids(l).into_iter().collect();
     let dirs = support::helper_tmpdirs(l.pid());
     assert_eq!(dirs.len(), 1, "the helper's temp dir: {dirs:?}");
+    // Every Chrome this helper closed took its profile and its home along
+    // (its crash handler, outside its process group, ended first): only
+    // the one in use, at 1, has dirs.
+    let mut gone = support::Within::new(B10_CHROME_MS);
+    while chrome_dirs(&dirs[0]).len() != 2 {
+        assert!(!gone.out(), "the closed Chromes' dirs are gone within B10 ({}): {}\n{}", gone.says(), chrome_trees(&dirs[0]), l.log_tail());
+        l.pump(10);
+    }
     let names = chrome_dirs(&dirs[0]);
     open_view(l, 355, &live, json!({ "width": 200, "scale": 2 }));
     assert_eq!(chromes(l), [1.0, 2.0], "a live view at 2 again");
@@ -4968,7 +5299,7 @@ fn e35_each_scale_in_use_has_one_chrome(l: &mut Lib, e: &Eng) {
         assert!(wait_gone_within(p, &mut b10), "process {p} of the Chrome at 2 is gone within B10 ({})", b10.says());
     }
     while !chrome_dirs(&dirs[0]).is_disjoint(&more) {
-        assert!(!b10.out(), "that Chrome's dirs are gone within B10 ({}): {:?}", b10.says(), chrome_dirs(&dirs[0]));
+        assert!(!b10.out(), "that Chrome's dirs {more:?} are gone within B10 ({}): {}\n{}", b10.says(), chrome_trees(&dirs[0]), l.log_tail());
         l.pump(10);
     }
     println!("E35: the Chrome at 2 and its dirs gone {:.0} ms after its last view closed ({})", ms(t.elapsed()), b10.says());
@@ -4982,9 +5313,28 @@ fn e35_each_scale_in_use_has_one_chrome(l: &mut Lib, e: &Eng) {
     took.sort_by(f64::total_cmp);
     let median = took[took.len() / 2];
     b19.sample();
-    let ok = median <= support::limit(B19_MS, &b19);
-    println!("E35 (B19): median {median} ms over {} starts ({}) {}", took.len(), support::says(B19_MS, &b19), if ok { "ok" } else { "OVER" });
-    assert!(ok, "B19: the median Chrome start took the main loop {median} ms ({}): {starts:?}", support::says(B19_MS, &b19));
+    // A start waits for two new processes to run (Chrome's spawn and its
+    // guard's each return once the child reached its exec): where the CPU
+    // quota runs out each such wait can come a whole quota period late, a
+    // time the work's own size does not change (medians of 95 to 121 ms,
+    // one at 192, in four lanes of a 4-CPU container at a 100 ms quota
+    // period, against 3.4 alone, with 50 ms waits taking 100 and up to
+    // 150). So the limit is the budget times the larger of the load and
+    // work factors, plus two of the latenesses one wait may have (the 99th
+    // percentile: nearly a whole period there).
+    let ((late, ts), (wf, ws)) = (b19_timers.stop_late(), b19_work.stop());
+    // A start that waited for its Chrome would take at least that Chrome's
+    // start to its first answer (each helper's first Chrome logs it), so
+    // the limit stays under half of the fastest one: the factors never let
+    // a start that blocks pass (at utility on an idle Mac they would give
+    // 349 ms against a first answer at 302).
+    let ready = chrome_first_answers(&l.log_text());
+    let half = ready.iter().copied().fold(f64::INFINITY, f64::min) / 2.0;
+    let limit = (B19_MS * b19.factor().max(wf) + 2.0 * late).min(half.max(B19_MS));
+    let says = format!("budget {B19_MS} ms, load factor {:.2}, {ts}, {ws}, Chrome's first answers {ready:?} ms, limit {limit:.2} ms", b19.factor());
+    let ok = median <= limit;
+    println!("E35 (B19): median {median} ms over {} starts ({says}) {}", took.len(), if ok { "ok" } else { "OVER" });
+    assert!(ok, "B19: the median Chrome start took the main loop {median} ms ({says}): {starts:?}");
 }
 
 /// E27: mouse, key and wheel events sent back to back, with no wait
@@ -5778,8 +6128,9 @@ const E39_NOT_ON_OLD_WPE: [&str; 4] = ["modulepreload.js", "im.js", "shared-fetc
 /// name of the control's, so it sees this engine's lookups (on Chrome its
 /// NetLog must; a system observer blind to Chrome's lookups, as macOS's
 /// mDNS is to an app without the local network permission, says so).
-/// Where this machine has no observer the case says so and the phases
-/// still run.
+/// Where this machine has no observer (on macOS, a process the system
+/// keeps off the local network, as a GitHub runner's jobs: no multicast
+/// reaches it) the case says so and why, and the phases still run.
 fn e45_network_false_asks_no_name(l: &mut Lib, e: &Eng) {
     use support::dns::{self, DnsWatch};
     if e.name == "fake" {
@@ -5857,7 +6208,8 @@ fn e45_network_false_asks_no_name(l: &mut Lib, e: &Eng) {
         let by: [BTreeSet<String>; 3] = std::array::from_fn(|i| watches[i].as_ref().map(|w| w.names().into_iter().map(|(_, n)| n).collect()).unwrap_or_default());
         seen.push((w.observer().to_string(), by));
     } else {
-        println!("E45 {}: no DNS observer here", e.name);
+        let why = dns::absent().unwrap_or_else(|| "the mDNS port cannot be shared".into());
+        println!("E45 {}: no DNS observer here ({why}): B30 is not judged by the names asked", e.name);
     }
     if chrome {
         assert_eq!(l.stop(), OK);
@@ -6747,11 +7099,23 @@ fn e60_column(f: &Frame, x: u32, y0: u32, y1: u32) -> (Option<(u32, u32)>, usize
 }
 
 /// The marked option is the `row` rows from `top` in column 150 (within a
-/// pixel each way). (Column 150 from y 42 to 158 is the list's when it is
-/// open, else the page's: the select's focus ring ends at 41, the select
-/// in the shadow root starts at 160.)
-fn e60_band_at(f: &Frame, top: u32, row: u32) -> bool {
-    e60_column(f, 150, 42, 158).0.is_some_and(|(a, b)| a.abs_diff(top) <= 1 && (b - a).abs_diff(row) <= 1)
+/// pixel each way). (Column 150 from `y0` ([`e60_under`]) to 158 is the
+/// list's when it is open, else the page's: the select's focus ring ends
+/// above `y0`, the select in the shadow root starts at 160.)
+fn e60_band_at(f: &Frame, y0: u32, top: u32, row: u32) -> bool {
+    e60_column(f, 150, y0, 158).0.is_some_and(|(a, b)| a.abs_diff(top) <= 1 && (b - a).abs_diff(row) <= 1)
+}
+
+/// The first row under the select `id`'s box and its focus ring (two rows
+/// on), where its list opens. The box is the page's own: an engine may
+/// keep a select's height and font from the page's CSS (the WebKit of
+/// macOS 15, 20621, gives a select of `height:30px;font:16px` the system
+/// control's 21 px and 13 px; macOS 27's, 22625, keeps the page's).
+fn e60_under(l: &mut Lib, view: u64, id: &str) -> u32 {
+    let r = eval(l, view, &format!("document.getElementById('{id}').getBoundingClientRect().bottom"));
+    assert_eq!(r.status, OK, "the box of {id}: {}", r.text);
+    let b = r.json()["value"].as_f64().unwrap_or_else(|| panic!("the box of {id}: {}", r.text));
+    b.ceil() as u32 + 2
 }
 
 /// A capture of the view once `ok` accepts one (within 5 s).
@@ -6765,9 +7129,9 @@ fn e60_until(l: &mut Lib, view: u64, what: &str, ok: impl Fn(&Frame) -> bool) ->
         if w.out() {
             let col: Vec<String> = (36..200).map(|y| format!("{y}:{:02x?}", &f.at(150, y)[..3])).collect();
             panic!(
-                "E60: {what}: not in a capture within the limit ({}); column 150 from y 42: {:?}, the frame's column at x 230 from y 40: {:?}; column 150: {}\n{}",
+                "E60: {what}: not in a capture within the limit ({}); column 150 from y 33: {:?}, the frame's column at x 230 from y 40: {:?}; column 150: {}\n{}",
                 w.says(),
-                e60_column(&f, 150, 42, 158),
+                e60_column(&f, 150, 33, 158),
                 e60_column(&f, 230, 40, 150),
                 col.join(" "),
                 l.log_tail()
@@ -6842,15 +7206,16 @@ fn e60_a_selects_options_open_in_the_page(l: &mut Lib, e: &Eng) {
     };
 
     // A click on the select: its list under it, "two" marked, "one" above.
+    let y0 = e60_under(l, view, "s");
     input(l, view, json!({ "type": "click", "x": 85, "y": 25, "button": 0 }));
     e60_screen(l, app, "after a click on the select");
     let f = e60_until(l, view, "the list under the select after a click", |f| {
-        let (b, list) = e60_column(f, 150, 42, 158);
+        let (b, list) = e60_column(f, 150, y0, 158);
         b.is_some() && list > 10
     });
-    let (b0, b1) = e60_column(&f, 150, 42, 158).0.expect("checked");
+    let (b0, b1) = e60_column(&f, 150, y0, 158).0.expect("checked");
     let row = b1 - b0;
-    assert!((14..=40).contains(&row) && b0 >= 40 + row, "the marked option is rows {b0} to {b1}, under a first one");
+    assert!((14..=40).contains(&row) && b0 + 2 >= y0 + row, "the marked option is rows {b0} to {b1}, under a first one (the select ends at {})", y0 - 2);
     assert_eq!(f.at(150, b0 - row / 2), E60_LIST, "the first option's row, unmarked");
     assert_eq!(f.at(150, 154), page, "the page under the list (and its shadow)");
     let v = e60_seen(l, view);
@@ -6861,7 +7226,7 @@ fn e60_a_selects_options_open_in_the_page(l: &mut Lib, e: &Eng) {
     let (v, ok) = eval_until(l, view, "e60()", 5000, |v| v["s"] == "one");
     assert!(ok, "the click on the first option picked it: {v}");
     assert_eq!(v["seen"], json!(["input s", "change s"]), "a pick from the list fires input and change, and the page saw nothing of the click on it: {v}");
-    let f = e60_until(l, view, "the list closed after the pick", |f| e60_column(f, 150, 42, 158) == (None, 0));
+    let f = e60_until(l, view, "the list closed after the pick", |f| e60_column(f, 150, y0, 158) == (None, 0));
     assert_eq!(f.at(150, b0), page, "the page where the list was");
     if let Some(n) = app.and_then(|_| menus(l)) {
         assert_eq!(n, 0, "WebKit began no menu for the select");
@@ -6871,32 +7236,32 @@ fn e60_a_selects_options_open_in_the_page(l: &mut Lib, e: &Eng) {
     // arrows down pass the disabled option to "four", Enter picks it.
     key(l, " ", "Space");
     e60_screen(l, app, "after Space on the focused select");
-    let f = e60_until(l, view, "the list after Space", |f| e60_band_at(f, b0 - row, row));
+    let f = e60_until(l, view, "the list after Space", |f| e60_band_at(f, y0, b0 - row, row));
     assert_eq!(f.at(150, b0 + row / 2), E60_LIST, "the second option's row, unmarked");
     let v = e60_seen(l, view);
     assert_eq!(v["seen"], json!(["keydown s [ ]"]), "the page saw the opening key, not cancelled, and not its release: {v}");
     key(l, "ArrowDown", "ArrowDown");
     key(l, "ArrowDown", "ArrowDown");
-    e60_until(l, view, "the fourth option marked after two arrows", |f| e60_band_at(f, b0 + 2 * row, row));
+    e60_until(l, view, "the fourth option marked after two arrows", |f| e60_band_at(f, y0, b0 + 2 * row, row));
     key(l, "Enter", "Enter");
     let (v, ok) = eval_until(l, view, "e60()", 5000, |v| v["s"] == "four");
     assert!(ok, "Enter picked the marked option: {v}");
     assert_eq!(v["seen"], json!(["input s", "change s"]), "the page saw none of the list's keys: {v}");
-    e60_until(l, view, "the list closed after Enter", |f| e60_column(f, 150, 42, 158) == (None, 0));
+    e60_until(l, view, "the list closed after Enter", |f| e60_column(f, 150, y0, 158) == (None, 0));
     // Escape closes it and picks nothing.
     key(l, " ", "Space");
-    e60_until(l, view, "the list after Space again", |f| e60_band_at(f, b0 + 2 * row, row));
+    e60_until(l, view, "the list after Space again", |f| e60_band_at(f, y0, b0 + 2 * row, row));
     key(l, "Escape", "Escape");
-    e60_until(l, view, "the list closed after Escape", |f| e60_column(f, 150, 42, 158) == (None, 0));
+    e60_until(l, view, "the list closed after Escape", |f| e60_column(f, 150, y0, 158) == (None, 0));
     let v = e60_seen(l, view);
     assert_eq!((v["s"].clone(), v["seen"].clone()), (json!("four"), json!(["keydown s [ ]"])), "Escape picked nothing: {v}");
 
     // A wheel over the open list stays in the list: the page gets none.
     input(l, view, json!({ "type": "click", "x": 85, "y": 25, "button": 0 }));
-    e60_until(l, view, "the list before the wheel", |f| e60_band_at(f, b0 + 2 * row, row));
+    e60_until(l, view, "the list before the wheel", |f| e60_band_at(f, y0, b0 + 2 * row, row));
     input(l, view, json!({ "type": "wheel", "x": 80, "y": 70, "dy": 40 }));
     key(l, "Escape", "Escape");
-    e60_until(l, view, "the list closed after the wheel and Escape", |f| e60_column(f, 150, 42, 158) == (None, 0));
+    e60_until(l, view, "the list closed after the wheel and Escape", |f| e60_column(f, 150, y0, 158) == (None, 0));
     let v = e60_seen(l, view);
     assert_eq!(v["seen"], json!(["mousedown s"]), "the page saw the opening press and nothing of the wheel over the list: {v}");
 
@@ -6927,9 +7292,9 @@ fn e60_a_selects_options_open_in_the_page(l: &mut Lib, e: &Eng) {
         e60_screen(l, app, "after a right click in a sandboxed frame");
         assert_eq!(menus(l), Some(0), "WebKit began no context menu in the sandboxed frame (its UI delegate gave none)");
         input(l, view, json!({ "type": "click", "x": 85, "y": 25, "button": 0 }));
-        e60_until(l, view, "the list after a right click in a sandboxed frame", |f| e60_band_at(f, b0 + 2 * row, row));
+        e60_until(l, view, "the list after a right click in a sandboxed frame", |f| e60_band_at(f, y0, b0 + 2 * row, row));
         key(l, "Escape", "Escape");
-        e60_until(l, view, "the list closed after the sandboxed frame's step", |f| e60_column(f, 150, 42, 158) == (None, 0));
+        e60_until(l, view, "the list closed after the sandboxed frame's step", |f| e60_column(f, 150, y0, 158) == (None, 0));
         e60_seen(l, view);
     }
 
@@ -6976,9 +7341,9 @@ fn e60_a_selects_options_open_in_the_page(l: &mut Lib, e: &Eng) {
     // The first select still opens its list.
     input(l, view, json!({ "type": "click", "x": 85, "y": 25, "button": 0 }));
     e60_screen(l, app, "after a click on the select again");
-    e60_until(l, view, "the list under the select once more", |f| e60_band_at(f, b0 + 2 * row, row));
+    e60_until(l, view, "the list under the select once more", |f| e60_band_at(f, y0, b0 + 2 * row, row));
     key(l, "Escape", "Escape");
-    e60_until(l, view, "the list closed at the end", |f| e60_column(f, 150, 42, 158) == (None, 0));
+    e60_until(l, view, "the list closed at the end", |f| e60_column(f, 150, y0, 158) == (None, 0));
     if let Some(n) = app.and_then(|_| menus(l)) {
         assert_eq!(n, 1, "the one menu WebKit began is the closed shadow root's");
     }
@@ -7107,15 +7472,16 @@ fn e61_a_mouse_move_without_a_button_reaches_the_page(l: &mut Lib, e: &Eng) {
 
     // An open list: a move over another option marks it, the page gets
     // nothing of it, Enter picks it.
+    let y0 = e60_under(l, view, "s");
     input(l, view, json!({ "type": "click", "x": 215, "y": 25, "button": 0 }));
-    let col = |f: &Frame| e60_column(f, 215, 42, 199);
+    let col = |f: &Frame| e60_column(f, 215, y0, 199);
     let f = shot_until(l, view, clip, 215, "E61", "the list under the select", |f| {
         let (b, list) = col(f);
         b.is_some() && list > 10
     });
     let (b0, b1) = col(&f).0.expect("checked");
     let row = b1 - b0;
-    assert!((14..=40).contains(&row) && b0 >= 40 + row, "E61: the marked option is rows {b0} to {b1}, under a first one");
+    assert!((14..=40).contains(&row) && b0 + 2 >= y0 + row, "E61: the marked option is rows {b0} to {b1}, under a first one (the select ends at {})", y0 - 2);
     let r = eval(l, view, "e61()");
     assert_eq!(r.status, OK, "{}", r.text);
     let mut seen: Vec<Value> = Vec::new();
@@ -7336,7 +7702,13 @@ fn e62_a_select_in_a_view_without_room_opens_on_a_click(l: &mut Lib, e: &Eng) {
     let (a, _) = band(&f).expect("checked");
     let v = e62_seen(l, view);
     let (lt, lh) = (v["list"][1].as_f64().unwrap_or(-1.0), v["list"][3].as_f64().unwrap_or(0.0));
-    assert!(lt.abs() <= 1.0 && (lh - ih).abs() <= 1.0 && a > cy, "E62: the list fills the view, its last option (from row {a}) moved down from the select: {v}");
+    // Moved down: below where the list on the select puts it (centred on
+    // the select's box, as the page reads it).
+    let on_select = n(1) + (n(3) - row as f64) / 2.0;
+    assert!(
+        lt.abs() <= 1.0 && (lh - ih).abs() <= 1.0 && a as f64 > on_select + 1.0,
+        "E62: the list fills the view, its last option (from row {a}) moved down from the select (on it from row {on_select}): {v}"
+    );
     input(l, view, json!({ "type": "keydown", "key": "Escape", "code": "Escape" }));
     input(l, view, json!({ "type": "keyup", "key": "Escape", "code": "Escape" }));
     shot_until(l, view, clip, cx, "E62", "the list closed after Escape", |f| closed(f));
@@ -8815,21 +9187,58 @@ function e69() {
 }
 </script></body></html>"##;
 
-/// The red pixels (red above 120 and more than 60 above green and blue:
-/// the selection's red, as drawn or lightened, and not the white text or
-/// the black page) in `[x0, x1) x [y0, y1)`.
-fn e69_red(f: &Frame, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> usize {
-    (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .filter(|&(x, y)| {
-            let p = f.at(x, y);
-            p[0] > 120 && p[0] as i32 - (p[1].max(p[2]) as i32) > 60
-        })
-        .count()
+/// The selection's red as the engines draw it on E69_DOC's black page:
+/// its `::selection` background as given (Chrome), or WebKit's blend of an
+/// opaque selection colour, 80 % of it (WebKitGTK, WPE and WKWebView draw
+/// `#cc0000`).
+const E69_SELECTION: [[u8; 4]; 2] = [[255, 0, 0, 255], [204, 0, 0, 255]];
+
+/// A pixel of the selection's red: within 40 of one of [`E69_SELECTION`]
+/// in every channel, so the slight tint a glyph's edge gives it still
+/// counts. The white text's own edges never do: drawn with subpixel colour
+/// (fontconfig's rgba rgb, Ubuntu's default) they are orange or blue, red
+/// up to 239 with green 55 and above, and a rule of red alone took the
+/// unselected paragraph for a selection (108 such pixels from Chrome on
+/// ubuntu-24.04, as from Chromium with that setting).
+fn e69_is_selection(p: [u8; 4]) -> bool {
+    E69_SELECTION.iter().any(|&s| fixtures::near(p, s, 40))
 }
 
-/// A capture of E69_DOC until `ok` accepts the red pixels of the box `b`
-/// (within 5 s): Ok with the count, or Err with the last count.
+/// The pixels of the selection's red ([`e69_is_selection`]) in
+/// `[x0, x1) x [y0, y1)`.
+fn e69_red(f: &Frame, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> usize {
+    f.count(x0, y0, x1, y1, e69_is_selection)
+}
+
+/// E69's pixel rule on colours the engines drew in E69 (measured): the
+/// selection's fill and its tint at a glyph's edge are its red; the white
+/// text's subpixel edges (Chromium with fontconfig's rgba rgb), the white
+/// text drawn on the selection, grey edges, white and black are not.
+#[test]
+fn e69_counts_the_selections_red_and_not_the_texts_subpixel_edges() {
+    for p in [[255, 0, 0, 255], [204, 0, 0, 255], [255, 7, 0, 255], [255, 0, 23, 255], [209, 29, 29, 255], [204, 3, 3, 255]] {
+        assert!(e69_is_selection(p), "{p:?} is the selection's red");
+    }
+    for p in [
+        [167, 87, 23, 255],
+        [223, 151, 63, 255],
+        [135, 55, 15, 255],
+        [143, 63, 15, 255],
+        [239, 175, 95, 255],
+        [167, 87, 63, 255],
+        [87, 167, 231, 255],
+        [255, 128, 128, 255],
+        [128, 128, 128, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+    ] {
+        assert!(!e69_is_selection(p), "{p:?} is not the selection's red");
+    }
+}
+
+/// A capture of E69_DOC until `ok` accepts the count of the selection's
+/// red in the box `b` (within 5 s): Ok with the count, or Err with the
+/// last count.
 fn e69_until(l: &mut Lib, view: u64, b: (u32, u32, u32, u32), ok: impl Fn(usize) -> bool) -> Result<usize, usize> {
     let mut w = support::Within::new(5000);
     loop {
@@ -8847,9 +9256,10 @@ fn e69_until(l: &mut Lib, view: u64, b: (u32, u32, u32, u32), ok: impl Fn(usize)
 
 /// E69: a live view's frames draw a text selection, as a browser draws it:
 /// a paragraph a script selects and the text a text box's selection holds,
-/// on a black page with a red selection, are drawn red (the red pixels of
-/// each box in a capture), and are not before they are selected. Every
-/// step runs: the failures are listed together.
+/// on a black page with a red selection, are drawn in the selection's red
+/// (its pixels in each box of a capture, [`e69_is_selection`]), and are not
+/// before they are selected. Every step runs: the failures are listed
+/// together.
 fn e69_a_selection_is_drawn(l: &mut Lib, e: &Eng) {
     let a = 69;
     let head = json!({ "width": 300, "height": 100, "scale": 1 });
@@ -8861,10 +9271,11 @@ fn e69_a_selection_is_drawn(l: &mut Lib, e: &Eng) {
     }
     let (pbox, tbox) = ((10, 10, 290, 34), (12, 52, 270, 76));
     let mut failed: Vec<String> = Vec::new();
-    // (0) Nothing selected: (almost) no red pixel in either box.
+    // (0) Nothing selected: (almost) no pixel of the selection's red in
+    // either box (one selected character is about 200).
     for (what, b) in [("the paragraph", pbox), ("the text box", tbox)] {
         if let Err(n) = e69_until(l, a, b, |n| n < 100) {
-            failed.push(format!("(0) {what} before any selection: {n} red pixels"));
+            failed.push(format!("(0) {what} before any selection: {n} pixels of the selection's red"));
         }
     }
     // (1) A script selects the paragraph.
@@ -8872,7 +9283,7 @@ fn e69_a_selection_is_drawn(l: &mut Lib, e: &Eng) {
     if r.status != OK || r.json()["value"]["sel"] != "hello world here" {
         failed.push(format!("(1) the paragraph selected: {}", r.text));
     } else if let Err(n) = e69_until(l, a, pbox, |n| n > 600) {
-        failed.push(format!("(1) the selected paragraph is drawn selected: {n} red pixels"));
+        failed.push(format!("(1) the selected paragraph is drawn selected: {n} pixels of the selection's red"));
     }
     // (2) A click into the text box, then (once the click landed: a script
     // runs apart from the input) its text selected.
@@ -8889,7 +9300,7 @@ fn e69_a_selection_is_drawn(l: &mut Lib, e: &Eng) {
     if r.status != OK || r.json()["value"]["ts"] != json!([0, 11]) {
         failed.push(format!("(2) the text box's text selected: {}", r.text));
     } else if let Err(n) = e69_until(l, a, tbox, |n| n > 600) {
-        failed.push(format!("(2) the text box's selected text is drawn selected: {n} red pixels"));
+        failed.push(format!("(2) the text box's selected text is drawn selected: {n} pixels of the selection's red"));
     }
     close_view(l, a);
     assert!(failed.is_empty(), "E69 {}: a selection is not drawn as a browser draws it:\n{}", e.name, failed.join("\n"));

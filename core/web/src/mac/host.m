@@ -88,6 +88,9 @@ static NSString *g_script;
 static WKProcessPool *g_pool;
 static WKContentRuleList *g_rules;
 static NSMutableDictionary *g_views; /* NSNumber -> JNVView */
+/* Views freed while their scrolling may still have a timer pending, kept
+   (hidden, idle) until it has fired: see jnvw_mac_view_free. */
+static NSMutableSet *g_retiring;
 static id<NSObject> g_activity;
 static NSInteger g_event_number;
 /* How often the app became active (NSApplicationDidBecomeActiveNotification;
@@ -157,16 +160,50 @@ static void copy_text(char *out, size_t n, NSString *s) {
 /* Input families: WebKit queues each on its own, so events of different
    families can reach the page out of order unless the next family waits
    for the last one's events to be handled. A focus change is a family of
-   its own: WebKit tells the page apart from the input events. */
+   its own: WebKit tells the page apart from the input events.
+
+   WebKit's own calls say when it has handled its queued mouse and key
+   events, but not when the page got them: a key into an editable element
+   first goes through the input method (handleEventByInputMethod:, an
+   answer that comes later), and WebKit queues it only then, so its key
+   call answers at once while the key is still on its way; a wheel goes
+   through the scrolling thread before the page's main thread gets it.
+   On a slow machine (the GitHub macOS runner) the page then saw a wheel
+   sent after Enter before Enter, and a wheel sent before a keyup after
+   it. So the page acknowledges its trusted keydown, keyup and wheel
+   (window.__jnvAck: an {t:"iack",k} message from the frame that got it,
+   as on the Linux WebKit engines and Chrome), and another family waits
+   for WebKit's call and for every acknowledgement of the last family. A
+   wheel also waits for the wheel before it: WebKit merges wheels it gets
+   while one is being handled into one event, which would leave one
+   acknowledgement short; wheels waiting here at the same place merge
+   instead, as WebKit would merge them. Mouse events keep WebKit's call
+   alone (WebKit queues each at once, so its call is exact). */
 enum { FAM_NONE = 0, FAM_MOUSE = 1, FAM_KEY = 2, FAM_WHEEL = 3, FAM_FOCUS = 4 };
 
-/* How long the next family waits at most (a page that stopped answering
-   must not hold its input forever). */
+/* The events the page acknowledges. */
+enum { ACK_NONE = -1, ACK_KEYDOWN = 0, ACK_KEYUP = 1, ACK_WHEEL = 2, ACK_KINDS = 3 };
+
+/* How long the next family waits with no word from the page (a page that
+   stopped answering, or an event the page never got, must not hold its
+   input forever). Each acknowledgement the wait is for starts it again:
+   a slow page that answers in order keeps its order, however long its
+   events take in all (on a throttled machine, keys through the input
+   method can take more than a second). */
 static const int64_t kInputWaitMs = 1000;
 
 @interface JNVInput : NSObject
 @property(nonatomic) int family;
+/* What the page acknowledges for it (ACK_NONE: nothing). */
+@property(nonatomic) int ack;
 @property(nonatomic, copy) void (^send)(JNVView *v);
+/* A wheel (send is nil): its window point, modifiers and pixel deltas,
+   which a wheel queued behind it at the same place adds to. */
+@property(nonatomic) BOOL wheel;
+@property(nonatomic) NSPoint at;
+@property(nonatomic) uint32_t mods;
+@property(nonatomic) int32_t dx;
+@property(nonatomic) int32_t dy;
 @end
 
 @implementation JNVInput
@@ -178,7 +215,13 @@ static const int64_t kInputWaitMs = 1000;
 @property(nonatomic, weak) JNVView *target;
 @end
 
-@interface JNVView : NSObject <WKNavigationDelegate, WKUIDelegate>
+@interface JNVView : NSObject <WKNavigationDelegate, WKUIDelegate> {
+ @public
+  /* Per acknowledged kind: sent, and acknowledged by the page (never
+     above sent: an acknowledgement nothing waits for is dropped). */
+  uint64_t acksSent[ACK_KINDS];
+  uint64_t acksGot[ACK_KINDS];
+}
 @property(nonatomic) uint64_t vid;
 @property(nonatomic, strong) JNVWindow *window;
 @property(nonatomic, strong) WKWebView *web;
@@ -191,15 +234,27 @@ static const int64_t kInputWaitMs = 1000;
    allowed. */
 @property(nonatomic, strong) WKNavigation *nav;
 @property(nonatomic) BOOL ownLoadPending;
+/* A blank document loaded first (see jnvw_mac_view_load), and the load
+   that waits for it. */
+@property(nonatomic, strong) WKNavigation *blankNav;
+@property(nonatomic, strong) NSData *queuedHTML;
+@property(nonatomic, strong) NSURL *queuedBase;
 /* Input waiting to be sent, in order; the family sent last; whether the
    queue waits for that family's events to be handled. */
 @property(nonatomic, strong) NSMutableArray *inputs;
 @property(nonatomic) int lastFamily;
 @property(nonatomic) BOOL waiting;
 @property(nonatomic) uint64_t waitGen;
+/* The bound of the wait now: each acknowledgement it is for moves it. */
+@property(nonatomic) uint64_t boundGen;
+/* The wait for WebKit's call is over (or there is none). */
+@property(nonatomic) BOOL barrierDone;
+
 /* Whether the pointer is inside the view, as its last move left it (NO
    until the first move). */
 @property(nonatomic) BOOL pointerIn;
+/* When the last wheel went to the page (systemUptime; 0: none yet). */
+@property(nonatomic) NSTimeInterval lastWheel;
 @end
 
 static void report_loaded(uint64_t vid, int ok, NSString *err) {
@@ -215,10 +270,45 @@ static void later(dispatch_block_t b) {
   dispatch_async(dispatch_get_main_queue(), b);
 }
 
+static void input_acked(JNVView *v, int kind);
+
+/* The kind an acknowledgement names ({"t":"iack","k":"<kind>"}, the page
+   script's own text), ACK_NONE for one this engine does not count (a
+   press, a release, a focus change) or for any other message. */
+static int ack_kind(NSString *body) {
+  static NSString *const head = @"{\"t\":\"iack\",\"k\":\"";
+  if (![body hasPrefix:head]) {
+    return ACK_NONE;
+  }
+  NSString *rest = [body substringFromIndex:head.length];
+  if ([rest isEqualToString:@"keydown\"}"]) {
+    return ACK_KEYDOWN;
+  }
+  if ([rest isEqualToString:@"keyup\"}"]) {
+    return ACK_KEYUP;
+  }
+  if ([rest isEqualToString:@"wheel\"}"]) {
+    return ACK_WHEEL;
+  }
+  return ACK_NONE;
+}
+
 @implementation JNVWeakHandler
 - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)m {
   JNVView *v = self.target;
-  if (!v || !m.frameInfo.isMainFrame || ![m.body isKindOfClass:[NSString class]]) {
+  if (!v || ![m.body isKindOfClass:[NSString class]]) {
+    return;
+  }
+  /* An acknowledgement comes from the frame that got the event, any
+     frame; it is this engine's own and never reaches the host. */
+  if ([(NSString *)m.body hasPrefix:@"{\"t\":\"iack\""]) {
+    int k = ack_kind((NSString *)m.body);
+    if (k != ACK_NONE) {
+      input_acked(v, k);
+    }
+    return;
+  }
+  if (!m.frameInfo.isMainFrame) {
     return;
   }
   NSData *d = [(NSString *)m.body dataUsingEncoding:NSUTF8StringEncoding];
@@ -233,6 +323,9 @@ static NSString *without_fragment(NSURL *u) {
   NSRange r = [s rangeOfString:@"#"];
   return r.location == NSNotFound ? s : [s substringToIndex:r.location];
 }
+
+static void start_load(JNVView *v, NSData *d, NSURL *base);
+static void start_queued_load(JNVView *v);
 
 @implementation JNVView
 /* The main frame navigates only for the loads the host asked for (and
@@ -260,6 +353,10 @@ static NSString *without_fragment(NSURL *u) {
 }
 
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n {
+  if (n != nil && n == self.blankNav) {
+    start_queued_load(self);
+    return;
+  }
   if (n != self.nav) {
     return;
   }
@@ -268,6 +365,18 @@ static NSString *without_fragment(NSURL *u) {
 }
 
 - (void)failed:(WKNavigation *)n error:(NSError *)e {
+  if (n != nil && n == self.blankNav) {
+    /* The blank document is only a step: the load goes on (a page process
+       that died is reported as a crash anyway). */
+    if ([e.domain isEqualToString:WKErrorDomain] && e.code == WKErrorWebContentProcessTerminated) {
+      self.blankNav = nil;
+      self.queuedHTML = nil;
+      self.queuedBase = nil;
+      return;
+    }
+    start_queued_load(self);
+    return;
+  }
   if (n != self.nav) {
     return;
   }
@@ -310,6 +419,9 @@ static NSString *without_fragment(NSURL *u) {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
   self.nav = nil;
+  self.blankNav = nil;
+  self.queuedHTML = nil;
+  self.queuedBase = nil;
   g_cb.crashed(g_cb.ctx, self.vid);
 }
 @end
@@ -604,14 +716,53 @@ void jnvw_mac_view_load(uint64_t view, const char *html, size_t len, const char 
       base = [NSURL URLWithString:kDefaultURL];
     }
     NSData *d = [NSData dataWithBytes:html length:len];
-    v.ownLoadPending = YES;
-    v.nav = [v.web loadData:d MIMEType:@"text/html" characterEncodingName:@"utf-8" baseURL:base];
-    if (!v.nav) {
-      v.ownLoadPending = NO;
-      later(^{
-        report_loaded(view, 0, @"WebKit refused to load the document");
-      });
+    v.queuedHTML = nil;
+    v.queuedBase = nil;
+    v.blankNav = nil;
+    /* A document whose URL has a fragment, on a view that shows that URL
+       but for its fragment: the WebKit of macOS 15 (20621) takes such a
+       load of data for a navigation to the fragment within the shown
+       document, so the view keeps the old document and the load never
+       finishes (macOS 27's, 22625, never makes a load of data one). A
+       blank document goes first, so the view shows another URL. */
+    NSURL *shown = v.web.URL;
+    if (base.fragment != nil && shown != nil && [without_fragment(shown) isEqualToString:without_fragment(base)]) {
+      v.queuedHTML = d;
+      v.queuedBase = base;
+      v.nav = nil;
+      v.ownLoadPending = YES;
+      v.blankNav = [v.web loadData:[NSData data] MIMEType:@"text/html" characterEncodingName:@"utf-8" baseURL:[NSURL URLWithString:@"about:blank"]];
+      if (v.blankNav) {
+        return;
+      }
+      v.queuedHTML = nil;
+      v.queuedBase = nil;
     }
+    start_load(v, d, base);
+  }
+}
+
+static void start_load(JNVView *v, NSData *d, NSURL *base) {
+  uint64_t view = v.vid;
+  v.ownLoadPending = YES;
+  v.nav = [v.web loadData:d MIMEType:@"text/html" characterEncodingName:@"utf-8" baseURL:base];
+  if (!v.nav) {
+    v.ownLoadPending = NO;
+    later(^{
+      report_loaded(view, 0, @"WebKit refused to load the document");
+    });
+  }
+}
+
+/* The blank document is in (or failed): the load that waited for it. */
+static void start_queued_load(JNVView *v) {
+  NSData *d = v.queuedHTML;
+  NSURL *base = v.queuedBase;
+  v.blankNav = nil;
+  v.queuedHTML = nil;
+  v.queuedBase = nil;
+  if (d && base && v.web) {
+    start_load(v, d, base);
   }
 }
 
@@ -822,23 +973,143 @@ void jnvw_mac_view_snapshot(uint64_t view, uint32_t x, uint32_t y, uint32_t w, u
 
 static void input_pump(JNVView *v);
 
-static void input_handled(JNVView *v, uint64_t gen) {
-  if (!v.waiting || v.waitGen != gen) {
-    return;
+static int ack_kinds_of(int family, int *kinds) {
+  if (family == FAM_KEY) {
+    kinds[0] = ACK_KEYDOWN;
+    kinds[1] = ACK_KEYUP;
+    return 2;
+  }
+  if (family == FAM_WHEEL) {
+    kinds[0] = ACK_WHEEL;
+    return 1;
+  }
+  return 0;
+}
+
+/* Whether the page acknowledged every event of `family` sent so far. */
+static BOOL family_acked(JNVView *v, int family) {
+  int kinds[2];
+  int n = ack_kinds_of(family, kinds);
+  for (int i = 0; i < n; i++) {
+    if (v->acksGot[kinds[i]] < v->acksSent[kinds[i]]) {
+      return NO;
+    }
+  }
+  return YES;
+}
+
+/* The wait is over: WebKit's call came (or there is none) and every
+   acknowledgement of the last family came, or the bound passed
+   (`bound`): then what is missing is forgotten, so later waits ask only
+   for what is sent after this, and the host logs it. */
+static void input_wait_over(JNVView *v, BOOL bound) {
+  if (bound) {
+    int kinds[2];
+    int n = ack_kinds_of(v.lastFamily, kinds);
+    BOOL missing = NO;
+    for (int i = 0; i < n; i++) {
+      missing = missing || v->acksGot[kinds[i]] < v->acksSent[kinds[i]];
+      v->acksGot[kinds[i]] = v->acksSent[kinds[i]];
+    }
+    if (missing) {
+      static const char kBound[] = "{\"t\":\"ibound\"}";
+      g_cb.page(g_cb.ctx, v.vid, kBound, sizeof kBound - 1);
+    }
   }
   v.waiting = NO;
   v.lastFamily = FAM_NONE;
   input_pump(v);
 }
 
+/* The bound of the wait `gen`, kInputWaitMs from now. */
+static void arm_bound(JNVView *v, uint64_t gen) {
+  uint64_t bg = ++v.boundGen;
+  __weak JNVView *weak = v;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kInputWaitMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    JNVView *sv = weak;
+    if (sv && sv.waiting && sv.waitGen == gen && sv.boundGen == bg) {
+      input_wait_over(sv, YES);
+    }
+  });
+}
+
+static void input_handled(JNVView *v, uint64_t gen) {
+  if (!v.waiting || v.waitGen != gen) {
+    return;
+  }
+  v.barrierDone = YES;
+  if (family_acked(v, v.lastFamily)) {
+    input_wait_over(v, NO);
+  }
+}
+
+static void input_acked(JNVView *v, int kind) {
+  if (v->acksGot[kind] >= v->acksSent[kind]) {
+    return;
+  }
+  v->acksGot[kind]++;
+  if (!v.waiting) {
+    return;
+  }
+  if (v.barrierDone && family_acked(v, v.lastFamily)) {
+    input_wait_over(v, NO);
+    return;
+  }
+  int kinds[2];
+  int n = ack_kinds_of(v.lastFamily, kinds);
+  for (int i = 0; i < n; i++) {
+    if (kinds[i] == kind) {
+      arm_bound(v, v.waitGen);
+      return;
+    }
+  }
+}
+
+static NSEvent *ns_from_cg(CGEventRef cg, NSPoint p, uint32_t mods);
+
+/* A wheel's event, made as it goes (its deltas may have grown while it
+   waited). */
+static void send_wheel(JNVView *v, JNVInput *in) {
+  CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, -in.dy, -in.dx);
+  if (!cg) {
+    return;
+  }
+  NSEvent *e = ns_from_cg(cg, in.at, in.mods);
+  if (e) {
+    v.lastWheel = [NSProcessInfo processInfo].systemUptime;
+    [v.web scrollWheel:e];
+  }
+}
+
+/* Whether the page gets `in` and acknowledges it: a key only while the web
+   view has the window's focus (else it goes to the view's blank), a wheel
+   that moves and lands in the view. */
+static BOOL acknowledged(JNVView *v, JNVInput *in) {
+  if (in.ack == ACK_NONE) {
+    return NO;
+  }
+  if (in.family == FAM_KEY) {
+    return v.window.firstResponder == v.web;
+  }
+  if (in.wheel) {
+    return (in.dx != 0 || in.dy != 0) && NSPointInRect(in.at, NSMakeRect(0, 0, v.cssW, v.cssH));
+  }
+  return YES;
+}
+
 /* Send what can go now: events of the family sent last go at once (WebKit
-   keeps their order); another family first waits until WebKit has handed
-   every pending event of the last one to the page. */
+   keeps their order), but a wheel waits for the page's acknowledgement of
+   the wheel before it; another family first waits until WebKit has handed
+   every pending event of the last one on and the page acknowledged them
+   all. */
 static void input_pump(JNVView *v) {
   while (v.inputs.count > 0 && !v.waiting && v.web) {
     JNVInput *in = v.inputs.firstObject;
-    if (v.lastFamily != FAM_NONE && in.family != v.lastFamily) {
+    BOOL other = v.lastFamily != FAM_NONE && in.family != v.lastFamily;
+    BOOL wheel_after = in.family == FAM_WHEEL && v.lastFamily == FAM_WHEEL && !family_acked(v, FAM_WHEEL);
+    if (other || wheel_after) {
       v.waiting = YES;
+      v.barrierDone = !other;
       uint64_t gen = ++v.waitGen;
       __weak JNVView *weak = v;
       dispatch_block_t done = ^{
@@ -848,7 +1119,9 @@ static void input_pump(JNVView *v) {
         }
       };
       WKWebView *web = v.web;
-      if (v.lastFamily == FAM_MOUSE && [web respondsToSelector:@selector(_doAfterProcessingAllPendingMouseEvents:)]) {
+      if (!other) {
+        /* Only the acknowledgement: input_acked ends the wait. */
+      } else if (v.lastFamily == FAM_MOUSE && [web respondsToSelector:@selector(_doAfterProcessingAllPendingMouseEvents:)]) {
         [web _doAfterProcessingAllPendingMouseEvents:done];
       } else if (v.lastFamily == FAM_KEY && [web respondsToSelector:@selector(_doAfterProcessingAllPendingKeyEvents:)]) {
         [web _doAfterProcessingAllPendingKeyEvents:done];
@@ -859,24 +1132,36 @@ static void input_pump(JNVView *v) {
       } else {
         later(done);
       }
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kInputWaitMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), done);
+      arm_bound(v, gen);
       return;
     }
     [v.inputs removeObjectAtIndex:0];
     v.lastFamily = in.family;
-    in.send(v);
+    if (acknowledged(v, in)) {
+      v->acksSent[in.ack]++;
+    }
+    if (in.wheel) {
+      send_wheel(v, in);
+    } else {
+      in.send(v);
+    }
   }
 }
 
-static void input_enqueue(JNVView *v, int family, void (^send)(JNVView *)) {
+static void input_queue(JNVView *v, JNVInput *in) {
   if (!v.inputs) {
     v.inputs = [NSMutableArray new];
   }
-  JNVInput *in = [JNVInput new];
-  in.family = family;
-  in.send = send;
   [v.inputs addObject:in];
   input_pump(v);
+}
+
+static void input_enqueue(JNVView *v, int family, int ack, void (^send)(JNVView *)) {
+  JNVInput *in = [JNVInput new];
+  in.family = family;
+  in.ack = ack;
+  in.send = send;
+  input_queue(v, in);
 }
 
 /* The height of the primary display in points (Cocoa's screen y is
@@ -962,16 +1247,25 @@ void jnvw_mac_view_mouse(uint64_t view, int kind, double x, double y, int button
     }
     NSPoint p = NSMakePoint(x, v.cssH - y);
     if (kind == JNVW_MOUSE_WHEEL) {
-      CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)lround(-dy), (int32_t)lround(-dx));
-      if (!cg) {
+      int32_t wx = (int32_t)lround(dx), wy = (int32_t)lround(dy);
+      JNVInput *last = v.inputs.lastObject;
+      /* Queued behind another input (a wait) after a wheel at the same
+         place: one wheel, as WebKit merges the wheels it gets while it
+         handles one. */
+      if (last && last.wheel && NSEqualPoints(last.at, p) && last.mods == mods) {
+        last.dx += wx;
+        last.dy += wy;
         return;
       }
-      NSEvent *e = ns_from_cg(cg, p, mods);
-      if (e) {
-        input_enqueue(v, FAM_WHEEL, ^(JNVView *x) {
-          [x.web scrollWheel:e];
-        });
-      }
+      JNVInput *in = [JNVInput new];
+      in.family = FAM_WHEEL;
+      in.ack = ACK_WHEEL;
+      in.wheel = YES;
+      in.at = p;
+      in.mods = mods;
+      in.dx = wx;
+      in.dy = wy;
+      input_queue(v, in);
       return;
     }
     /* Mouse events go to the web view's own responder methods (a move
@@ -993,7 +1287,7 @@ void jnvw_mac_view_mouse(uint64_t view, int kind, double x, double y, int button
       if (!e) {
         return;
       }
-      input_enqueue(v, FAM_MOUSE, ^(JNVView *x) {
+      input_enqueue(v, FAM_MOUSE, ACK_NONE, ^(JNVView *x) {
         switch (kind) {
           case JNVW_MOUSE_DOWN:
             [x.web otherMouseDown:e];
@@ -1040,7 +1334,7 @@ void jnvw_mac_view_mouse(uint64_t view, int kind, double x, double y, int button
     if (!e) {
       return;
     }
-    input_enqueue(v, FAM_MOUSE, ^(JNVView *x) {
+    input_enqueue(v, FAM_MOUSE, ACK_NONE, ^(JNVView *x) {
       WKWebView *w = x.web;
       switch (t) {
         case NSEventTypeLeftMouseDown:
@@ -1075,7 +1369,7 @@ void jnvw_mac_view_focus(uint64_t view, int on) {
     if (!v) {
       return;
     }
-    input_enqueue(v, FAM_FOCUS, ^(JNVView *x) {
+    input_enqueue(v, FAM_FOCUS, ACK_NONE, ^(JNVView *x) {
       [x.window makeFirstResponder:(on ? (NSView *)x.web : (NSView *)x.blank)];
     });
   }
@@ -1106,7 +1400,7 @@ void jnvw_mac_view_key(uint64_t view, int down, uint16_t keycode, const char *ch
                                  isARepeat:NO
                                    keyCode:keycode];
     if (e) {
-      input_enqueue(v, FAM_KEY, ^(JNVView *x) {
+      input_enqueue(v, FAM_KEY, down ? ACK_KEYDOWN : ACK_KEYUP, ^(JNVView *x) {
         [x.window sendEvent:e];
       });
     }
@@ -1124,6 +1418,33 @@ int jnvw_mac_view_pid(uint64_t view) {
   }
 }
 
+/* How long after its last wheel a freed view lives on before its web view
+   is released. Each wheel without a phase (every one the helper sends)
+   starts a 100 ms timer on WebKit's scrolling thread (the scrollend timer
+   of ScrollingEffectsController in the WebKit of macOS 27, 22625; on older
+   WebKit a scroll snap's, on a page that snaps) whose callback reaches the
+   scrolling tree without checking that it is still there. A web view torn
+   down while one is pending can crash the helper: the callback runs on
+   the "WebCore: Scrolling" thread while -[WKWebView dealloc] takes the
+   tree apart on the main thread, a read at 0x10 (two helper crashes on a
+   loaded machine, a view closed right after its wheel). WebKit main checks
+   the tree and hands the timers to the scrolling thread to destroy
+   (ThreadedScrollingTreeScrollingNodeDelegate::createTimer, destroyTimer);
+   the installed WebKit does not. So a view freed within this of its last
+   wheel is only hidden then, its page's media suspended, and released
+   once the timer has long fired: ten times its delay, which a throttled
+   machine's late timers stay well within. */
+static const int64_t kWheelSettleMs = 1000;
+
+/* The web view's own release: the window lets it go and the pool it is
+   in (the caller's) deallocates it. */
+static void release_view(JNVView *v) {
+  v.window.contentView = nil;
+  [v.window close];
+  v.web = nil;
+  v.window = nil;
+}
+
 void jnvw_mac_view_free(uint64_t view) {
   @autoreleasepool {
     JNVView *v = find_view(view);
@@ -1134,15 +1455,44 @@ void jnvw_mac_view_free(uint64_t view) {
     [v.inputs removeAllObjects];
     v.waiting = NO;
     v.nav = nil;
+    v.blankNav = nil;
+    v.queuedHTML = nil;
+    v.queuedBase = nil;
     v.web.navigationDelegate = nil;
     v.web.UIDelegate = nil;
     [v.web stopLoading];
     [v.web.configuration.userContentController removeScriptMessageHandlerForName:@"jupynvim"];
     [v.window orderOut:nil];
-    v.window.contentView = nil;
-    [v.window close];
-    v.web = nil;
-    v.window = nil;
+    NSTimeInterval since = [NSProcessInfo processInfo].systemUptime - v.lastWheel;
+    int64_t wait_ms = v.lastWheel > 0 ? kWheelSettleMs - (int64_t)(since * 1000.0) : 0;
+    if (wait_ms <= 0) {
+      release_view(v);
+      return;
+    }
+    /* macOS 12 and later (checked by the selector: the helper links no
+       runtime for @available). */
+    if ([v.web respondsToSelector:@selector(setAllMediaPlaybackSuspended:completionHandler:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+      [v.web setAllMediaPlaybackSuspended:YES completionHandler:nil];
+#pragma clang diagnostic pop
+    }
+    if (!g_retiring) {
+      g_retiring = [NSMutableSet new];
+    }
+    [g_retiring addObject:v];
+    uint64_t freed_at_ms = (uint64_t)(since * 1000.0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait_ms * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      @autoreleasepool {
+        release_view(v);
+        [g_retiring removeObject:v];
+        char note[96];
+        int n = snprintf(note, sizeof note, "{\"t\":\"irelease\",\"after_wheel_ms\":%llu,\"held_ms\":%lld}", (unsigned long long)freed_at_ms, (long long)wait_ms);
+        if (n > 0 && (size_t)n < sizeof note) {
+          g_cb.page(g_cb.ctx, view, note, (size_t)n);
+        }
+      }
+    });
   }
 }
 

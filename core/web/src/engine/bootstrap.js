@@ -5,8 +5,7 @@
 // window.__jnvPaintFrames (animation frames _painted waits once the
 // viewport has its size: 2, 1 for an engine whose snapshot itself waits
 // for the next rendering update, 0 for one whose snapshot waits for a
-// frame drawn after it was asked for, WPE's), and on the Linux WebKit
-// engines
+// frame drawn after it was asked for, WPE's), and on every real engine
 // window.__jnvAck (post {t:"iack",k} for each trusted mousedown, mouseup,
 // keydown, keyup and wheel, and for the window's own trusted focus and
 // blur: the engine keeps its input order by them), on Chrome

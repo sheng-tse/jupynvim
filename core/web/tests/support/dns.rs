@@ -66,11 +66,15 @@ pub struct DnsWatch {
 
 impl DnsWatch {
     /// A watch of the names holding `nonce`, from now on; `None` where
-    /// this machine has no observer (Linux without `JNV_DNS_LOG`, or the
-    /// mDNS port cannot be shared).
+    /// this machine has no observer (Linux without `JNV_DNS_LOG`, the mDNS
+    /// port cannot be shared, or this process may not use the local
+    /// network: [`absent`] says why).
     pub fn start(nonce: &str) -> Option<DnsWatch> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let how = if cfg!(target_os = "macos") {
+            if local_network_refused().is_some() {
+                return None;
+            }
             let socks = mdns_sockets()?;
             let stop = Arc::new(AtomicBool::new(false));
             let mut threads = Vec::new();
@@ -161,6 +165,50 @@ impl Drop for DnsWatch {
 
 fn epoch_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Why this machine has no DNS observer, `None` where it has one (or the
+/// reason is not one this module can tell: the mDNS port not shared).
+pub fn absent() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        local_network_refused()
+    } else if std::env::var_os(LOG_VAR).is_none() {
+        Some(format!("{LOG_VAR} names no resolver log"))
+    } else {
+        None
+    }
+}
+
+/// macOS: why this process may not use the local network, if it may not.
+/// Local network privacy (macOS 15 and later) refuses a process the system
+/// has not allowed (a GitHub macOS runner's jobs, which no one can allow)
+/// every multicast send, as "No route to host", and gives it no multicast
+/// either, so an mDNS observer there sees nothing whatever the engines ask.
+/// Read once, by one query sent to the mDNS group for a name nobody has
+/// (one label a nonce of its own; mDNSResponder asks the same way for every
+/// `.local` lookup). A send that goes is no refusal: then the observer is
+/// held to see every lookup.
+pub fn local_network_refused() -> Option<String> {
+    static ONCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let s = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            Ok(s) => s,
+            Err(e) => return Some(format!("no UDP socket for the local network probe: {e}")),
+        };
+        let mut q = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in ["probe", &nonce(), "local"] {
+            q.push(l.len() as u8);
+            q.extend_from_slice(l.as_bytes());
+        }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        match s.send_to(&q, (MDNS_V4, MDNS_PORT)) {
+            Ok(_) => None,
+            Err(e) => Some(format!(
+                "a multicast send to {MDNS_V4}:{MDNS_PORT} fails ({e}): this process may not use the local network (macOS local network privacy), so no mDNS query reaches an observer here"
+            )),
+        }
+    })
+    .clone()
 }
 
 /// The mDNS group and port.

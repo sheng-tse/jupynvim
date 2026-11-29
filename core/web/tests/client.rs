@@ -1464,6 +1464,10 @@ fn c33_an_animating_view_keeps_the_cached_renders() {
     l.ok(l.send(WEB_VIEW_OPEN, 9, 0, r#"{"width":800,"scale":1,"max_fps":30}"#, &anim), T);
     let end = Instant::now() + Duration::from_millis(1500);
     let mut g = support::LoadGauge::start();
+    // The pacer waits 33 ms between frames: frames come as late as this
+    // machine's timed waits (a process clamped below the default QoS, as
+    // the GitHub macOS runner's jobs are, waits twice as long and more).
+    let timers = support::TimerGauge::start(33);
     let mut frames = 0;
     let mut peak = 0;
     while Instant::now() < end {
@@ -1475,10 +1479,12 @@ fn c33_an_animating_view_keeps_the_cached_renders() {
         peak = peak.max(l.state()["cache_bytes"].as_u64().unwrap() as usize);
     }
     g.sample();
-    // At least 20 in 1.5 s at max_fps 30, divided by the load factor.
-    let min = (20.0 / g.factor()).ceil() as usize;
-    println!("{frames} frame events in 1.5 s at max_fps 30 (at least {min}: 20 at load factor {:.2})", g.factor());
-    assert!(frames >= min, "{frames} frame events in 1.5 s (at least {min}: 20 at load factor {:.2})", g.factor());
+    let (tf, tsays) = timers.stop();
+    // At least 20 in 1.5 s at max_fps 30, divided by the larger of the
+    // load factor and the timer factor of the same 1.5 s.
+    let min = (20.0 / g.factor().max(tf)).ceil() as usize;
+    println!("{frames} frame events in 1.5 s at max_fps 30 (at least {min}: 20 at load factor {:.2}, {tsays})", g.factor());
+    assert!(frames >= min, "{frames} frame events in 1.5 s (at least {min}: 20 at load factor {:.2}, {tsays})", g.factor());
     // The static render is still a hit, and the superseded live frames
     // left the store: it holds the render and the view's latest frame.
     let r2 = l.ok(render(&l), T);

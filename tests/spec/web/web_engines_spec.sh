@@ -9,7 +9,8 @@
 #   3  a case that prints 0 passed: rc 1
 #   4  a hung case with JNV_WEB_CASE_CAP=1: rc 1, the process ended
 #   5  JNV_WEB_LANES=3: at most 3 cases of an engine at once, and more than
-#      one at some moment; chrome::e29 overlaps no other chrome case
+#      one at some moment; chrome::e29 overlaps no other chrome case; 5c
+#      webkitgtk's cases one at a time, while chrome's still overlap
 #   6  an engine not listed runs nothing; an engine's cases see that engine
 #      alone, the cases outside the engine modules the full list;
 #      JUPYNVIM_CHROME is passed on
@@ -105,6 +106,7 @@ E29=chrome::e29_two_views
   echo "chrome_mac::e37_updater: test"
   echo "wpe::e01_a: test"
   echo "wpe::e34_e: test"
+  for c in e01_a e70_g e71_h; do echo "webkitgtk::$c: test"; done
   echo "fake::e99_ignored: test"
   echo "restricted::sandbox: test"
   echo "named_engines_have_tests: test"
@@ -220,6 +222,17 @@ done
 p="$(over peak fake)"
 [ "$p" -le 2 ] && [ "$p" -gt 1 ]; chk "5 fake: at most 2 at once ($p)" $?
 [ "$(over e29)" = 0 ]; chk "5 chrome::e29 overlaps no other chrome case" $?
+
+echo "-- 5c WebKitGTK one case at a time"
+reset
+JNV_WEB_ENGINES=fake,webkitgtk,chrome JNV_WEB_LANES=3 STUB_SLEEP=0.3 run --cases
+[ "$rc" = 0 ]; chk "5c rc 0 ($rc)" $?
+[ "$(ran webkitgtk::e01_a)" = 1 ] && [ "$(ran webkitgtk::e70_g)" = 1 ] && [ "$(ran webkitgtk::e71_h)" = 1 ]
+chk "5c each webkitgtk case ran once" $?
+p="$(over peak webkitgtk)"
+[ "$p" = 1 ]; chk "5c webkitgtk: one at a time with 3 lanes ($p)" $?
+p="$(over peak chrome)"
+[ "$p" -le 3 ] && [ "$p" -gt 1 ]; chk "5c chrome: more than one at once still ($p)" $?
 
 echo "-- 5b lanes shared among copies"
 reset

@@ -954,6 +954,184 @@ impl Within {
     }
 }
 
+/// How late this machine's timed waits come, read while a measured series
+/// runs: a thread of its own waits `interval` again and again as the
+/// helper's loop waits for its next deadline (a channel's timed receive),
+/// and the factor is the mean period over `interval` (at least 1). The load average
+/// does not show a machine whose timers come late: macOS coalesces the
+/// timers of a process clamped below the default QoS (a 50 ms sleep takes
+/// 96 ms at utility, 129 at background, measured; see [`clamped`]), and a
+/// virtual machine's are as late as its host gives it CPUs. Anything paced
+/// by a timer (a live view's frames at `max_fps`) is that much slower.
+pub struct TimerGauge {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Vec<f64>>>,
+    interval_ms: f64,
+}
+
+impl TimerGauge {
+    pub fn start(interval_ms: u64) -> TimerGauge {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("jnv-test-timers".into())
+            .spawn(move || {
+                // The wait of the helper's own loop: a channel's timed
+                // receive (no one sends).
+                let (_tx, rx) = std::sync::mpsc::channel::<()>();
+                let mut periods = Vec::new();
+                while !st.load(std::sync::atomic::Ordering::SeqCst) {
+                    let t = std::time::Instant::now();
+                    let _ = rx.recv_timeout(std::time::Duration::from_millis(interval_ms));
+                    periods.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                periods
+            })
+            .ok();
+        TimerGauge { stop, thread, interval_ms: interval_ms as f64 }
+    }
+
+    /// The factor (1 when nothing was read) and "timer factor <f> (<n>
+    /// waits of <i> ms, mean <m> ms)". A mean less than a quarter over the
+    /// interval is the machine's own leeway, not a throttle (macOS lets a
+    /// timed wait run about 10 % long: 50 ms waits took 56 to 57 ms at the
+    /// default QoS, 154 to 167 at utility, measured), and reads as 1, so a
+    /// machine that is not throttled keeps the budget itself.
+    pub fn stop(mut self) -> (f64, String) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let periods = self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        if periods.is_empty() {
+            return (1.0, "timer factor 1.00 (no wait read)".into());
+        }
+        let mean = periods.iter().sum::<f64>() / periods.len() as f64;
+        let raw = mean / self.interval_ms;
+        let f = if raw < 1.25 { 1.0 } else { raw };
+        (f, format!("timer factor {f:.2} ({} waits of {} ms, mean {mean:.1} ms)", periods.len(), self.interval_ms))
+    }
+
+    /// How much later than asked one wait may wake here, in ms: the 99th
+    /// percentile wait less the interval (0 while that wait is within the
+    /// machine's own leeway, a quarter over the interval), with "timer
+    /// lateness <l> ms (<n> waits of <i> ms, mean <m> ms, p99 <w> ms)". On
+    /// a machine whose CPU quota runs out (a container whose lanes share
+    /// it) a thread that becomes runnable waits for the next quota period,
+    /// whatever the work it then does: such a wait adds a time, not a
+    /// multiple, up to a whole period (the mean lateness is half of one).
+    pub fn stop_late(mut self) -> (f64, String) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut periods = self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        if periods.is_empty() {
+            return (0.0, "timer lateness 0 ms (no wait read)".into());
+        }
+        periods.sort_by(f64::total_cmp);
+        let mean = periods.iter().sum::<f64>() / periods.len() as f64;
+        let p99 = periods[(periods.len() * 99 / 100).min(periods.len() - 1)];
+        let late = if p99 / self.interval_ms < 1.25 { 0.0 } else { p99 - self.interval_ms };
+        (late, format!("timer lateness {late:.1} ms ({} waits of {} ms, mean {mean:.1} ms, p99 {p99:.1} ms)", periods.len(), self.interval_ms))
+    }
+}
+
+/// How much slower a fixed piece of CPU work runs during a measured series
+/// than at its fastest in the same series: a thread of its own runs one
+/// slice of work every 20 ms, and the factor is the median slice over the
+/// fastest (at least 1). A machine whose CPUs other work takes (a container
+/// whose lanes share its CPU quota, a VM whose host is busy) runs every
+/// slice of work slower without its load average showing it; the fastest
+/// slice is the work at rest, read in the same run, so no constant of this
+/// machine stands for it.
+pub struct WorkGauge {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Vec<f64>>>,
+}
+
+impl WorkGauge {
+    pub fn start() -> WorkGauge {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("jnv-test-work".into())
+            .spawn(move || {
+                let mut slices = Vec::new();
+                let mut x = 0x9e37_79b9_7f4a_7c15u64;
+                while !st.load(std::sync::atomic::Ordering::SeqCst) {
+                    let t = std::time::Instant::now();
+                    for _ in 0..200_000 {
+                        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+                    }
+                    slices.push(t.elapsed().as_secs_f64() * 1000.0);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                std::hint::black_box(x);
+                slices
+            })
+            .ok();
+        WorkGauge { stop, thread }
+    }
+
+    /// The factor (1 when nothing was read) and "work factor <f> (<n>
+    /// slices, median <m> ms, fastest <b> ms)".
+    pub fn stop(mut self) -> (f64, String) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut slices = self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        if slices.is_empty() {
+            return (1.0, "work factor 1.00 (no slice read)".into());
+        }
+        slices.sort_by(f64::total_cmp);
+        let (fastest, median) = (slices[0], slices[slices.len() / 2]);
+        // Under half again of the fastest is the machine's own spread
+        // (cores of two speeds, their clocks), not other work: read as 1.
+        let raw = median / fastest.max(1e-6);
+        let f = if raw < 1.5 { 1.0 } else { raw };
+        (f, format!("work factor {f:.2} ({} slices, median {median:.3} ms, fastest {fastest:.3} ms)", slices.len()))
+    }
+}
+
+/// macOS: why this process runs below the default QoS, if it does, `None`
+/// at the default. A process clamped to utility or background
+/// (`taskpolicy -c`, a launchd job of `ProcessType` Background) has its
+/// main thread at that class, or is in the background (`PRIO_DARWIN_BG`);
+/// the helper and its engine processes inherit the clamp, and macOS runs
+/// them on its efficiency cores and coalesces their timers, so work that
+/// costs nothing at the default (WebKit's own on the helper's main thread
+/// for about 5 s after a page changes) shows in their CPU time, and
+/// anything a timer paces comes late. (The GitHub macOS runner's jobs act
+/// so: a 5 ms sleep took 13 to 42 ms there, and a live view paced every
+/// 50 ms framed every 78.) Elsewhere `None`.
+pub fn clamped() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn pthread_main_thread_np() -> libc::pthread_t;
+            fn pthread_get_qos_class_np(thread: libc::pthread_t, qos: *mut u32, relative: *mut libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: the main thread's handle is valid for the process's life;
+        // the QoS query writes two plain values; getpriority reads this
+        // process's own state.
+        let (qos, bg) = unsafe {
+            let (mut q, mut r) = (0u32, 0);
+            let ok = pthread_get_qos_class_np(pthread_main_thread_np(), &mut q, &mut r) == 0;
+            (if ok { Some(q) } else { None }, libc::getpriority(libc::PRIO_DARWIN_PROCESS, 0))
+        };
+        let name = |q: u32| match q {
+            0x21 => "user interactive",
+            0x19 => "user initiated",
+            0x15 => "default",
+            0x11 => "utility",
+            0x09 => "background",
+            _ => "unspecified",
+        };
+        match (qos, bg) {
+            (_, 1) => Some(format!("this process runs in the background (PRIO_DARWIN_BG; its main thread's QoS {})", qos.map_or("unread", name))),
+            (Some(q), _) if q == 0x11 || q == 0x09 => Some(format!("this process runs clamped below the default QoS (its main thread's QoS {})", name(q))),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// The frame interval of a live view: the mean ms per animation frame over
 /// 30 frames in its page (its eval answers once the promise does).
 pub fn frame_interval(l: &mut client::Lib, view: u64) -> f64 {

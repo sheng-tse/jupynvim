@@ -130,6 +130,24 @@ extern "C" fn cb_page(ctx: *mut c_void, view: u64, json: *const c_char, len: usi
     }
     // SAFETY: the host passes `len` bytes at `json`.
     let bytes = unsafe { std::slice::from_raw_parts(json as *const u8, len) };
+    // The host's input queue stopped waiting for the page's
+    // acknowledgements at its bound (`mac/host.m`).
+    if bytes == br#"{"t":"ibound"}"# {
+        log!(Level::Info, "view {view}: the page did not acknowledge its input within 1000 ms; sending on");
+        return;
+    }
+    // A view freed soon after a wheel was released later (`mac/host.m`,
+    // jnvw_mac_view_free): it is gone from the host already.
+    if bytes.starts_with(br#"{"t":"irelease""#) {
+        let v: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+        log!(
+            Level::Debug,
+            "view {view}: released {} ms after its close, which came {} ms after its last wheel",
+            v["held_ms"],
+            v["after_wheel_ms"]
+        );
+        return;
+    }
     cb_of(ctx).tx.event(EngineEvent::Page { view, json: String::from_utf8_lossy(bytes).into_owned() });
 }
 
@@ -334,8 +352,10 @@ impl MacEngine {
         let tmp = super::tmpdir().ok_or("the helper has no temp dir for WebKit's rule store")?;
         let tmpc = CString::new(tmp.as_os_str().as_bytes()).map_err(|_| "the temp dir's path holds a NUL")?;
         // One frame after the resize: the snapshot (afterScreenUpdates)
-        // itself waits for the next presentation update.
-        let script = super::page_script(TRANSPORT, 1);
+        // itself waits for the next presentation update. The page
+        // acknowledges its input: the host's input queue keeps the order
+        // of keys and wheels by it (`mac/host.m`).
+        let script = super::page_script_ack(TRANSPORT, 1);
         let cb: &'static Cb = Box::leak(Box::new(Cb { tx, regions: RefCell::new(HashMap::new()) }));
         let raw = JnvwCb {
             ctx: cb as *const Cb as *mut c_void,

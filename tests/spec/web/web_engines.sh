@@ -17,7 +17,10 @@
 # JNV_WEB_ENGINES=<engine>) and one for the rest (run with the full list).
 # A real engine runs JNV_WEB_LANES cases at once, the test engine and the
 # rest at most 2, longest first; chrome::e29, which measures an idle Chrome,
-# runs before the other Chrome cases and alone among them. With 2 lanes or
+# runs before the other Chrome cases and alone among them. WebKitGTK runs one
+# case at a time: its cases share one X display, and a selection made with
+# the mouse is that display's PRIMARY selection, which WebKitGTK clears when
+# another client takes it (another case's mouse selection). With 2 lanes or
 # more the queues and the whole executables run at the same time; with 1,
 # one process at a time. A case passes when it exits 0 and says `1 passed`.
 # The crash reports are compared across the whole run (report_baseline,
@@ -206,6 +209,7 @@ pool() { # pool <engines> <lanes> <queue file>
 engine_queue() { # engine_queue <engine>
   local k=$lanes first
   [ "$1" != fake ] || k=$small
+  [ "$1" != webkitgtk ] || k=1
   if [ "$1" = chrome ]; then
     first="$(grep -m 1 '^chrome::e29' "$D/queue-$1")"
     if [ -n "$first" ]; then

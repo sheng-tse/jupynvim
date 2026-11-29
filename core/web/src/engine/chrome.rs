@@ -949,6 +949,78 @@ pub struct ChromeEngine {
     retiring: Vec<JoinHandle<()>>,
 }
 
+/// How long `shutdown` waits for Chrome's crash handler to go after its
+/// SIGKILL (it goes in milliseconds).
+const HANDLER_WAIT: Duration = Duration::from_millis(300);
+
+/// End Chrome's crash handler, the one process of a Chrome outside its
+/// process group: Chrome starts it in a process group of its own (so the
+/// group's SIGKILL misses it; launchd adopts it), with its database under
+/// `home`'s `Library`, and it
+/// ends by itself only once it sees Chrome gone. On a slow machine it is
+/// still there, writing to that database, when the home goes: the removal
+/// meets a file made behind it and fails, and the home stays until the
+/// helper exits (every retired Chrome's, on a GitHub macOS runner). It is
+/// this Chrome's alone (its arguments name this home; each Chrome has its
+/// own), so it gets SIGKILL (no crash report) and the home goes once it is
+/// gone. A pid is ended only while it still runs the process found (its
+/// start time unchanged).
+fn end_crash_handler(home: &Path) {
+    let lib = home.join("Library");
+    let found: Vec<(i32, u64)> = crate::procs_naming(&lib).into_iter().filter_map(|p| crate::proc_stat(p).map(|s| (p, s.start))).collect();
+    if found.is_empty() {
+        return;
+    }
+    let same = |&(p, start): &(i32, u64)| crate::proc_stat(p).is_some_and(|s| s.start == start);
+    for h in found.iter().filter(|h| same(h)) {
+        // SAFETY: one positive pid that names this Chrome's home and still
+        // has the start time read with it.
+        unsafe { libc::kill(h.0, libc::SIGKILL) };
+    }
+    let t = Instant::now();
+    while found.iter().any(same) {
+        if t.elapsed() >= HANDLER_WAIT {
+            log!(Level::Warn, "Chrome's crash handler {:?} still runs {} ms after SIGKILL", found, HANDLER_WAIT.as_millis());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    log!(Level::Debug, "Chrome's crash handler {:?} ended in {:.1} ms", found.iter().map(|h| h.0).collect::<Vec<_>>(), t.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// Remove `d` and everything under it, again (at most four times, 5 ms
+/// apart) when the removal meets an entry made behind it; what is left of
+/// it then is logged.
+fn remove_tree(d: &Path) {
+    let mut last = None;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match std::fs::remove_dir_all(d) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => last = Some(e),
+        }
+    }
+    let left: Vec<String> = walk_names(d, 3).into_iter().take(20).collect();
+    log!(Level::Warn, "cannot remove Chrome's {}: {}; left: {left:?}", d.display(), last.map(|e| e.to_string()).unwrap_or_default());
+}
+
+/// The paths under `d`, `depth` levels down at most, relative to it.
+fn walk_names(d: &Path, depth: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(d) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        out.push(p.strip_prefix(d).map(|r| r.display().to_string()).unwrap_or_default());
+        if depth > 1 && e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.extend(walk_names(&p, depth - 1).into_iter().map(|n| format!("{}/{n}", e.file_name().to_string_lossy())));
+        }
+    }
+    out
+}
+
 /// Start the guard of Chrome's process group `pgid` (see the module
 /// comment): `<this executable> --guard <pgid>` reading a pipe from this
 /// helper on its stdin.
@@ -2345,12 +2417,11 @@ impl Proc {
         self.pipe.kill_group();
         self.pipe.close_input();
         self.sh.decode.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(home) = &self.home {
+            end_crash_handler(home);
+        }
         for d in [Some(&self.profile), self.home.as_ref()].into_iter().flatten() {
-            if let Err(e) = std::fs::remove_dir_all(d) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    log!(Level::Warn, "cannot remove Chrome's {}: {e}", d.display());
-                }
-            }
+            remove_tree(d);
         }
         if let Some((mut g, w)) = self.guard.take() {
             let mut f = std::fs::File::from(w);

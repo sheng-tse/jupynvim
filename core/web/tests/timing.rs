@@ -8,8 +8,13 @@
 //! repeated samples), every measured value printed. Each budget is read by
 //! the load (`support::LoadGauge`: the load factor read before its series,
 //! between its runs and after it), and B6 on the real engines also by the
-//! frame interval of a live view in the same engine around each run; each
-//! line prints the value, the budget, the factors and the limit. A debug
+//! frame interval of a live view in the same engine around each run; B7,
+//! B35, B27 and B11, which wait on the engine's frames and the helper's
+//! timers, by the larger of the load factor, the timer factor of their own
+//! series (`support::TimerGauge`: a process clamped below the default QoS
+//! waits twice as long and more, which the load average does not show) and
+//! on a real engine the frame factor of a still view around it; each line
+//! prints the value, the budget, the factors and the limit. A debug
 //! build only says that the budgets are checked in release builds (the
 //! suite always runs release) and exits 0.
 //!
@@ -149,6 +154,21 @@ impl Report {
         );
     }
 
+    /// [`Report::check`] for a series paced by this machine's timers, and
+    /// on a real engine by its frames: the limit is the budget times the
+    /// largest of the load factor, the series' timer factor (`timers`, from
+    /// [`support::TimerGauge::stop`]) and the frame factor of the still
+    /// view around it (`interval`).
+    #[allow(clippy::too_many_arguments)]
+    fn check_paced(&mut self, engine: &str, id: &str, what: &str, value: f64, budget: f64, g: &mut LoadGauge, timers: &(f64, String), interval: Option<f64>) {
+        g.sample();
+        let (f, (tf, ts)) = (g.factor(), timers);
+        let ff = interval.map(support::frame_factor).unwrap_or(1.0);
+        let lim = budget * f.max(*tf).max(ff);
+        let frames = interval.map(|i| format!(", frame interval {i:.2} ms, frame factor {ff:.2}")).unwrap_or_default();
+        self.judge(engine, id, what, value, lim, format!("budget {budget} ms, load factor {f:.2}, {ts}{frames}, limit {lim:.2} ms"));
+    }
+
     fn judge(&mut self, engine: &str, id: &str, what: &str, value: f64, lim: f64, says: String) {
         let ok = value <= lim;
         println!("{engine} {id} {what}: {value:.2} ms ({says}) {}", if ok { "ok" } else { "OVER" });
@@ -186,6 +206,11 @@ impl Still {
     /// The mean of the intervals read before and after `run`.
     fn around(&self, run: usize) -> f64 {
         (self.intervals[run] + self.intervals[run + 1]) / 2.0
+    }
+
+    /// The mean of every interval read.
+    fn mean(&self) -> f64 {
+        self.intervals.iter().sum::<f64>() / self.intervals.len().max(1) as f64
     }
 
     fn close(self, l: &mut Lib) {
@@ -382,7 +407,12 @@ fn b6f(e: &Eng, rep: &mut Report) {
 fn b27(e: &Eng, rep: &mut Report) {
     let doc = fixtures::fixture("solid.html");
     let mut l = Lib::open(e.pref, "");
+    let mut still = Still::open(&mut l, e, 2790, 1.25);
+    if let Some(st) = still.as_mut() {
+        st.read(&mut l);
+    }
     let mut g = LoadGauge::start();
+    let timers = support::TimerGauge::start(50);
     let open = |l: &mut Lib, view: u64, w: u32| {
         let t = Instant::now();
         let j = l.send(WEB_VIEW_OPEN, view, 0, &json!({ "width": w, "height": 40, "scale": 1.25, "clip": "viewport" }).to_string(), &doc);
@@ -399,8 +429,15 @@ fn b27(e: &Eng, rep: &mut Report) {
         })
         .skip(1)
         .collect();
+    let tf = timers.stop();
+    if let Some(st) = still.as_mut() {
+        st.read(&mut l);
+    }
     println!("{} B27 opens: p50 {:.2} ms, max {:.2} ms", e.name, pct(&v, 50.0), pct(&v, 100.0));
-    rep.check(e.name, "B27", "open of a new live view at 1.25 p50", pct(&v, 50.0), 1000.0, &mut g);
+    rep.check_paced(e.name, "B27", "open of a new live view at 1.25 p50", pct(&v, 50.0), 1000.0, &mut g, &tf, still.as_ref().map(Still::mean));
+    if let Some(st) = still {
+        st.close(&mut l);
+    }
     if e.name == "chrome" {
         let mut g = LoadGauge::start();
         let view = 2799;
@@ -439,24 +476,31 @@ fn b11(e: &Eng, rep: &mut Report) {
     l.ok(l.render("{}", 50, false), T);
     let mut v = Vec::new();
     let mut g = LoadGauge::start();
+    let timers = support::TimerGauge::start(50);
     for i in 0..KILLS {
         g.sample();
         let pid = l.pid();
         let j = l.render(&format!(r##"{{"load_ms":{LOAD_MS},"w":20,"h":2,"color":"#00ff00"}}"##), 50, false);
-        std::thread::sleep(Duration::from_millis(10));
+        // The kill lands while the render loads (its load is LOAD_MS at
+        // least): a fixed sleep before it overslept the load on a machine
+        // whose timers come late, so the render was done, the next look at
+        // the helper's pid read the one just killed, and a kill was lost.
+        l.wait_log(&format!("job {j}: Loading"), T);
         let t = Instant::now();
         // SAFETY: the helper this library started; SIGKILL makes no report.
         unsafe { libc::kill(pid, libc::SIGKILL) };
         let r = l.wait_job(j, T);
         assert_eq!(r.status, OK, "B11 kill {i}: {}", r.text);
+        assert!(r.at >= t, "B11 kill {i}: the render answered before the kill: {}", r.text);
         v.push(ms(r.at.saturating_duration_since(t)) - LOAD_MS as f64);
     }
+    let tf = timers.stop();
     let s = l.state();
     assert_eq!(s["crashes"], KILLS, "{s}");
     assert_eq!(s["starts"], KILLS + 1, "{s}");
     println!("{} B11 kills: p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms", e.name, pct(&v, 50.0), pct(&v, 95.0), pct(&v, 100.0));
-    rep.check(e.name, "B11", "kill to the resent render's reply, above its load, p50", pct(&v, 50.0), budget, &mut g);
-    rep.check(e.name, "B11", "kill to the resent render's reply, above its load, p95", pct(&v, 95.0), budget, &mut g);
+    rep.check_paced(e.name, "B11", "kill to the resent render's reply, above its load, p50", pct(&v, 50.0), budget, &mut g, &tf, None);
+    rep.check_paced(e.name, "B11", "kill to the resent render's reply, above its load, p95", pct(&v, 95.0), budget, &mut g, &tf, None);
 }
 
 /// B7: a live page change to its EV_FRAME in the library, 1600 x 800
@@ -472,8 +516,13 @@ fn b7(e: &Eng, rep: &mut Report) {
     let view = 7;
     let o = l.ok(l.send(WEB_VIEW_OPEN, view, 0, &json!({ "width": 800, "scale": 2 }).to_string(), page), T);
     assert_eq!((o["width"].as_u64(), o["height"].as_u64()), (Some(1600), Some(800)), "{o}");
+    let mut still = Still::open(&mut l, e, 70, 2.0);
+    if let Some(st) = still.as_mut() {
+        st.read(&mut l);
+    }
     let mut p50s = Vec::new();
     let mut g = LoadGauge::start();
+    let timers = support::TimerGauge::start(50);
     for run in 0..3 {
         g.sample();
         let mut v = Vec::new();
@@ -489,8 +538,15 @@ fn b7(e: &Eng, rep: &mut Report) {
         println!("{} B7 run {run}: p50 {a:.2} ms, max {:.2} ms", e.name, pct(&v, 100.0));
         p50s.push(a);
     }
+    let tf = timers.stop();
+    if let Some(st) = still.as_mut() {
+        st.read(&mut l);
+    }
     l.ok(l.send(WEB_VIEW_CLOSE, view, 0, "{}", b""), T);
-    rep.check(e.name, "B7", "live change to frame p50, best of 3", best(&p50s), budget, &mut g);
+    rep.check_paced(e.name, "B7", "live change to frame p50, best of 3", best(&p50s), budget, &mut g, &tf, still.as_ref().map(Still::mean));
+    if let Some(st) = still {
+        st.close(&mut l);
+    }
 }
 
 /// B35: a capture of a clip of a live view right after a change. A live
@@ -522,7 +578,14 @@ fn b35(e: &Eng, rep: &mut Report) {
     let doc = fixtures::fixture("steps.html");
     let o = l.ok(l.send(WEB_VIEW_OPEN, view, 0, &json!({ "width": 1600, "height": 400, "scale": 2, "clip": "viewport" }).to_string(), &doc), T);
     assert_eq!((o["width"].as_u64(), o["height"].as_u64()), (Some(3200), Some(800)), "{o}");
+    // The engine's own pace beside it: a still page's frame interval (this
+    // page is slow to raster on purpose, so its own frames are not one).
+    let mut still = Still::open(&mut l, e, 36, 2.0);
+    if let Some(st) = still.as_mut() {
+        st.read(&mut l);
+    }
     let mut g = LoadGauge::start();
+    let timers = support::TimerGauge::start(50);
     let mut v = Vec::new();
     for k in 1..=40u32 {
         let change = format!("document.getElementById('b').style.background = 'rgb({k}, 100, 200)', {k}");
@@ -535,10 +598,17 @@ fn b35(e: &Eng, rep: &mut Report) {
         assert_eq!((c["width"].as_u64(), c["height"].as_u64()), (Some(400), Some(240)), "{c}");
         v.push(ms(r.at.saturating_duration_since(t)));
     }
+    let tf = timers.stop();
+    if let Some(st) = still.as_mut() {
+        st.read(&mut l);
+    }
     let a = pct(&v, 50.0);
     println!("{} B35: p50 {a:.2} ms, p95 {:.2} ms, max {:.2} ms", e.name, pct(&v, 95.0), pct(&v, 100.0));
     l.ok(l.send(WEB_VIEW_CLOSE, view, 0, "{}", b""), T);
-    rep.check(e.name, "B35", "capture of a clip after a change, p50 of 40", a, budget, &mut g);
+    rep.check_paced(e.name, "B35", "capture of a clip after a change, p50 of 40", a, budget, &mut g, &tf, still.as_ref().map(Still::mean));
+    if let Some(st) = still {
+        st.close(&mut l);
+    }
 }
 
 /// B36: what a tall document's measure costs where the engine zooms the

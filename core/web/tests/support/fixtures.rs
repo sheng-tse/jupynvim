@@ -81,13 +81,23 @@ impl Eng {
     }
 
     /// Fail unless the helper can start this engine here: a named engine
-    /// is never skipped. Asks `jupynvim-web --probe --engine <pref>`.
+    /// is never skipped. Asks `jupynvim-web --probe --engine <pref>`, with
+    /// `--chrome` naming JUPYNVIM_CHROME when it is set: the hello the
+    /// suite's helpers get names that Chrome first
+    /// (`client::config_text_hello`), so the probe asks about the same one
+    /// (a Chrome at that path alone, outside the usual places, is
+    /// available).
     pub fn require(&self) {
         if !self.real {
             return;
         }
+        let mut args = vec!["--probe", "--engine", self.pref];
+        let chrome = std::env::var("JUPYNVIM_CHROME").unwrap_or_default();
+        if !chrome.is_empty() {
+            args.extend(["--chrome", chrome.as_str()]);
+        }
         let out = std::process::Command::new(BIN)
-            .args(["--probe", "--engine", self.pref])
+            .args(&args)
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("{BIN} --probe: {e}"));

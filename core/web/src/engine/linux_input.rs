@@ -5,8 +5,9 @@
 //! so back-to-back events of two kinds can reach the page out of order (a
 //! `keydown` before the `mouseup` sent ahead of it), and Chrome dispatches a
 //! wheel's DOM event after the scroll it makes, behind later mouse and key
-//! events. The macOS engine gets its order from WebKit itself; here the
-//! engine keeps it: events belong to
+//! events. (The macOS engine keeps its order the same way in its host,
+//! `mac/host.m`, beside WebKit's own calls.) Here the engine keeps it:
+//! events belong to
 //! four families (mouse, key, wheel and the view's focus changes), events
 //! of the family sent last go at once, and an event of another family waits
 //! until the page acknowledged every discrete event of the last family
