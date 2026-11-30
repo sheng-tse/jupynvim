@@ -152,7 +152,9 @@ assert(not has_bg, "code cells must NOT get a background fill")
 -- reads the color each boxed cell was rendered with: none for the markdown
 -- cell while it is not edited, the border color for a code cell
 assert(Render.right_border_hl(nb, 1) == nil, "markdown cell has a right border while not edited")
-assert(Render.right_border_hl(nb, 2) == "JupynvimBorder", "a code cell must have the border color for its right border: "
+-- cell 2 is the selection here (cursor on line 4, command mode), so its
+-- frame runs the bright color: the selected cell's frame follows the choice
+assert(Render.right_border_hl(nb, 2) == "JupynvimBorderSel", "a selected code cell must have the bright color for its right border: "
   .. tostring(Render.right_border_hl(nb, 2)))
 -- output regions are masked to plain text (no treesitter code colors)
 local plain = false
@@ -811,18 +813,10 @@ assert(sc(Rng[3].start + 1):find("#JupynvimBorder#", 1, true)
   and not sc(Rng[3].start + 1):find("JupynvimBorderSel", 1, true),
   "unselected cell's gutter border must stay calm: " .. sc(Rng[3].start + 1))
 Render.refresh_sync(nb, win, { no_image = true })
-local function right_hl(ln)
-  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, nb.border_ns,
-    { ln, 0 }, { ln, -1 }, { details = true })) do
-    if m[4].virt_text_pos == "right_align" and m[4].virt_text then
-      return m[4].virt_text[1][2]
-    end
-  end
-end
-assert(right_hl(Rng[2].start) == "JupynvimBorderSel",
-  "selected cell's right border must be bright, got " .. tostring(right_hl(Rng[2].start)))
-assert(right_hl(Rng[3].start) == "JupynvimBorder",
-  "unselected cell's right border must stay calm, got " .. tostring(right_hl(Rng[3].start)))
+assert(Render.right_border_hl(nb, 2) == "JupynvimBorderSel",
+  "selected cell's right border must be bright, got " .. tostring(Render.right_border_hl(nb, 2)))
+assert(Render.right_border_hl(nb, 3) == "JupynvimBorder",
+  "unselected cell's right border must stay calm, got " .. tostring(Render.right_border_hl(nb, 3)))
 print("I. statuscolumn-only selection bar ok")
 
 -- J. a source ending in "\n" must NOT create a phantom trailing empty
