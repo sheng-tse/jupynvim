@@ -194,7 +194,12 @@ jobs:
             "$RUNNER_TEMP/fetch.json" | tee "$RUNNER_TEMP/fetch.log"
           chrome=$(sed -n 's/^chrome //p' "$RUNNER_TEMP/fetch.log" | tail -n 1)
           test -x "$chrome"
-          (cd core && timeout --verbose -k 30 600 env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
+          # Two cases at a time, with the runner's memory and disk printed every 10 s while they run: rounds 6 and 7
+          # of this step lost their runner (GitHub's "shutdown signal") while these cases ran nine at once.
+          perl -e 'alarm 900; exec @ARGV' sh -c 'while sleep 10; do printf "resources: %s; %s\n" "$(free -m | awk "/^Mem/ {print \"mem used \" \$3 \" of \" \$2 \" MB\"}")" "$(df -m / | awk "NR==2 {print \"disk free \" \$4 \" MB\"}")"; done' &
+          mon=$!
+          (cd core && timeout --verbose -k 30 600 env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- --test-threads=2 chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
+          kill "$mon" 2> /dev/null || true
           # Ubuntu 24.04 as users have it (the engine suite step lifted the
           # user namespace restriction): the fetched build's start with its
           # sandbox ends for the sandbox, the reason the install's outcome

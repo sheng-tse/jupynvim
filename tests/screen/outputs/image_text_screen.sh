@@ -300,13 +300,22 @@ LUA
   # (a data folder of the case's own: the fonts folder of one case is never another's)
   tmux send-keys -t "$S" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state XDG_DATA_HOME=$WORK/data_$name nvim -u $WORK/init.lua nb.ipynb" Enter
   local i ready=0
-  for i in $(seq 1 90); do
+  # 90 looks, held at the machine factor (a clamped runner draws more slowly)
+  for i in $(seq 1 "$(jnv_mf_scale 90)"); do
     pause 1
     tmux send-keys -t "$S" Escape ":lua __poll()" Enter
     pause 0.3
     if [ -f "$WORK/poll" ] && [ "$(cut -d' ' -f1 "$WORK/poll")" -ge 1 ]; then ready=1; break; fi
   done
-  [ "$ready" = 1 ] || fail_later "$name: the picture never came up"
+  if [ "$ready" != 1 ]; then
+    fail_later "$name: the picture never came up"
+    # what the case saw, for a run whose screens are not kept: the screen, the editor's messages, the poll, the fetches
+    echo "EVIDENCE $name: poll '$(cat "$WORK/poll" 2>/dev/null)', curl calls: $(wc -l < "$WORK/curl.log" 2>/dev/null || echo 0)"
+    tmux capture-pane -p -t "$S" | sed -n '1,40p' | sed "s/^/EVIDENCE $name screen: /"
+    tmux send-keys -t "$S" Escape ":redir! > $WORK/messages.txt | silent messages | redir END" Enter
+    pause 1
+    sed -n '1,30p' "$WORK/messages.txt" 2>/dev/null | sed "s/^/EVIDENCE $name messages: /"
+  fi
   if [ "$name" = mask_land ]; then
     ready=0
     for i in $(seq 1 60); do

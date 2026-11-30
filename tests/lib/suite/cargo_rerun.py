@@ -36,7 +36,31 @@ CRASHED = re.compile(r"process didn't exit successfully: `(.+?)`")
 # cargo's own line after each executable that failed (--no-fail-fast); an executable without the test harness
 # (harness = false: no_stderr, worker_env) prints no "test result:" line, so only this line says it failed
 CARGO_FAILED = re.compile(r"^error: (?:test|doctest) failed, to rerun pass ")
+# with --no-fail-fast cargo ends with a list of the targets that failed ("error: 1 target failed:" then
+# "    `-p libjupynvim --test palette_rules`"); a target that died without a test line is named only there
+TARGETS_FAILED = re.compile(r"^error: \d+ targets? failed:\s*$")
+TARGET = re.compile(r"^\s+`(-p \S+ (?:--test \S+|--lib|--bin \S+|--doc))`\s*$")
+# what is shown of the first run besides its tail: the lines that say what failed
+SAYS = re.compile(r"panicked at|\.\.\. FAILED|^error|^failures:|process didn't exit successfully")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 TAIL, RERUN_TAIL = 20, 40
+
+
+def failed_targets(text):
+    """The cargo target arguments cargo's closing list names, in order: ["-p libjupynvim --test palette_rules"]."""
+    out, inside = [], False
+    for line in text.split("\n"):
+        if TARGETS_FAILED.match(line):
+            inside = True
+            continue
+        if inside:
+            m = TARGET.match(line)
+            if not m:
+                inside = False
+                continue
+            if m.group(1) not in out:
+                out.append(m.group(1))
+    return out
 
 
 def sections(text):
@@ -115,12 +139,20 @@ def main(argv):
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as fh:
         rc = subprocess.run(run_cmd, stdout=fh, stderr=subprocess.STDOUT).returncode
         fh.seek(0)
-        text = fh.read()
+        # cargo colors its own lines on a runner (CARGO_TERM_COLOR=always): "\x1b[1m\x1b[92m     Running\x1b[0m"
+        # matched no pattern, so no failed executable was found and nothing ran again
+        text = ANSI.sub("", fh.read())
     print(tail(text, TAIL), flush=True)
     if rc == 0:
         return 0
+    says = [line for line in text.split("\n") if SAYS.search(line)]
+    if says:
+        print("run_all: cargo test: what failed:\n" + "\n".join(says[:60]), flush=True)
     secs = [s for s in sections(text) if failed(s)]
-    if not secs or any(s["path"] is None for s in secs):
+    named = {binary_name(s["path"]) for s in secs if s["path"]}
+    # targets cargo names as failed that no executable's own output did (a crash with no test line)
+    left = [t for t in failed_targets(text) if not (t.split()[-2] == "--test" and t.split()[-1] in named)]
+    if any(s["path"] is None for s in secs) or any(t.endswith("--doc") for t in left) or (not secs and not left):
         # a build that failed, or a doc test: nothing that runs again alone
         return rc
     dirs = package_dirs(cmd)
@@ -144,7 +176,7 @@ def main(argv):
         try:
             p = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                errors="replace", timeout=1800)
-            again_rc, again = p.returncode, p.stdout
+            again_rc, again = p.returncode, ANSI.sub("", p.stdout or "")
         except subprocess.TimeoutExpired as e:
             again_rc, again = 124, (e.stdout or "") if isinstance(e.stdout, str) else ""
         print(tail(again, RERUN_TAIL), flush=True)
@@ -159,6 +191,23 @@ def main(argv):
             else:
                 ok = False
                 lines.append("FAIL: cargo test %s failed beside other tests and again alone" % label)
+    base = [a for a in cmd if a not in ("--workspace", "--no-fail-fast")]
+    base = [a for i, a in enumerate(base) if a != "--exclude" and (i == 0 or base[i - 1] != "--exclude")]
+    for t in left:
+        args = base + t.split() + ["--", "--test-threads=1"]
+        print("run_all: cargo test: %s is run again alone (--test-threads=1): cargo named it failed" % t, flush=True)
+        try:
+            p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                               timeout=1800)
+            again_rc, again = p.returncode, ANSI.sub("", p.stdout or "")
+        except subprocess.TimeoutExpired:
+            again_rc, again = 124, ""
+        print(tail(again, RERUN_TAIL), flush=True)
+        if again_rc == 0:
+            lines.append("FLAKY: cargo test %s failed beside other tests and passed alone" % t)
+        else:
+            ok = False
+            lines.append("FAIL: cargo test %s failed beside other tests and again alone" % t)
     for line in lines:
         print(line)
     path = os.environ.get("JNV_STEP_RERUNS", "")
