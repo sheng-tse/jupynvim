@@ -56,6 +56,10 @@ R_VERSION=4.5.1
 # machine's platform): the runner's own Ubuntu, whose glibc the library the
 # suite builds here needs.
 LINUX_IMAGE=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+# fd: the pinned LazyVim fixture's plugins ask for it on a Python file (venv-selector: "Cannot find any fd
+# binary on your system", then a hit-enter prompt that held the fast-open screen's opens for 10 s on the
+# macOS runner); the published SHA-256 of each release asset
+FD_VERSION=10.5.2
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     MM=micromamba-linux-64
@@ -69,7 +73,9 @@ case "$(uname -s)-$(uname -m)" in
     UV_SHA=9acdecddacba550ee616c02bb4616d894352022550c5977524556fd5077ce1d4
     RP="r-${R_VERSION}_1_amd64.deb"
     R_SHA=899c1b7e1875e4e46f0006f212772c6f9f1e4328fefd48eec2705fbabbb2b7f3
-    JL_CPU='generic;sandybridge,-xsaveopt,clone_all' ;;
+    JL_CPU='generic;sandybridge,-xsaveopt,clone_all'
+    FDA=fd-v${FD_VERSION}-x86_64-unknown-linux-gnu
+    FD_SHA=985e24041e9ef6e9a38e9e088743405dde23d7220aa96740f091862167d9ff28 ;;
   Linux-aarch64)
     MM=micromamba-linux-aarch64
     MM_SHA=534dd24fb57a8b72a79b883d69b959d7f1c7958be9918be9ddd907a0ffdfdf0e
@@ -82,7 +88,9 @@ case "$(uname -s)-$(uname -m)" in
     UV_SHA=d6e3e5183e71bbd40400da3d2913743cefb98835d8312a5e7908c33865597515
     RP="r-${R_VERSION}_1_arm64.deb"
     R_SHA=1e9ce86480a8cdc0d9e2ceb481383984af0b1d84b905e807975b27ff7c1a3fb1
-    JL_CPU='generic;neoverse-n1,clone_all' ;;
+    JL_CPU='generic;neoverse-n1,clone_all'
+    FDA=fd-v${FD_VERSION}-aarch64-unknown-linux-gnu
+    FD_SHA=4b144f38bd7352cd4c95020b58e8e575476e60edcdf1dc5e0733e3d01efba6dd ;;
   Darwin-arm64)
     MM=micromamba-osx-arm64
     MM_SHA=1fb48de51d18d07b224ea2bf8d6b3b2e3262512affbcb7e8c0e3fe64b46f3e76
@@ -95,7 +103,9 @@ case "$(uname -s)-$(uname -m)" in
     UV_SHA=bb7c6ef869ec00cd1452f4884acf23d00b153c356ba9197ae99a1bc1ceadb7f3
     RP="R-${R_VERSION}-arm64.pkg"
     R_SHA=38a0035f72e12711748107075b842e01639f4aef027f045a492d83ab1a66d690
-    JL_CPU='generic' ;;
+    JL_CPU='generic'
+    FDA=fd-v${FD_VERSION}-aarch64-apple-darwin
+    FD_SHA=81bf98a16d3d7230e4a9123fcede243d71ea31a577113476ed43f1cdf4773162 ;;
   *) echo "provision: no pinned tools for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 # where each system's R lives
@@ -242,6 +252,11 @@ else
   mkdir -p "$C/nvim-0.11.5"
   tar -xzf "$C/nvim-old.tar.gz" --strip-components=1 -C "$C/nvim-0.11.5"
   rm -f "$C/nvim-old.tar.gz"
+  fetch "https://github.com/sharkdp/fd/releases/download/v$FD_VERSION/$FDA.tar.gz" "$FD_SHA" "$C/fd.tar.gz"
+  mkdir -p "$C/fd-unpack"
+  tar -xzf "$C/fd.tar.gz" --strip-components=1 -C "$C/fd-unpack"
+  mv "$C/fd-unpack/fd" "$C/tools-bin/fd"
+  rm -rf "$C/fd-unpack" "$C/fd.tar.gz"
 
   fetch "https://github.com/tree-sitter/tree-sitter-python/archive/refs/tags/v$TS_PY_VERSION.tar.gz" "$TS_PY_SHA" "$C/ts.tar.gz"
   mkdir -p "$C/ts" "$C/site/parser" "$C/site/queries/python"
@@ -289,6 +304,9 @@ assert features.check("raqm"), "Pillow has no raqm"
 assert int(m.version("ipywidgets").split(".")[0]) >= 8
 print("provision: python", sys.version.split()[0], "ipykernel", ipykernel.__version__, "jupyter_client", jupyter_client.__version__, "ipywidgets", ipywidgets.__version__, "tqdm", tqdm.__version__)'
 "$C/nvim/bin/nvim" --version | head -n 1
+fd_version="$("$C/tools-bin/fd" --version)"
+[ "$fd_version" = "fd $FD_VERSION" ] || { echo "provision: $C/tools-bin/fd is $fd_version, not fd $FD_VERSION" >&2; exit 1; }
+printf 'provision: %s\n' "$fd_version"
 old="$("$C/nvim-0.11.5/bin/nvim" --version)"
 old="${old%%$'\n'*}"
 [ "$old" = "NVIM $NVIM_OLD_VERSION" ] || { echo "provision: $C/nvim-0.11.5 is $old, not NVIM $NVIM_OLD_VERSION" >&2; exit 1; }

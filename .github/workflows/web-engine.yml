@@ -13,12 +13,14 @@ name: web-engine
 # a user does (:JupynvimWeb install from Neovim 0.11.5), renders through
 # it, runs the scale and viewport tests on it, and checks that on Ubuntu
 # as it ships its start reports the browser sandbox that cannot start.
-# During each Linux job's engine suite the only name server is one of the
+# During each Linux job's E45 step the only name server is one of the
 # job's own (tests/container/web/resolver.pl: every name NXDOMAIN, each one
 # logged, JNV_DNS_LOG), so E45 sees every name an engine asks: each
 # engine's E45 line must show it seeing the control's names and none of
 # a page without the network. Everything is built before it starts, and
-# the system's resolver is back right after.
+# the system's resolver is back right after: on the Ubuntu host it is
+# held for that one step only, since the runner needs names to reach
+# GitHub (Debian's is inside its own container).
 
 on:
   push:
@@ -94,6 +96,24 @@ jobs:
         working-directory: core
         run: xvfb-run -a target/release/jupynvim-web --probe --start --chrome /usr/bin/google-chrome
 
+      # The whole step takes about 15 minutes (the same executables in
+      # Debian 13 on arm64: unit tests 2 s, client 30 s, engines 709 s,
+      # raw_protocol 12 s, timing 122 s). A case that hangs then fails this
+      # step at its own limit, well inside the job's, so the job ends
+      # normally and its log (each line timed, with the cases running over
+      # 60 seconds) is kept: a job cancelled at its limit keeps no log.
+      - name: engine suite
+        working-directory: core
+        timeout-minutes: 40
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # (E45 runs in its own step below, with the job's name server)
+          xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web -- --skip e45_network_false_asks_no_name
+
+      # The job's own name server comes after the engine suite and stays only for
+      # the E45 step: while it answers every name NXDOMAIN, the runner itself
+      # cannot reach GitHub, and held for the whole suite (13 minutes) the
+      # hosted runner lost its server ("lost communication") in later steps.
       - name: the job's own name server
         run: |
           sudo cp -P /etc/resolv.conf "$RUNNER_TEMP/resolv.conf.keep"
@@ -106,19 +126,6 @@ jobs:
           sudo env JNV_DNS_SECS=3600 sh -c 'nohup perl tests/container/web/resolver.pl "$1" > "$2" 2>&1 & echo $! > "$3"' sh \
             "$RUNNER_TEMP/dns.log" "$RUNNER_TEMP/resolver.out" "$RUNNER_TEMP/resolver.pid"
           echo "JNV_DNS_LOG=$RUNNER_TEMP/dns.log" >> "$GITHUB_ENV"
-
-      # The whole step takes about 15 minutes (the same executables in
-      # Debian 13 on arm64: unit tests 2 s, client 30 s, engines 709 s,
-      # raw_protocol 12 s, timing 122 s). A case that hangs then fails this
-      # step at its own limit, well inside the job's, so the job ends
-      # normally and its log (each line timed, with the cases running over
-      # 60 seconds) is kept: a job cancelled at its limit keeps no log.
-      - name: engine suite
-        working-directory: core
-        timeout-minutes: 40
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web
 
       - name: E45 with the job's name server
         working-directory: core

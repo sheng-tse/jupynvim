@@ -2851,6 +2851,7 @@ def shared_tools():
         put(os.path.join(d, "fakes", "python"), '#!/bin/sh\ncase "$*" in *make_gif.py*) exit "${STUB_GIF:-0}" ;; esac\nexit "${STUB_PY:-0}"\n')
         put(os.path.join(d, "fakes", "nvim"), '#!/bin/sh\necho "NVIM v0.12.6"\n')
         put(os.path.join(d, "fakes", "nvim-old"), '#!/bin/sh\necho "${STUB_NVIM_OLD:-NVIM v0.11.5}"\n')
+        put(os.path.join(d, "fakes", "fd"), '#!/bin/sh\necho "${STUB_FD:-fd 10.5.2}"\n')
         # (provision.sh's load check of the package caches, the run of julia whose script asks isprecompiled, fails
         # with STUB_JL_STALE set, as a cache built for another CPU does, and notes its JULIA_CPU_TARGET)
         put(os.path.join(d, "fakes", "julia"),
@@ -2938,7 +2939,8 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc
         os.makedirs(os.path.join(r.cache, "tools", "bin"))
         for fake, where, name in (("python", ("env", "bin"), "python"), ("nvim", ("nvim", "bin"), "nvim"),
                                   ("node", ("tools-bin",), "node"), ("nvim-old", ("nvim-0.11.5", "bin"), "nvim"),
-                                  ("julia", ("julia", "bin"), "julia"), ("uv", ("uv",), "uv")):
+                                  ("julia", ("julia", "bin"), "julia"), ("uv", ("uv",), "uv"),
+                                  ("fd", ("tools-bin",), "fd")):
             os.makedirs(os.path.join(r.cache, *where), exist_ok=True)
             os.symlink(os.path.join(tools, "fakes", fake), os.path.join(r.cache, *where, name))
         put(os.path.join(r.cache, "env", "conda-meta", "tmux-3.5a-0.json"), "{}\n", 0o644)
@@ -3607,9 +3609,9 @@ MUTATIONS = (
      '"$C/lsp/julia/${jl_what% *}" "${jl_what#* }" || { rm -rf "$jl_load"; exit 1; }\n',
      '"$C/lsp/julia/${jl_what% *}" "${jl_what#* }" || true\n'),
     ("M134", "the Mac's caches for the M1 alone, with no generic code", "V18", PROVISION,
-     "    JL_CPU='generic' ;;\n", "    JL_CPU='apple-m1' ;;\n"),
+     "    JL_CPU='generic'\n", "    JL_CPU='apple-m1'\n"),
     ("M136", "Linux on ARM's caches for its own CPU", "V18", PROVISION,
-     "    JL_CPU='generic;neoverse-n1,clone_all' ;;\n", "    JL_CPU='native' ;;\n"),
+     "    JL_CPU='generic;neoverse-n1,clone_all'\n", "    JL_CPU='native'\n"),
     ("M135", "the load check of Julia's caches given a CPU target", "V1", PROVISION,
      "  env -u JULIA_CPU_TARGET -u JULIA_PROJECT", '  env JULIA_CPU_TARGET="$JL_CPU" -u JULIA_PROJECT'),
     ("M137", "an executable with no result line taken as failed (no_stderr and worker_env, which have no test "

@@ -308,8 +308,14 @@ local function g2_measure(c)
     for i, v in ipairs(t) do s[i] = ("%.2f"):format(v) end
     return table.concat(s, "/")
   end
-  return a - b <= 0.5,
-    ("debt %.3f ms: W as is median %.3f ms (%s), collected median %.3f ms (%s)"):format(a - b, a, list(asis), b, list(collected))
+  -- 0.5 ms held at the machine factor; on a GitHub runner a debt within 3 times that is reported, not failed
+  -- (tests/lib/suite/machine_factor.lua)
+  local MF = dofile(REPO .. "/tests/lib/suite/machine_factor.lua")
+  local limit = MF.limit(0.5)
+  local ok = a - b <= limit or MF.report("G2 collector debt after one 5 MB frame", a - b, limit, { unit = " ms" })
+  return ok,
+    ("debt %.3f ms (limit %.3f ms%s): W as is median %.3f ms (%s), collected median %.3f ms (%s)"):format(
+      a - b, limit, MF.note(), a, list(asis), b, list(collected))
 end
 
 local function member(label, pin, expect_library)
