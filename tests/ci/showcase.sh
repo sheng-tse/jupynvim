@@ -61,7 +61,7 @@ CACHE_MAX_KB=3670016
 ARM=w1ci-arm
 AMD=w1ci-amd
 # the parts the workflow runs the suite in (its matrix's part list, 1 to PARTS; tests/spec/ci/ci_spec.py W4)
-PARTS=2
+PARTS=4
 
 has() { grep -q -F -- "$2" "$1"; }
 
@@ -276,26 +276,36 @@ ST="$OUT/selftest"
 STAMP=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 mkdir -p "$ST"
 
-# The made-up run is in 2 parts, whose plan puts these in part 1 and part 2, and the build and the leftover check in
-# every part (styler screen is one that neither the checks above nor check_log.py require).
+# The made-up run is in PARTS parts, as the workflow's, whose plan puts these in part 1 and part 2, one made-up
+# section in each part after those, and the build and the leftover check in every part (styler screen and the made-up
+# sections are ones that neither the checks above nor check_log.py require).
 FAKE_P1="cargo test|widget protocol|widget_spec|widget_e2e|widget screen|math grammar spec"
 FAKE_P2="backend integration|lua e2e|cell-ui spec|frame layout|stream-order screen|stream-measure screen|ansi screen|styler screen"
+fake_own() { # K: the sections the made-up plan puts in part K, one per line
+  case "$1" in
+    1) printf '%s\n' "$FAKE_P1" | tr '|' '\n' ;;
+    2) printf '%s\n' "$FAKE_P2" | tr '|' '\n' ;;
+    *) echo "made-up section $1" ;;
+  esac
+}
 fake_suite() { # DIR K: the suite-partK.log and suite-partK.rc a green part K leaves
-  local d="$1/jupynvim-ci-logs" k="$2" own n
+  local d="$1/jupynvim-ci-logs" k="$2" n all j
   mkdir -p "$d"
-  if [ "$k" = 1 ]; then own="$FAKE_P1"; else own="$FAKE_P2"; fi
-  n=$(( $(printf '%s\n' "$own" | tr '|' '\n' | wc -l) + 2 ))
+  n=$(( $(fake_own "$k" | wc -l) + 2 ))
+  all=2
+  j=1
+  while [ "$j" -le "$PARTS" ]; do all=$(( all + $(fake_own "$j" | wc -l) )); j=$((j + 1)); done
   {
     echo "  parsers:  /site"
     echo "==================================================="
     echo "  RESULTS: $n passed, 0 failed"
     echo "    PASS: cargo build"
-    printf '%s\n' "$own" | tr '|' '\n' | sed 's/^/    PASS: /'
+    fake_own "$k" | sed 's/^/    PASS: /'
     echo "    PASS: no leftover processes"
-    echo "  PART $k/2 of the suite (JNV_SUITE_PART): where each of its 16 steps and sections runs"
+    echo "  PART $k/$PARTS of the suite (JNV_SUITE_PART): where each of its $all steps and sections runs"
     echo "    in every part: cargo build"
-    printf '%s\n' "$FAKE_P1" | tr '|' '\n' | sed 's|^|    in part 1/2: |'
-    printf '%s\n' "$FAKE_P2" | tr '|' '\n' | sed 's|^|    in part 2/2: |'
+    j=1
+    while [ "$j" -le "$PARTS" ]; do fake_own "$j" | sed "s|^|    in part $j/$PARTS: |"; j=$((j + 1)); done
     echo "    in every part: no leftover processes"
     echo "==================================================="
   } > "$d/suite-part$k.log"
@@ -311,7 +321,7 @@ fake_first() { # DIR LABEL KIND [K]
     echo "== step 0 rc=0 after 31 s"
     if [ "$3" = part ]; then
       echo "== step 1: bash tests/ci/run_suite.sh"
-      echo "part $4/2 of the suite ran whole: RESULTS: 9 passed, 0 failed (the whole run is checked with every part's log)"
+      echo "part $4/$PARTS of the suite ran whole: RESULTS: 9 passed, 0 failed (the whole run is checked with every part's log)"
       echo "== step 1 rc=0 after 1384 s"
     fi
     echo "container $2 rc=0"
@@ -328,16 +338,16 @@ fake_second() { # DIR LABEL KIND [K]
     echo "== step 0 rc=0 after 3 s"
     if [ "$3" = part ]; then
       echo "== step 1: bash tests/ci/run_suite.sh"
-      echo "part $4/2 of the suite ran whole: RESULTS: 9 passed, 0 failed (the whole run is checked with every part's log)"
+      echo "part $4/$PARTS of the suite ran whole: RESULTS: 9 passed, 0 failed (the whole run is checked with every part's log)"
       echo "== step 1 rc=0 after 1384 s"
     fi
     echo "container $2 second rc=0"
   } > "$1/steps.log"
   if [ "$3" = part ]; then fake_suite "$1" "$4"; fi
 }
-fake_pass() { # DIR LABEL WHICH: the runs of both parts of a right pass
-  fake_"$3" "$1/part1" "$2" part 1
-  fake_"$3" "$1/part2" "$2" part 2
+fake_pass() { # DIR LABEL WHICH: the runs of every part of a right pass
+  local k=1
+  while [ "$k" -le "$PARTS" ]; do fake_"$3" "$1/part$k" "$2" part "$k"; k=$((k + 1)); done
 }
 
 right() { # NAME CHECK...: the check finds nothing in a right log
@@ -388,7 +398,7 @@ fault first "no making line" part1/steps.log '/making the kernel env/d'
 fault first "old ipywidgets" part2/steps.log 's/ipywidgets 8.1.8/ipywidgets 7.8.5/'
 fault first "old tqdm" part1/steps.log 's/tqdm 4.70.0/tqdm 4.66.0/'
 fault first "no part line" part2/steps.log '/of the suite ran whole/d'
-fault first "the line of another part" part1/steps.log 's|^part 1/2 of the suite|part 2/2 of the suite|'
+fault first "the line of another part" part1/steps.log "s|^part 1/$PARTS of the suite|part 2/$PARTS of the suite|"
 fault first "red container" part2/steps.log 's/^container t rc=0$/container t rc=1/'
 fault first "provision not green" part1/steps.log '/^== step 0 rc=0/d'
 fault first "suite not green" part2/steps.log '/^== step 1 rc=0/d'
@@ -409,7 +419,8 @@ fault first "no parsers" "$L2" 's/^  RESULTS/  parsers:  none\
 fault first "a section that ran in no part" "$L2" '/PASS: styler screen/d; s/10 passed/9 passed/'
 fault first "a section that ran in both parts" "$L1" 's/^    PASS: cargo build$/    PASS: cargo build\
     PASS: styler screen/; s/8 passed/9 passed/'
-fault first "the parts' plans differ" "$L1" '/in part 2\/2: styler screen/d'
+fault first "the parts' plans differ" "$L1" "/in part 2\\/$PARTS: styler screen/d"
+fault first "no log of the last part" "part$PARTS/jupynvim-ci-logs/suite-part$PARTS.log" ''
 fault first "no log of part 2" "$L2" ''
 fault first "a red part's status" part1/jupynvim-ci-logs/suite-part1.rc 's/^0$/1/'
 ran_suite "$ST/o1" first_problems "first one: the suite step ran"
@@ -1006,8 +1017,8 @@ report_whole() { # NAME PASS
   note "$1: $(python3 -I tests/ci/check_log.py --system Linux --dir "$2" 2>&1 | tail -n 1)"
 }
 
-# (c) arm64, the first run of each part, the suite whole: each part's run starts cold, as both jobs of a run with no
-# cache do, and is capped at the workflow's timeout-minutes, as each part's job is
+# (c) arm64, the first run of each part, the suite whole: each part's run starts cold, as every job of a run with no
+# cache does, and is capped at the workflow's timeout-minutes, as each part's job is
 mkdir -p "$OUT/arm-1"
 c_rc=0
 k=1

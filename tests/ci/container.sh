@@ -6,11 +6,12 @@
 #
 # P is linux/amd64 (the default, what the runner is) or linux/arm64. K runs only
 # the first K steps (the default is all of them). --part K/N is the job of part
-# K of the workflow's suite in N parts: every step gets JNV_SUITE_PART=K/N, as
-# the workflow's suite job gives each of its steps (its env); with no --part
-# the steps run the whole suite. The first run of a LABEL
-# starts from tests/ci/Dockerfile with its four volumes removed, as a CI run
-# with no cache does. What the actions do on a runner is done here: the files
+# K of the workflow's suite in N parts: every step gets JNV_SUITE_PART=K/N and
+# the job's JNV_JOBS (JOBS below, the workflow's own), as the workflow's suite
+# job gives each of its steps (its env); with no --part the steps run the
+# whole suite, as many sections at a time as run_all.sh's default. The first
+# run of a LABEL starts from tests/ci/Dockerfile with its four volumes removed,
+# as a CI run with no cache does. What the actions do on a runner is done here: the files
 # tests/ci/tree_files.sh lists for this copy (what git add -A would stage, with
 # every exclude of the person's git; with no .git, the .gitignore files alone)
 # are laid out as a checkout, nothing is committed, rust-toolchain is in the
@@ -57,6 +58,8 @@ case "$STEPS" in
   *[!0-9]*|0*) echo "container.sh: --steps K is a whole number from 1" >&2; exit 2 ;;
 esac
 # --part K/N: whole numbers from 1, K at most N, as tests/run_all.sh takes JNV_SUITE_PART
+# the sections at a time of a job of the workflow's suite (its env's JNV_JOBS; tests/spec/ci/ci_spec.py D22)
+JOBS=2
 PART_ENV=()
 if [ -n "$PART" ]; then
   case "$PART" in
@@ -67,7 +70,7 @@ if [ -n "$PART" ]; then
     echo "container.sh: --part K/N takes whole numbers with 1 <= K <= N <= 99" >&2
     exit 2
   fi
-  PART_ENV=(-e "JNV_SUITE_PART=$PART")
+  PART_ENV=(-e "JNV_SUITE_PART=$PART" -e "JNV_JOBS=$JOBS")
 fi
 C="jnv-ci-$LABEL"
 IMAGE="jnv-ci-image:$LABEL"

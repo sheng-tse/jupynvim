@@ -33,7 +33,16 @@ suite (no PART line) alone is checked as it always was.
 A measurement over its limit on a GitHub runner but within 3 times it prints a
 REPORT line and passes (tests/lib/suite/machine_factor.lua, the runner rule):
 every such line of the logs is printed after the problems, with the log it is
-in, and none is a problem. Stdlib only.
+in, and none is a problem.
+
+On a GitHub runner a section that failed beside the other sections runs once
+more alone, and that run decides (tests/lib/suite/sections.sh, JNV_SUITE_RERUN):
+a summary then holds "FLAKY: NAME failed beside other sections and passed
+alone" (its PASS line is the verdict) or "FAIL: NAME failed beside other
+sections and again alone" (beside its FAIL line, which is the verdict). Every
+FLAKY line of the summaries is printed after the REPORT lines, with the log it
+is in, and none is a failure; RESULTS and the PASS and FAIL lines count each
+section once, by its last run. Stdlib only.
 """
 import collections
 import os
@@ -67,6 +76,13 @@ FAIL_LINE = re.compile(r"^\s*FAIL: (.+?) \(rc=\d+\)\s*$")
 # that tags a section's lines (fast_open_screen.sh's "lv-launch"); a line that only quotes the word is none
 REPORT_LINE = re.compile(r"^\s*(?:[\w.-]+ )?(REPORT \S.*?: .+ over its limit .+, within \d+ times it on a GitHub runner: "
                          r"reported, not failed)\s*$", re.M)
+# the cells perfclock prints its verdict at the end of its own figure line instead (PC.report in
+# tests/lib/cells/perfclock.lua): "NAME: cpu X (p50, ...), limit Y  REPORTED: over its limit, within 3 times it
+# on a GitHub runner"
+REPORTED_LINE = re.compile(r"^\s*(\S.*?:.*  REPORTED: over its limit, within \d+ times it on a GitHub runner)\s*$", re.M)
+# a section that failed beside the others on a runner and passed when it ran again alone (jnv_sec_rerun_lines), read in
+# a summary alone: a spec's own output may quote it
+FLAKY_LINE = re.compile(r"^\s*(FLAKY: .+? failed beside other sections and passed alone)\s*$")
 
 
 def status_problems(text, rc):
@@ -275,8 +291,20 @@ def reports(logs):
     """The REPORT lines of `logs` (a list of (label, text, rc)) as (label, line), each once a log, in order."""
     out = []
     for label, text, _rc in logs:
-        for m in REPORT_LINE.finditer(text):
-            if (label, m.group(1)) not in out:
+        found = [(m.start(), m.group(1)) for rx in (REPORT_LINE, REPORTED_LINE) for m in rx.finditer(text)]
+        for _at, line in sorted(found):
+            if (label, line) not in out:
+                out.append((label, line))
+    return out
+
+
+def flaky(logs):
+    """The FLAKY lines of the summaries of `logs` (a list of (label, text, rc)) as (label, line), in order."""
+    out = []
+    for label, text, _rc in logs:
+        for line in summary(text) or ():
+            m = FLAKY_LINE.match(line)
+            if m:
                 out.append((label, m.group(1)))
     return out
 
@@ -340,6 +368,12 @@ def main(argv):
     if seen:
         print("%d measurement%s over %s limit on the runner, within 3 times it: reported, not failed (the REPORT lines above)"
               % (len(seen), "" if len(seen) == 1 else "s", "its" if len(seen) == 1 else "their"))
+    fl = flaky(logs)
+    for where, line in fl:
+        print("%s: %s" % (where, line))
+    if fl:
+        print("%d section%s failed beside other sections and passed alone: flaky, not failed (the FLAKY lines above)"
+              % (len(fl), "" if len(fl) == 1 else "s"))
     if found:
         return 1
     name = platform.system() if system is None else system

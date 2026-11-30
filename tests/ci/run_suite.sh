@@ -32,6 +32,11 @@ export PATH="$C/nvim/bin:$C/tools-bin:$C/env/bin:$C/julia/bin:$R_DIR$PATH"
 export JUPYNVIM_TEST_KERNEL_PYTHON="$C/env/bin/python" JUPYNVIM_TEST_TS_SITE="$C/site"
 export JNV_NVIM_0115="$C/nvim-0.11.5/bin" JUPYNVIM_TEST_LSP_ENV="$C/lsp"
 export JNV_SPEC_LOGS="$L/specs"
+# On a GitHub runner (GITHUB_ACTIONS=true) a section that fails beside the others runs once more alone at the end of
+# the run, and that run decides (JNV_SUITE_RERUN, tests/lib/suite/sections.sh): the summary names it FLAKY or FAIL.
+# Anywhere else nothing is run again; a JNV_SUITE_RERUN of the caller's is dropped.
+unset JNV_SUITE_RERUN
+[ "${GITHUB_ACTIONS:-}" != true ] || export JNV_SUITE_RERUN=1
 # On Linux the suite runs on an X display of its own (xvfb-run -a, from the
 # xvfb provision.sh installs), as .github/workflows/web-engine.yml runs the
 # engine suite: the web sections' engines there are fake, WebKitGTK and

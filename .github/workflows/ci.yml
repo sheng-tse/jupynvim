@@ -4,13 +4,19 @@ name: ci
 # Everything after the toolchain and the caches is a script under tests/ci, so
 # tests/ci/container.sh runs these same steps in a clean Ubuntu container.
 #
-# The suite runs in two parts, a job each, side by side on each system: every
-# step and section of tests/run_all.sh is in one part or in both (the build and
-# the leftover check of the part's own run), split by their costs so each part
-# takes about half the time (JNV_SUITE_PART, tests/lib/suite/sections.sh), and
-# each job holds the 180 minutes alone. The job whole then checks both parts'
-# logs as one run: every part green, every step and section run exactly once,
-# the required sections passed, no SKIP line but the one allowed on macOS.
+# The suite runs in four parts, a job each, side by side on each system: every
+# step and section of tests/run_all.sh is in one part or in every part (the
+# build and the leftover check of the part's own run), split by their costs so
+# each part takes about a quarter of the time (JNV_SUITE_PART,
+# tests/lib/suite/sections.sh), and each job holds the 180 minutes alone. A job
+# runs two sections at a time (JNV_JOBS), so a section shares the runner with
+# one other at most, and on a runner a section that failed beside another runs
+# once more alone at the end of its part, whose verdict it then is (a FLAKY
+# line in the summary when it passed alone; tests/ci/run_suite.sh gives the
+# suite JNV_SUITE_RERUN=1). The job whole then checks the four parts' logs as
+# one run: every part green, every step and section run exactly once, the
+# required sections passed, no SKIP line but the one allowed on macOS, and
+# each FLAKY line listed.
 
 on:
   push:
@@ -21,19 +27,20 @@ permissions:
 
 jobs:
   suite:
-    name: suite ${{ matrix.os }}, part ${{ matrix.part }} of 2
+    name: suite ${{ matrix.os }}, part ${{ matrix.part }} of 4
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
     env:
-      JNV_SUITE_PART: ${{ matrix.part }}/2
+      JNV_SUITE_PART: ${{ matrix.part }}/4
+      JNV_JOBS: 2
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-        part: [1, 2]
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
 
@@ -49,8 +56,8 @@ jobs:
       # servers' env it makes (tests/lib/lsp/provision.sh and its fixtures):
       # restored whole while its spec is unchanged, so nothing is downloaded,
       # and saved right after it is made, so a red suite does not make the next
-      # run build it again. Both parts of a system have the same key: what one
-      # saves the other restores.
+      # run build it again. Every part of a system has the same key: what one
+      # saves the others restore.
       - name: restore the kernel environment
         id: kenv
         uses: actions/cache/restore@v6
@@ -89,7 +96,7 @@ jobs:
           if-no-files-found: ignore
 
   whole:
-    name: suite ${{ matrix.os }}, both parts as one run
+    name: suite ${{ matrix.os }}, all parts as one run
     needs: suite
     if: always()
     runs-on: ${{ matrix.os }}
@@ -104,11 +111,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: fetch both parts' logs
+      - name: fetch every part's log
         uses: actions/download-artifact@v8
         with:
           pattern: part-log-${{ matrix.os }}-*
           path: ${{ runner.temp }}/suite-parts
 
-      - name: check both parts as one run
+      - name: check every part as one run
         run: python3 -I tests/ci/check_log.py --dir "$RUNNER_TEMP/suite-parts"

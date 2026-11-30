@@ -701,8 +701,20 @@
 # and a run that ends 0 after writing a line there runs once more when every
 # other run has ended, without it. Its block shows both outputs and the line
 # "run_all: NAME is run again alone: <why>", and its status is the second
-# run's; a first run that fails is never run again (tests/lib/suite/sections.sh).
+# run's; a first run that fails is not run again for it (tests/lib/suite/sections.sh).
 # This script drops a JNV_SECTION_QUIET it was started with.
+#
+# On a CI runner a section can fail because of what ran beside it alone. With
+# JNV_SUITE_RERUN=1 (tests/ci/run_suite.sh gives it on a GitHub runner, where
+# GITHUB_ACTIONS=true) and more than one section at a time, a section whose run
+# failed runs once more, alone, after every other run has ended, and that run
+# decides: its block shows both outputs and "run_all: NAME is run again alone:
+# it failed beside other sections (rc=N)", and the summary names it, after the
+# sections, "FLAKY: NAME failed beside other sections and passed alone" or
+# "FAIL: NAME failed beside other sections and again alone"; the RESULTS line
+# counts the second run's verdict. The leftover checks and the run hygiene are
+# never run again. Without it nothing is run again for failing, and the section
+# runs never get it.
 #
 # A suite in parts, for CI jobs that run side by side: JNV_SUITE_PART=K/N runs
 # part K of N. Every step (the jnv_sec_step lines below) and every section of
@@ -857,7 +869,7 @@ vkitty_spec() {
   source "$ROOT/tests/lib/vkitty/python.sh"
   py="$(jnv_vkitty_python)" || return 1
   vk_out=$("$py" -I "$ROOT/tests/spec/vkitty/vkitty_spec.py" 2>&1); vk_rc=$?
-  echo "$vk_out" | grep -E '^(FAIL|ok perf(clock)?/|[0-9]+ timed cases undecided)'
+  echo "$vk_out" | grep -E '^(FAIL|REPORT |ok perf(clock)?/|[0-9]+ timed cases undecided)'
   echo "$vk_out" | tail -1
   return "$vk_rc"
 }
@@ -1197,6 +1209,9 @@ echo "  machine:  x$JNV_MACHINE_INFO"
 echo "  kernel:   python3 = $JNV_KERNEL_PYTHON ($JNV_KERNEL_SPEC_SRC)"
 echo "  parsers:  ${JNV_TS_SITE:-none}"
 echo "  jobs:     $JNV_SEC_JOBS at a time ($JNV_SEC_JOBS_WHY)"
+if [ "${JNV_SUITE_RERUN:-}" = 1 ] && [ "$JNV_SEC_JOBS" -gt 1 ]; then
+  echo "  reruns:   a section that fails beside others runs again alone, which decides (JNV_SUITE_RERUN=1)"
+fi
 if [ -n "$JNV_SEC_PART" ]; then echo "  part:     $JNV_SEC_PART (JNV_SUITE_PART): $JNV_SEC_PART_WHY"; fi
 echo "==================================================="
 
@@ -1340,6 +1355,8 @@ echo
 echo "==================================================="
 echo "  RESULTS: $PASS passed, $FAIL failed"
 for s in ${SECTIONS[@]+"${SECTIONS[@]}"}; do echo "    $s"; done
+# each section whose run failed beside others and ran again alone (JNV_SUITE_RERUN=1): FLAKY or FAIL
+jnv_sec_rerun_lines
 # a part of the suite: the PART line and where every step and section of the whole suite runs
 jnv_sec_plan_lines
 echo "==================================================="

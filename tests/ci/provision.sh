@@ -38,6 +38,19 @@ TOOLS="nodejs=26.10.0"
 UV_VERSION=0.11.12
 JULIA_VERSION=1.12.1
 R_VERSION=4.5.1
+# Julia's package caches (LanguageServer.jl, the kernel's project) are machine code. Built for the CPU of the machine
+# that made them (Julia's default, -C native) they are rejected on a runner with another CPU, and every start of the
+# server compiles them again, for minutes, under the spec that started it. They are built instead for JL_CPU
+# (JULIA_CPU_TARGET), set below for each machine: Julia's generic target, which every CPU of the arch loads (what
+# Julia's pkgimg docs give for a cache shared by different CPUs), and on Linux one more target that clones every
+# function for the CPUs of today's machines (the second target of the official x86_64 binaries, as Julia 1.12's sysimg
+# docs give it; Neoverse N1 on ARM). A target costs memory: JuliaWorkspaces, the largest of LanguageServer.jl's
+# packages, took 3.9 GB to build on Linux for this CPU or for generic, 5.6 GB for two targets and 6.8 GB for three (too
+# close to the 7 GB of tests/ci/container.sh's containers for Julia's list of three for x86_64), and in such a
+# container Julia's list for Linux on ARM (six) was killed at 7.1 GB; on a Mac it took 4.1 GB for one target and 6.3 GB
+# for two (generic and the M1), over what a macOS runner's 7 GB leave, so macOS builds generic alone (Base's own code,
+# in Julia's sysimage, keeps its targets for every CPU). A run loads its caches with no compile and needs no
+# JULIA_CPU_TARGET of its own (the check at the end of this script).
 # The image tests/container/outputs/image_linux.sh runs in on a Linux machine
 # (its IMAGE names the same digest, a multi-arch index: docker pulls this
 # machine's platform): the runner's own Ubuntu, whose glibc the library the
@@ -55,7 +68,8 @@ case "$(uname -s)-$(uname -m)" in
     UVA=uv-x86_64-unknown-linux-gnu
     UV_SHA=9acdecddacba550ee616c02bb4616d894352022550c5977524556fd5077ce1d4
     RP="r-${R_VERSION}_1_amd64.deb"
-    R_SHA=899c1b7e1875e4e46f0006f212772c6f9f1e4328fefd48eec2705fbabbb2b7f3 ;;
+    R_SHA=899c1b7e1875e4e46f0006f212772c6f9f1e4328fefd48eec2705fbabbb2b7f3
+    JL_CPU='generic;sandybridge,-xsaveopt,clone_all' ;;
   Linux-aarch64)
     MM=micromamba-linux-aarch64
     MM_SHA=534dd24fb57a8b72a79b883d69b959d7f1c7958be9918be9ddd907a0ffdfdf0e
@@ -67,7 +81,8 @@ case "$(uname -s)-$(uname -m)" in
     UVA=uv-aarch64-unknown-linux-gnu
     UV_SHA=d6e3e5183e71bbd40400da3d2913743cefb98835d8312a5e7908c33865597515
     RP="r-${R_VERSION}_1_arm64.deb"
-    R_SHA=1e9ce86480a8cdc0d9e2ceb481383984af0b1d84b905e807975b27ff7c1a3fb1 ;;
+    R_SHA=1e9ce86480a8cdc0d9e2ceb481383984af0b1d84b905e807975b27ff7c1a3fb1
+    JL_CPU='generic;neoverse-n1,clone_all' ;;
   Darwin-arm64)
     MM=micromamba-osx-arm64
     MM_SHA=1fb48de51d18d07b224ea2bf8d6b3b2e3262512affbcb7e8c0e3fe64b46f3e76
@@ -79,7 +94,8 @@ case "$(uname -s)-$(uname -m)" in
     UVA=uv-aarch64-apple-darwin
     UV_SHA=bb7c6ef869ec00cd1452f4884acf23d00b153c356ba9197ae99a1bc1ceadb7f3
     RP="R-${R_VERSION}-arm64.pkg"
-    R_SHA=38a0035f72e12711748107075b842e01639f4aef027f045a492d83ab1a66d690 ;;
+    R_SHA=38a0035f72e12711748107075b842e01639f4aef027f045a492d83ab1a66d690
+    JL_CPU='generic' ;;
   *) echo "provision: no pinned tools for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 # where each system's R lives
@@ -249,9 +265,10 @@ fi
 # only, so no Python of the machine decides what its envs are), and the kernel
 # env's python3 runs its helpers (a clean image has none of its own).
 # (with no R, its parts but R's: such a run writes no stamp of its own)
+# (Julia's package caches for JL_CPU, every CPU of the arch, not this machine's alone)
 only=()
 [ -n "$HAVE_R" ] || only=(env "JNV_PROV_ONLY=py julia plugins")
-PATH="$C/julia/bin:$C/uv:$R_BIN:$C/env/bin:$PATH" UV_PYTHON_PREFERENCE=only-managed \
+PATH="$C/julia/bin:$C/uv:$R_BIN:$C/env/bin:$PATH" UV_PYTHON_PREFERENCE=only-managed JULIA_CPU_TARGET="$JL_CPU" \
   "${only[@]+"${only[@]}"}" bash "$ROOT/tests/lib/lsp/provision.sh" "$C/lsp"
 
 # What the suite never reads goes before the cache is saved (the step that
@@ -304,6 +321,35 @@ JNV_ROOT="$ROOT" JNV_LSP="$C/lsp" JNV_LSP_R="$HAVE_R" PATH="$C/julia/bin:$PATH" 
   io.stdout:write("provision: language servers " .. table.concat(S.names, " ") .. " r_language_server_0318\n")
   vim.cmd("qa!")'
 "$C/julia/bin/julia" --version
+# Julia's package caches load on this machine's CPU with nothing to compile, reused (made on another runner) or new:
+# LanguageServer.jl as tests/lib/lsp/servers.lua starts it and the kernel's project, each in a fresh process whose
+# depot of its own comes first, as in a run, with no JULIA_CPU_TARGET (a run has none). A cache Julia would reject
+# here (built for another CPU) fails the step before it compiles anything, and nothing is marked ready.
+# (a folder of its own under TMPDIR, or under the cache dir when TMPDIR is empty or unset, as a runner leaves it; it
+# goes before this step ends, and a step that does not end green saves no cache)
+[ -n "${TMPDIR:-}" ] || TMPDIR="$C"
+jl_load="$(mktemp -d "$TMPDIR/jnv-julia-load.XXXXXX")"
+for jl_what in "ls LanguageServer" "kernelproj JnvKernelOnly"; do
+  env -u JULIA_CPU_TARGET -u JULIA_PROJECT -u JULIA_LOAD_PATH JULIA_DEPOT_PATH="$jl_load/depot:$C/lsp/julia/depot" \
+    JULIA_PKG_OFFLINE=true JULIA_PKG_PRECOMPILE_AUTO=0 HOME="$jl_load" \
+    "$C/julia/bin/julia" --startup-file=no --history-file=no -e '
+    pushfirst!(LOAD_PATH, ARGS[1])
+    pkg = Base.identify_package(ARGS[2])
+    if pkg === nothing || !Base.isprecompiled(pkg)
+        println(stderr, "provision: ", ARGS[2], " has no cache in ", ARGS[1], " that Julia loads on this CPU (",
+                Base.current_image_targets()[1].name, "): every run would compile it again")
+        exit(1)
+    end
+    Base.require(Main, Symbol(ARGS[2]))
+    println("provision: Julia loads ", ARGS[2], " from its cache with nothing to compile")' \
+    "$C/lsp/julia/${jl_what% *}" "${jl_what#* }" || { rm -rf "$jl_load"; exit 1; }
+done
+if [ -n "$(find "$jl_load/depot/compiled" -name '*.ji' 2>/dev/null)" ]; then
+  echo "provision: loading the language servers' Julia packages compiled caches anew: $(find "$jl_load/depot/compiled" -name '*.ji' | head -n 3 | tr '\n' ' ')" >&2
+  rm -rf "$jl_load"
+  exit 1
+fi
+rm -rf "$jl_load"
 "$C/uv/uv" --version
 # (on macOS the suite finds R by name, through the links CRAN's installer makes)
 if [ "$(uname -s)" = Darwin ] && [ -n "$RUNNER" ]; then

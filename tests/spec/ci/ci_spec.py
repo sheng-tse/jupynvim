@@ -264,7 +264,13 @@ def w3(src):
     need(p == {"contents": "read"}, "permissions is %r" % (p,))
 
 
-@check("W4", "the job suite on ubuntu-24.04 and macos-15 in parts, a job each, then the job whole")
+# The suite's parts on each system and the sections at a time in each part's job: four jobs of two sections, so that
+# a section shares a runner with one other at most (each job holds a runner of its own).
+SUITE_PARTS = 4
+SUITE_JOBS = 2
+
+
+@check("W4", "the job suite on ubuntu-24.04 and macos-15 in four parts, a job each of two sections at a time, then the job whole")
 def w4(src):
     d = ci(src)
     need(list(d["jobs"]) == ["suite", "whole"], "jobs are %r, not [suite, whole]" % (list(d["jobs"]),))
@@ -277,10 +283,11 @@ def w4(src):
     need(isinstance(m, dict) and list(m) == ["os", "part"], "the matrix is %r, not os by part" % (m,))
     need(m["os"] == ["ubuntu-24.04", "macos-15"], "the matrix's os is %r" % (m["os"],))
     n = parts_of(src)
-    need(n >= 2, "the matrix's part is %r, not the parts 1 to N of two or more" % (m["part"],))
-    # each job runs its own part of the suite (tests/run_all.sh reads JNV_SUITE_PART), every step of it
-    need(j.get("env") == {"JNV_SUITE_PART": "${{ matrix.part }}/%d" % n},
-         "the job's env is %r, not JNV_SUITE_PART: ${{ matrix.part }}/%d" % (j.get("env"), n))
+    need(n == SUITE_PARTS, "the matrix's part is %r, not the parts 1 to %d" % (m["part"], SUITE_PARTS))
+    # each job runs its own part of the suite (tests/run_all.sh reads JNV_SUITE_PART), every step of it, two sections at
+    # a time (JNV_JOBS)
+    need(j.get("env") == {"JNV_SUITE_PART": "${{ matrix.part }}/%d" % n, "JNV_JOBS": SUITE_JOBS},
+         "the job's env is %r, not JNV_SUITE_PART: ${{ matrix.part }}/%d and JNV_JOBS: %d" % (j.get("env"), n, SUITE_JOBS))
     t = j.get("timeout-minutes")
     need(isinstance(t, int) and not isinstance(t, bool) and t >= 180,
          "timeout-minutes is %r, under the 180 each part's job needs" % (t,))
@@ -337,7 +344,7 @@ def w5(src):
     need(w["path"] == CACHE_PATH, "restore path is %r" % (w["path"],))
     for part in CACHE_KEY_PARTS:
         need(part in w["key"], "the cache key %r lacks %s" % (w["key"], part))
-    # (both parts of a system restore and save the one key: no matrix value of the job is in it)
+    # (every part of a system restores and saves the one key: no matrix value of the job is in it)
     need("matrix." not in w["key"], "the cache key %r names a matrix value: the parts would not share it" % (w["key"],))
     keys(provision, "run")
     need(provision["run"] == "bash tests/ci/provision.sh", "provision runs %r" % (provision["run"],))
@@ -2225,18 +2232,20 @@ def d21(src):
         need(say in r.steps_log, "%s: steps.log does not say %r: %r" % (what, say, r.steps_log[:300]))
 
 
-@check("D22", "container.sh --part K/N gives every step JNV_SUITE_PART=K/N, as the workflow's job of part K gives its "
-              "steps; a part that is not K/N is refused before docker runs")
+@check("D22", "container.sh --part K/N gives every step JNV_SUITE_PART=K/N and the job's JNV_JOBS, as the workflow's "
+              "job of part K gives its steps; a part that is not K/N is refused before docker runs")
 def d22(src):
     want = suite_job(src)["env"]["JNV_SUITE_PART"]
     need(expand(want, part=2) == "2/%d" % parts_of(src), "the workflow gives part 2 %r" % (expand(want, part=2),))
+    jobs = str(suite_job(src)["env"].get("JNV_JOBS"))
     r = box(src, ["L", "--part", "2/2"])
     need(r.rc == 0, "rc %d: %s" % (r.rc, r.out[-300:]))
     execs = step_calls(r)
     need([c[-1] for c in execs] == r.steps, "ran %r, not %r" % ([c[-1] for c in execs], r.steps))
     runner = {"CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_TEMP": "/home/runner/work/_temp"}
     for c in execs:
-        need(env_of(c) == dict(runner, JNV_SUITE_PART="2/2"), "a step of part 2/2 runs with %r" % (env_of(c),))
+        need(env_of(c) == dict(runner, JNV_SUITE_PART="2/2", JNV_JOBS=jobs),
+             "a step of part 2/2 runs with %r, not the workflow's JNV_JOBS %s" % (env_of(c), jobs))
         need(c[-8:-1] == ["jnv-ci-L", "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"], "a step runs as %r" % (c[-8:-1],))
     for bad in ("3/2", "0/2", "2"):
         r = box(src, ["L", "--part", bad])
@@ -2619,6 +2628,46 @@ def l23(src):
     need(rc == 0 and "REPORT" not in out, "a log with no REPORT line lists one: %r" % (out,))
 
 
+FLAKY = "FLAKY: %s failed beside other sections and passed alone"
+FAIL_AGAIN = "FAIL: %s failed beside other sections and again alone"
+
+
+def with_rerun_lines(text, k, lines):
+    """the log `text` of part k with `lines` at the end of its list of sections, as jnv_sec_rerun_lines puts them"""
+    at = "\n  PART %d/" % k
+    need(text.count(at) == 1, "no single PART line in the made-up log of part %d" % k)
+    return text.replace(at, "".join("\n    " + x for x in lines) + at)
+
+
+@check("L24", "check_log: a FLAKY line of a summary (a section that failed beside others on a runner and passed alone) "
+              "is listed once after the problems and is no failure; one outside a summary is not listed; the FAIL line "
+              "of one that failed again alone is no second run of it, and its FAIL verdict fails the run")
+def l24(src):
+    flaky_two = with_rerun_lines(part_log(2), 2, [FLAKY % "widget_e2e"])
+    quoted = part_log(1, skip=["  ok RERUN (1) the summary says '" + FLAKY % "lua e2e" + "'", "  " + FLAKY % "frame layout"])
+    rc, out = cli_logs(src, [(quoted, 0), (flaky_two, 0)])
+    lines = out.strip().split("\n")
+    need(rc == 0 and lines[-1].startswith("the suite ran whole in 2 parts: "), "a green run with a FLAKY line: rc %d, %r" % (rc, out))
+    need(sum(1 for x in lines if x.endswith("suite-part2.log: " + FLAKY % "widget_e2e")) == 1,
+         "the FLAKY line is not listed once, with its log: %r" % (out,))
+    need(any(x.startswith("1 section failed beside other sections and passed alone: flaky, not failed") for x in lines),
+         "no count of the FLAKY lines: %r" % (out,))
+    need("lua e2e failed beside" not in out and "frame layout failed beside" not in out,
+         "a FLAKY line outside the summary is listed: %r" % (out,))
+    rc, out = cli_logs(src, [(flaky_two, 0)])
+    need(rc == 0 and (".log: " + FLAKY % "widget_e2e") in out and out.strip().split("\n")[-1].startswith(
+         "part 2/2 of the suite ran whole: "), "a part's own log with a FLAKY line: rc %d, %r" % (rc, out))
+    # a section that failed again alone: its FAIL verdict, counted once, fails the run; no "ran 2 times"
+    ran = [("FAIL" if x == "widget_e2e" else "PASS", x) for p, x in PLAN if p is None or p == 2]
+    again = with_rerun_lines(part_log(2, ran=ran), 2, [FAIL_AGAIN % "widget_e2e"])
+    got = run_found(src, both(two=again, rc2=1))
+    need(got and all("ran 2 times" not in g and "times in the run" not in g for g in got)
+         and any("1 sections failed" in g for g in got) and any("section did not pass: widget_e2e" in g for g in got),
+         "a section that failed again alone: %r" % (got,))
+    rc, out = cli_logs(src, [(part_log(1), 0), (part_log(2), 0)])
+    need(rc == 0 and "FLAKY" not in out and "flaky" not in out, "a run with no FLAKY line lists one: %r" % (out,))
+
+
 # ── provision.sh against stubbed tools ─────────────────
 
 STUBS = {
@@ -2664,7 +2713,13 @@ def shared_tools():
         put(os.path.join(d, "fakes", "python"), '#!/bin/sh\ncase "$*" in *make_gif.py*) exit "${STUB_GIF:-0}" ;; esac\nexit "${STUB_PY:-0}"\n')
         put(os.path.join(d, "fakes", "nvim"), '#!/bin/sh\necho "NVIM v0.12.6"\n')
         put(os.path.join(d, "fakes", "nvim-old"), '#!/bin/sh\necho "${STUB_NVIM_OLD:-NVIM v0.11.5}"\n')
-        put(os.path.join(d, "fakes", "julia"), '#!/bin/sh\necho "julia version $STUB_JULIA_V"\n')
+        # (provision.sh's load check of the package caches, the run of julia whose script asks isprecompiled, fails
+        # with STUB_JL_STALE set, as a cache built for another CPU does, and notes its JULIA_CPU_TARGET)
+        put(os.path.join(d, "fakes", "julia"),
+            '#!/bin/sh\ncase "$*" in *isprecompiled*) echo "load ${JULIA_CPU_TARGET-unset}" >> "$STUB_LOG/jlload.log"\n'
+            '  [ -z "${STUB_JL_STALE:-}" ] || { echo "provision: LanguageServer has no cache in x that Julia loads on '
+            'this CPU (generic): every run would compile it again" >&2; exit 1; } ;; esac\n'
+            'echo "julia version $STUB_JULIA_V"\n')
         put(os.path.join(d, "fakes", "uv"), '#!/bin/sh\necho "uv $STUB_UV_V (stub)"\n')
         # docker with an image store of one: pull and image inspect, each logged
         put(os.path.join(d, "dockerstub", "docker"),
@@ -2694,14 +2749,14 @@ def shared_tools():
 
 # The commands of the system provision.sh and the stubs run (the rest are bash builtins, or
 # STUBS): provision() puts links to these alone on the PATH, never /usr/bin itself.
-SYS_TOOLS = ("bash", "sh", "cat", "cut", "chmod", "mkdir", "rm", "grep", "head", "dirname", "sha256sum",
+SYS_TOOLS = ("bash", "sh", "cat", "cut", "chmod", "mkdir", "mktemp", "find", "rm", "grep", "head", "dirname", "sha256sum",
              "shasum", "perl", "env", "sleep", "tar", "gzip", "cp", "ln", "tr", "sed")
 
-# tests/lib/lsp/provision.sh in the tree provision() runs: it logs its argument, PATH and
-# UV_PYTHON_PREFERENCE, exits STUB_LSP when that is set, else leaves a ready stamp and the
+# tests/lib/lsp/provision.sh in the tree provision() runs: it logs its argument, PATH,
+# UV_PYTHON_PREFERENCE, JNV_PROV_ONLY and JULIA_CPU_TARGET, exits STUB_LSP when that is set, else leaves a ready stamp and the
 # versions file of a language servers' env made with STUB_LSP_JULIA and STUB_LSP_R.
 LSP_STUB = (
-    '#!/bin/sh\necho "$1|$PATH|${UV_PYTHON_PREFERENCE:-}|${JNV_PROV_ONLY:-}" >> "$STUB_LOG/lsp.log"\n'
+    '#!/bin/sh\necho "$1|$PATH|${UV_PYTHON_PREFERENCE:-}|${JNV_PROV_ONLY:-}|${JULIA_CPU_TARGET-unset}" >> "$STUB_LOG/lsp.log"\n'
     '[ -z "${STUB_LSP:-}" ] || exit "$STUB_LSP"\nmkdir -p "$1"\n'
     'printf "julia %s\\nR %s\\n" "$STUB_LSP_JULIA" "$STUB_LSP_R" > "$1/versions.txt"\necho stamp > "$1/ready"\n'
 )
@@ -2718,8 +2773,17 @@ def pinned(src, var):
     return m.group(1)
 
 
+def jl_cpu(src, plat):
+    """The JL_CPU (Julia's CPU target for the package caches) of the case arm of `plat` in provision.sh."""
+    m = re.search(r"^\s*" + re.escape(plat) + r"\)(.*?);;", src(PROVISION), re.M | re.S)
+    need(m, "no case arm for " + plat)
+    v = re.findall(r"^\s*JL_CPU='([^']*)'\s*$", m.group(1), re.M)
+    need(len(v) == 1, "%s sets JL_CPU %d times, not once, as a quoted word" % (plat, len(v)))
+    return v[0]
+
+
 def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc=0, dpkg_r=0, docker=True,
-              lsp_rc=None, lsp_julia=None, nvim_old=None, runner=True):
+              lsp_rc=None, lsp_julia=None, nvim_old=None, runner=True, jl_stale=False):
     """Run the real tests/ci/provision.sh with stubbed uname, curl, dpkg, sudo, cargo and docker
     (left out with docker=False), and LSP_STUB for tests/lib/lsp/provision.sh, on a fake cache dir;
     `ready` is the stamp to leave there (None: no stamp), written with one newline after it, so
@@ -2761,6 +2825,8 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc
                "STUB_LSP_JULIA": lsp_julia or pinned(src, "JULIA_VERSION"), "STUB_LSP_R": pinned(src, "R_VERSION")}
         if lsp_rc is not None:
             env["STUB_LSP"] = str(lsp_rc)
+        if jl_stale:
+            env["STUB_JL_STALE"] = "1"
         if runner:
             env["GITHUB_ACTIONS"] = "true"
         if nvim_old is not None:
@@ -2779,7 +2845,7 @@ def provision(src, ready=None, dpkg=0, arch=None, python_rc=0, node_rc=0, gif_rc
         r.tools_bin_left = os.path.exists(os.path.join(r.cache, "tools-bin"))
         r.lsp_left = os.path.exists(os.path.join(r.cache, "lsp"))
         r.pruned_left = [rel for rel in PRUNED if os.path.exists(os.path.join(r.cache, rel))]
-        for name in ("curl", "sudo", "lsp", "docker"):
+        for name in ("curl", "sudo", "lsp", "docker", "jlload"):
             path = os.path.join(logs, name + ".log")
             lines = []
             if os.path.exists(path):
@@ -2810,7 +2876,12 @@ def v1(src):
     # the language servers' env is made or checked by its own script, once, in the cache, with the
     # pinned Julia, uv and R first on its PATH and uv's own Pythons only
     need(len(r.lsp) == 1, "tests/lib/lsp/provision.sh ran %d times: %r" % (len(r.lsp), r.lsp))
-    arg, path, pref, only = r.lsp[0].split("|")
+    arg, path, pref, only, cpu = r.lsp[0].split("|")
+    # Julia's package caches built for every CPU of the arch (the machine's arm's JL_CPU), not this one's alone, and
+    # loaded once in a fresh process with no target of its own, as a run loads them
+    need(cpu == jl_cpu(src, "Linux-x86_64"), "the language servers' env was made with JULIA_CPU_TARGET=%r, not %r"
+         % (cpu, jl_cpu(src, "Linux-x86_64")))
+    need(r.jlload == ["load unset", "load unset"], "the load check of Julia's caches ran as %r" % (r.jlload,))
     need(only == "", "a runner's language servers' env is made in part: JNV_PROV_ONLY=%r" % (only,))
     c = r.cache
     need(arg == c + "/lsp", "tests/lib/lsp/provision.sh made %r, not %s/lsp" % (arg, c))
@@ -2879,6 +2950,7 @@ def v6(src):
                  '"$C/env/bin/python" -I "$ROOT/tests/lib/outputs/make_gif.py" "$C/probe.gif"',
                  '"$C/nvim-0.11.5/bin/nvim" --version', 'bash "$ROOT/tests/lib/lsp/provision.sh" "$C/lsp"',
                  '"$C/lsp/versions.txt"', "S.available(vim.env.JNV_LSP)", '"$C/julia/bin/julia" --version',
+                 "Base.isprecompiled(pkg)",
                  '"$C/uv/uv" --version', 'docker image inspect "$LINUX_IMAGE"'):
         at = t.find(what)
         need(at >= 0, "no check " + what)
@@ -2981,11 +3053,32 @@ def v16(src):
     need('HAVE_R=""\n    echo "provision: R $R_VERSION is not in $R_BIN' in t, "macOS with no R does not say it and go on")
 
 
+@check("V18", "provision.sh builds Julia's package caches for every CPU of the arch (JL_CPU: generic first, on Linux one "
+              "more target that clones every function, on macOS none), and caches Julia would compile again on this "
+              "machine's CPU fail the step and leave the stamp alone")
+def v18(src):
+    for plat in PLATFORMS:
+        targets = jl_cpu(src, plat).split(";")
+        want = 2 if plat.startswith("Linux-") else 1
+        need(len(targets) == want and targets[0] == "generic"
+             and all(x.split(",")[0] not in ("", "generic", "native") and x.split(",")[-1] == "clone_all" for x in targets[1:]),
+             "%s's JL_CPU is %r, not generic%s" % (plat, jl_cpu(src, plat), " and one target that clones every function"
+                                                   if want == 2 else " alone"))
+    for arch, plat in (("aarch64", "Linux-aarch64"), ("x86_64", "Linux-x86_64")):
+        r = provision(src, ready=stamp(src) + "\n", arch=arch)
+        need(r.rc == 0 and r.lsp and r.lsp[0].split("|")[4] == jl_cpu(src, plat),
+             "%s: rc %d, the language servers' env made with %r" % (plat, r.rc, r.lsp))
+    r = provision(src, ready=stamp(src) + "\n", jl_stale=True)
+    need(r.rc == 1 and "every run would compile it again" in r.err, "stale caches: rc %d, stderr %r" % (r.rc, r.err))
+    need(r.ready_raw == stamp(src) + "\n\n", "stale caches: the stamp was written again: %r" % (r.ready_raw,))
+
+
 # What run_suite.sh reads of its caller's env beyond HOME and PATH: the part (JNV_SUITE_PART, which each
-# job of .github/workflows/ci.yml sets), the runner's temp folder and the cache and logs folders. The
+# job of .github/workflows/ci.yml sets), whether it runs on a GitHub runner (GITHUB_ACTIONS), the runner's temp
+# folder and the cache and logs folders. The
 # harness of V10 and V15 starts from the caller's env without them, so the spec run inside a CI job of
 # one part tests run_suite.sh as it is, not as that job's settings make it (V17).
-RUN_SUITE_READS = ("JNV_SUITE_PART", "RUNNER_TEMP", "JNV_CI_CACHE", "JNV_CI_LOGS")
+RUN_SUITE_READS = ("JNV_SUITE_PART", "RUNNER_TEMP", "JNV_CI_CACHE", "JNV_CI_LOGS", "GITHUB_ACTIONS")
 
 
 def run_suite_env(caller, **given):
@@ -3084,12 +3177,37 @@ def v15(src, caller=None):
         shutil.rmtree(d, ignore_errors=True)
 
 
-@check("V17", "V10 and V15 hold run inside a CI job of one part: the job's JNV_SUITE_PART, RUNNER_TEMP, "
+@check("V19", "run_suite.sh on a GitHub runner (GITHUB_ACTIONS=true) gives the suite JNV_SUITE_RERUN=1, so a section "
+              "that fails beside the others runs again alone; anywhere else none, a caller's own dropped")
+def v19(src, caller=None):
+    d = tempfile.mkdtemp(prefix="ci-spec-runsuite-")
+    try:
+        put(os.path.join(d, RUN_SUITE), src(RUN_SUITE))
+        put(os.path.join(d, CHECK_LOG), src(CHECK_LOG))
+        put(os.path.join(d, "green.log"), green_log(), 0o644)
+        put(os.path.join(d, "cache", "lsp", "r", "R"), "/opt/R/9.9.9/bin/R\n", 0o644)
+        put(os.path.join(d, "cache", "nvim", "bin", "xvfb-run"), '#!/bin/sh\n[ "$1" != -a ] || shift\nexec "$@"\n')
+        put(os.path.join(d, "tests", "run_all.sh"),
+            '#!/bin/sh\ncat "$(dirname "$0")/../green.log"\necho "rerun ${JNV_SUITE_RERUN-unset}"\n')
+        for given, want in (({"GITHUB_ACTIONS": "true"}, "1"), ({}, "unset"), ({"GITHUB_ACTIONS": "false"}, "unset"),
+                            ({"JNV_SUITE_RERUN": "1"}, "unset"), ({"GITHUB_ACTIONS": "true", "JNV_SUITE_RERUN": "0"}, "1")):
+            env = run_suite_env(caller, JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=os.path.join(d, "logs"), **given)
+            env.pop("JNV_SUITE_RERUN", None)
+            env.update(given)
+            p = subprocess.run(["bash", RUN_SUITE], cwd=d, env=env, capture_output=True, text=True, timeout=20)
+            got = re.findall(r"^rerun (.*)$", slurp(os.path.join(d, "logs", "suite.log")), re.M)
+            need(p.returncode == 0 and got == [want], "with %r the suite was given JNV_SUITE_RERUN %r, not %r (rc %d)"
+                 % (given, got, want, p.returncode))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("V17", "V10 and V15 hold run inside a CI job of one part: the job's JNV_SUITE_PART, GITHUB_ACTIONS, RUNNER_TEMP, "
               "JNV_CI_CACHE and JNV_CI_LOGS do not reach the run_suite.sh they run, and those are all it reads")
 def v17(src):
     d = tempfile.mkdtemp(prefix="ci-spec-jobenv-")
     try:
-        job = dict(os.environ, JNV_SUITE_PART="1/2", RUNNER_TEMP=os.path.join(d, "runner"),
+        job = dict(os.environ, JNV_SUITE_PART="1/2", GITHUB_ACTIONS="true", RUNNER_TEMP=os.path.join(d, "runner"),
                    JNV_CI_CACHE=os.path.join(d, "cache"), JNV_CI_LOGS=os.path.join(d, "logs"))
         for name, fn in (("V10", v10), ("V15", v15)):
             try:
@@ -3114,8 +3232,8 @@ HASH = "-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh', 'tes
 MUTATIONS = (
     ("M1", "drop pull_request:", "W2", WORKFLOW, "  pull_request:\n", ""),
     ("M2", "push: gains branches: [main]", "W2", WORKFLOW, "  push:\n", "  push:\n    branches: [main]\n"),
-    ("M3", "drop macos-15", "W4", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2]\n",
-     "        os: [ubuntu-24.04]\n        part: [1, 2]\n"),
+    ("M3", "drop macos-15", "W4", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2, 3, 4]\n",
+     "        os: [ubuntu-24.04]\n        part: [1, 2, 3, 4]\n"),
     ("M4", "continue-on-error: true on the suite step", "W6", WORKFLOW,
      "        run: bash tests/ci/run_suite.sh\n", "        run: bash tests/ci/run_suite.sh\n        continue-on-error: true\n"),
     ("M5", "|| true after the suite command", "W6", WORKFLOW,
@@ -3204,8 +3322,8 @@ MUTATIONS = (
     ("M56", "the first arm64 run's cap back to 9000", "W4", SHOWCASE,
      'run_container "$ARM" "$OUT/arm-1/part$k" 10800 ', 'run_container "$ARM" "$OUT/arm-1/part$k" 9000 '),
     # A retired runner label, in the workflow that runs the suite and in both places the release builds on macOS.
-    ("M57", "ci.yml's matrix back to macos-14", "W9", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2]\n",
-     "        os: [ubuntu-24.04, macos-14]\n        part: [1, 2]\n"),
+    ("M57", "ci.yml's matrix back to macos-14", "W9", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2, 3, 4]\n",
+     "        os: [ubuntu-24.04, macos-14]\n        part: [1, 2, 3, 4]\n"),
     ("M58", "build-lib's arm64 macOS entry back to macos-14", "W9", RELEASE,
      "- os: macos-15\n            target: aarch64-apple-darwin\n            ext: dylib",
      "- os: macos-14\n            target: aarch64-apple-darwin\n            ext: dylib"),
@@ -3298,8 +3416,8 @@ MUTATIONS = (
     ("M99", "the part's log uploaded only when it failed", "W5", WORKFLOW,
      "        if: always()\n        uses: actions/upload-artifact@v7", "        if: failure()\n        uses: actions/upload-artifact@v7"),
     ("M100", "the job whole skipped when a part is red", ("W6", "W10"), WORKFLOW, "    needs: suite\n    if: always()\n", "    needs: suite\n"),
-    ("M101", "the suite in one part", "W4", WORKFLOW, "        part: [1, 2]\n", "        part: [1]\n"),
-    ("M102", "each job told it is a part of 3", "W4", WORKFLOW, "JNV_SUITE_PART: ${{ matrix.part }}/2", "JNV_SUITE_PART: ${{ matrix.part }}/3"),
+    ("M101", "the suite in one part", "W4", WORKFLOW, "        part: [1, 2, 3, 4]\n", "        part: [1]\n"),
+    ("M102", "each job told it is a part of 3", "W4", WORKFLOW, "JNV_SUITE_PART: ${{ matrix.part }}/4", "JNV_SUITE_PART: ${{ matrix.part }}/3"),
     ("M103", "the job whole fetches the logs of a failed run", "W10", WORKFLOW,
      "pattern: part-log-${{ matrix.os }}-*", "pattern: suite-logs-${{ matrix.os }}-*"),
     ("M104", "the job whole on Linux alone", "W10", WORKFLOW,
@@ -3310,7 +3428,7 @@ MUTATIONS = (
     ("M107", "the build in one part only", "W11", RUN_ALL, 'jnv_sec_step "cargo build" every\n', 'jnv_sec_step "cargo build" 60\n'),
     ("M108", "the split puts each step and section in the last part", "W11", SECTIONS_LIB,
      'if [ "${_JP_COST[$k]}" -lt "${_JP_COST[$best]}" ]; then best="$k"; fi', 'best="$k"'),
-    ("M109", "the showcase runs another number of parts", "W4", SHOWCASE, "\nPARTS=2\n", "\nPARTS=3\n"),
+    ("M109", "the showcase runs another number of parts", "W4", SHOWCASE, "\nPARTS=4\n", "\nPARTS=3\n"),
     ("M110", "a part's log kept as suite.log", ("V15", "W10"), RUN_SUITE,
      '[ -z "$PART" ] || LOG="$L/suite-part${PART%%/*}.log"\n', ""),
     ("M111", "a part's status not kept", ("V15", "W10"), RUN_SUITE, '[ -z "$PART" ] || echo "$rc" > "${LOG%.log}.rc"\n', ""),
@@ -3330,6 +3448,32 @@ MUTATIONS = (
     ("M119", "--dir takes every status as 0", "L19", CHECK_LOG, 'status_in(path[:-len(".log")] + ".rc")', "0"),
     ("M120", "a part's own sections not held to its plan", ("L16", "L22"), CHECK_LOG,
      "        if (p is None or p[0] == k) and ran[name] == 0:\n", "        if False:\n"),
+    # Four parts of two sections at a time, the run again alone of a section that failed beside others on a runner, and
+    # Julia's package caches for every CPU of the arch.
+    ("M124", "the suite back in two parts", "W4", WORKFLOW, "        part: [1, 2, 3, 4]\n", "        part: [1, 2]\n"),
+    ("M125", "each job runs four sections at a time", ("W4", "D22"), WORKFLOW, "      JNV_JOBS: 2\n", "      JNV_JOBS: 4\n"),
+    ("M126", "the steps of a part not told the job's JNV_JOBS", "D22", CONTAINER,
+     ' -e "JNV_JOBS=$JOBS")\n', ")\n"),
+    ("M127", "the FLAKY lines not listed", "L24", CHECK_LOG, "    fl = flaky(logs)\n", "    fl = []\n"),
+    ("M128", "a FLAKY line read anywhere in a log", "L24", CHECK_LOG,
+     "        for line in summary(text) or ():\n            m = FLAKY_LINE.match(line)\n",
+     "        for line in text.split(\"\\n\"):\n            m = FLAKY_LINE.match(line)\n"),
+    ("M129", "the run again alone asked for off a runner too", "V19", RUN_SUITE,
+     '[ "${GITHUB_ACTIONS:-}" != true ] || export JNV_SUITE_RERUN=1\n', "export JNV_SUITE_RERUN=1\n"),
+    ("M130", "the run again alone never asked for", "V19", RUN_SUITE,
+     '[ "${GITHUB_ACTIONS:-}" != true ] || export JNV_SUITE_RERUN=1\n', ""),
+    ("M131", "a caller's JNV_SUITE_RERUN kept off a runner", "V19", RUN_SUITE, "unset JNV_SUITE_RERUN\n", ""),
+    ("M132", "Julia's package caches built for this machine's CPU alone", ("V1", "V18"), PROVISION,
+     ' JULIA_CPU_TARGET="$JL_CPU" \\\n', " \\\n"),
+    ("M133", "caches Julia would compile again let through", "V18", PROVISION,
+     '"$C/lsp/julia/${jl_what% *}" "${jl_what#* }" || { rm -rf "$jl_load"; exit 1; }\n',
+     '"$C/lsp/julia/${jl_what% *}" "${jl_what#* }" || true\n'),
+    ("M134", "the Mac's caches for the M1 alone, with no generic code", "V18", PROVISION,
+     "    JL_CPU='generic' ;;\n", "    JL_CPU='apple-m1' ;;\n"),
+    ("M136", "Linux on ARM's caches for its own CPU", "V18", PROVISION,
+     "    JL_CPU='generic;neoverse-n1,clone_all' ;;\n", "    JL_CPU='native' ;;\n"),
+    ("M135", "the load check of Julia's caches given a CPU target", "V1", PROVISION,
+     "  env -u JULIA_CPU_TARGET -u JULIA_PROJECT", '  env JULIA_CPU_TARGET="$JL_CPU" -u JULIA_PROJECT'),
 )
 
 

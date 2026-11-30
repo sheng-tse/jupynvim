@@ -230,8 +230,9 @@
 # B14 PARTS, a suite in parts (JNV_SUITE_PART=K/N): tests/run_all.sh --parts 2 and 3 put every step and section of the
 #    whole suite (its --list and its jnv_sec_step lines) in exactly one part or in every part (the build and the
 #    leftover check, nothing else), the parts' costs within one step's or section's (the split's own bound) and the
-#    workflow's two parts within 2% of the suite, the same split on every run and under macOS's bash 3.2, a part's
-#    --list its sections of the table in print order, an empty JNV_SUITE_PART the whole suite and one that is not K/N
+#    workflow's parts (as many as its matrix lists) within 2% of the suite, the same split on every run and under
+#    macOS's bash 3.2, a part's --list its sections of the table in print order, an empty JNV_SUITE_PART the whole
+#    suite and one that is not K/N
 #    (or a --parts with no 1 to 99) refused with exit 2 and nothing listed; the split itself on made-up tables (the
 #    costliest first to the part that costs least, ties in print order, an empty part when there is too little, the
 #    bound on 60 made-up costs in 2, 3, 4 and 7 parts, a bad COST refused); every step run_all.sh reports from its own
@@ -242,6 +243,16 @@
 #    its part), its summary ends with its PART line and the one plan, the whole run says nothing of parts, a part of 3
 #    of 2 stops before anything runs, and the real tests/ci/check_log.py finds the two parts' logs one whole run, one
 #    part's log that part, the whole log as before, and names a section that fell out of its part's run.
+# B15 RERUN, on a runner (JNV_SUITE_RERUN=1, which tests/ci/run_suite.sh gives a GitHub runner's suite): a section
+#    whose first run fails beside other sections runs once more alone when every other run has ended (none beside it),
+#    its block printing the first output, "run_all: NAME is run again alone: it failed beside other sections (rc=N)",
+#    the second output; its verdict is the second run's (RESULTS counts it), and the summary names it after the
+#    sections, "FLAKY: NAME failed beside other sections and passed alone" or "FAIL: NAME failed beside other sections
+#    and again alone", once a section (a split one's blocks each run again, one at a time); without the variable, or
+#    with JNV_JOBS=1, nothing is run again; the leftover check of the first run is never run again (it fails the run
+#    hygiene as "NAME (first run)", which is never run again either); no section's run gets the variable; an INT while
+#    a failed run waits for its run alone names it as one that failed beside others and starts no second run; and the
+#    real tests/ci/check_log.py lists the FLAKY line of a part's log and passes the run (PARTS (15)).
 #
 # Every program this spec starts from the code it checks (a fake suite, the
 # fake screen test, run_all.sh --list) has a deadline, as run_all.sh gives
@@ -610,6 +621,7 @@ qfake() {
   id="$1${JNV_SHARD:+[$JNV_SHARD]}#$n"
   mark start "$id"
   printf 'env %s quiet=%s\n' "$id" "$([ -n "${JNV_SECTION_QUIET:-}" ] && echo set || echo unset)" >> "$FAKE_LOG"
+  printf 'rerunenv %s %s\n' "$id" "${JNV_SUITE_RERUN-unset}" >> "$FAKE_LOG"
   if [ "$n" = 1 ]; then
     if [ -n "${FAKE_B1_NONL:-}" ]; then printf '%s' "$1 first run, no newline at its end"; else echo "$1 first run${JNV_SHARD:+ block $JNV_SHARD}"; fi
     [ -z "${FAKE_B1_LEAK:-}" ] || ( cd "$JNV_RUN_ROOT" && { perl -e 'eval $ENV{JNV_LIFE}; jnv_life($ARGV[-1])' sleep 120 & echo "$!" > "$FAKE_LOG.orphan"; } )
@@ -1095,6 +1107,7 @@ python3 -I "$JNV_REPO/tests/lib/suite/run_procs.py" scan --grace 15 --kill || le
 section "no leftover processes" "$leak"
 echo "RESULTS: $PASS passed, $FAIL failed"
 for s in ${SECTIONS[@]+"${SECTIONS[@]}"}; do echo "    $s"; done
+jnv_sec_rerun_lines
 exit $FAIL
 SUITE
 SUITE_PATH="$W/suite.sh"
@@ -1208,7 +1221,7 @@ suite() {
   bounded "$out" "the fake suite '$set' (${out##*/})" \
     env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_JOBS -u JNV_KEEP_RUN \
     -u JNV_SECTION_REC -u JNV_SECTION_QUIET -u JUPYNVIM_TEST_KERNEL_PYTHON -u JNV_SEED_LINK -u JUPYNVIM_TEST_TS_SITE \
-    FAKE_REPO="$REPO" FAKE_SELF="$SUITE_PATH" FAKE_SET="$set" FAKE_LOG="$W/log" "$@" \
+    -u JNV_SUITE_RERUN FAKE_REPO="$REPO" FAKE_SELF="$SUITE_PATH" FAKE_SET="$set" FAKE_LOG="$W/log" "$@" \
     ${SUITE_TTY:+python3 -I "$W/on_tty.py" "$W/tty.term" 20} \
     ${SUITE_STDIN:+sh -c 'exec "$@" < "$0"' "$SUITE_STDIN"} \
     "${SUITE_BASH:-$BASH}" "$SUITE_PATH" ${SUITE_SECTION:+--section "$SUITE_SECTION"}
@@ -4805,6 +4818,121 @@ case_bg QWAIT q_wait
 case_bg QHAND q_hand
 CASE_RUNS_B11="$CASE_RUNS"
 
+# ── B15's cases, started here ───────────────────────────
+# (on a runner, JNV_SUITE_RERUN=1: a section whose run failed beside the others runs again alone and decides; they run
+# at once beside B5 to B7 and B11 and are printed under B15's header at the end)
+# rr_block OUT: the lines of B's block in OUT, from its first output to its verdict line
+rr_block() { sed -n '/^B first run/,/^[✓✗] B/p' "$1"; }
+# rr_flaky: B's first run fails (3) beside A, C and D, asking nothing; its run alone passes
+rr_flaky() {
+  local rc n1 n2 n3 n4
+  suite again "$W/out" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_HOLD_OTHERS=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
+  rc=$?
+  n1="$(line_no "$W/out" "B first run")"
+  n2="$(line_no "$W/out" "run_all: B is run again alone: it failed beside other sections (rc=3)")"
+  n3="$(line_no "$W/out" "B alone run")"
+  n4="$(line_no "$W/out" "✓ B")"
+  chk "RERUN (1) a section that failed beside others: its block is its first output, the line that says it failed beside other sections (rc=3) and runs again alone, its second output, its verdict ($n1 $n2 $n3 $n4)" \
+    eval '[ "$n1" -gt 0 ] && [ "$n1" -lt "$n2" ] && [ "$n2" -lt "$n3" ] && [ "$n3" -lt "$n4" ] \
+      && [ "$(grep -c "is run again alone" "$W/out")" = 1 ] && ! rr_block "$W/out" | grep -qE "^(A|C|D) line"'
+  chk "RERUN (2) its run again started after every other run had ended, and none started during it" alone_after "$W/log"
+  chk "RERUN (3) the run alone decides: B passes, RESULTS counts it passed, the suite passes, and the summary names it FLAKY once, after the sections (rc $rc)" \
+    eval '[ "$rc" = 0 ] && has "$W/out" "RESULTS: 5 passed, 0 failed" \
+      && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out" | tr "\n" "|")" = "RESULTS: 5 passed, 0 failed|    PASS: A|    PASS: B|    PASS: C|    PASS: D|    PASS: no leftover processes|    FLAKY: B failed beside other sections and passed alone|" ]'
+  chk "RERUN (4) no run of the section got JNV_SUITE_RERUN, the first nor the second" \
+    eval 'grep -qx "rerunenv B#1 unset" "$W/log" && grep -qx "rerunenv B#2 unset" "$W/log" && ! grep -q "^rerunenv .* 1$" "$W/log"'
+}
+# rr_fail: B fails beside the others (3) and again alone (4)
+rr_fail() {
+  local rc
+  suite again "$W/out" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3 FAKE_B2_RC=4
+  rc=$?
+  chk "RERUN (5) a section that fails beside others and again alone fails with the second run's status, RESULTS counts it once, the summary names it FAIL after its verdict, the suite exits 1 (rc $rc)" \
+    eval '[ "$rc" = 1 ] && has "$W/out" "✗ B (rc=4)" && has "$W/out" "RESULTS: 4 passed, 1 failed" && grep -q "^end B#2 " "$W/log" \
+      && has "$W/out" "run_all: B is run again alone: it failed beside other sections (rc=3)" \
+      && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out" | grep -E "^    (FAIL|FLAKY): " | tr "\n" "|")" = "    FAIL: B (rc=4)|    FAIL: B failed beside other sections and again alone|" ]'
+}
+# rr_off: the same failure with no JNV_SUITE_RERUN (off a runner), with one that is not 1, and with JNV_JOBS=1: B is
+# never run again
+rr_off() {
+  local rc rc0 rc1
+  suite again "$W/out" JNV_JOBS=4 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
+  rc=$?
+  cp "$W/log" "$W/log.off"
+  suite again "$W/out0" JNV_JOBS=4 JNV_SUITE_RERUN=true FAKE_B1_EMPTY=1 FAKE_B1_RC=3
+  rc0=$?
+  cp "$W/log" "$W/log.off0"
+  suite again "$W/out1" JNV_JOBS=1 JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
+  rc1=$?
+  chk "RERUN (6) off a runner (no JNV_SUITE_RERUN, or one that is not 1) a section that fails is not run again: it fails as it ended, with no FLAKY or second FAIL line (rc $rc $rc0)" \
+    eval 'for o in out out0; do { has "$W/$o" "✗ B (rc=3)" && lacks "$W/$o" "is run again alone" && lacks "$W/$o" "failed beside other sections" \
+        && has "$W/$o" "RESULTS: 4 passed, 1 failed"; } || exit 1; done; [ "$rc" = 1 ] && [ "$rc0" = 1 ] \
+      && ! grep -q "^start B#2 " "$W/log.off" && ! grep -q "^start B#2 " "$W/log.off0"'
+  chk "RERUN (7) JNV_JOBS=1 with JNV_SUITE_RERUN=1: every section ran alone already, so B is not run again (rc $rc1)" \
+    eval '[ "$rc1" = 1 ] && has "$W/out1" "✗ B (rc=3)" && lacks "$W/out1" "is run again alone" && lacks "$W/out1" "FLAKY" \
+      && ! grep -q "^start B#2 " "$W/log"'
+}
+# rr_hygiene: B's first run fails and leaves a process behind; its run alone passes
+rr_hygiene() {
+  local rc orphan
+  : > "$W/log.orphan"
+  suite again "$W/out" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3 FAKE_B1_LEAK=1
+  rc=$?
+  orphan="$(cat "$W/log.orphan" 2>/dev/null)"
+  chk "RERUN (8) the leftover check is never run again: B passes alone and is FLAKY, its first run's leftover fails the run hygiene as B (first run), which runs once and is no FLAKY section (rc $rc)" \
+    eval '[ "$rc" = 1 ] && has "$W/out" "✓ B" && has "$W/out" "    FLAKY: B failed beside other sections and passed alone" \
+      && grep -qx "B (first run):" "$W/out" && [ -n "$orphan" ] && grep -q "^$orphan$(printf "\t")" "$W/out" && gone_pid "$orphan" \
+      && [ "$(grep -c "^✗ no leftover processes (rc=1)$" "$W/out")" = 1 ] && lacks "$W/out" "no leftover processes failed beside" \
+      && [ "$(grep -c "is run again alone" "$W/out")" = 1 ]'
+}
+# rr_split: B and both blocks of the split section E fail beside the others and pass alone
+rr_split() {
+  local rc
+  suite again2 "$W/out" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_HOLD_OTHERS=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
+  rc=$?
+  chk "RERUN (9) the failed runs (B and both blocks of E) run again one at a time, none beside another run, each block saying so with its block; one FLAKY line a section, in print order (rc $rc)" \
+    eval '[ "$rc" = 0 ] && alone_after "$W/log" && [ "$(grep "^start .*#2 " "$W/log" | awk "{ print \$2 }" | tr "\n" " ")" = "B#2 E[1/2]#2 E[2/2]#2 " ] \
+      && has "$W/out" "run_all: E [1/2] is run again alone: it failed beside other sections (rc=3)" \
+      && has "$W/out" "run_all: E [2/2] is run again alone: it failed beside other sections (rc=3)" \
+      && [ "$(grep -E "^    FLAKY: " "$W/out" | tr "\n" "|")" = "    FLAKY: B failed beside other sections and passed alone|    FLAKY: E failed beside other sections and passed alone|" ] \
+      && has "$W/out" "RESULTS: 5 passed, 0 failed"'
+}
+# rr_wait: an INT while B's failed run waits for its run alone (D, the shortest, waits for a slot: its start mark is the
+# sign that B's first run was taken as ended; A and C stay until the stop)
+rr_wait() {
+  local sp rc n left alive
+  : > "$W/log"
+  env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_KEEP_RUN -u JNV_SECTION_QUIET \
+    -u JUPYNVIM_TEST_KERNEL_PYTHON -u JUPYNVIM_TEST_TS_SITE -u JNV_SEED_LINK \
+    FAKE_REPO="$REPO" FAKE_SELF="$SUITE_PATH" FAKE_SET=again FAKE_LOG="$W/log" JNV_JOBS=3 FAKE_STOPMARK=1 \
+    JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3 FAKE_HOLD_FILE="$W/hold.never" \
+    perl -e 'setpgrp(0, 0) or exit 126; $SIG{$_} = "DEFAULT" for qw(INT TERM HUP); exec @ARGV or exit 127' \
+    "$BASH" "$SUITE_PATH" > "$W/sig.wait" 2>&1 < /dev/null &
+  sp=$!
+  deadline_start "$sp"
+  n=0
+  until grep -q '^start D ' "$W/log" || ! kill -0 "$sp" 2> /dev/null || [ "$n" -ge 600 ]; do sleep 0.1; n=$((n + 1)); done
+  kill -INT "$sp" 2> /dev/null
+  wait "$sp"
+  rc=$?
+  deadline_end "the fake suite 'again' (RERUN, INT while B waits)"
+  chk "RERUN (10) an INT while B's failed run waits for its run alone: the suite exits 130, B's second run never starts, and the stop names B as one that failed beside other sections, with its first run's last lines (rc $rc)" \
+    eval '[ "$rc" = 130 ] && grep -q "^end B#1 " "$W/log" && grep -q "^start D " "$W/log" && ! grep -q "^start B#2 " "$W/log" \
+      && grep -qx "run_all: B had failed beside other sections and was not run again alone; the last lines of its first run:" "$W/sig.wait" \
+      && grep -qx "    B first run" "$W/sig.wait" && ! grep -qF "run_all: B was stopped" "$W/sig.wait"'
+  start_left
+  chk "RERUN (10) and no run dir is left, nor a process of one${left:+ (left:$left)}${alive:+ (still running:$alive)}" \
+    eval '[ -z "$left" ] && [ -z "$alive" ] && grep -q "^start A " "$W/log"'
+}
+CASE_RUNS=""
+case_bg RRFLAKY rr_flaky
+case_bg RRFAIL rr_fail
+case_bg RROFF rr_off
+case_bg RRHYG rr_hygiene
+case_bg RRSPLIT rr_split
+case_bg RRWAIT rr_wait
+CASE_RUNS_B15="$CASE_RUNS"
+
 # ── B12's cases (started after B7's: see below) ────────
 # tests/run_concurrent.sh takes the suite of a copy as ended on proof, as the section runner does: the status the copy's shell
 # wrote as its last act (JNV_EXIT_STATUS), else its pid gone (a second look at the file, then the wait), else its pid proven
@@ -5232,10 +5360,13 @@ b14_ra() {
 # b14_names FILE: the names of a --list (its second column), one per line, in order
 b14_names() { cut -f 2 "$1"; }
 b14_ra_case() {
-  local k bad n v out c1 c2
+  local k bad n v out c1 c2 wn
   b14_ra "$W/parts2" -- --parts 2 > /dev/null 2>&1 || :
   b14_ra "$W/parts2b" -- --parts 2 > /dev/null 2>&1 || :
   b14_ra "$W/parts3" -- --parts 3 > /dev/null 2>&1 || :
+  # the workflow's parts: its suite job's matrix part list, 1 to WN
+  wn="$(sed -n 's/^ *part: \[\([0-9, ]*\)\]$/\1/p' "$REPO/.github/workflows/ci.yml" | tr ',' '\n' | grep -c '[0-9]')"
+  b14_ra "$W/partsw" -- --parts "$wn" > /dev/null 2>&1 || :
   b14_ra "$W/list" -- --list > /dev/null 2>&1 || :
   # every row: a part 1 to N or every, a name, a cost (- for every); every name once
   b14_rows_ok() {
@@ -5269,8 +5400,8 @@ b14_ra_case() {
             printf "    the parts of %d cost", n; for (k = 1; k <= n; k++) printf " %d", c[k]; printf " of %d (the largest one %d)\n", t, big
             exit !(lo > 0 && hi - lo <= big && (pct == "" || (hi - lo) * 100 <= pct * t)) }' "$1"
   }
-  chk "PARTS (3) balanced: the parts' costs differ by at most one step's or section's (2 and 3 parts), and the workflow's 2 parts by at most 2% of the suite" \
-    eval 'b14_balance "$W/parts2" 2 2 && b14_balance "$W/parts3" 3 ""'
+  chk "PARTS (3) balanced: the parts' costs differ by at most one step's or section's (2 and 3 parts), and the workflow's $wn parts by at most 2% of the suite" \
+    eval 'b14_balance "$W/parts2" 2 2 && b14_balance "$W/parts3" 3 "" && [ "$wn" -ge 2 ] && b14_balance "$W/partsw" "$wn" 2'
   chk "PARTS (4) deterministic: --parts 2 twice gives the same split, row for row" \
     eval 'b14_rows_ok "$W/parts2" 2 > /dev/null && cmp -s "$W/parts2" "$W/parts2b"'
   # the bash of macOS (3.2, which the GitHub runner starts every section with) splits the same way as this one
@@ -5323,7 +5454,11 @@ section() {
   if [ "$2" -eq 0 ]; then PASS=$((PASS + 1)); SECTIONS+=("PASS: $1"); echo; echo "✓ $1"
   else FAIL=$((FAIL + 1)); SECTIONS+=("FAIL: $1 (rc=$2)"); echo; echo "✗ $1 (rc=$2)"; fi
 }
-say() { echo "ran $1 part=${JNV_SUITE_PART-unset}${JNV_SHARD:+ block $JNV_SHARD}"; }
+# (with FAKE_FLAKY=NAME the first run of NAME fails, every later one passes: FAKE_FLAKY_MARK is made by the first)
+say() {
+  echo "ran $1 part=${JNV_SUITE_PART-unset}${JNV_SHARD:+ block $JNV_SHARD}"
+  if [ "${FAKE_FLAKY:-}" = "$1" ] && [ ! -e "$FAKE_FLAKY_MARK" ]; then : > "$FAKE_FLAKY_MARK"; echo "$1 failed"; return 1; fi
+}
 jnv_sec_step "cargo test" 7
 jnv_sec_step "audit" 1
 jnv_sec_step "cargo build" every
@@ -5368,6 +5503,7 @@ echo
 echo "==================================================="
 echo "  RESULTS: $PASS passed, $FAIL failed"
 for s in ${SECTIONS[@]+"${SECTIONS[@]}"}; do echo "    $s"; done
+jnv_sec_rerun_lines
 jnv_sec_plan_lines
 echo "==================================================="
 exit $FAIL
@@ -5386,7 +5522,7 @@ b14_run() {
 # b14_ran OUT: the "ran" lines of OUT, sorted
 b14_ran() { grep '^ran ' "$1" | LC_ALL=C sort; }
 b14_run_case() {
-  local r1 r2 rw c rc
+  local r1 r2 rw r2f c rc
   b14_suite
   b14_run "$W/p1" JNV_SUITE_PART=1/2; r1=$?
   b14_run "$W/p2" JNV_SUITE_PART=2/2; r2=$?
@@ -5427,6 +5563,17 @@ b14_run_case() {
   b14_run "$W/pbad" JNV_SUITE_PART=3/2; rc=$?
   chk "PARTS (10) a suite given JNV_SUITE_PART=3/2 stops before anything runs (rc $rc)" \
     eval '[ "$rc" = 2 ] && grep -qF "JNV_SUITE_PART must be K/N" "$W/pbad" && ! grep -q "^ran " "$W/pbad"'
+  # (B15) on a runner a section of part 2 fails beside another and passes alone: the real check_log.py lists its FLAKY
+  # line and passes the run
+  b14_run "$W/p2f" JNV_SUITE_PART=2/2 JNV_SUITE_RERUN=1 FAKE_FLAKY=widget_spec FAKE_FLAKY_MARK="$W/flaky.mark"; r2f=$?
+  rc=0
+  c="$(python3 -I "$REPO/tests/ci/check_log.py" --system Linux "$W/p1" "$r1" "$W/p2f" "$r2f" 2>&1)" || rc=$?
+  chk "PARTS (15) on a runner a section of part 2 that failed beside another and passed alone: the part is green, its summary names it FLAKY, and tests/ci/check_log.py lists that line and finds the two parts one whole run (rc $r2f $rc: $(printf '%s\n' "$c" | tail -n 1))" \
+    eval '[ "$r2f" = 0 ] && grep -qx "    FLAKY: widget_spec failed beside other sections and passed alone" "$W/p2f" && [ "$rc" = 0 ] \
+      && grep -qx "run_all: widget_spec is run again alone: it failed beside other sections (rc=1)" "$W/p2f" \
+      && printf "%s\n" "$c" | grep -q "p2f: FLAKY: widget_spec failed beside other sections and passed alone$" \
+      && printf "%s\n" "$c" | grep -q "^1 section failed beside other sections and passed alone: flaky, not failed" \
+      && printf "%s\n" "$c" | tail -n 1 | grep -q "^the suite ran whole in 2 parts: "'
 }
 # (B14's two cases run beside B8 to B10 too, and are printed under B14's header at the end)
 case_bg PARTSRA b14_ra_case
@@ -6368,6 +6515,15 @@ jnv_sec_step \"ghost\" 5/"'
 chk "PARTS (14) run_all.sh checks JNV_SUITE_PART before its first step, and its summary ends with the plan lines" \
   eval 'ra_in_order "jnv_sec_jobs" "jnv_sec_part" "section \"isolation audit\"" && ra_in_order "for s in " "jnv_sec_plan_lines" "exit \$FAIL"'
 chk "PARTS (14) a section's run never gets JNV_SUITE_PART" grep -q -- '-u JNV_SUITE_PART ' "$REPO/tests/lib/suite/sections.sh"
+
+
+# ── B15 RERUN: on a runner a section that failed beside others runs again alone ─
+echo "B15 RERUN: on a runner (JNV_SUITE_RERUN=1) a section that failed beside others runs again alone, and that run decides"
+CASE_RUNS="$CASE_RUNS_B15"
+case_wait
+chk "RERUN (11) a section's run never gets JNV_SUITE_RERUN" grep -q -- '-u JNV_SUITE_RERUN ' "$REPO/tests/lib/suite/sections.sh"
+chk "RERUN (11) run_all.sh's summary names the sections that ran again alone, after the sections and before the plan lines" \
+  ra_in_order "for s in " "jnv_sec_rerun_lines" "jnv_sec_plan_lines"
 
 echo
 [ -z "$HUP_NOTE" ] || echo "$HUP_NOTE"
