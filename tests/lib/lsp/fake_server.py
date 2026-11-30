@@ -192,6 +192,11 @@ framing are what a real server gets.
         0.3.18 does, and answers every request that names places with each place of the
         notebook under BOTH names (the `.R` name first, then the twin), a mod.R place
         once: see "With --twin-doubles" below.
+--exit-delay MS
+        the server ends MS milliseconds after its exit notification or the end
+        of its input, not at once, as pyright-langserver does on a loaded
+        machine: a client that quits without waiting leaves it running for
+        that time.
 --answer-delay MS
         the answer to every client request except initialize, shutdown and
         fake/* is computed when the request is read (on the text the server holds
@@ -512,7 +517,7 @@ def parse_args(argv):
             "save": False, "answer_delay": None, "rows": False, "rows_plain": False,
             "whole_doc_keep": False, "fmt_black": False, "fmt_dropc": False, "action_dc": False,
             "fixall_cells": False, "autoimport_resolve": False, "strict_resolve": False, "publish_debounce": None,
-            "pull_ids": False}
+            "pull_ids": False, "exit_delay": None}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -521,7 +526,7 @@ def parse_args(argv):
             opts["rest"] = argv[i + 1:]
             break
         if a in ("--log", "--caps", "--name", "--exts", "--init-delay", "--autoimport-after", "--answer-delay",
-                 "--publish-debounce") and i + 1 < len(argv):
+                 "--publish-debounce", "--exit-delay") and i + 1 < len(argv):
             opts[a[2:].replace("-", "_")] = argv[i + 1]
             i += 2
         elif a == "-e" and i + 1 < len(argv):
@@ -2398,6 +2403,7 @@ def on_notification_locked(method, params):
             if pushes_cells():
                 publish_cell(ident["uri"], empty=True)
     elif method == "exit":
+        end_late()
         sys.exit(0)
 
 
@@ -2670,12 +2676,19 @@ def late_sender():
         send(reply)
 
 
+def end_late():
+    """With --exit-delay, the time the server takes to end."""
+    if OPTS["exit_delay"]:
+        time.sleep(float(OPTS["exit_delay"]) / 1000.0)
+
+
 def main():
     if DELAY_MS:
         threading.Thread(target=late_sender, daemon=True).start()
     while True:
         msg = read_message()
         if msg is None:
+            end_late()
             return
         log("in", msg)
         method = msg.get("method")

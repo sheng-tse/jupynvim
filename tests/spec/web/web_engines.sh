@@ -43,7 +43,13 @@
 #                      least 1)
 #   JNV_SUITE_COPIES   suites started at the same moment on this machine
 #                      (tests/run_concurrent.sh sets it; default 1)
-#   JNV_WEB_CASE_CAP   seconds a case may take (default 180)
+#   JNV_WEB_CASE_CAP   seconds a case may take on the Mac the limits were set
+#                      on (default 180), held at the run's machine factor
+#                      (JNV_MACHINE_FACTOR, tests/lib/suite/machine_factor.sh):
+#                      a case runs that many times as long on a slower
+#                      machine (chrome::e56 177 s on a GitHub macOS runner,
+#                      x4.1, against 57 s on Ubuntu, x1.18), and the cap
+#                      only ends a hang
 #   JNV_WEB_TEST_BINS  a directory with the executables engines, client,
 #                      raw_protocol, timing and units: no cargo step
 #                      (tests/spec/web/web_engines_spec.sh, or a cross build)
@@ -62,6 +68,7 @@ if [ "${1:-}" = --one ]; then
 fi
 
 source "$(dirname "$0")/../../lib/suite/test_env.sh"
+source "$(dirname "$0")/../../lib/suite/machine_factor.sh"
 ROOT="$JNV_REPO"
 SELF="$ROOT/tests/spec/web/web_engines.sh"
 mode=${1:-}
@@ -120,7 +127,13 @@ for b in engines client raw_protocol timing units; do
     exit 1
   fi
 done
-export JNV_WE_DIR="$D" JNV_WE_BINS="$BINS" JNV_WE_CAP="${JNV_WEB_CASE_CAP:-180}"
+cap=${JNV_WEB_CASE_CAP:-180}
+case "$cap" in
+  ''|*[!0-9]*|0) echo "FAIL JNV_WEB_CASE_CAP is $cap, not a number of seconds"; exit 1 ;;
+esac
+jnv_machine_factor
+export JNV_WE_DIR="$D" JNV_WE_BINS="$BINS" JNV_WE_CAP="$(jnv_mf_scale "$cap")"
+[ "$mode" = --timing ] || echo "case cap: $cap s$(jnv_mf_note): $JNV_WE_CAP s"
 
 # Cargo runs a package's tests in its directory.
 cd "$ROOT/core/web" || exit 1

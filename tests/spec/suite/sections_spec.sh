@@ -75,7 +75,9 @@
 #    INT while it waits for that child cuts the wait short and the KILL still
 #    goes (and so does the hangup of a terminal closed after a Ctrl-C, on a
 #    pseudo terminal: nothing is left); the stop
-#    waits for no run the 30 s it gives a stuck one, and ends within a few
+#    waits for no run the 30 s (held at the machine factor) it gives a stuck one
+#    (also when the exit of every run takes 40 s, at a factor twice the run's:
+#    SLOWEXIT), and ends within a few
 #    seconds of the last process it waited for; its TERM comes before a
 #    reference doing three times the stop's own listings has finished (a race,
 #    not a budget of seconds, so a stop that sleeps or waits before it
@@ -292,7 +294,7 @@ $stop->()'
 source "$(dirname "$0")/../../lib/suite/test_env.sh"
 # Without the runner's libraries there is nothing to check: say so and stop.
 missing=0
-for f in suite/shard.sh suite/sections.sh suite/proctree.sh; do
+for f in suite/shard.sh suite/sections.sh suite/proctree.sh suite/machine_factor.sh; do
   [ -f "$JNV_REPO/tests/lib/$f" ] || { echo "FAIL tests/lib/$f is missing"; missing=$((missing + 1)); }
 done
 if [ "$missing" -gt 0 ]; then
@@ -302,6 +304,11 @@ if [ "$missing" -gt 0 ]; then
 fi
 source "$JNV_REPO/tests/lib/suite/shard.sh"
 source "$JNV_REPO/tests/lib/suite/proctree.sh"
+source "$JNV_REPO/tests/lib/suite/machine_factor.sh"
+# The machine factor of this run (the suite's, which every section inherits; run by hand, the run's kept reading or one
+# measured now). The deadlines below are held at it, and so is the wait the stop of every fake suite (which inherits it
+# too) gives the runs' shells: roots_wait.
+jnv_machine_factor
 
 FAILS=0
 # chk NAME CMD...: run CMD, print "  ok NAME" or "FAIL NAME", count failures
@@ -342,8 +349,12 @@ fi
 # goes on past DEADLINE: the watchdog fires once nothing of them changed for
 # DEADLINE_QUIET s, or at 3 x DEADLINE whatever they do. A hung program
 # changes nothing and is stopped DEADLINE_QUIET s after the deadline.
-DEADLINE=120
-DEADLINE_QUIET=60
+# Both are held at the machine factor (jnv_mf_scale): the clamped 3 vCPU macOS
+# VM of CI (x4.1) ran the fake suites 'shard' and 'slow' past a deadline of a
+# fixed 120 s while each of their steps still came, and a hung program is
+# still stopped and failed, DEADLINE_QUIET s after the held deadline.
+DEADLINE="$(jnv_mf_scale 120)"
+DEADLINE_QUIET="$(jnv_mf_scale 60)"
 cat > "$W/watchdog.sh" <<'WATCHDOG'
 #!/usr/bin/env bash
 # watchdog.sh REPO PID START MARK: PID (START is "pid start", as
@@ -418,7 +429,7 @@ deadline_start() {
 deadline_end() {
   if [ -s "$W/deadline" ]; then
     wait "$DL_PID" 2>/dev/null
-    echo "FAIL $1 ran past its $DEADLINE s deadline (then nothing it writes changed for $DEADLINE_QUIET s, or it ran $((3 * DEADLINE)) s) and was stopped"
+    echo "FAIL $1 ran past its $DEADLINE s deadline$(jnv_mf_note) (then nothing it writes changed for $DEADLINE_QUIET s, or it ran $((3 * DEADLINE)) s) and was stopped"
     FAILS=$((FAILS + 1))
   else
     kill -TERM "$DL_PID" 2>/dev/null
@@ -1837,7 +1848,7 @@ b3_lostagain() {
 # not K's run): the runner ends K by the check of who its children are, within seconds, with the status bash kept for it
 b3_heldpid() {
   local rc el
-  DEADLINE=40
+  DEADLINE="$(jnv_mf_scale 40)"
   suite leak "$W/out" FAKE_KILL0_HELD=K
   rc=$?
   # (from K's start to its verdict: the host's share of the suite's own start is not in it)
@@ -2207,7 +2218,7 @@ srvwatch_gone() {
 #     after the 30 s the first design waited. The TERM's time is the
 #     process's own "termseen" mark, the KILL's is when watch.pl saw it end.
 # Each of these is a time between two marks of the same run of the case, not
-# a time from its start: the case's DEADLINE (120 s) is the guard against a
+# a time from its start: the case's DEADLINE (120 s at x1) is the guard against a
 # stop that hangs. The times are worked out in the C locale: in one with a
 # decimal comma awk reads a mark as whole seconds and writes a gap num_in
 # compares as text, so a stop that was right fails.
@@ -2220,14 +2231,14 @@ cat > "$W/watch.pl" <<'WATCH'
 # mark) gets "stamp WORD1 WORD2 TIME" when it is first read. A pid already gone when its line was first read says "late"
 # after the time (the time is then when it was found, never earlier than the
 # end). A pid is gone when signal 0 to it fails, or (Linux) its state is Z. It ends
-# when OUT.end exists, or at its own alarm.
+# when OUT.end exists, or at its own alarm (CAP s, the case's ceiling: 3 x DEADLINE).
 use strict;
 use warnings;
 use Time::HiRes qw(time sleep);
 $SIG{ALRM} = sub { exit 0 };
-alarm 200;
+my ($log, $out, $cap) = @ARGV;
+alarm($cap && $cap =~ /^[0-9]+$/ ? $cap : 200);
 my $owner = $ENV{JNV_SPEC_OWNER} || 0;
-my ($log, $out) = @ARGV;
 open my $o, ">>", $out or die "$out: $!";
 select((select($o), $| = 1)[0]);
 my (%pid, $pos);
@@ -2290,7 +2301,7 @@ EXITHOLD_PL="$W/exithold.pl"
 # $W/gone; watch_end: it has seen the end of the case, stop it
 watch_start() {
   : > "$W/gone"
-  perl "$WATCH_PL" "$W/log" "$W/gone" > /dev/null 2>&1 < /dev/null &
+  perl "$WATCH_PL" "$W/log" "$W/gone" "$((3 * DEADLINE))" > /dev/null 2>&1 < /dev/null &
   WATCH_PID=$!
 }
 watch_end() {
@@ -2399,6 +2410,13 @@ num_in() {
 }
 # no_line TEXT FILE: no line of FILE contains TEXT
 no_line() { ! grep -qF -- "$1" "$2"; }
+# roots_wait: the s a fake suite's stop gives the runs' shells, 30 s held at the
+# machine factor this shell has (JNV_MACHINE_FACTOR, which the fake suites
+# inherit), read by the stop's own _jnv_sec_mf_secs; stuck_line: what the stop
+# says when that wait ran out with a run still going (whatever its seconds: a
+# stop that gave up before roots_wait is caught too)
+roots_wait() { ( source "$REPO/tests/lib/suite/sections.sh"; _jnv_sec_mf_secs 30; echo "$_JS_MF" ); }
+stuck_line() { echo "section runs still going after "; }
 # STOP_GAP_MAX: the most a stop may take after its last wait, in seconds
 STOP_GAP_MAX=10
 # KILL_GAP_MAX: the most a stuck process may be given before its KILL
@@ -2447,14 +2465,16 @@ gaps_keep_their_point() {
 # TO, every program start in LOG uses up one announcement of an earlier event of
 # the window (its own event included), every "poll W S" has S at most the S of
 # the start of wait W (snap: term, late: late, final: leftover, roots: roots)
-# plus its seconds (3, 3, 3 and 30), and, with WAIT, a "waitend WAIT deadline" or
+# plus its seconds (3, 3, 3 and roots_wait's) plus 1 (the wait reads SECONDS
+# for its deadline after the step's line did, and a tick can come between: a
+# poll of the 3 s wait 4 s after its step was seen on this Mac), and, with WAIT, a "waitend WAIT deadline" or
 # "waitend WAIT signal" is in the window. It prints one line of what it saw and
 # returns 0, or prints the first fault and returns 1. A stop that polls past its
 # deadline, sleeps, or starts a program nothing announced fails it at any load,
 # and the seconds the host gave to the work it announced do not.
 stop_proof() {
-  python3 -I -c '
-import sys
+  SC_ROOTS_WAIT="$(roots_wait)" python3 -I -c '
+import os, sys
 log, frm, to, wait = sys.argv[1:5]
 try:
     lines = open(log, errors="replace").read().split("\n")
@@ -2488,7 +2508,7 @@ e = next((i for i in range(s + 1, len(rows)) if isev(rows[i], to.split())), None
 if e is None:
     fault("no %s line after the %s line (line %d)" % (to, frm, rows[s][0]))
 START = {"snap": "term", "late": "late", "final": "leftover", "roots": "roots"}
-SECS = {"snap": 3, "late": 3, "final": 3, "roots": 30}
+SECS = {"snap": 3, "late": 3, "final": 3, "roots": int(os.environ.get("SC_ROOTS_WAIT") or 30)}
 UNIT = {"tree": ["ps", "awk"], "forest": ["ps", "awk"], "killtree": ["ps", "awk"],
         "starts": ["ps", "tr", "awk"], "running": ["ps"], "groups": ["ps"]}
 ann = {}
@@ -2510,8 +2530,8 @@ for i in range(s, e + 1):
             st = next((rows[j][3] for j in range(i - 1, -1, -1) if isev(rows[j], [START[wn]])), None)
             if st is None:
                 fault("line %d: poll %s with no %s line before it" % (no, wn, START[wn]))
-            if v > st + SECS[wn]:
-                fault("line %d: poll %s at %d s, %d s after %s (its wait ends at %d s)" % (no, wn, v, v - st, START[wn], SECS[wn]))
+            if v > st + SECS[wn] + 1:
+                fault("line %d: poll %s at %d s, %d s after %s (its wait ends at %d s, %d with the tick of SECONDS)" % (no, wn, v, v - st, START[wn], SECS[wn], SECS[wn] + 1))
         elif w[0] == "list" and len(w) > 1 and w[1] in UNIT:
             for n in UNIT[w[1]]:
                 add(n)
@@ -2970,7 +2990,7 @@ sig_case_try() {
   race_end
   # (the output of a closed pipe is a pipe with no writer: it is not read)
   if [ -z "$pipe" ]; then
-    chk "$tag: the stop waited for no run the 30 s it gives a stuck one" no_line "section runs still going after 33 s" "$out"
+    chk "$tag: the stop waited for no run the $(roots_wait) s it gives a stuck one" no_line "$(stuck_line)" "$out"
   fi
   stop_gap_verdict
   chk "$tag: the stop ended within $STOP_GAP_MAX s of the last process it waited for ($JG_TXT)" test "$JG_OK" = 0
@@ -3142,7 +3162,7 @@ start_case() {
     eval '[ "$rc" = 130 ] && grep -qxF "run_all: stopping the sections still running (each one'"'"'s exit hook removes its run)" "$W/sig.start"'
   chk "start: the TERM came before a reference doing three times the stop's listings finished" term_first
   race_end
-  chk "start: the stop waited for no run the 30 s it gives a stuck one" no_line "section runs still going after 33 s" "$W/sig.start"
+  chk "start: the stop waited for no run the $(roots_wait) s it gives a stuck one" no_line "$(stuck_line)" "$W/sig.start"
   stop_gap_verdict
   chk "start: the stop ended within $STOP_GAP_MAX s of the last process it waited for ($JG_TXT)" test "$JG_OK" = 0
   tail_count_check start
@@ -3188,7 +3208,7 @@ hold_case() {
     eval '[ "$rc" = 130 ] && grep -q "^held " "$W/log" && ! grep -q "^released" "$W/log" && grep -qxF "run_all: stopping the sections still running (each one'"'"'s exit hook removes its run)" "$W/sig.hold"'
   chk "hold: the TERM came before a reference doing three times the stop's listings finished" term_first
   race_end
-  chk "hold: the stop waited for no run the 30 s it gives a stuck one" no_line "section runs still going after 33 s" "$W/sig.hold"
+  chk "hold: the stop waited for no run the $(roots_wait) s it gives a stuck one" no_line "$(stuck_line)" "$W/sig.hold"
   stop_gap_verdict
   chk "hold: the stop ended within $STOP_GAP_MAX s of the last process it waited for ($JG_TXT)" test "$JG_OK" = 0
   tail_count_check hold
@@ -3826,7 +3846,7 @@ exit_case() {
   race_end
   chk "exit: the exit hook of the run that was ending got no TERM from the stop and did its work" \
     eval '! grep -q "^exittermseen X " "$W/log" && grep -qx "exitdone X" "$W/log"'
-  chk "exit: the stop waited for no run the 30 s it gives a stuck one" no_line "section runs still going after 33 s" "$W/sig.exit"
+  chk "exit: the stop waited for no run the $(roots_wait) s it gives a stuck one" no_line "$(stuck_line)" "$W/sig.exit"
   start_left
   chk "exit: every run removed its run dir, and every shell and child is gone${left:+ (left:$left)}${alive:+ (still running:$alive)}" \
     eval '[ -z "$left" ] && [ -z "$alive" ] && grep -q "^start O " "$W/log" && grep -q "^start X " "$W/log"'
@@ -3872,7 +3892,7 @@ hide_case() {
   kill_gap_verdict H late late 2
   chk "hide: that child got TERM after the snapshot and KILL 2 to $KILL_GAP_MAX s later ($JG_TXT)" \
     eval '[ -e "$W/hide.pids.done" ] && grep -Eq "^run_all: found under the section runs after their TERM, sent TERM:( [0-9]+)* ${cpid:-none}( [0-9]+)*\$" "$W/sig.hide" && grep -q "^termseen H " "$W/log" && [ "$JG_OK" = 0 ]'
-  chk "hide: the stop waited for no run the 30 s it gives a stuck one" no_line "section runs still going after 33 s" "$W/sig.hide"
+  chk "hide: the stop waited for no run the $(roots_wait) s it gives a stuck one" no_line "$(stuck_line)" "$W/sig.hide"
   stop_gap_verdict
   chk "hide: the stop ended within $STOP_GAP_MAX s of the last process it waited for ($JG_TXT)" test "$JG_OK" = 0
   tail_count_check hide
@@ -4524,6 +4544,12 @@ case_bg TWICE sig_case INT 130 "" W2 "" "" "" "" INT
 case_bg TAILSLOW with SC_LABEL='tail 6 s slower' SC_EXPECT_HOST=stop SC_STOP_DELAY='waitend roots,tail,report:6' -- sig_case TERM 143 3
 case_bg KILLSLOW with SC_LABEL='KILL wait 6 s slower' SC_EXPECT_HOST=KILL SC_STOP_DELAY='term,poll snap,waitend snap,list running,list killtree:6' -- sig_case INT 130 "" W2
 case_bg SECONDLATE with SC_LABEL='sender held 5 s' SC_SENDER_SLEEP=1:5 -- sig_case INT 130 "" W2 "" "" "" "" HUP
+# SLOWEXIT: the TERM case with the exit of every run 40 s long, on a machine factor twice this run's (as a slow machine
+# stretches the exit of every run: 30 to 40 s for a 3 s one on the clamped macOS VM of CI at x4.1). The stop's wait for
+# the runs' shells is held at the factor (60 s at x2), so it waits for all four to end; a wait of a fixed 30 s gives up on
+# them after 33 s, says so, and the suite's cleanup then cuts their exits short.
+SLOWEXIT_MF="$(awk -v f="${JNV_MACHINE_FACTOR:-1}" 'BEGIN { if (f + 0 < 1) f = 1; printf "%.2f", 2 * f }')"
+case_bg SLOWEXIT with SC_LABEL="exit 40 s at x$SLOWEXIT_MF" JNV_MACHINE_FACTOR="$SLOWEXIT_MF" -- sig_case TERM 143 40
 case_bg NEVERCAME nevercame_case
 case_bg WAITTRACE wait_trace_case
 case_bg TRACEENV traceenv_case
@@ -4754,8 +4780,8 @@ q_int() {
     eval '[ "$rc" = 130 ] && grep -qxF "run_all: stopping the sections still running (each one'"'"'s exit hook removes its run)" "$W/sig.again" \
       && grep -qx "run_all: B was stopped; the last lines it printed:" "$W/sig.again" && grep -qx "    B alone run" "$W/sig.again" \
       && ! grep -qx "    B first run" "$W/sig.again" && ! grep -qx "✓ B" "$W/sig.again"'
-  chk "QUIET (9) the stop took the second run as one still going: no wait of 33 s for it, and it never reached its own end" \
-    eval '! grep -qF "section runs still going after 33 s" "$W/sig.again" && ! grep -q "^end B#2 " "$W/log"'
+  chk "QUIET (9) the stop took the second run as one still going: no wait of $(($(roots_wait) + 3)) s for it, and it never reached its own end" \
+    eval '! grep -qF "$(stuck_line)" "$W/sig.again" && ! grep -q "^end B#2 " "$W/log"'
   chk "QUIET (9) and what the second run said of a run dir it could not remove (a test env: line) reaches the suite's stderr" \
     grep -qx "test env: B alone run could not remove its run dir" "$W/sig.again"
   start_left
@@ -4836,7 +4862,7 @@ b12_rc() {
 # b12_held: copy 1 KILLs its own shell (no status file) and its pid keeps answering the pid test, as a pid held by something else
 b12_held() {
   local el rc
-  DEADLINE=40
+  DEADLINE="$(jnv_mf_scale 40)"
   b12_tree
   printf '%s\n' 'unset BASH_ENV' 'kill() {' '  if [ "$#" = 2 ] && [ "$1" = -0 ] && [ "$2" = "${PIDS[1]:-x}" ]; then return 0; fi' \
     '  builtin kill "$@"' '}' > "$W/heldpid.sh"
@@ -4977,6 +5003,9 @@ proof_units() {
   printf '%s\n' 'stoptrace term 10' 'stoptrace poll snap 10' 'prog sleep' 'stoptrace poll snap 15' 'prog sleep' \
     'stoptrace waitend snap deadline 16' 'stoptrace kill 16' > "$d/late"
   chk "stop_proof: a poll of the 3 s wait at 15 s, after the term at 10 s, is a fault" proof_fault "$d/late" term kill "poll snap at 15" snap
+  printf '%s\n' 'stoptrace term 10' 'stoptrace poll snap 10' 'prog sleep' 'stoptrace poll snap 14' 'prog sleep' \
+    'stoptrace waitend snap deadline 14' 'stoptrace kill 14' > "$d/tick"
+  chk "stop_proof: a poll of the 3 s wait at 14 s, after the term at 10 s (the wait read SECONDS a tick after the term's line), holds" proof_ok "$d/tick" term kill snap
   printf '%s\n' 'stoptrace term 10' 'stoptrace poll snap 10' 'prog sleep' 'stoptrace waitend snap deadline 14' \
     'stoptrace list running 14' 'prog ps' 'stoptrace list killtree 14' 'prog ps' 'prog awk' 'stoptrace kill 18' > "$d/slowkill"
   chk "stop_proof: a KILL 8 s after the term, every poll within 3 s of it and every program announced, holds" proof_ok "$d/slowkill" term kill snap

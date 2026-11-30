@@ -3,7 +3,7 @@
 # other lsp specs cannot show. One run of the matrix (tests/lib/lsp/matrix.lua,
 # checks C1 to C11 of tests/fixtures/lsp/notebooks) per server, strict, each in
 # a Neovim of its own started in a generated foreign checkout and under a
-# 600 s alarm:
+# 600 s alarm (held at the machine factor):
 #
 #   pyright, basedpyright, pylsp, ruff, ty, julials, r_language_server
 #
@@ -34,8 +34,8 @@
 #
 # A run takes the time of the slowest server (all runs go at once, each in a
 # Neovim, a private home and a run folder of its own). It prints its wall time
-# against the budget B7 of the plan, 780 s on this machine. Beside other
-# sections of a parallel suite (JNV_SECTION_QUIET names a file, given by
+# against the budget B7 of the plan, 780 s on this machine (held at the machine
+# factor). Beside other sections of a parallel suite (JNV_SECTION_QUIET names a file, given by
 # tests/lib/suite/sections.sh) a run over the limit is not judged: the spec
 # names it in that file and ends 0, so the suite runs it again alone, where the
 # load rule decides (over the limit it fails only when the 1-minute load average
@@ -46,6 +46,11 @@ set -u
 source "$(dirname "$0")/../../lib/suite/test_env.sh"
 ROOT="$JNV_REPO"
 cd "$ROOT" || exit 1
+# The machine factor of the run (tests/lib/suite/machine_factor.sh): the matrix and the probe hold the ceilings of
+# their waits at it, and so is the cap of a run and the budget B7 here (a run on the clamped 3 vCPU macOS VM of CI,
+# x4.1, takes what 600 s would bound on the Mac the numbers were set on many times over).
+source "$JNV_REPO/tests/lib/suite/machine_factor.sh"
+jnv_machine_factor
 
 LSP_ENV="${JUPYNVIM_TEST_LSP_ENV:-}"
 TREE="${JNV_LSP_TREE:-$ROOT}"
@@ -53,8 +58,8 @@ QUIET_FILE="${JNV_SECTION_QUIET:-}"
 FORCE_OVER="${JNV_COALESCE_FORCE_OVER:-}"
 ALL_SERVERS="pyright basedpyright pylsp ruff ty julials r_language_server"
 PY_SERVERS="pyright basedpyright pylsp ruff ty"
-CAP=600     # seconds one run may take (the matrix's own hard stop comes first)
-BUDGET=780  # B7, seconds
+CAP="$(jnv_mf_scale 600)"     # seconds one run may take (the matrix's own hard stop comes first), held at the factor
+BUDGET="$(jnv_mf_scale 780)"  # B7, seconds, held at the factor
 CHECKS="C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11"
 
 WANT="${JNV_LSP_SERVERS:-$ALL_SERVERS}"
@@ -246,7 +251,7 @@ RUNS_AT=$(date +%s)
 WALL=$((RUNS_AT - T0))
 LOAD_AFTER="$(load1)"
 NCPU="$(cpus)"
-echo "lsp_servers_spec: wall time $WALL s (budget B7 $BUDGET s; the runs $((RUNS_END - T0)) s); load $LOAD_BEFORE/$LOAD_AFTER on $NCPU CPUs"
+echo "lsp_servers_spec: wall time $WALL s (budget B7 $BUDGET s$(jnv_mf_note); the runs $((RUNS_END - T0)) s); load $LOAD_BEFORE/$LOAD_AFTER on $NCPU CPUs"
 over=0
 [ "$WALL" -gt "$BUDGET" ] && over=1
 [ -n "$FORCE_OVER" ] && over=1

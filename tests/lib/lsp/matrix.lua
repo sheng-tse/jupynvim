@@ -71,6 +71,13 @@ local STRICT = vim.env.MATRIX_STRICT == "1"
 local OUT = vim.env.MATRIX_OUT
 
 local S = dofile(libdir .. "/servers.lua")
+-- Every wait of this matrix for a server (its attach, its first analysis, an answer to a request) ends at the event
+-- it waits for, and its ceiling is held at the run's machine factor (tests/lib/suite/machine_factor.lua): on the
+-- clamped 3 vCPU macOS VM of CI (x4.1), beside the other runs of lsp_servers_spec, pyright took 47 s to its first
+-- diagnostics and 30 s was too little for its first completion, and the R server initialized after 65 s and had
+-- published nothing 120 s after its start. HELD(x) is x (s or ms) held at the factor, a whole number.
+local MF = dofile(repo .. "/tests/lib/suite/machine_factor.lua")
+local function HELD(x) return math.floor(MF.limit(x) + 0.5) end
 
 -- ---------- output ----------
 local outf = OUT and io.open(OUT, "w") or nil
@@ -147,7 +154,7 @@ local function reap()
 end
 
 -- a hard stop for a run that hangs (the outer timeout only kills Neovim)
-local HARD = tonumber(vim.env.MATRIX_HARD_TIMEOUT) or 1700
+local HARD = tonumber(vim.env.MATRIX_HARD_TIMEOUT) or HELD(1700)
 vim.defer_fn(function()
   io.stdout:write(("FATAL %s the matrix ran past %d s\n"):format(SERVER, HARD))
   reap()
@@ -215,9 +222,9 @@ vim.lsp.enable(SERVER)
 
 local FIXTURE = vim.env.MATRIX_FIXTURE or ({ julials = "cells_jl", r_language_server = "cells_r" })[SERVER] or "cells_py"
 local LANG = ({ julials = "julia", r_language_server = "r" })[SERVER] or "python"
-local WAIT_FIRST = tonumber(vim.env.MATRIX_WAIT_FIRST) or ({ julials = 300, r_language_server = 120 })[SERVER] or 60
+local WAIT_FIRST = tonumber(vim.env.MATRIX_WAIT_FIRST) or HELD(({ julials = 300, r_language_server = 120 })[SERVER] or 60)
 local QUIET = ({ julials = 6, r_language_server = 4 })[SERVER] or 2.5
-local QUIET_MAX = ({ julials = 90, r_language_server = 40 })[SERVER] or 20
+local QUIET_MAX = HELD(({ julials = 90, r_language_server = 40 })[SERVER] or 20)
 
 -- Julia: the notebook sits in a folder of the kernel's project (a private copy)
 local NBDIR = run .. "/nb"
@@ -413,7 +420,7 @@ local function open(name)
   local path = copy_fixture(name)
   vim.cmd("edit " .. vim.fn.fnameescape(path))
   local buf = vim.fn.bufnr(path)
-  vim.wait(15000, function() return NB.get(buf) ~= nil and vim.b[buf].jupynvim_filetype ~= nil end, 20)
+  vim.wait(HELD(15000), function() return NB.get(buf) ~= nil and vim.b[buf].jupynvim_filetype ~= nil end, 20)
   return buf
 end
 
@@ -485,7 +492,7 @@ info(("publishes=%d pulls=%s"):format(pubs[client.id] or 0, table.concat(pulls[c
 local BUFURI = vim.uri_from_bufnr(buf)
 
 local function request(method, params, timeout)
-  local r, err = client:request_sync(method, params, timeout or 30000, buf)
+  local r, err = client:request_sync(method, params, HELD(timeout or 30000), buf)
   if not r then return nil, "no answer: " .. tostring(err) end
   if r.err then return nil, "error: " .. oneline(r.err.message or vim.inspect(r.err), 120) end
   return r.result
@@ -583,7 +590,7 @@ local HELPER_DEF_REL = ({ julials = 1, r_language_server = 1 })[SERVER] or 1 -- 
 if SERVER == "julials" then
   local row, col = find_in_cell("c3", "norm")
   local t0, got = vim.uv.hrtime(), false
-  local index_wait = tonumber(vim.env.MATRIX_INDEX_WAIT) or 480
+  local index_wait = tonumber(vim.env.MATRIX_INDEX_WAIT) or HELD(480)
   while (vim.uv.hrtime() - t0) / 1e9 < index_wait do
     if flat_text(request("textDocument/hover", pos_params(row, col + 1), 15000)) ~= "" then got = true break end
     vim.wait(3000)
@@ -625,7 +632,7 @@ run_check("C2", function()
   -- the second notebook: no import anywhere
   local buf2 = open("no_import")
   local c2
-  vim.wait(30000, function() c2 = vim.lsp.get_clients({ bufnr = buf2, name = SERVER })[1]; return c2 ~= nil end, 50)
+  vim.wait(HELD(30000), function() c2 = vim.lsp.get_clients({ bufnr = buf2, name = SERVER })[1]; return c2 ~= nil end, 50)
   if not c2 then return "FAIL", first .. "; no_import.ipynb got no server" end
   do
     local t = {}
@@ -636,7 +643,7 @@ run_check("C2", function()
     end
     info("clients: " .. table.concat(t, " | ") .. " buf=" .. buf .. " buf2=" .. buf2)
   end
-  local ready2, d2 = wait_ready(buf2, c2, 40, QUIET, QUIET_MAX, true)
+  local ready2, d2 = wait_ready(buf2, c2, HELD(40), QUIET, QUIET_MAX, true)
   info("no_import.ipynb ready: " .. tostring(ready2) .. " " .. d2)
   if not ready2 then return "FAIL", first .. "; no_import.ipynb: " .. d2 end
   local hit
@@ -809,7 +816,7 @@ run_check("C9", function()
   if not ok_ready then return "FAIL", "no analysis to read: " .. ready_detail end
   local function quiet_after_edit()
     local n0 = pubs[client.id] or 0
-    vim.wait(15000, function() return (pubs[client.id] or 0) > n0 end, 100)
+    vim.wait(HELD(15000), function() return (pubs[client.id] or 0) > n0 end, 100)
     local last, t = pubs[client.id] or 0, vim.uv.hrtime()
     vim.wait(QUIET_MAX * 1000, function()
       local n = pubs[client.id] or 0

@@ -41,6 +41,17 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIX = os.path.abspath(os.path.join(HERE, "..", "..", "fixtures", "lsp", "notebooks"))
+# (no bytecode of it in the tree: -I does not read PYTHONDONTWRITEBYTECODE)
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(HERE, "..", "suite"))
+import machine_factor  # noqa: E402
+
+
+def held(s):
+    """The ceiling of a wait for a server (s) held at the run's machine factor (tests/lib/suite/machine_factor.py):
+    on the clamped 3 vCPU macOS VM of CI (x4.1), beside the matrix runs of lsp_servers_spec, basedpyright took 54 s
+    to its first diagnostics, past the 40 s a session waited for them, and pyright's first completion past 30 s."""
+    return machine_factor.limit(s)
 
 PY_SERVERS = ["pyright", "basedpyright", "pylsp", "ruff", "ty"]
 BIN = {
@@ -361,7 +372,7 @@ class Session:
                 "capabilities": {"textDocument": td,
                                  "notebookDocument": {"synchronization": {"dynamicRegistration": True}},
                                  "workspace": {"configuration": True, "diagnostics": {"refreshSupport": True}, "workspaceFolders": True,
-                                               "didChangeConfiguration": {"dynamicRegistration": True}}}}, 120)
+                                               "didChangeConfiguration": {"dynamicRegistration": True}}}}, held(120))
             caps = r["result"]["capabilities"]
             srv.notify("initialized", {})
             if self.name == "pylsp":
@@ -378,7 +389,7 @@ class Session:
                     self.check(cid, "n/a", "%s advertises no notebookDocumentSync" % self.name)
                 return
             self.open_all(srv)
-            srv.settle(QUIET, 40)
+            srv.settle(QUIET, held(40))
             self.collected = dict(srv.diags)
             # pull: one request per cell (notebook mode) or per document (text mode)
             if self.mode.endswith("pull"):
@@ -386,7 +397,7 @@ class Session:
                 for fx, nb in self.nbs.items():
                     targets = list(nb["cell_uris"].items()) if self.mode.startswith("nb") else [("doc", nb["uri"])]
                     for cid, u in targets:
-                        rr = srv.request("textDocument/diagnostic", {"textDocument": {"uri": u}}, 30)
+                        rr = srv.request("textDocument/diagnostic", {"textDocument": {"uri": u}}, held(30))
                         if rr is None:
                             self.line("INFO", "pull %s %s: no answer" % (fx, cid))
                         elif "error" in rr:
@@ -447,7 +458,7 @@ class Session:
             self.check("C3", "n/a", "no hoverProvider")
         else:
             r, c = self.find(fx, "c3", "np", 1)
-            rr = srv.request("textDocument/hover", self.addr(fx, "c3", r, c), 30)
+            rr = srv.request("textDocument/hover", self.addr(fx, "c3", r, c), held(30))
             t = hover_text((rr or {}).get("result"))
             if "numpy" in t.lower():
                 self.check("C3", "ok", one(t, 90))
@@ -458,7 +469,7 @@ class Session:
             self.check("C4", "n/a", "no completionProvider")
         else:
             r, c = self.find(fx, "c8", "np.ar", 5)
-            rr = srv.request("textDocument/completion", self.addr(fx, "c8", r, c), 30)
+            rr = srv.request("textDocument/completion", self.addr(fx, "c8", r, c), held(30))
             labs = labels_of((rr or {}).get("result"))
             hit = any(l == "arange" or l.startswith("arange(") or l.startswith("arange ") for l in labs)
             self.check("C4", "ok" if hit else "FAIL", "%d items%s" % (len(labs), "" if hit else ", no arange: " + ",".join(labs[:5])))
@@ -467,7 +478,7 @@ class Session:
             self.check("C5", "n/a", "no definitionProvider")
         else:
             r, c = self.find(fx, "c3", "helper", 1)
-            rr = srv.request("textDocument/definition", self.addr(fx, "c3", r, c), 30)
+            rr = srv.request("textDocument/definition", self.addr(fx, "c3", r, c), held(30))
             ls = locs_of((rr or {}).get("result"))
             nb = self.nbs[fx]
             if not self.mode.startswith("nb"):
@@ -475,7 +486,7 @@ class Session:
             else:
                 want = (nb["cell_uris"]["c1"], 1)
             r2, c2 = self.find(fx, "c3", "np", 1)
-            rr2 = srv.request("textDocument/definition", self.addr(fx, "c3", r2, c2), 30)
+            rr2 = srv.request("textDocument/definition", self.addr(fx, "c3", r2, c2), held(30))
             l2 = locs_of((rr2 or {}).get("result"))
             if want in ls and l2:
                 self.check("C5", "ok", "helper -> c1 row 1; np -> %s" % os.path.basename(l2[0][0]))
@@ -493,7 +504,7 @@ class Session:
                 r, c = self.find(fx, "c3", sym, 1)
                 p = self.addr(fx, "c3", r, c)
                 p["context"] = {"includeDeclaration": True}
-                rr = srv.request("textDocument/references", p, 30)
+                rr = srv.request("textDocument/references", p, held(30))
                 ls = locs_of((rr or {}).get("result"))
                 if not self.mode.startswith("nb"):
                     c1 = nb["starts"]["c1"]

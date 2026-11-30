@@ -7,7 +7,10 @@
 #   2  a failing case: rc 1, its name and its last lines printed; a failing
 #      whole executable too
 #   3  a case that prints 0 passed: rc 1
-#   4  a hung case with JNV_WEB_CASE_CAP=1: rc 1, the process ended
+#   4  a hung case with JNV_WEB_CASE_CAP=1: rc 1, the process ended; 4b the
+#      cap held at the machine factor (JNV_MACHINE_FACTOR=3: a 2 s case
+#      under JNV_WEB_CASE_CAP=1 passes, the cap line says 3 s; 180 s by
+#      default); 4c a cap that is not a number fails before any case
 #   5  JNV_WEB_LANES=3: at most 3 cases of an engine at once, and more than
 #      one at some moment; chrome::e29 overlaps no other chrome case; 5c
 #      webkitgtk's cases one at a time, while chrome's still overlap
@@ -31,6 +34,8 @@ if [ ! -f "$S" ]; then
 fi
 # what a run of the real suite was given must not reach the stubs
 unset JNV_SPEC_LOGS JNV_WEB_ENGINES JNV_WEB_LANES JNV_WEB_CASE_CAP JUPYNVIM_CHROME JNV_SUITE_COPIES
+# and every cap is as written (case 4b sets its own factor)
+export JNV_MACHINE_FACTOR=1.00 JNV_MACHINE_INFO="1.00 (web_engines_spec.sh)"
 
 D="$(mktemp -d "$TMPDIR/web-engines-spec.XXXXXX")" || { echo "FAIL mktemp"; exit 1; }
 export JNV_WEB_TEST_BINS="$D/bins"
@@ -70,6 +75,7 @@ if listed "$name" hang; then
   exec sleep 30
 fi
 sleep "${STUB_SLEEP:-0}"
+! listed "$name" slow || sleep 2
 rec end
 if listed "$name" fail; then
   echo "first line of $name"
@@ -124,7 +130,7 @@ E29=chrome::e29_two_views
 } > "$STUB_DIR/engines.ignored"
 
 # reset: no behaviour set, nothing recorded
-reset() { rm -f "$STUB_DIR/rec" "$STUB_DIR/fail" "$STUB_DIR/zero" "$STUB_DIR/hang" "$STUB_DIR/hang.pid"; : > "$STUB_DIR/rec"; }
+reset() { rm -f "$STUB_DIR/rec" "$STUB_DIR/fail" "$STUB_DIR/zero" "$STUB_DIR/hang" "$STUB_DIR/hang.pid" "$STUB_DIR/slow"; : > "$STUB_DIR/rec"; }
 run() { out="$("$BASH" "$S" "$@" 2>&1)"; rc=$?; last="$(printf '%s\n' "$out" | tail -n 1)"; }
 ran() { awk -v n="$1" '$2 == "start" && $4 == n' "$STUB_DIR/rec" | wc -l | tr -d ' '; }
 
@@ -210,6 +216,23 @@ took=$((SECONDS - t0))
 [ "$took" -lt 20 ]; chk "4 the cap ended it ($took s)" $?
 hung="$(cat "$STUB_DIR/hang.pid" 2>/dev/null)"
 [ -n "$hung" ] && ! kill -0 "$hung" 2>/dev/null; chk "4 its process is gone" $?
+
+echo "-- 4b the cap held at the machine factor"
+reset
+echo chrome::e13_d > "$STUB_DIR/slow"
+JNV_MACHINE_FACTOR=3 JNV_WEB_LANES=2 JNV_WEB_CASE_CAP=1 run --cases
+[ "$rc" = 0 ]; chk "4b a 2 s case under a 1 s cap at x3 passes ($rc): $last" $?
+printf '%s\n' "$out" | grep -qxF "case cap: 1 s (x3.00 for this machine): 3 s"; chk "4b the cap line says 3 s" $?
+[ "$(awk '$2 == "end" && $4 == "chrome::e13_d"' "$STUB_DIR/rec" | wc -l | tr -d ' ')" = 1 ]; chk "4b the slow case ran to its end" $?
+reset
+JNV_WEB_LANES=2 run --cases
+printf '%s\n' "$out" | grep -qxF "case cap: 180 s: 180 s"; chk "4b 180 s by default, at x1" $?
+
+echo "-- 4c a cap that is not a number"
+reset
+JNV_WEB_LANES=2 JNV_WEB_CASE_CAP=3m run --cases
+[ "$rc" = 1 ] && [ "$last" = "FAIL JNV_WEB_CASE_CAP is 3m, not a number of seconds" ] && [ "$(ran fake::e01_a)" = 0 ]
+chk "4c rc 1, said, nothing ran ($rc): $last" $?
 
 echo "-- 5 lanes"
 reset

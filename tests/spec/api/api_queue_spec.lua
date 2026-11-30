@@ -25,6 +25,9 @@
 -- G7 a silent run among others is gated too
 -- G8 a run whose reply comes after its idle status: the next is written once
 --    the reply is in
+-- F  the queue kernel's own count, driven with no backend: a run written right
+--    behind a kernel_info_request (no run) is no overlap, one written while a
+--    run is busy is one
 -- N1 a notebook's queued cells (run all): no overlap
 -- N2 a cell and an API run on the notebook's kernel in one tick: no overlap
 -- N3 the setup run a notebook sends after its kernel starts and the first
@@ -325,6 +328,21 @@ end
 local function percentile(sorted, p)
   return sorted[math.max(1, math.ceil(#sorted * p))]
 end
+
+-- ── F ───────────────────────────────────────────────────────────────────
+-- What the overlaps of every check below are: the fixture driven over ZMQ by tests/lib/api/queue_drive.py. The
+-- backend writes a kernel_info_request at once (the probe that tells it a kernel is up, the one it sends a kernel
+-- that seems to have stopped reading), so a run can reach the kernel right behind one with no run going: N3's setup
+-- run does, after the probe, and a fixture that drained the socket after such a request counted it as an overlap.
+section("F the queue kernel counts as an overlap only a run that reached it while a run was going", function()
+  local dir = tmp .. "/drive"
+  vim.fn.mkdir(dir, "p")
+  local r = vim.system({ KPY, REPO .. "/tests/lib/api/queue_drive.py", REPO .. "/tests/fixtures/kernels/queuekernel.py", dir },
+    { text = true }):wait(90000)
+  local out = (r.stdout or "") .. (r.stderr or "")
+  chk("F a run written right behind a kernel_info_request is no overlap (kinfo 0)", out:find("kinfo 0\n", 1, true) ~= nil, out)
+  chk("F a run written while another one is busy is one (busy 1)", out:find("busy 1\n", 1, true) ~= nil, out)
+end)
 
 -- ── G1 ──────────────────────────────────────────────────────────────────
 section("G1 five runs issued in one tick reach the kernel one at a time", function()

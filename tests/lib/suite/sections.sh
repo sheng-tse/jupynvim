@@ -139,7 +139,10 @@
 # tree (by pid), sends all of it TERM and lets it go on (CONT), waits 3 s
 # (a wall-clock deadline, 3 to 4 s) for all of it to end, sends KILL to what
 # is left of that tree except the runs' shells, and waits 30 s more (the same
-# deadline) for those shells, which clean up their runs. A run whose shell has
+# deadline; 30 s held at the run's machine factor, JNV_MACHINE_FACTOR of
+# tests/lib/suite/machine_factor.sh, as a slow machine stretches the exit of
+# every run: 40 s on a 3 vCPU CI VM at x4.1) for those shells, which clean up
+# their runs. A run whose shell has
 # begun its own exit (it wrote its exit mark first, JNV_EXIT_MARK in
 # tests/lib/suite/test_env.sh) is not stopped: its hooks and cleanup run to their
 # end, and it is waited for with the other shells (also a run whose pid this
@@ -173,7 +176,7 @@
 # started processes since the snapshot, often in sessions of their own;
 # killed alone it would leave them, out of reach of the late sweep (their
 # parent is gone) and of the cleanup of the run (they name nothing of the
-# run). Once the runs have ended, or after 33 s when one has not, one last
+# run). Once the runs have ended, or after that wait when one has not, one last
 # listing (_jnv_sec_tail) finds what a process that ended on its TERM left
 # behind: its TERM handler can have started a process in its group, which has
 # no parent in the run once the process is gone. The stop records each
@@ -228,6 +231,7 @@ _JJ_N=0          # runs (a split section has one per block)
 _JS_PRINTED=()   # by section: 1 once its output is being printed
 _JS_DIR=""       # where the runs' output and leftover records go
 _JS_LEFT=""      # what the stop's last wait found still running
+_JS_MF=30        # what _jnv_sec_mf_secs gave last (the stop's wait for the runs' shells, in s)
 _JS_SIG=""       # set by a signal that reaches the stop while it waits
 _JS_GRP=""       # "pid pgid" lines: what the stop froze or killed
 _JS_SNAP=""      # "pid start" lines: what the stop froze (its snapshot)
@@ -1146,7 +1150,8 @@ EOF
     fi
   fi
   if [ -z "$_JS_SIG" ]; then _jnv_sec_tr roots; fi
-  if [ -z "$_JS_SIG" ] && _jnv_sec_wait_roots "$roots" 30; then
+  _jnv_sec_mf_secs 30
+  if [ -z "$_JS_SIG" ] && _jnv_sec_wait_roots "$roots" "$_JS_MF"; then
     _jnv_sec_tail "$roots"
     _jnv_sec_tr end
     return 0
@@ -1156,7 +1161,7 @@ EOF
   if [ -n "$_JS_SIG" ]; then
     echo "run_all: another signal came, not waiting for the section runs any longer (each removes its run when it ends):$t" >&2
   else
-    echo "run_all: section runs still going after 33 s (each removes its run when it ends):$t" >&2
+    echo "run_all: section runs still going after $((_JS_MF + 3)) s (each removes its run when it ends):$t" >&2
   fi
   _jnv_sec_tail "$roots"
   _jnv_sec_tr end
@@ -1415,6 +1420,25 @@ EOF
   # is killed reads as "nothing is left running", which skips the KILL)
   _JS_LEFT="$(trap '' INT TERM HUP QUIT; _jnv_sec_running "$1")"
   [ -z "$_JS_LEFT" ]
+}
+
+# _jnv_sec_mf_secs N: N s held at the run's machine factor (JNV_MACHINE_FACTOR,
+# which tests/run_all.sh exports; at least 1, two decimals read, anything that
+# is not a number reads as 1), rounded to whole seconds as jnv_mf_scale rounds
+# them, in _JS_MF. Builtins only: the stop calls it, and it starts no program
+# that the stop does not announce.
+_jnv_sec_mf_secs() {
+  local f="${JNV_MACHINE_FACTOR:-1}" i d h
+  case "$f" in ''|*[!0-9.]*|.*|*.*.*) f=1 ;; esac
+  i="${f%%.*}"
+  d=""
+  case "$f" in *.*) d="${f#*.}" ;; esac
+  d="${d}00"
+  d="${d:0:2}"
+  [ "${#i}" -le 4 ] || i=9999
+  h=$((10#$i * 100 + 10#$d))
+  [ "$h" -ge 100 ] || h=100
+  _JS_MF=$((($1 * h + 50) / 100))
 }
 
 # _jnv_sec_wait_roots "PIDS" N: until none of PIDS runs, or N seconds are up

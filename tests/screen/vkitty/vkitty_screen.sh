@@ -58,8 +58,9 @@
 #                   delay, between the relay (the terminal) and itself: the processes are relay,
 #                   link, nvim, and the plot arrives whole through the link (the tiles check). The
 #                   stream of that real run passes the remote checks that hold for a local nvim
-#                   (the three questions, medium s, wrapped, no chunks, one upload per id, no
-#                   image byte while it scrolls)
+#                   (the three questions, together: the link cuts writes where its rate falls, so
+#                   not in one write; medium s, wrapped, no chunks, one upload per id, no image
+#                   byte while it scrolls)
 #   9  direct       a terminal that reads no shared memory and no file (--no-shm --no-file, as over
 #                   ssh): the plot goes up by the direct medium, chunked, and checks.py remote reads
 #                   the real stream (the questions, medium d, no graphics command between chunks,
@@ -469,12 +470,14 @@ case_8() {
   vk_grid linkc scrolled
   vk_quit linkc
   # the real stream (relay in a pane: hop tmux, so the editor's stream is wrapped): the three
-  # questions in one write, shared memory, one upload per id, nothing in the middle of a chunk, and
+  # questions together (--link: the link passes the editor's one write on in pieces of its own, so
+  # the recording's writes are the link's; the one write is checked where nothing cuts the stream,
+  # the dirc case below), shared memory, one upload per id, nothing in the middle of a chunk, and
   # no image byte while it scrolled
   local ids
   ids="$("$VKPY" -I -B "$VK/checks.py" stats "$WORK/rec_linkc" | sed -n 's/^image \([0-9][0-9]*\):.*/\1/p' | paste -sd, -)"
   [ -n "$ids" ] || fail_later "vkitty linkc: checks.py stats names no image"
-  "$VKPY" -I "$VK/checks.py" remote "$WORK/rec_linkc" --queries s,t,d --medium s --wrapped all \
+  "$VKPY" -I "$VK/checks.py" remote "$WORK/rec_linkc" --queries s,t,d --link --medium s --wrapped all \
     --no-gfx-between-chunks --uploaded-ids "$ids" --order-first "$ids" --resolve scrolled \
     || fail_later "vkitty linkc: the remote checks fail on the real stream through the link"
   "$VKPY" -I "$VK/checks.py" remote "$WORK/rec_linkc" --since open --until scrolled --image-bytes-max 0 \

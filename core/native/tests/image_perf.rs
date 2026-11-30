@@ -35,6 +35,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use jupynvim::image::{encode, isolate};
+
+// The two timed tests of this binary run one at a time: each measures wall clocks that the other's
+// forks, decodes and environment changes would disturb, and with both at once the decode child of
+// large_pictures_decode_within_their_budgets ends on a fatal signal (exit 121) in most runs on an
+// M3 Max, which HARDENING.md follows. Each holds this lock for its whole run.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use jupynvim::runtime::jobs::{run, JobCx};
 
 #[allow(dead_code)]
@@ -245,6 +251,7 @@ fn scatter_50k() -> Vec<u8> {
 
 #[test]
 fn image_budgets() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let k = machine_factor() * scale();
     let mut rows: Vec<Row> = Vec::new();
     let mut fails: Vec<String> = Vec::new();
@@ -657,6 +664,7 @@ fn photo_row(y: u32, w: u32, h: u32, s: &mut u64) -> Vec<u8> {
 #[test]
 fn large_pictures_decode_within_their_budgets() {
     use std::io::Write;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let k = machine_factor() * scale();
     // a PNG of 11520 x 8700 (100.2 million pixels) from the png crate's stream writer, noise and all
     let (w, h) = (11520u32, 8700u32);

@@ -10826,7 +10826,8 @@ def _perfclock_scaled():
             eq(pc.scaled(10.0), want, "scaled(10) at speed %r and machine factor 2" % sp)
         eq(pc.p50_verdict(_pc_value_samples(200, 3.0, 0, 0.0), 2.0).state, pc.PASS,
            "a median of 3 within a limit of 2 held at machine factor 2")
-        eq(pc.tries_verdict([(5.0, True)], 2.0).state, pc.FAIL, "a clean try of 5 beyond a limit of 2 held at 2")
+        eq(pc.tries_verdict([(5.0, True)], 2.0).state, pc.FAIL,
+           "a clean try of 5 beyond a limit of 2 held at 2")
         pc._factor = 1.0
         pc._speed = None
         first = pc.speed()

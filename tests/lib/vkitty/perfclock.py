@@ -48,7 +48,8 @@ Verdict = collections.namedtuple("Verdict", "state value basis share")
 
 
 def _load_machine_factor():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "suite", "machine_factor.py")
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "..", "suite", "machine_factor.py")
     spec = importlib.util.spec_from_file_location("jnv_machine_factor", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -338,9 +339,9 @@ def p50_verdict(samples, limit):
 
 
 def tries_verdict(tries, limit):
-    """Whole measurements, [(value, clean)], against an upper bound (held at the machine factor): any
-    try within the limit passes; else a clean try beyond it fails; else the host left nothing to
-    decide with."""
+    """Whole measurements, [(value, clean)], against an upper bound (held at the machine
+    factor): any try within the limit passes; else a clean try beyond it fails; else the host
+    left nothing to decide with."""
     limit = limit * machine_factor()
     within = [value for value, _clean in tries if value <= limit]
     if within:

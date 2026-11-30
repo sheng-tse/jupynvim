@@ -126,6 +126,10 @@ remote   what the editor sent its terminal, for the remote matrix (local, tmux, 
                                XTVERSION request among them. Deletes before the first question
                                (the editor clears the terminal's images when it starts) are
                                allowed. none: there is no graphics command at all.
+           --link              with --queries: the stream came through a link that passes it on in
+                               pieces of its own (tests/lib/stream/tty_relay.py --out-rate, ssh,
+                               mosh), so the recording's writes are the link's: the questions are
+                               to be together, with nothing among them, not in one write.
            --medium M          every transmission (a=t, a=T, a=f) uses the medium s, t or d, and
                                there is one; none: there is none.
            --no-graphics-after-queries
@@ -1130,10 +1134,13 @@ def _after_deletes(gfx):
     return gfx[start:]
 
 
-def _remote_queries(want, rec, items, gfx):
+def _remote_queries(want, rec, items, gfx, link=False):
     """The first graphics commands (after the deletes the editor starts with) are the questions of
     `want` (media in order), in one write, with nothing but an XTVERSION request among them; an
-    empty `want` says there is no graphics command at all. Returns (failures, notes)."""
+    empty `want` says there is no graphics command at all. With `link` the stream came through a
+    link that passes it on in pieces of its own (tests/lib/stream/tty_relay.py --out-rate, ssh,
+    mosh): the recording's writes are the link's, so the questions are asked to be together, not in
+    one write. Returns (failures, notes)."""
     if not want:
         if gfx:
             return ["queries: no graphics command expected, the stream has %d (the first is %s)"
@@ -1157,7 +1164,7 @@ def _remote_queries(want, rec, items, gfx):
     writes = [(ev["off"], ev["off"] + ev["n"]) for ev in rec.events
               if ev.get("e") == "data" and ev.get("ch") == "tui"]
     owner = next((w for w in writes if w[0] <= start < w[1]), None)
-    if owner is None or end > owner[1]:
+    if not link and (owner is None or end > owner[1]):
         bad.append("queries: the questions are not in one write (bytes %d to %d, and the write "
                    "ends at %s)" % (start, end, "nothing" if owner is None else owner[1]))
     names = {"gfx": "a graphics command", "dsr": "a status request", "other": "other bytes"}
@@ -1166,7 +1173,8 @@ def _remote_queries(want, rec, items, gfx):
     if among:
         bad.append("queries: %s among the questions, where only an XTVERSION request may be"
                    % " and ".join(sorted({names[i.kind] for i in among})))
-    return bad, ([] if bad else ["queries: t=%s in order, in one write" % ",".join(want)])
+    return bad, ([] if bad else ["queries: t=%s in order, %s" % (
+        ",".join(want), "together (the writes are the link's)" if link else "in one write")])
 
 
 def _remote_after_queries(want, gfx, since):
@@ -1377,6 +1385,8 @@ def _remote_args(args):
         raise UsageError("--segment-max bounds the segments --pace-after-each reports")
     if args.stream is not None and args.wrapped is None:
         raise UsageError("--stream names the pane stream that --wrapped looks at")
+    if args.link and args.queries is None:
+        raise UsageError("--link is an option of --queries (whose writes are then a link's)")
 
 
 def cmd_remote(args):
@@ -1397,7 +1407,7 @@ def cmd_remote(args):
              or "none", sum(1 for i in sel if i.kind == "dsr"), since, until))
     results = []
     if args.queries is not None:
-        results.append(_remote_queries(args.queries, rec, items, gfx))
+        results.append(_remote_queries(args.queries, rec, items, gfx, args.link))
     if args.no_graphics_after_queries:
         results.append(_remote_after_queries(args.queries, gfx, since))
     if args.medium is not None:
@@ -1520,6 +1530,9 @@ def _parser():
     p.add_argument("--queries", default=None,
                    help="s,t,d (or none): the first graphics commands are these questions")
     p.add_argument("--medium", choices=("s", "t", "d", "none"), default=None)
+    p.add_argument("--link", action="store_true",
+                   help="the stream came through a link that cuts it: "
+                        "--queries asks for no one write")
     p.add_argument("--no-graphics-after-queries", action="store_true")
     p.add_argument("--resolve", default=None, metavar="MARK")
     p.add_argument("--image-bytes-max", type=int, default=None)
