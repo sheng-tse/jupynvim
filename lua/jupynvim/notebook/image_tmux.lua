@@ -265,7 +265,10 @@ function M.refresh(why)
   Q.last = M._now()
   Q.runs = Q.runs + 1
   Q.why = why
-  if not spawn(state_args(), done) then return end
+  -- (stop() waits for the process, but its answer is handled on the main loop: when a start came in between, the
+  -- answer is an earlier start's and does nothing, or it would apply that tmux's state and end the new run's)
+  local gen = Q.gen
+  if not spawn(state_args(), function(r) if Q.gen == gen then done(r) end end) then return end
 end
 
 -- Has tmux answered once (or can it not be asked)? Until then the pane's visibility, the option and the clients'

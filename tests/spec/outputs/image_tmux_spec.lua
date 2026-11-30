@@ -478,6 +478,16 @@ do
   local dir = new_state()
   local img = stub_image()
   T._img = img
+  -- when each query starts, as the editor starts it: the times the scripted tmux writes are when its Python process got
+  -- that far, a start that a busy machine delays by tens of milliseconds more for one query than for the next
+  local started_at = {}
+  local real_system = vim.system
+  vim.system = function(cmd, ...)
+    if type(cmd) == "table" and cmd[4] == fake and cmd[6] == "display-message" then
+      started_at[#started_at + 1] = vim.uv.hrtime() / 1e9
+    end
+    return real_system(cmd, ...)
+  end
   T.start()
   wait(function() return T.ready() end)
   chk("hooks installed (7)", installed())
@@ -504,15 +514,23 @@ do
   local t0 = vim.uv.now()
   while vim.uv.now() - t0 < 1700 do T.refresh("steady"); vim.wait(7, function() return false end, 7) end
   vim.wait(500, function() return false end, 10)
-  local ts = {}
-  for _, c in ipairs(calls(dir)) do if c.args[1] == "display-message" then ts[#ts + 1] = c.t end end
-  local worst = 0
-  for i = 1, #ts do
-    local n = 0
-    for j = i, #ts do if ts[j] - ts[i] < 1.0 then n = n + 1 end end
-    worst = math.max(worst, n)
+  vim.system = real_system
+  local function busiest(ts)
+    local worst = 0
+    for i = 1, #ts do
+      local n = 0
+      for j = i, #ts do if ts[j] - ts[i] < 1.0 then n = n + 1 end end
+      worst = math.max(worst, n)
+    end
+    return worst
   end
-  chk("C4 no second holds more than five queries", worst <= 5, ("%d in the busiest second of %d queries"):format(worst, #ts))
+  local logged = {}
+  for _, c in ipairs(calls(dir)) do if c.args[1] == "display-message" then logged[#logged + 1] = c.t end end
+  local worst = busiest(started_at)
+  io.write(("  C4 the busiest second: %d queries started, %d logged by the scripted tmux\n"):format(worst, busiest(logged)))
+  chk("C4 no second holds more than five queries (started by the editor)", worst <= 5 and #started_at == #logged,
+    ("%d in the busiest second of %d queries started (%d logged by the scripted tmux, %d in its busiest second)")
+      :format(worst, #started_at, #logged, busiest(logged)))
   chk("C5 and it keeps up: at least three a second", (queries(dir) - q0) >= 4, tostring(queries(dir) - q0))
   T.remove_hooks()
   T.stop()
@@ -623,6 +641,25 @@ do
   vim.wait(900, function() return false end, 10)
   chk("T19 an entry again (poke): the poll runs again", queries(dir) - q0 >= 2, tostring(queries(dir) - q0))
   T.POLL_MS = saved
+  T.remove_hooks()
+  T.stop()
+end
+do
+  -- an answer to a query asked before a stop is not the next start's: stop() waits for the process, but its answer is
+  -- handled on the main loop, after the next start (the poll of the block above was often in flight at its stop on a
+  -- slow runner, and T20 below was told that block's name)
+  local dir = started()
+  wait(function() return T.state.known end)
+  chk("hooks installed (9)", installed())
+  settle()
+  change(function(st) st.delay = 0.3; st.clients[1].client_termtype = "kitty 0.42" end, dir)
+  T.refresh("late")
+  T.stop()
+  local _, img2 = started(nil, function(st) st.clients[1].client_termtype = "" end)
+  wait(function() return T.state.known end)
+  chk("hooks installed (10)", installed())
+  settle()
+  chk("T32 an answer asked for before a stop tells the next start nothing", #img2.names == 0, vim.inspect(img2.names))
   T.remove_hooks()
   T.stop()
 end
