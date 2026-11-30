@@ -261,9 +261,14 @@ local function send_run(k, run)
 end
 
 -- Sends the next waiting run, when none is on its way and the kernel is up.
--- A kernel that is restarting takes its runs when it is up.
+-- A kernel that is restarting takes its runs when it is up. A notebook's is
+-- restarting from the moment the notebook asked (state_of: its restart key,
+-- :JupynvimRestart, a named start), before any note says so: a run that
+-- waited behind an answer that came after that is the old kernel's and ends
+-- with the restart (the new kernel's `started` note, or the failure), where it
+-- went to a backend with no kernel for it and ended "kernel not started".
 pump = function(k)
-  while not k._inflight and k._state ~= "starting" and k._state ~= "dead" do
+  while not k._inflight and k._state ~= "starting" and k._state ~= "dead" and state_of(k) ~= "starting" do
     local run = k._queue[k._qhead]
     if run == nil then return end
     k._queue[k._qhead] = nil

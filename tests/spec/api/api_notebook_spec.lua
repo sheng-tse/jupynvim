@@ -960,6 +960,78 @@ section("F5 a restart that really fails reaches the handle once: exit failed, th
   vim.fn.delete(spec_dir, "rf")
 end)
 
+section("F5b a run queued behind one whose answer comes after :JupynvimRestart is the old kernel's: it ends with the restart", function()
+  if not api then chk("F5b the API is there", false); return end
+  -- The runs of a handle go out one at a time, the next once the backend answered the one before. An answer that
+  -- came after the notebook began a restart of its own (a slow machine: the round 4 ubuntu run) sent the run
+  -- behind it to the backend while the restart went on, and that run ended with the backend's "kernel not started"
+  -- in place of the restart's reason. Here the answer of the running cell's request is held until the restart is
+  -- over on the backend, and what is sent meanwhile is answered before the restart's own answer is let through.
+  local spec_dir = SPECS .. "/jnvnb-gone-b"
+  vim.fn.mkdir(spec_dir, "p")
+  write(spec_dir .. "/kernel.json", vim.json.encode({
+    argv = { KPY, "-m", "ipykernel_launcher", "-f", "{connection_file}" }, display_name = "Gone soon b", language = "python",
+  }))
+  local path = tmp .. "/nb/f5b.ipynb"
+  write_nb(path, { kernelspec = "jnvnb-gone-b", language = "no-such-language-f5b" })
+  local buf = open_nb(path)
+  local r = start({ notebook = buf })
+  local k = r.k
+  chk("F5b the handle of a notebook of that kernelspec", k ~= nil and k.name == "jnvnb-gone-b", vim.inspect({ r.err, k and k.name }))
+  if not k then return end
+  idle(k)
+  local cl = k._client
+  local held, behind = nil, { sent = false, answered = false }
+  -- (through the client's own call, which the recorders above replaced on it)
+  local own = cl.call
+  cl.call = function(self, method, params, cb)
+    if method == "execute_code" and type(params) == "table" and params.code:find("time.sleep(30)", 1, true) and not held then
+      return own(self, method, params, function(...)
+        local a = vim.F.pack_len(...)
+        held = function() cb(vim.F.unpack_len(a)) end
+      end)
+    end
+    if method == "execute_code" and type(params) == "table" and params.code == "print('behind')" then
+      behind.sent = true
+      return own(self, method, params, function(...)
+        behind.answered = true
+        return cb(...)
+      end)
+    end
+    if method == "restart_kernel" then
+      return own(self, method, params, function(...)
+        -- the restart is over on the backend: the running cell's answer comes now
+        vim.wait(10000, function() return held ~= nil end, 5)
+        if held then held() end
+        if behind.sent then vim.wait(10000, function() return behind.answered end, 5) end
+        return cb(...)
+      end)
+    end
+    return own(self, method, params, cb)
+  end
+  local ok, err = pcall(function()
+    local exits = events(k, "exit")
+    local pend = sleeper(k)
+    local queued = exec(k, "print('behind')", { nowait = true })
+    vim.fn.delete(spec_dir, "rf")
+    focus(buf)
+    vim.cmd("JupynvimRestart")
+    wait(function() return #exits >= 1 end, 30000)
+    wait(function() return queued.done > 0 end, 5000)
+    vim.wait(150)
+    chk("F5b the running cell's answer came after the restart was asked for (precondition)", held ~= nil)
+    chk("F5b the pending run ended with the reason, once", pend.done == 1 and tostring(pend.err):find("no kernelspec found", 1, true) ~= nil, vim.inspect({ pend.done, pend.err }))
+    chk("F5b the run queued behind it ended with the reason too, never sent", queued.done == 1
+      and tostring(queued.err):find("no kernelspec found", 1, true) ~= nil and not behind.sent,
+      vim.inspect({ queued.done, queued.err, sent = behind.sent }))
+    chk("F5b one exit event: failed", #exits == 1 and exits[1][1] == "failed", vim.inspect(exits))
+  end)
+  cl.call = own
+  chk("F5b the round ran", ok, tostring(err))
+  vim.cmd("bwipeout! " .. buf)
+  vim.fn.delete(spec_dir, "rf")
+end)
+
 section("F6 :e! gives the notebook a new session and kernel: the pending run ends, one restart event", function()
   if not FK then chk("F6 a handle is there", false); return end
   local nb0 = NB.get(FBUF)
