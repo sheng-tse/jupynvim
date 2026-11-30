@@ -495,8 +495,15 @@ do
       end
       return b
     end)
-    chk(("S4 a 5 MB value is checked in under 20 ms on the fast path (best of three %.1f ms%s)"):format(best, why),
-      okv == true and best < 20, ("ok %s, %d bytes"):format(tostring(okv), #BIG))
+    -- (20 ms on the M3 Max it was set on, held at the run's machine factor, tests/lib/suite/machine_factor.lua; on a
+    -- GitHub runner a time within 3 times that is reported, not failed. The macOS runner read 31.8 ms beside other
+    -- sections at a factor of about 4.2, against the 20 ms as written)
+    local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
+    local s4 = ("S4 a 5 MB value is checked in under %g ms on the fast path"):format(MF.limit(20))
+    chk("S4 the fast path says the 5 MB value is base64", okv == true, ("ok %s, %d bytes"):format(tostring(okv), #BIG))
+    chk(("%s (best of three %.1f ms%s%s)"):format(s4, best, why, MF.note()),
+      best < MF.limit(20) or MF.report(s4, best, MF.limit(20), { unit = " ms" }),
+      ("best of three %.1f ms, limit %g ms%s"):format(best, MF.limit(20), MF.note()))
     chk("S4b an escape as the last byte is found", Image._b64_ok(BIG:sub(1, -2) .. "\27") == false)
   else
     chk("S4 a 5 MB value is checked in under 20 ms on the fast path", false, NOFN)

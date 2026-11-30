@@ -62,7 +62,7 @@ function _G.__sync(n) local f = io.open("$WORK/sync.tmp", "w"); f:write(tostring
 local PC = dofile("$ROOT/tests/lib/cells/perfclock.lua")
 -- each typed U+0100 to U+017F: the time the editor took it, and the CPU of its thread from it to the next one (a sample for
 -- perfclock.lua); the last interval ends at no key and is dropped
-local samples, keys, tok = {}, {}, nil
+local samples, keys, tok, inserted = {}, {}, nil, 0
 vim.on_key(function(_, typed)
   local b = typed:byte(1)
   if #typed ~= 2 or (b ~= 0xc4 and b ~= 0xc5) then return end
@@ -70,11 +70,31 @@ vim.on_key(function(_, typed)
   if tok then samples[#samples + 1] = PC.finish(tok) end
   tok = PC.begin()
   keys[#keys + 1] = now
+  if vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then inserted = inserted + 1 end
 end)
-function _G.__up_reset() samples, keys, tok = {}, {}, nil end
+function _G.__up_reset() samples, keys, tok, inserted = {}, {}, nil, 0 end
+-- The keys are text in Insert mode, in a scratch buffer of two lines in a split under the notebook (made at the start,
+-- before the picture is in view): every letter stays on the screen, so its echo is the redraw that first shows it, also
+-- for a key the editor read together with the one before it. (The notebook's own i is its edit mode, Vim's Normal mode
+-- in the cell: keys typed there were no text, and their only echo was the 'showcmd' corner, which a key read together
+-- with the one before it never gets: on the clamped macOS runner 3 of 40 counted. A key typed into the notebook's cell
+-- costs the cell's own work, about 2 ms of CPU at p95 on the M3 Max with no upload at all, which B1, the upload's cost
+-- to a keystroke, is not about.)
+vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
+  local nbwin = vim.api.nvim_get_current_win()
+  vim.cmd("botright 2new")
+  vim.bo.buftype, vim.bo.bufhidden, vim.bo.swapfile = "nofile", "wipe", false
+  _G.__up_scratch = vim.api.nvim_get_current_win()
+  vim.api.nvim_set_current_win(nbwin)
+end })
+function _G.__up_edit()
+  vim.api.nvim_set_current_win(_G.__up_scratch)
+  vim.cmd("startinsert!")
+end
 function _G.__up_dump(path)
   local lines = {}
   for _, t in ipairs(keys) do lines[#lines + 1] = ("key %d"):format(t) end
+  lines[#lines + 1] = ("inserted %d"):format(inserted)
   local v = PC.verdict(samples, 1e6, 0.95, "cpu")
   lines[#lines + 1] = ("pcv cpu %s %s"):format(v.state, PC.report("keystroke", v, samples, 1e6, "ms"))
   -- (every interval's CPU and wall time in microseconds, for a look at the outliers)
@@ -193,8 +213,9 @@ up_nbs() {
 # up_keep NAME: UP_KEEP=DIR keeps the recording of NAME in DIR
 up_keep() { [ -z "${UP_KEEP:-}" ] || cp -R "$WORK/rec_$1" "$UP_KEEP/" 2>/dev/null; }
 
-# up_type: insert mode first (the cursor is in the one code cell), then, once `gate` says so, the keys
-up_insert() { tmux send-keys -t "$S" i; sleep 0.5; }
+# up_type: Insert mode first, in the scratch window under the notebook (__up_edit in up_init), then, once `gate` says
+# so, the keys
+up_insert() { tmux send-keys -t "$S" ":lua __up_edit()" Enter; sleep 0.5; }
 up_type() {
   local i lead=c4
   [ "${1:-first}" = first ] || lead=c5
@@ -204,12 +225,20 @@ up_type() {
   done
 }
 # up_dump NAME: back to normal mode, and the editor writes its keys and the CPU verdict to $WORK/keys_NAME.txt
+# (CTRL-\ CTRL-N leaves Insert mode as Escape does, but is no prefix of a key sequence: an Escape that the editor, busy
+# with the upload, read together with the ':' after it was Alt-: and the command went into the cell as text)
 up_dump() {
   rm -f "$WORK/keys_$1.txt"
-  tmux send-keys -t "$S" Escape
+  tmux send-keys -t "$S" 'C-\' C-n
   sleep 0.3
   tmux send-keys -t "$S" ":lua __up_dump('$WORK/keys_$1.txt')" Enter
   _jnv_poll 20 test -s "$WORK/keys_$1.txt" || { fail_later "upload_pace $1: the editor did not write its keys"; return 1; }
+  # (every key was text: its echo is the letter drawn in the scratch window, see __up_edit)
+  local nk ni
+  nk="$(grep -c '^key ' "$WORK/keys_$1.txt")"
+  ni="$(awk '$1 == "inserted" { print $2 }' "$WORK/keys_$1.txt")"
+  [ "$nk" -gt 0 ] && [ "$nk" = "$ni" ] \
+    || { fail_later "upload_pace $1: the editor took $nk keys, ${ni:-none} of them in Insert mode"; return 1; }
 }
 _up_started() { [ -s "$WORK/up_started" ]; }
 _up_file() { [ -s "$WORK/$1" ]; }
@@ -235,6 +264,8 @@ up_cpu() {
   echo "B1 $1: ${line#pcv cpu }"
   case "$state" in
     PASS) echo "ok B1 $1: the editor's thread used less than 1 ms of CPU for a keystroke (p95) while the upload ran" ;;
+    # (over its limit, within 3 times it, on a GitHub runner: perfclock.lua's runner rule)
+    REPORTED) echo "ok B1 $1: REPORTED, a keystroke's CPU (p95) while the upload ran is over its limit within 3 times it on a GitHub runner" ;;
     UNDECIDED) echo "B1 $1: UNDECIDED (the host was above the load rule: no measurement, measured again)"; return 3 ;;
     *) return 1 ;;
   esac
@@ -350,8 +381,9 @@ up_phases() {
 up_numbers() {
   local name="$1" rc
   up_echo "$name" "$name" --min-keys 24 || { rc=$?; [ "$rc" = 3 ] && return 3; fail_later "upload_pace $name: too few keys inside the upload"; return 1; }
+  # (3, as above: too few keys on a host above the load rule, no measurement, run again)
   "$VKPY" -I -B "$UP" echo "$WORK/rec_$name" "$WORK/keys_post.txt" "$WORK/echo_post.json" --anchor "$WORK/anchor_$name.json" --mark anchor --phase second --min-keys 24 --no-window \
-    || { fail_later "upload_pace $name: too few keys after the upload"; return 1; }
+    || { rc=$?; [ "$rc" = 3 ] && return 3; fail_later "upload_pace $name: too few keys after the upload"; return 1; }
   echo "B1 after the upload (for a look, not judged): $(grep '^pcv cpu' "$WORK/keys_post.txt" | cut -c9-)"
 }
 

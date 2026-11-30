@@ -2339,7 +2339,7 @@ case("G31 the backend dies while the read waits", function()
   cl.call_sync = function(self, method, ...)
     if method ~= "open" then return real(self, method, ...) end
     cl.call_sync, cl.call_blocking = real, real_blocking
-    vim.uv.kill(cl.pid, "sigstop")
+    H.sigstop(cl.pid)
     vim.defer_fn(function() struck = strike() end, 100)
     local e, res = real(self, method, ...)
     read_lines = table.concat(buf_lines(o), "")
@@ -2348,7 +2348,7 @@ case("G31 the backend dies while the read waits", function()
   cl.call_blocking = function(self, method, ...)
     if method ~= "open" then return real_blocking(self, method, ...) end
     cl.call_sync, cl.call_blocking = real, real_blocking
-    vim.uv.kill(cl.pid, "sigstop")
+    H.sigstop(cl.pid, nil, { no_loop = true })
     struck = strike()
     -- (the third value says no answer came: the backend said nothing of the file)
     local e, res, answered = real_blocking(self, method, ...)
@@ -7988,7 +7988,7 @@ case("G49e a remote file's write in flight at the exit is said fitted", function
         return cl.heard == true and cl.info ~= nil and tonumber(cl.info.pid) ~= nil
       end), "no answer")
       local core = tonumber(cl.info.pid)
-      vim.uv.kill(core, "sigstop")
+      need("G49e the local backend is stopped", H.sigstop(core), "still running after 5 s")
       local got
       cl:call("fs_stat", { path = dir }, function(e) got = e or "no error" end)
       vim.uv.kill(core, "sigkill")
@@ -8027,7 +8027,9 @@ case("G49e a remote file's write in flight at the exit is said fitted", function
         end), "no answer")
         local core = tonumber(cl.info.pid)
         vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "three " .. r.cols })
-        vim.uv.kill(core, "sigstop")
+        -- (stopped whole before the write: on Linux the thread a request wakes runs on until the kill's thread stops
+        -- the others, and on a loaded runner the write went through)
+        need(label .. ": the backend is stopped", H.sigstop(core), "still running after 5 s")
         vim.defer_fn(function() vim.uv.kill(core, "sigkill") end, 300)
         local n0, l0 = #notes, size_of(LUALOG)
         pcall(vim.cmd, how)

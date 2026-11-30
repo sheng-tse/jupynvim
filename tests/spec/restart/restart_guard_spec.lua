@@ -767,8 +767,9 @@ case("G5b a call in flight at a disconnect", function()
   local spawns = counter.n
   local c1 = J.clients.fake
   kernels_of({ kernels = H.kernel_pids(c1.pid) })
-  -- a stopped backend cannot answer, so the call stays in flight
-  vim.uv.kill(c1.pid, "sigstop")
+  -- a stopped backend cannot answer, so the call stays in flight (stopped whole first: on Linux the thread a request
+  -- wakes runs on until the kill's thread stops the others)
+  need("G5b the backend is stopped", H.sigstop(c1.pid), "still running after 5 s")
   local got
   c1:call("snapshot", { session_id = nb.session_id }, function(err) got = err or false end)
   chk("G5b the call is in flight", got == nil)

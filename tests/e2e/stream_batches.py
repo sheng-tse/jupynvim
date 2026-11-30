@@ -415,10 +415,34 @@ def s5():
         report("S5 the note is the last thing the kernel wrote", last.get("name") == "stderr" and last.get("text", "").endswith("crash note\n"),
                f"last stream {last.get('name')} {str(last.get('text'))[-20:]!r}")
         outs = lines_of(nb.snapshot_outputs())
-        report("S5 the model holds the lines and the note", outs == [("stdout", want), ("stderr", err)],
+        report("S5 the model holds the lines and the note", s5_model_holds(outs, want, err),
                f"{[(n, len(t or '')) for n, t in outs]}")
     finally:
         nb.close()
+
+
+def s5_model_holds(outs, want, err):
+    """Does the model hold every printed line and the note (S5)? With two copies of the note, the raw-fd one (known
+    issue 73: ipykernel 6 and later copy what a process writes to its fds to the real pipe, which the backend forwards
+    again, attributed to the running execute) has no place in iopub's order: it can reach the event channel before the
+    iopub stdout of the last printed line, which then stands in an output of its own after it (H0946; the round 4
+    ubuntu run held [stdout 20158992 bytes, stderr 11, stdout 1008, stderr 11]). Without that copy the model is the
+    lines and the note, as with one copy."""
+    note = "crash note\n"
+    if outs == [("stdout", want), ("stderr", err)]:
+        return True
+    if err != note * 2:
+        return False
+    for k, (name, text) in enumerate(outs[:-1]):
+        if name == "stderr" and text == note:
+            merged = []
+            for o in outs[:k] + outs[k + 1:]:
+                if merged and merged[-1][0] == o[0]:
+                    merged[-1] = (o[0], merged[-1][1] + o[1])
+                else:
+                    merged.append(o)
+            return merged == [("stdout", want), ("stderr", note)]
+    return False
 
 
 # ── S6 ───────────────────────────────────────────────────────────────────

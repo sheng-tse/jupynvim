@@ -876,6 +876,10 @@ stop_servers({ "ywin", "ycomp", "ynb" })
 local function deleted_case(tag, body)
   local L = "K deleted cell, " .. tag
   local p = ("%s/t23_del_%s.ipynb"):format(tmp, tag)
+  -- e2 runs until the case makes its gate file (at most 60 s): a cell queued behind it is still queued when the case
+  -- deletes it, on a machine of any speed (a 3 s sleep had ended, and the 1 s cell behind it too, before the delete
+  -- beside other sections on a loaded runner)
+  local gate = ("%s/t23_gate_%s"):format(tmp, tag)
   local function code(id, src)
     return { cell_type = "code", id = id, metadata = vim.empty_dict(), source = src, execution_count = vim.NIL, outputs = {} }
   end
@@ -883,7 +887,8 @@ local function deleted_case(tag, body)
   f:write(vim.json.encode({ nbformat = 4, nbformat_minor = 5,
     metadata = { kernelspec = { display_name = "python", language = "python", name = "python3" },
                  language_info = { name = "python" } },
-    cells = { code("e1", "import time\ntime.sleep(4)"), code("e2", "import time\ntime.sleep(3)"),
+    cells = { code("e1", "import time\ntime.sleep(4)"), code("e2", ('import os, time\nt0 = time.time()\nwhile not os.path.exists("%s") and time.time() - t0 < 60:\n'
+                .. "    time.sleep(0.02)"):format(gate)),
               code("e3", "import time\ntime.sleep(1)"), code("e4", "price = 3\nprint\npri") } }))
   f:close()
   local buf = open_nb(p)
@@ -898,6 +903,11 @@ local function deleted_case(tag, body)
       and #vim.lsp.get_clients({ bufnr = buf }) == 1, dump(vim.tbl_map(function(c) return c.name end,
         vim.lsp.get_clients({ bufnr = buf }))))
   local T = { L = L, buf = buf, nb = nb }
+  -- e2's run ends
+  function T.release()
+    local g = assert(io.open(gate, "w"))
+    g:close()
+  end
   function T.ids_now() return vim.tbl_map(function(c) return c.id end, nb.cells) end
   function T.key(keys)
     CM.enter_command(buf)
@@ -1031,7 +1041,7 @@ deleted_case("queued", function(T)
   local L, buf, nb = T.L, T.buf, T.nb
   local lab = L .. " [dd]"
   CM.enter_command(buf)
-  put(buf, "time.sleep(3)", 0)
+  put(buf, "t0 = time.time()", 0)
   J.run_cell(buf)
   chk(lab .. ": e2 runs (precondition)", vim.wait(10000, function() return busy_cell(nb, "e2") end, 20))
   put(buf, "time.sleep(1)", 0)
@@ -1045,6 +1055,7 @@ deleted_case("queued", function(T)
   local st3 = nb.cell_state["e3"]
   chk(lab .. ": e3 is deleted while it waits, its state left queued (precondition)", nb:get_cell("e3") == nil
       and st3 ~= nil and st3.exec_state == "queued" and (st3.pending or 0) > 0, dump(T.ids_now()) .. " " .. dump(st3))
+  T.release()
   chk(lab .. ": the runs ended (precondition)", backend_idle(nb))
   vim.wait(20000, function() return not busy_cell(nb, "e2") end, 50)
   T.joins(lab .. " [the runs ended]")

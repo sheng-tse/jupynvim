@@ -2724,7 +2724,7 @@ local function i3_cases()
       submit(o, "c1")
       chk(tag .. " the run is queued", H.wait(8000, function() return queued(o, "c1") end), select(2, state_of(o, "c1")))
       -- the backend stops answering: the kernel start written to it is never answered
-      vim.uv.kill(cl.pid, "sigstop")
+      H.sigstop(cl.pid)
       local whole = J._notice_text.kernel_timeout and J._notice_text.kernel_timeout:format(3)
         or "(there is no kernel_timeout text)"
       local blocked = H.wait(20000, function() return o.nb.notice ~= nil and o.nb.notice.kind == "blocked" end, 10)
@@ -2908,7 +2908,8 @@ case("J3 :w on a backend that does not answer", function()
   local wok, werr, ms
   -- SIGCONT goes out whatever happens in between
   local pok, perr = pcall(function()
-    vim.uv.kill(pid, "sigstop")
+    -- (stopped whole before the write: on Linux the thread a request wakes runs on until the kill's thread stops it)
+    if not H.sigstop(pid) then error("the backend was not stopped within 5 s") end
     local t0 = vim.uv.hrtime()
     wok, werr = pcall(vim.cmd, "write")
     ms = ms_since(t0)

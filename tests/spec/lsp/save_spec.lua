@@ -4676,7 +4676,9 @@ for _, mode in ipairs(MODES17) do
       end)
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
       H.J.run_cell(buf)
-      vim.wait(400)
+      -- (until the kernel runs it: a fixed 400 ms left it queued on the macOS runner, whose timers and CPUs are slow;
+      -- its 30 lines take 1.5 s from there, so they print while the hook waits)
+      H.wait(function() return nb.cell_state["c1"] ~= nil and nb.cell_state["c1"].exec_state == "busy" end, 30000)
       H.set("state_at_save", nb.cell_state["c1"] and nb.cell_state["c1"].exec_state)
       save19(H, buf)
       -- the run ends

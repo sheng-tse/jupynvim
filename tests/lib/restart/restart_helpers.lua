@@ -384,6 +384,45 @@ local function same_process(k)
   return now ~= "" and now == k.lstart
 end
 
+-- The state letter of one line of /proc/<pid>/task/<tid>/stat ("tid (comm) S ..."; a comm can hold ") X" itself, so
+-- the letter after the last ") " is the state), or nil.
+function H.proc_state(line)
+  return type(line) == "string" and line:match("^.*%) (%a) ") or nil
+end
+
+-- Is every thread of process pid stopped? On Linux each /proc/<pid>/task/<tid>/stat in state T (stopped) or t (traced);
+-- elsewhere ps's state of the process, which macOS gives as T once a SIGSTOP suspended the task, all of it at once.
+function H.stopped(pid)
+  local tasks = vim.fn.glob("/proc/" .. pid .. "/task/*/stat", true, true)
+  if #tasks > 0 then
+    for _, f in ipairs(tasks) do
+      local st = H.proc_state(H.read(f))
+      -- (a thread that ended between the listing and the read has no file)
+      if st ~= nil and st ~= "T" and st ~= "t" then return false end
+    end
+    return true
+  end
+  return (vim.fn.system({ "ps", "-o", "stat=", "-p", tostring(pid) })):match("^%s*T") ~= nil
+end
+
+-- SIGSTOP to pid, then a wait of up to ms (5000) until every thread of it is stopped; true when they are. A request
+-- written to a backend right after the kill can still be answered on Linux: the kill wakes one thread, which stops the
+-- others when it next runs, and until then the thread the request wakes runs on. In a Linux container 6 of 200
+-- requests written right after a SIGSTOP were answered, 89 of 200 with the CPUs loaded (none on macOS, which suspends
+-- the whole task in the kill); on a loaded ubuntu runner restart_spec J3's replace_cells and restart_guard2_spec G49e's
+-- fs_write were answered so.
+-- With opts.no_loop the wait runs no event of the loop (for a caller that stands in for a call answered without it).
+function H.sigstop(pid, ms, opts)
+  vim.uv.kill(pid, "sigstop")
+  if not (opts and opts.no_loop) then return H.wait(ms or 5000, function() return H.stopped(pid) end) end
+  local t_end = vim.uv.hrtime() + (ms or 5000) * 1e6
+  while not H.stopped(pid) do
+    if vim.uv.hrtime() > t_end then return false end
+    vim.uv.sleep(2)
+  end
+  return true
+end
+
 -- The ipykernel processes a backend started, recorded with their start time
 -- (so a reused pid is never mistaken for the same process).
 function H.kernel_pids(core_pid)

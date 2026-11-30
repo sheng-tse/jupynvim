@@ -182,21 +182,23 @@ end
 -- how the clock judges made-up samples reads the same on every host (and when a run sets JNV_PC_LOAD to show a time check
 -- failing, or passing UNDECIDED, the section's own checks stay as they are).
 local function with_load(value, fn)
-  local env, was, was_f = vim.env.JNV_PC_LOAD, PC._load, PC._factor
+  local env, was, was_f, was_r = vim.env.JNV_PC_LOAD, PC._load, PC._factor, PC._runner
   vim.env.JNV_PC_LOAD = nil
   PC._load = function() return value end
-  -- (and the machine factor at 1: the made-up samples are judged against their limits as written on every machine)
-  PC._factor = 1
+  -- (and the machine factor at 1, off a GitHub runner: the made-up samples are judged against their limits as written
+  -- on every machine, a miss a FAIL)
+  PC._factor, PC._runner = 1, false
   local ok, err = pcall(fn)
-  PC._load, vim.env.JNV_PC_LOAD, PC._factor = was, env, was_f
+  PC._load, vim.env.JNV_PC_LOAD, PC._factor, PC._runner = was, env, was_f, was_r
   if not ok then error(err, 0) end
 end
--- The machine factor a section's checks read is fixed at `f` while `fn` runs (PC._factor), whatever the run measured.
-local function with_factor(f, fn)
-  local was = PC._factor
-  PC._factor = f
+-- The machine factor a section's checks read is fixed at `f` while `fn` runs (PC._factor), whatever the run measured,
+-- off a GitHub runner (PC._runner) unless `runner` says otherwise.
+local function with_factor(f, fn, runner)
+  local was, was_r = PC._factor, PC._runner
+  PC._factor, PC._runner = f, runner == true
   local ok, err = pcall(fn)
-  PC._factor = was
+  PC._factor, PC._runner = was, was_r
   if not ok then error(err, 0) end
 end
 -- the budget of fn per call, in us: samples of `calls` calls each (20 at least, more while undecided up to 3 s),
@@ -5312,6 +5314,24 @@ section("PC", function() with_load(0, function()
     local line1 = PC.report("probe", PC.verdict(made(20, 1 * ms, true), 1.5 * ms, 0.5), made(20, 1 * ms, true), 1.5 * ms, "ms")
     chk("PC machine factor 1: report() names no factor", line1:find("for this machine", 1, true) == nil, line1)
   end)
+  -- the runner rule (machine_factor.lua M.report): on a GitHub runner a time the clean samples decide over its limit,
+  -- within 3 times it, is REPORTED (it passes, and report() says so); beyond 3 times it fails; off a runner it fails
+  with_factor(1, function()
+    local near, far = made(20, 2.8 * ms, true), made(20, 4.6 * ms, true)
+    local vn, vf = PC.verdict(near, 1.5 * ms, 0.5), PC.verdict(far, 1.5 * ms, 0.5)
+    chk("PC runner rule: clean samples at 1.87 times the limit are REPORTED on a runner, and pass",
+      vn.state == "REPORTED" and vn.basis == "clean" and PC.ok(vn), vim.inspect(vn))
+    chk("PC runner rule: at 3.07 times it they FAIL", vf.state == "FAIL" and not PC.ok(vf), vim.inspect(vf))
+    local tn, tf = PC.tries({ { 80 * ms, true } }, 30 * ms), PC.tries({ { 95 * ms, true } }, 30 * ms)
+    chk("PC runner rule: tries() of a clean 80 ms try against 30 ms is REPORTED, of 95 ms FAIL",
+      tn.state == "REPORTED" and PC.ok(tn) and tf.state == "FAIL", vim.inspect({ tn.state, tf.state }))
+    local line = PC.report("probe", vn, near, 1.5 * ms, "ms")
+    chk("PC runner rule: report() says REPORTED", line:find("REPORTED: over its limit, within 3 times it on a GitHub runner",
+      1, true) ~= nil and not line:find("FAIL", 1, true), line)
+  end, true)
+  with_factor(1, function()
+    chk("PC runner rule: off a runner the same samples FAIL", PC.verdict(made(20, 2.8 * ms, true), 1.5 * ms, 0.5).state == "FAIL")
+  end, false)
 end) end)
 
 -- ── the load rule of a time verdict (PC, D24) ─────────────────────────────────────────────────────────

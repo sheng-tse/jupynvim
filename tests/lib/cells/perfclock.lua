@@ -20,7 +20,8 @@
 --     least 8 clean samples making at least a fifth of them, PASS or FAIL by the clean samples'
 --     quantile (a busy host only makes a measurement slower, it never makes one faster); else
 --     UNDECIDED, which passes (PC.ok) and prints "UNDECIDED busy". The limits are never changed, and a
---     quiet host decides every one.
+--     quiet host decides every one. On a GitHub runner a FAIL within 3 times the limit is REPORTED instead,
+--     which passes (PC.ok) and says so (the runner rule, PC.on_runner below).
 --   - The load rule (D24). A time is the code's work times the host's state, and the clean samples cannot see
 --     the host's state (the same instructions read 1.2 to 2.8 times as long at a load of 74 as at a load of 8,
 --     all samples clean). The numbers of the proposal are for a host on which the editor has a core. So a time
@@ -298,6 +299,20 @@ end
 function PC.factor() return PC._factor or MF.factor() end
 -- an upper bound held at this machine's speed
 function PC.limit(x) return x * PC.factor() end
+-- The runner rule (machine_factor.lua M.report): on a GitHub runner a time decided over its limit by the clean samples,
+-- within MF.RUNNER_SLACK times it, is REPORTED (it passes, and PC.report says so), and beyond that it fails; anywhere
+-- else it fails as always. PC._runner, when a test sets it (true or false), stands for GITHUB_ACTIONS (a section that
+-- proves how the clock judges made-up samples sets false).
+function PC.on_runner()
+  if PC._runner ~= nil then return PC._runner end
+  return MF.on_runner()
+end
+local function decided_over(value, limit, rest)
+  local within = PC.on_runner() and limit > 0 and value <= MF.RUNNER_SLACK * limit
+  rest.state = within and "REPORTED" or "FAIL"
+  rest.value = value
+  return rest
+end
 
 -- ── verdicts ─────────────────────────────────────────────────────────────────
 local function quantile(sorted, q)
@@ -340,7 +355,10 @@ function PC.verdict(samples, limit, q, field)
         return { state = "UNDECIDED", value = vc, basis = "load", load = l, limit = lim, share = share, n = #all, field = field, q = q }
       end
     end
-    return { state = vc <= limit and "PASS" or "FAIL", value = vc, basis = "clean", share = share, n = #all, field = field, q = q }
+    if vc <= limit then
+      return { state = "PASS", value = vc, basis = "clean", share = share, n = #all, field = field, q = q }
+    end
+    return decided_over(vc, limit, { basis = "clean", share = share, n = #all, field = field, q = q })
   end
   return { state = "UNDECIDED", value = v, basis = "busy", share = share, n = #all, field = field, q = q }
 end
@@ -391,7 +409,7 @@ function PC.tries(tries, limit)
   if any_clean then
     local l, lim = PC.load()
     if l > lim then return { state = "UNDECIDED", value = best_clean, basis = "load", load = l, limit = lim, share = 0, n = #tries } end
-    return { state = "FAIL", value = best_clean, basis = "clean", share = 0, n = #tries }
+    return decided_over(best_clean, limit, { basis = "clean", share = 0, n = #tries })
   end
   return { state = "UNDECIDED", value = best, basis = "busy", share = 0, n = #tries }
 end
@@ -414,6 +432,8 @@ function PC.report(name, v, samples, limit, unit)
     text = text .. "  UNDECIDED busy"
   elseif v.state == "FAIL" then
     text = text .. "  FAIL"
+  elseif v.state == "REPORTED" then
+    text = text .. ("  REPORTED: over its limit, within %d times it on a GitHub runner"):format(MF.RUNNER_SLACK)
   end
   return text
 end

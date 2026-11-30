@@ -1241,8 +1241,9 @@ case("R20 a widget message in flight at an exit fails and is not sent again", fu
   chk("R20 open returns a session", sid ~= nil, why)
   if not sid then return end
   RPC.reset_stats()
-  -- stopped first, so neither call is answered before the kill
-  c.handle:kill("sigstop")
+  -- stopped first, so neither call is answered before the kill (stopped whole: on Linux the thread a request wakes
+  -- runs on until the kill's thread stops the others)
+  chk("R20 the backend is stopped", H.sigstop(c.pid))
   local u, u_cb = recorder()
   local k, k_cb = recorder()
   c:call("widget_update", widget_params(sid), u_cb)

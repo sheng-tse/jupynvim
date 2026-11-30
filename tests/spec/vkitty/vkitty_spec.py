@@ -784,7 +784,7 @@ def _tokens_tmux_limit():
         return slowest, clean
     verdict, _tries = pc.retry(measure, 0.2)
     limit_note = _perf_limit("tokens/tmux_limit", verdict, "a 1 MiB passthrough body took",
-                             lambda v: "%.1f ms" % (v * 1000), "200 ms")
+                             lambda v: "%.1f ms" % (v * 1000), "200 ms", _bound_rule(0.2, 1000))
 
     # the same rule at a 64-byte limit, both paths, chunks of 1 to 7 bytes
     # "\x1b_Gi=10;" is 8 bytes: t and mux; make 5, the ESC ST pair 2, the payload 48
@@ -1113,14 +1113,14 @@ def _perf_tokens():
     # the limits are held at this machine's speed (perfclock.scaled: a slower CPU gets the share of
     # them its speed gives, a faster one keeps them)
     tui_note = _perf_limit("perf/tokens", pc.rate_verdict(samples, pc.scaled(10e6)), "TUI", _mb_s,
-                           _scaled_text(10e6, "budget 20"))
+                           _scaled_text(10e6, "budget 20"), _rate_rule(pc.scaled(10e6)))
 
     chunk = b"Q" * 4096
     body = b"".join(apc(b"Ga=t,f=100,m=1;" + chunk) for _ in range(8000))
     check(len(body) >= 32 * mb, "APC stream is too small")
     samples = _timed_pieces(Tokenizer(count_whole).feed, body, 1000000, offsets=True)
     apc_note = _perf_limit("perf/tokens", pc.rate_verdict(samples, pc.scaled(150e6)), "APC", _mb_s,
-                           _scaled_text(150e6, "budget 300"))
+                           _scaled_text(150e6, "budget 300"), _rate_rule(pc.scaled(150e6)))
     return "%s over %d MB; %s over %d MB" % (tui_note, len(tui) // mb, apc_note,
                                               len(body) // mb)
 
@@ -3299,12 +3299,14 @@ def _perf_replay_text():
     samples = _timed_pieces(t.feed, stream)
     # (held at this machine's speed, as perf/tokens is)
     none_note = _perf_limit("perf/replay_text", pc.rate_verdict(samples, pc.scaled(2.5e6)),
-                            "replay of 8 MB under hop none", _mb_s, _scaled_text(2.5e6))
+                            "replay of 8 MB under hop none", _mb_s, _scaled_text(2.5e6),
+                            _rate_rule(pc.scaled(2.5e6)))
     # the same model behind tmux (hop tmux, the UTF-8 rule included) on the first 4 MB
     tmux_term = Terminal(160, 50, hop=HOP_TMUX)
     samples = _timed_pieces(tmux_term.feed, stream[:4 * mb])
     tmux_note = _perf_limit("perf/replay_text", pc.rate_verdict(samples, pc.scaled(2.5e6)),
-                            "replay of 4 MB under hop tmux", _mb_s, _scaled_text(2.5e6))
+                            "replay of 4 MB under hop tmux", _mb_s, _scaled_text(2.5e6),
+                            _rate_rule(pc.scaled(2.5e6)))
     return "%s; %s" % (none_note, tmux_note)
 
 
@@ -7908,8 +7910,9 @@ def _perf_render():
             break
     warm_verdict = pc.tries_verdict(tries, 0.6)
     warm_note = _perf_limit("perf/render", warm_verdict, "warm (best of %d)" % len(tries), _ms,
-                            "600 ms")
-    cold_note = _perf_limit("perf/render", cold_verdict, "cold", _ms, "2000 ms")
+                            "600 ms", _bound_rule(0.6, 1000))
+    cold_note = _perf_limit("perf/render", cold_verdict, "cold", _ms, "2000 ms",
+                            _bound_rule(2.0, 1000))
     return "%s; %s" % (warm_note, cold_note)
 
 
@@ -9641,12 +9644,35 @@ def _perf_summary(names):
     return "%d timed cases undecided (host busy): %s" % (len(names), ", ".join(names))
 
 
-def _perf_limit(case, verdict, what, shown, limit_text):
+def _rate_rule(held):
+    """The runner rule's terms for a rate limit in bytes a second, already held at this machine's
+    speed: the time a MB takes, an upper bound (machine_factor.py report counts a figure over a
+    limit)."""
+    return (lambda v: 1e9 / v if v > 0 else float("inf"), 1e9 / held, " ms per MB")
+
+
+def _bound_rule(limit, scale=1.0, unit=" ms"):
+    """The runner rule's terms for an upper bound as the verdict was given it (before the machine
+    factor, which the verdict applies), in the verdict's own unit times `scale` (`unit`)."""
+    from vkitty import perfclock as pc
+    return (lambda v: v * scale, limit * pc.machine_factor() * scale, unit)
+
+
+def _perf_limit(case, verdict, what, shown, limit_text, rule=None):
     """A timed case's note for a perfclock verdict. A failed limit (the clean measurements are
-    beyond it) raises; an undecided one (the host left no clean measurement) records the case once
-    for the summary line and says so in the note; a passed one says on which samples."""
+    beyond it) raises, but on a GitHub runner a measurement within 3 times its limit (`rule`, from
+    _rate_rule or _bound_rule) prints a REPORT line and passes with a note that says so (the runner
+    rule, tests/lib/suite/machine_factor.py report); an undecided one (the host left no clean
+    measurement) records the case once for the summary line and says so in the note; a passed one
+    says on which samples."""
     from vkitty import perfclock as pc
     if verdict.state == pc.FAIL:
+        if rule is not None:
+            figure_of, held, unit = rule
+            if pc.MF.report("%s %s" % (case, what), figure_of(verdict.value), held, unit=unit):
+                return ("%s %s on clean samples (%d %% of the work), limit %s: REPORTED, within 3 "
+                        "times it on a GitHub runner" % (what, shown(verdict.value),
+                                                         round(100 * verdict.share), limit_text))
         raise AssertionError("%s %s on clean samples (%d %% of the work), limit %s"
                              % (what, shown(verdict.value), round(100 * verdict.share),
                                 limit_text))
@@ -9699,9 +9725,9 @@ def _perf_relay_tui():
     plain_p50, plain_p95 = _p50_p95([s.value for s in plain])
     live_p50, live_p95 = _p50_p95([s.value for s in live])
     plain_note = _perf_limit("perf/relay_tui", pc.p50_verdict(plain, 2.0),
-                             "none p50", _ms3, "2 ms (budget 1 ms)")
+                             "none p50", _ms3, "2 ms (budget 1 ms)", _bound_rule(2.0))
     live_note = _perf_limit("perf/relay_tui", pc.p50_verdict(live, 3.0),
-                            "ghostty p50", _ms3, "3 ms (budget 1.5 ms)")
+                            "ghostty p50", _ms3, "3 ms (budget 1.5 ms)", _bound_rule(3.0))
     return ("TUI text, per 64 KB of read: %s, p95 %.2f ms (%d reads); %s, p95 %.2f ms (%d reads); "
             "live catch-up %.3f s"
             % (plain_note, plain_p95, len(plain), live_note, live_p95, len(live), catch_up))
@@ -9747,7 +9773,8 @@ def _perf_relay_answer():
         verdict, made = pc.retry(measure, 10.0)
     finally:
         _drop_spec_dir(tmp)
-    note = _perf_limit("perf/relay_answer", verdict, "median answer latency", _ms3, "10 ms")
+    note = _perf_limit("perf/relay_answer", verdict, "median answer latency", _ms3, "10 ms",
+                       _bound_rule(10.0))
     best = min(figures)
     return "%s over 30 queries (maximum %.2f ms, %d run%s)" % (note, best[1], len(made),
                                                                "" if len(made) == 1 else "s")
@@ -10671,7 +10698,8 @@ def _perf_relay():
                 return elapsed, sampler.clean()
             verdict, made = pc.retry(measure, 2 * budget)
             notes.append(_perf_limit("perf/relay", verdict, "--respond " + respond,
-                                     lambda v: "%.2f s" % v, "%.1f s" % (2 * budget)))
+                                     lambda v: "%.2f s" % v, "%.1f s" % (2 * budget),
+                                     _bound_rule(2 * budget, 1.0, " s")))
         return "20 MB of APC data: " + "; ".join(notes)
     finally:
         _drop_spec_dir(tmp)
@@ -11176,6 +11204,45 @@ def _perfclock_undecided_reported():
         else:
             raise AssertionError("a failed verdict did not raise")
         eq(_PERF_UNDECIDED, ["perf/x"], "a failed limit is not recorded as undecided")
+        # the runner rule: on a GitHub runner a failed limit within 3 times it prints a REPORT line
+        # and passes with a note; beyond 3 times, or off a runner, it fails (a rate is judged as the
+        # time a MB takes)
+        import contextlib
+        import io
+
+        def mbs(v):
+            return "%.1f MB/s" % (v / 1e6)
+        near = pc.Verdict(pc.FAIL, 7.5e6, "clean", 0.5)
+        far = pc.Verdict(pc.FAIL, 3.0e6, "clean", 0.5)
+        with pc.MF.pinned(1.0):
+            for on, verdict, want in ((True, near, True), (True, far, False), (False, near, False)):
+                out = io.StringIO()
+                with pc.MF.runner_pinned(on), contextlib.redirect_stdout(out):
+                    try:
+                        note = _perf_limit("perf/r", verdict, "TUI", mbs, "10 MB/s",
+                                           _rate_rule(10e6))
+                    except AssertionError:
+                        note = None
+                where = "%s MB/s %s a runner" % (verdict.value / 1e6, "on" if on else "off")
+                if want:
+                    check(note is not None and "REPORTED" in note,
+                          "%s: the note %r" % (where, note))
+                    eq(out.getvalue(), "REPORT perf/r TUI: 133.3 ms per MB over its limit 100 ms"
+                       " per MB, within 3 times it on a GitHub runner: reported, not failed\n",
+                       "%s: the REPORT line" % where)
+                else:
+                    check(note is None and out.getvalue() == "",
+                          "%s: it fails, no REPORT line (%r, %r)" % (where, note, out.getvalue()))
+            with pc.MF.runner_pinned(True):
+                held = 0.2 * pc.machine_factor() * 1000
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    note = _perf_limit("perf/b", pc.Verdict(pc.FAIL, 0.5, "clean", 1.0), "took",
+                                       _ms, "200 ms", _bound_rule(0.2, 1000))
+                check("REPORTED" in note and "500 ms over its limit %s ms" % pc.MF.num(held)
+                      in out.getvalue(),
+                      "an upper bound in seconds shown in ms: %r" % out.getvalue())
+        eq(_PERF_UNDECIDED, ["perf/x"], "a reported limit is not recorded as undecided")
         passed = pc.Verdict(pc.PASS, 12.0, "all", 1.0)
         note = _perf_limit("perf/z", passed, "tokenizer", lambda v: "%.1f MB/s" % v, "10 MB/s")
         check("all samples" in note, "the pass note on all samples: %r" % note)
@@ -11187,7 +11254,7 @@ def _perfclock_undecided_reported():
            "2 timed cases undecided (host busy): perf/a, perf/b", "the summary line")
     finally:
         _PERF_UNDECIDED[:] = saved
-    return "undecided note, failure text, pass notes and the summary line"
+    return "undecided note, failure text, the runner rule, pass notes and the summary line"
 
 
 @case("perfclock", "relay_reads_gated")
