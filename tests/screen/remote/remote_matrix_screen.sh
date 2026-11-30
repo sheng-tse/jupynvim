@@ -216,9 +216,19 @@ PYNB
 # rm_init: the editor's init: screen_lib's, then the pid file and the editor's account of the rows its lines give the
 # pictures (__rows) and of its decision (__state)
 rm_init() {
+  jnv_machine_factor
+  RM_MF="$(awk -v f="${JNV_MACHINE_FACTOR:-1}" 'BEGIN { if (f + 0 < 1) f = 1; printf "%.2f", f }')"
   cat > "$WORK/rm_init.lua" <<LUA
 dofile("$WORK/init.lua")
 do local f = io.open("$WORK/nvim_pid", "w"); f:write(tostring(vim.fn.getpid())); f:close() end
+-- How long the editor waits for the fence of tmux's redraw after it sets its hooks (image.lua, M._tmux_fence) before
+-- the first picture goes without it: limits for a terminal that reads slowly, set on the Mac every limit of the suite
+-- was set on, held at the run's machine factor ($RM_MF) as those are. A runner 4 times slower reads tmux's output that
+-- much slower: there case 7's terminal answered the fence at 8.5 s, past the 8 s limit as written.
+do
+  local I = require("jupynvim.notebook.image")
+  I._tfence_ms, I._tfence_quiet_ms, I._tfence_cap_ms = I._tfence_ms * $RM_MF, I._tfence_quiet_ms * $RM_MF, I._tfence_cap_ms * $RM_MF
+end
 -- the rows of the screen that the lines of the notebook give its pictures, in the window that shows the notebook: for
 -- each extmark under a line whose virtual lines hold placeholder cells, the screen row of that line and so the row of
 -- each of those lines. A line above the window (scrolled off with the rows under it still showing, as Neovim scrolls
@@ -301,7 +311,7 @@ function _G.__state(name)
   local st = try(I.stats) or {}
   local out = { graphics = try(I.graphics), medium = try(I.medium), why = try(I.why), modified = vim.bo.modified,
                 version = tostring(vim.version()), ids = ids, tmux = st.tmux, tmux_fence = st.tmux_fence,
-                tmux_fence_resent = st.tmux_fence_resent, probe_asks = I._probe_asks or 0,
+                tmux_fence_resent = st.tmux_fence_resent, fence_ms = I._tfence_ms, probe_asks = I._probe_asks or 0,
                 provisional = I._registry.provisional == true, ask_owed = I._registry.ask_owed == true }
   if out.graphics == nil then out.graphics = vim.NIL end
   local f = io.open("$WORK/state_" .. name .. ".tmp", "w")
@@ -909,7 +919,8 @@ JNV_RM_SLOW_READ="${JNV_RM_SLOW_READ:-2048 10}"
 # and nothing sends them again. The editor sets its hooks before it writes anything for the terminal and lets the first
 # picture go once a fence it writes after them has come through (image.lua, "tmux's redraw after the editor sets a
 # hook"): all four pictures reach the terminal at the open (rm_tmux_open waits for the four transmissions in the
-# terminal's recording) and resolve. Before that the two larger pictures were lost at this link in every run.
+# terminal's recording) and resolve. Before that the two larger pictures were lost at this link in every run. How long
+# the editor waits for the fence is held at the run's machine factor (rm_init).
 # (JNV_RM_SLOW_READ="BYTES MS" reads otherwise, for a probe)
 RM_SLOW_LINK="$VKPY -I -B $ROOT/tests/lib/stream/tty_relay.py --read ${JNV_RM_SLOW_READ% *} --delay-ms ${JNV_RM_SLOW_READ#* } --"
 case_7() {
@@ -925,14 +936,16 @@ case_7() {
       fail_later "matrix slow: the placeholders on the terminal do not resolve at the open"
     fi
     if rm_state slow_open; then
-      # the first picture went once the fence was seen at the terminal, not at the fence's limit, and nothing was sent
-      # again for a fence seen late
+      # the first picture went once the fence was seen at the terminal, not at the fence's limit (held at the machine
+      # factor, rm_init), and nothing was sent again for a fence seen late
+      local limit
+      limit="$(rm_get slow_open 'd.get("fence_ms")')"
       if [ "$(rm_get slow_open 'd["graphics"]')" = "True" ] \
           && [ "$(rm_get slow_open '(d.get("tmux_fence") or {}).get("late") is None and (d.get("tmux_fence") or {}).get("kind") in ("answered", "quiet")')" = "True" ] \
           && [ "$(rm_get slow_open 'd.get("tmux_fence_resent") is None')" = "True" ]; then
-        echo "ok slow: the editor drew pixels (medium $(rm_get slow_open 'd["medium"]')) and let the first picture go once its fence came through: $(rm_get slow_open 'd["tmux_fence"]')"
+        echo "ok slow: the editor drew pixels (medium $(rm_get slow_open 'd["medium"]')) and let the first picture go once its fence came through (limit $limit ms$(jnv_mf_note)): $(rm_get slow_open 'd["tmux_fence"]')"
       else
-        fail_later "matrix slow: the fence of the hooks' redraw was not seen before the first picture (graphics $(rm_get slow_open 'd["graphics"]'), fence $(rm_get slow_open 'd.get("tmux_fence")'), resent $(rm_get slow_open 'd.get("tmux_fence_resent")'), tmux $(rm_get slow_open 'd.get("tmux")'))"
+        fail_later "matrix slow: the fence of the hooks' redraw was not seen before the first picture (limit $limit ms$(jnv_mf_note); graphics $(rm_get slow_open 'd["graphics"]'), fence $(rm_get slow_open 'd.get("tmux_fence")'), resent $(rm_get slow_open 'd.get("tmux_fence_resent")'), tmux $(rm_get slow_open 'd.get("tmux")'))"
       fi
     fi
     rm_keep slow

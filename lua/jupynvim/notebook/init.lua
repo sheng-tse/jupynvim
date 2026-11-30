@@ -1265,7 +1265,7 @@ function Notebook:release_pending()
     local st = self.cell_state[c.id]
     if st then
       if (st.pending or 0) > 0 then st.pending = 0 end
-      st.run = nil
+      st.run, st.cleared = nil, nil
       if st.exec_state == "queued" then
         st.exec_state = "idle"
         any = true
@@ -1365,6 +1365,7 @@ function Notebook:apply_cell_event(cell_id, ev)
   end
   if kind == "execute_input" then
     c.execution_count = ev.execution_count
+    local cleared = c.outputs
     c.outputs = {}
     -- A new run is a new output, cut again. Kept on, expanding one long
     -- print let the next run fill the buffer with whatever it printed. A
@@ -1382,6 +1383,9 @@ function Notebook:apply_cell_event(cell_id, ev)
       local st = self.cell_state[cell_id] or {}
       take_run(st, "input")
       st.exec_state, st.started_ns, st.duration_ns, st.failed = "busy", vim.uv.hrtime(), nil, nil
+      -- the outputs the run cleared: their pictures stay in the terminal until it ends, so that an output that shows
+      -- one of them again draws it with nothing sent (render.lua place_images)
+      st.cleared = cleared
       self.cell_state[cell_id] = st
     end
   elseif kind == "stream" or kind == "execute_result" or kind == "display_data"
@@ -1399,6 +1403,7 @@ function Notebook:apply_cell_event(cell_id, ev)
     if st.exec_state == "busy" and ev.state ~= "busy" and st.started_ns and not st.duration_ns then
       st.duration_ns = vim.uv.hrtime() - st.started_ns
     end
+    if ev.state ~= "busy" then st.cleared = nil end
     if ev.state == "busy" then
       take_run(st, "busy")
       st.exec_state = "busy"

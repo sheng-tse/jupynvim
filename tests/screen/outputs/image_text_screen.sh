@@ -298,7 +298,8 @@ LUA
   tmux new-session -d -s "$S" -x 120 -y 40
   tmux set-option -t "$S" status off
   # (a data folder of the case's own: the fonts folder of one case is never another's)
-  tmux send-keys -t "$S" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state XDG_DATA_HOME=$WORK/data_$name nvim -u $WORK/init.lua nb.ipynb" Enter
+  # (the exit status is printed after it, so a run whose editor ended early shows why in the pane's history)
+  tmux send-keys -t "$S" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state XDG_DATA_HOME=$WORK/data_$name nvim -u $WORK/init.lua nb.ipynb; echo \"nvim exited \$?\"" Enter
   local i ready=0
   # 90 looks, held at the machine factor (a clamped runner draws more slowly)
   for i in $(seq 1 "$(jnv_mf_scale 90)"); do
@@ -311,7 +312,7 @@ LUA
     fail_later "$name: the picture never came up"
     # what the case saw, for a run whose screens are not kept: the screen, the editor's messages, the poll, the fetches
     echo "EVIDENCE $name: poll '$(cat "$WORK/poll" 2>/dev/null)', curl calls: $(wc -l < "$WORK/curl.log" 2>/dev/null || echo 0)"
-    tmux capture-pane -p -t "$S" | sed -n '1,40p' | sed "s/^/EVIDENCE $name screen: /"
+    tmux capture-pane -p -S - -t "$S" | grep -v '__poll()' | sed -n '1,40p' | sed "s/^/EVIDENCE $name history: /"
     tmux send-keys -t "$S" Escape ":redir! > $WORK/messages.txt | silent messages | redir END" Enter
     pause 1
     sed -n '1,30p' "$WORK/messages.txt" 2>/dev/null | sed "s/^/EVIDENCE $name messages: /"
@@ -356,6 +357,6 @@ want plain && run_case plain '' "$NOKITTY"
 want nokitty && run_case nokitty ', image_renderer = "placeholder"' "$NOKITTY"
 want switch && run_switch
 want mask_ph && run_mask mask_ph ', image_renderer = "placeholder", fetch_fonts = false' ""
-want mask_text && run_mask mask_text ', image_renderer = "text"' "PATH=$WORK/bin:$PATH"
-want mask_land && run_mask mask_land ', image_renderer = "text"' "PATH=$WORK/bin:$PATH"
+want mask_text && run_mask mask_text ', image_renderer = "text"' "PATH='$WORK/bin:$PATH'"
+want mask_land && run_mask mask_land ', image_renderer = "text"' "PATH='$WORK/bin:$PATH'"
 finish "image text screen"

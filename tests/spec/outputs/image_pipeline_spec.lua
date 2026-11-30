@@ -7921,6 +7921,46 @@ do
       ts_end()
     end
 
+    -- TS3d: a terminal that reads slowly: the redraw ended while the editor waited (a round passed tmux before the
+    -- limit) but the terminal answers that round only after the limit, when the first picture has gone. The round was
+    -- written before the picture went, so the redraw was over by then and what went after it passed: nothing is sent
+    -- again. The tree before sent every picture again (an earlier round of its kind was not seen), as on the GitHub
+    -- runner's slow link of the remote matrix (round 75 of 77 answered at 8501 ms, the limit 8000 ms)
+    if has then
+      ts_base(true)
+      Image._tfence_round_ms, Image._tfence_ms, Image._tfence_late_ms = 60, 600, 100
+      term.auto, term.reads = false, false
+      Image._tmux_settle(true, 1000)
+      local done5 = {}
+      Image._tmux_fence(function(v, how) done5 = { v = v, how = how } end)
+      -- (rounds are written while nothing comes back: the first ones dropped by the redraw, the last before the limit
+      -- passed it and waits in what the terminal has not read)
+      vim.wait(300)
+      local pre = fence_writes()
+      local qid
+      for _, x in ipairs(pre) do if not x.quiet then qid = x.id end end
+      local opened = wait(function() return done5.v ~= nil end, 3000) and done5.v == false
+      Image._tmux_settle(false)
+      ts_request("ts3d", 95)
+      local up5 = wait(function()
+        if #up.book > 0 then answer("\27[0n") end
+        return Image.image_state("ts3d") == "up"
+      end, 10000)
+      local tx5, resent5 = transmissions(), Image.stats().tmux_fence_resent or 0
+      -- the terminal has read on: its answer to that round comes now
+      if qid then answer(("\27_Gi=%d;OK\27\\"):format(qid)) end
+      local seen5 = wait(function() local t = Image.stats().tmux_fence or {}; return t.kind == "answered" end, 2000)
+      vim.wait(400)
+      local tf5 = Image.stats().tmux_fence or {}
+      chk("TS3d a round written before the limit and answered after the first picture went: seen late, nothing dropped, nothing sent again",
+        opened and up5 and tx5 >= 1 and seen5 and tf5.late == true and tf5.dropped == nil and tf5.round ~= nil and tf5.round < tf5.rounds
+          and (Image.stats().tmux_fence_resent or 0) == resent5 and transmissions() == tx5 and Image.image_state("ts3d") == "up",
+        vim.inspect({ opened = opened, up = up5, qid = qid, fence = tf5, resent = { resent5, Image.stats().tmux_fence_resent },
+                      tx = { tx5, transmissions() } }))
+      Image.release("ts3d")
+      ts_end()
+    end
+
     -- TS4: no fence where a redraw drops nothing or nothing is drawn: no client attached, allow-passthrough all, the pane
     -- hidden; and a late fence stops at its cap
     if has then

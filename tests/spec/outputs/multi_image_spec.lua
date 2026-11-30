@@ -161,11 +161,86 @@ do
   chk("a live run with two plt.show() shows both", shown(1) == A and shown(2) == B)
   chk("each plot is sent to the terminal once", transmits == 2, transmits .. " transmits")
 
-  -- re-run producing a single plot: the second slot must go
+  -- re-run producing a single plot: the second slot must go. While the run is on, the picture of the output it
+  -- cleared stays in the terminal unseen (a far picture, no row), and the run's end frees it
   event(buf, { kind = "execute_input", execution_count = 2 })
   event(buf, { kind = "display_data", data = { ["image/png"] = C }, metadata = {} })
   settle({ C })
-  chk("a re-run with fewer plots frees the extra one", shown(1) == C and Image._placements[key(2)] == nil)
+  local e2 = Image._registry.entries[key(2)]
+  chk("a re-run with fewer plots draws only its own while it runs, the other one held unseen",
+    shown(1) == C and image_rows(buf) == ROWS and (e2 == nil or e2.hidden == true),
+    ("%d rows, entry 2 %s"):format(image_rows(buf), e2 and ("hidden " .. tostring(e2.hidden)) or "gone"))
+  event(buf, { kind = "status", state = "idle" })
+  vim.wait(2000, function() return Image._placements[key(2)] == nil end, 10)
+  chk("a re-run with fewer plots frees the extra one when it ends", shown(1) == C and Image._placements[key(2)] == nil)
+  close(buf, p)
+end
+
+-- ── a re-run whose output comes after a frame was drawn ─────────────────
+-- A run clears its cell's outputs at its start (execute_input) and the kernel
+-- gives the new ones later. A frame drawn in between found the old pictures
+-- gone: it deleted them from the terminal and gave their ids back, so a run
+-- that showed the same picture again sent it again (a slow kernel, any plot
+-- that takes more than a frame to make: remote matrix RM-07), and a new
+-- picture took the id of the one it replaced. Until the run ends the old
+-- pictures stay; the run's end frees what no output took.
+do
+  local buf, p = open({})
+  local nb = NB.get(buf)
+  count_transmits()
+  event(buf, { kind = "execute_input", execution_count = 1 })
+  event(buf, { kind = "display_data", data = { ["image/png"] = A }, metadata = {} })
+  settle({ A })
+  event(buf, { kind = "status", state = "idle" })
+  vim.wait(300)
+  local id_a = Image._placements[key(1)] and Image._placements[key(1)].image_id
+  transmits = 0
+  -- run again: the run starts, a frame is drawn before the kernel's output, then the same picture comes
+  event(buf, { kind = "status", state = "busy" })
+  event(buf, { kind = "execute_input", execution_count = 2 })
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))
+  local held = Image._placements[key(1)]
+  chk("RR1 the frame drawn after the run's start keeps the cleared picture in the terminal, unseen (no row)",
+    held ~= nil and held.image_id == id_a and held.dead ~= true and image_rows(buf) == 0
+      and Image._registry.entries[key(1)] and Image._registry.entries[key(1)].hidden == true,
+    held and ("id %s (was %s), dead %s, %d rows"):format(tostring(held.image_id), tostring(id_a), tostring(held.dead), image_rows(buf)) or "freed")
+  event(buf, { kind = "display_data", data = { ["image/png"] = A }, metadata = {} })
+  settle({ A })
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))
+  vim.wait(300)
+  chk("RR2 the same picture shown again by the run is drawn under its id with nothing sent",
+    shown(1) == A and Image._placements[key(1)].image_id == id_a and transmits == 0 and image_rows(buf) == ROWS,
+    ("id %s (was %s), %d transmits, %d rows"):format(tostring(Image._placements[key(1)] and Image._placements[key(1)].image_id),
+      tostring(id_a), transmits, image_rows(buf)))
+  event(buf, { kind = "status", state = "idle" })
+  vim.wait(300)
+  -- run again with another picture: it takes a new id, and the one it replaced is freed
+  event(buf, { kind = "status", state = "busy" })
+  event(buf, { kind = "execute_input", execution_count = 3 })
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))
+  local old = Image._placements[key(1)]
+  event(buf, { kind = "display_data", data = { ["image/png"] = B }, metadata = {} })
+  settle({ B })
+  local id_b = Image._placements[key(1)] and Image._placements[key(1)].image_id
+  chk("RR3 another picture shown by the run takes a new id, and the one it replaced is freed",
+    shown(1) == B and id_b ~= nil and id_b ~= id_a and transmits == 1 and old ~= nil and old.dead == true
+      and Image._registry.by_id[id_a] == nil,
+    ("id %s (A had %s), %d transmits, old dead %s"):format(tostring(id_b), tostring(id_a), transmits, tostring(old and old.dead)))
+  event(buf, { kind = "status", state = "idle" })
+  vim.wait(300)
+  -- a run that shows no picture: the cleared one stays while it runs and goes at its end
+  event(buf, { kind = "status", state = "busy" })
+  event(buf, { kind = "execute_input", execution_count = 4 })
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))
+  event(buf, { kind = "stream", name = "stdout", text = "no plot\n" })
+  Render.refresh_sync(nb, vim.fn.bufwinid(buf))
+  local kept = Image._placements[key(1)]
+  local kept_ok = kept ~= nil and kept.image_id == id_b and kept.dead ~= true
+  event(buf, { kind = "status", state = "idle" })
+  vim.wait(2000, function() return Image._placements[key(1)] == nil end, 10)
+  chk("RR4 a run that shows no picture keeps the cleared one while it runs and frees it when it ends",
+    kept_ok and Image._placements[key(1)] == nil and Image._registry.by_id[id_b] == nil and kept.dead == true,
+    ("kept while running %s, after the end %s"):format(tostring(kept_ok), tostring(Image._placements[key(1)] ~= nil)))
   close(buf, p)
 end
 

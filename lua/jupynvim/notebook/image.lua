@@ -6410,8 +6410,10 @@ end
 -- slowly is waited for) or M._tfence_quiet_ms (else: the terminal may be on another machine behind ssh, which takes
 -- tmux's output at once, another pane may have the focus, or the terminal may draw no picture at all, as under mosh)
 -- the first picture goes anyway, and rounds go on (every M._tfence_late_ms, up to M._tfence_cap_ms from the start,
--- while pictures are drawn): a round seen then while an earlier one of its kind was not says that the redraw still
--- waited after the picture went, so what was sent since counts as not sent and goes again.
+-- while pictures are drawn): a round written after the picture went and seen while an earlier one of its kind was not
+-- says that the redraw may still have waited when the picture went, so what was sent since counts as not sent and goes
+-- again. A round written before the picture went says the redraw was over by then, however late it is seen (a
+-- terminal that reads slowly answers late): what went after it passed too, and nothing goes again.
 -- No fence where nothing could be dropped or nothing is drawn (R.tf_skip). The ids of both kinds lie in
 -- 0x4d4e00..0x4d4fff, which the screen tests' checkers tell from the medium question (tests/lib/vkitty/checks.py).
 M._tfence_round_ms, M._tfence_ms, M._tfence_quiet_ms, M._tfence_late_ms, M._tfence_cap_ms = 100, 8000, 300, 500, 15000
@@ -6557,15 +6559,20 @@ function R.tf_answer(qid)
   R.tf_seen(f, e.r, e.kind, e.kind == "answered" and "the terminal answered the fence" or "the terminal read the fence")
 end
 
--- A round is seen. Before the first picture went: it goes now. After: when an earlier round of the same kind was not
--- seen (and could have been: an answered one whose answer did not go to another pane), the redraw still waited after
--- the picture went, and what was sent since then may have been dropped: it counts as not sent and goes again.
+-- A round is seen. Before the first picture went: it goes now. After: when the round was written after the picture
+-- went (or in the same turn of the loop, after it) and an earlier round of the same kind was not seen (and could have
+-- been: an answered one whose answer did not go to another pane), the redraw may still have waited when the picture
+-- went, and what was sent since then may have been dropped: it counts as not sent and goes again. A round written
+-- before the picture went proves the redraw over by then: nothing is sent again. (Before, such a round seen late sent
+-- every picture again: the slow link of the remote matrix on a GitHub runner, whose terminal answered round 75 of 77,
+-- written before the limit, after it.)
 function R.tf_seen(f, r, kind, how)
   if R.tf ~= f then return end
   local late, dropped, nth = f.opened, false, 0
+  local after = late and r.at >= f.opened_at
   for k, x in ipairs(f.rounds) do
     if x == r then nth = k; break end
-    if late and ((kind == "answered" and x.qid and not x.void) or (kind == "quiet" and x.name and not x.read)) then dropped = true end
+    if after and ((kind == "answered" and x.qid and not x.void) or (kind == "quiet" and x.name and not x.read)) then dropped = true end
   end
   -- (round: which of the rounds written so far was seen first; the ones before it were dropped or not seen)
   M._tf_last = { how = how, kind = kind, ms = math.floor(now_ms() - f.t0), round = nth, rounds = #f.rounds,

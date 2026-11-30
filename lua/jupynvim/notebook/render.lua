@@ -1050,6 +1050,28 @@ function M.place_images(nb, cell, range, win, gut)
     end
     image.hide(hidden)
   end
+  -- A run clears its cell's outputs as it starts and the kernel gives the new
+  -- ones as it makes them: a frame drawn in between found the pictures of the
+  -- old outputs gone, deleted them from the terminal and gave their ids back,
+  -- so a run that showed the same picture again sent it again, and a new
+  -- picture could take the id of the one it replaced. Until the run ends they
+  -- stay, as far pictures, as a hidden output's do: an output that shows one
+  -- of them again draws it with nothing sent, one that shows another picture
+  -- replaces it under a new id, and the first frame after the run's end frees
+  -- what no output took. Not with the kitty renderer (as above).
+  local st = nb.cell_state and nb.cell_state[cell.id]
+  if st and st.exec_state == "busy" and type(st.cleared) == "table" and #st.cleared > 0
+      and image.renderer() ~= "kitty" then
+    local held = {}
+    for _, img in ipairs(image_outputs(nb, setmetatable({ outputs = st.cleared, _output_hidden = false },
+        { __index = cell }), true)) do
+      if not keep[img.key] then
+        keep[img.key] = true
+        held[#held + 1] = img.key
+      end
+    end
+    image.hide(held)
+  end
   for _, key in ipairs(image.clear_outputs_for_cell(image.output_owner(nb.buf, cell.id), keep)) do
     nb.image_ids[key] = nil
     if nb.image_hooks then nb.image_hooks[key] = nil end
