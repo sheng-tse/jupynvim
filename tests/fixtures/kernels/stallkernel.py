@@ -6,7 +6,7 @@ every request that follows on the same connection, until a message arrives from 
 all of them are read, in order. This kernel does that on purpose and every time, so the backend's answer to
 it can be tested:
 
-  python stallkernel.py -f CONNECTION_FILE [--log FILE] [--mute]
+  python stallkernel.py -f CONNECTION_FILE [--log FILE] [--mute] [--late SECONDS] [--deaf-iopub N]
 
 It speaks the protocol on the ports of the connection file (shell ROUTER, iopub PUB), signed with its key.
 The first connection that sends anything is the backend's. Then:
@@ -18,6 +18,13 @@ The first connection that sends anything is the backend's. Then:
   any other execute_request                         prints its code to stdout
   kernel_info_request, comm_msg, others             answered or just reported busy and idle
   --mute                                            another connection never releases what is held
+  --late SECONDS                                    reads nothing for that long after its sockets are bound
+                                                    (a kernel slow to read its first request, as IRkernel
+                                                    and IJulia are: the iopub subscription is in by then)
+  --deaf-iopub N                                    publishes nothing on iopub while it answers the first N
+                                                    requests it reads: what a client sees of a PUB socket
+                                                    that has not taken its subscription in yet (it drops
+                                                    what it publishes until then)
 
 With --log every message read is appended to FILE as "<epoch seconds> peer=<hex of the connection's
 identity> <msg_type> <msg_id> primary|other", so a test can count the connections that were made.
@@ -44,6 +51,8 @@ def arg(name, default=None):
 conn = json.load(open(arg("-f")))
 log_path = arg("--log")
 mute = "--mute" in sys.argv
+late = float(arg("--late", "0"))
+deaf_iopub = int(arg("--deaf-iopub", "0"))
 log = open(log_path, "a", buffering=1) if log_path else None
 
 ctx = zmq.Context()
@@ -74,9 +83,12 @@ sess = Session(key=conn["key"].encode(), signature_scheme=conn.get("signature_sc
 count = 0
 primary = None
 held = []
+handled = 0
 
 
 def publish(msg_type, content, parent):
+    if deaf_iopub and handled <= deaf_iopub:
+        return
     sess.send(iopub, msg_type, content, parent=parent, ident=[msg_type.encode()])
 
 
@@ -86,7 +98,8 @@ def status(state, parent):
 
 def handle(idents, msg):
     """Reads one request as the kernel does: busy, the work, the reply, idle."""
-    global count
+    global count, handled
+    handled += 1
     mt = msg["header"]["msg_type"]
     status("busy", msg)
     if mt == "kernel_info_request":
@@ -117,6 +130,7 @@ def handle(idents, msg):
 
 
 status("starting", None)
+time.sleep(late)
 while True:
     if not shell.poll(100):
         continue

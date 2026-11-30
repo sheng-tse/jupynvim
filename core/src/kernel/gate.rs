@@ -29,8 +29,20 @@
 //! `stop_on_error` false), and an interrupt ends only the running run. A
 //! restart, a shutdown or the kernel's death drops the requests still held,
 //! with the kernel.
+//!
+//! A new kernel's gate also holds every run until the kernel's iopub is seen
+//! to reach the backend (`on_iopub`: the first message read there). The iopub
+//! socket subscribes when it connects, but the kernel's PUB socket takes the
+//! subscription in some time later, and drops what it publishes before that:
+//! a run written in that window loses its busy, its first output and its idle
+//! (one start in hundreds at a load of 100, H0424, and on a GitHub macOS
+//! runner, where the stall watch then nudged a kernel it did not know was
+//! busy). The ready probe asks with kernel_info requests until the kernel's
+//! status for one of them comes (`Kernel::ready_probe`), as jupyter_client's
+//! wait_for_ready does, and lets the runs go whatever its outcome.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -70,16 +82,39 @@ impl<M> Step<M> {
 }
 
 /// Who may be written: the running run and the requests held behind it.
-/// `held` is not empty only while `running` is `Some`.
+/// `held` is not empty only while `running` is `Some` or the order is not
+/// `live` yet.
 pub(crate) struct Order<M> {
     running: Option<Running>,
     next_seq: u64,
     held: VecDeque<(String, bool, M)>,
+    /// false until the kernel's iopub is seen to reach the backend: every
+    /// request is held until then (see the module's comment)
+    live: bool,
 }
 
 impl<M> Order<M> {
     pub(crate) fn new() -> Self {
-        Self { running: None, next_seq: 0, held: VecDeque::new() }
+        Self { running: None, next_seq: 0, held: VecDeque::new(), live: true }
+    }
+
+    /// An order that holds every request until `live` is called.
+    pub(crate) fn held_until_live() -> Self {
+        Self { live: false, ..Self::new() }
+    }
+
+    /// The kernel's iopub reaches the backend: the first held request, now
+    /// the running one, is returned to be written (None: nothing was held,
+    /// or the order was live already).
+    pub(crate) fn live(&mut self) -> Option<(String, bool, M)> {
+        if self.live {
+            return None;
+        }
+        self.live = true;
+        if self.running.is_some() {
+            return None;
+        }
+        self.release()
     }
 
     fn start(&mut self, msg_id: &str) {
@@ -90,7 +125,7 @@ impl<M> Order<M> {
     /// A request is given. With nothing running it becomes the running one
     /// and is returned to be written now; else it is held.
     pub(crate) fn give(&mut self, msg_id: String, silent: bool, m: M) -> Option<(String, bool, M)> {
-        if self.running.is_some() {
+        if self.running.is_some() || !self.live {
             self.held.push_back((msg_id, silent, m));
             return None;
         }
@@ -185,15 +220,46 @@ pub(crate) struct ShellGate {
     /// watched: counted from the time it was given, it would be nudged for
     /// at once after a long run.
     watch: Arc<ShellWatch>,
+    /// The order is live (set under its lock, read without it by the iopub
+    /// loop for every message)
+    live: AtomicBool,
 }
 
 impl ShellGate {
+    /// A gate in front of `shell_tx`. `live` false holds every run until
+    /// `on_iopub` (a new kernel's gate); true writes the first run at once.
     pub(crate) fn new(
         shell_tx: mpsc::UnboundedSender<ZmqMessage>,
         active_msg_id: Arc<parking_lot::Mutex<Option<String>>>,
         watch: Arc<ShellWatch>,
+        live: bool,
     ) -> Arc<Self> {
-        Arc::new(Self { order: parking_lot::Mutex::new(Order::new()), shell_tx, active_msg_id, watch })
+        let order = if live { Order::new() } else { Order::held_until_live() };
+        Arc::new(Self { order: parking_lot::Mutex::new(order), shell_tx, active_msg_id, watch, live: AtomicBool::new(live) })
+    }
+
+    /// Whether the kernel's iopub was seen to reach the backend (or the
+    /// runs were let go without it).
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// A message came on the kernel's iopub (the iopub loop calls this for
+    /// every one; after the first it costs one atomic read): from now on
+    /// what the kernel publishes reaches the backend, and the runs held
+    /// until then go, the first now. The ready probe calls it too when it
+    /// gives up waiting for iopub, so nothing is held past the probe.
+    pub(crate) fn on_iopub(&self) {
+        if self.is_live() {
+            return;
+        }
+        let mut order = self.order.lock();
+        if let Some(request) = order.live() {
+            if let Err(e) = self.write(request) {
+                tracing::warn!("kernel: the first run was not written: {e:#}");
+            }
+        }
+        self.live.store(true, Ordering::Release);
     }
 
     /// An execute_request is given: written now when the kernel has no run,
@@ -281,9 +347,9 @@ mod tests {
     use super::*;
 
     /// The rule that holds after every step: nothing is held unless a run is
-    /// running.
+    /// running, or the order is not live yet.
     fn invariant(o: &Order<u32>) {
-        assert!(o.waiting() == 0 || o.running.is_some(), "held requests with nothing running");
+        assert!(o.waiting() == 0 || o.running.is_some() || !o.live, "held requests with nothing running");
     }
 
     fn id(n: u32) -> String {
@@ -450,7 +516,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel::<ZmqMessage>();
         let active = Arc::new(parking_lot::Mutex::new(None));
         let watch = Arc::new(ShellWatch::with_after(Duration::from_secs(60)));
-        (ShellGate::new(tx, active.clone(), watch.clone()), rx, active, watch)
+        (ShellGate::new(tx, active.clone(), watch.clone(), true), rx, active, watch)
     }
 
     fn gate() -> (Arc<ShellGate>, mpsc::UnboundedReceiver<ZmqMessage>, Active) {
@@ -631,5 +697,42 @@ mod tests {
         assert!(gate.running(), "the reply alone: the idle status may still come");
         tokio::time::sleep(LOST_END + Duration::from_millis(200)).await;
         assert!(!gate.running(), "the timer ended the run the kernel never published idle for");
+    }
+
+    #[test]
+    fn an_order_held_until_live_holds_every_request_then_lets_them_go_in_order() {
+        let mut o = Order::held_until_live();
+        assert_eq!(written(o.give(id(1), false, 1)), None, "nothing is written before the kernel's iopub is seen");
+        assert_eq!(written(o.give(id(2), false, 2)), None);
+        assert!(!o.running(), "a held request is not running");
+        assert_eq!(o.waiting(), 2);
+        invariant(&o);
+        assert_eq!(written(o.live()), Some(1), "live: the first request goes");
+        assert!(o.running());
+        assert_eq!(written(o.live()), None, "a second live changes nothing");
+        assert_eq!(end(&mut o, 1, true), Some(2), "the next goes when the first is over, as always");
+        let mut empty: Order<u32> = Order::held_until_live();
+        assert_eq!(written(empty.live()), None, "live with nothing held writes nothing");
+        assert_eq!(written(empty.give(id(9), false, 9)), Some(9), "and a run given after it goes at once");
+    }
+
+    #[tokio::test]
+    async fn a_new_kernels_gate_writes_no_run_before_its_iopub_is_seen() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        let watch = Arc::new(ShellWatch::with_after(Duration::from_secs(60)));
+        let gate = ShellGate::new(tx, Arc::new(parking_lot::Mutex::new(None)), watch, false);
+        assert!(!gate.is_live());
+        gate.execute(id(1), false, frame("one")).unwrap();
+        gate.execute(id(2), false, frame("two")).unwrap();
+        assert!(rx.try_recv().is_err(), "a run was written before the kernel's iopub was seen");
+        gate.on_iopub();
+        assert!(gate.is_live());
+        assert_eq!(text(rx.try_recv().unwrap()), "one", "the first iopub message lets the first run go");
+        assert!(rx.try_recv().is_err(), "the second waits for the first to be over");
+        gate.on_iopub();
+        assert!(rx.try_recv().is_err(), "a later iopub message writes nothing");
+        gate.on_idle(&id(1));
+        gate.on_reply(&id(1));
+        assert_eq!(text(rx.try_recv().unwrap()), "two");
     }
 }

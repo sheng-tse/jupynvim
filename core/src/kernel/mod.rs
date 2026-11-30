@@ -50,12 +50,24 @@ use crate::kernel::stall::ShellWatch;
 /// Julia precompile takes minutes); a process that exits ends it at once.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The msg_id of the ready probe's kernel_info_request starts with this.
-/// The kernel's iopub tells a busy and an idle for that request too; they
-/// are no run, so they are not the kernel's state for the frontend
-/// (`is_ready_probe`, the event pump's state note): a script's handle reads
-/// `busy` only while a run executes.
+/// The msg_id of the ready probe's kernel_info_requests starts with this,
+/// and so does that of the start's handshake with a kernel on reserved ports
+/// (`kernel_info_handshake`). The kernel's iopub tells a busy and an idle for
+/// each of them too; they are no run, so they are not the kernel's state for
+/// the frontend (`is_ready_probe`, the event pump's state note): a script's
+/// handle reads `busy` only while a run executes. The handshake's status
+/// pair reaches the backend when the kernel takes the iopub subscription in
+/// before it reads the handshake (a kernel that is slow to read its first
+/// request: IRkernel, IJulia, a loaded machine), and was noted as a state
+/// change before any run.
 const READY_PROBE_PREFIX: &str = "jnv-ready-";
+
+/// How long the ready probe waits, after a kernel_info reply, for the
+/// kernel's iopub to show that it reaches the backend before it asks again
+/// (`confirm_iopub`); and how many times it asks in all before it lets the
+/// gate's runs go without it.
+const IOPUB_WAIT: Duration = Duration::from_millis(100);
+const IOPUB_TRIES: u32 = 30;
 
 /// Whether `msg_id` is the ready probe's kernel_info_request.
 pub(crate) fn is_ready_probe(msg_id: &str) -> bool {
@@ -808,7 +820,9 @@ impl Kernel {
         // execute_request when it writes it, not when it is given: one held
         // behind a long run has not reached the kernel yet.
         let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ZmqMessage>();
-        let gate = gate::ShellGate::new(shell_tx.clone(), active_msg_id.clone(), sw.clone());
+        // A new kernel's gate holds every run until the kernel's iopub is seen
+        // to reach the backend (gate.rs; the ready probe asks for it).
+        let gate = gate::ShellGate::new(shell_tx.clone(), active_msg_id.clone(), sw.clone(), false);
         let iopub_handle =
             tokio::spawn(iopub_loop(iopub, key.clone(), tx.clone(), flow.clone(), sw.clone(), gate.clone()));
         // One owner per shell and control socket: a select on its outgoing
@@ -875,7 +889,7 @@ impl Kernel {
         let (control_tx, _) = mpsc::unbounded_channel::<ZmqMessage>();
         let (_, exited) = watch::channel(false);
         let sw = Arc::new(ShellWatch::new());
-        let gate = gate::ShellGate::new(shell_tx.clone(), Arc::new(parking_lot::Mutex::new(None)), sw.clone());
+        let gate = gate::ShellGate::new(shell_tx.clone(), Arc::new(parking_lot::Mutex::new(None)), sw.clone(), true);
         let kernel = Kernel {
             spec: KernelSpec {
                 name: "stub".into(),
@@ -909,17 +923,33 @@ impl Kernel {
     /// first polled and the future ends with its reply. It ends with an
     /// error when the kernel's process exits first, or after START_TIMEOUT.
     /// It owns what it needs (clones of the shell channel, the pending map,
-    /// the key, the session id and the exit watch), so it outlives the
-    /// borrow of the kernel and can run in a task of its own.
+    /// the key, the session id, the exit watch and the gate), so it outlives
+    /// the borrow of the kernel and can run in a task of its own. After the
+    /// reply it makes sure the kernel's iopub reaches the backend before the
+    /// gate writes a run (`confirm_iopub`), and whatever its outcome the gate
+    /// holds no run past it. The backend's start always runs it
+    /// (`launch_into`); a kernel whose probe is never run writes no run.
     pub fn ready_probe(&self) -> impl Future<Output = Result<Duration>> + Send + 'static {
-        probe_ready(
-            self.shell_tx.clone(),
-            self.pending.clone(),
-            self.conn.key.as_bytes().to_vec(),
-            self.session.clone(),
-            self.process.exited.clone(),
-            self.t_spawn,
-        )
+        let shell_tx = self.shell_tx.clone();
+        let pending = self.pending.clone();
+        let key = self.conn.key.as_bytes().to_vec();
+        let session = self.session.clone();
+        let exited = self.process.exited.clone();
+        let t_spawn = self.t_spawn;
+        let gate = self.gate.clone();
+        async move {
+            let first = probe_ready(shell_tx.clone(), pending.clone(), key.clone(), session.clone(), exited.clone(), t_spawn).await;
+            if first.is_ok() {
+                let ask = || probe_ready(shell_tx.clone(), pending.clone(), key.clone(), session.clone(), exited.clone(), t_spawn);
+                if !confirm_iopub(&gate, IOPUB_WAIT, IOPUB_TRIES, ask).await && !gate.is_live() {
+                    tracing::warn!(
+                        "kernel start: no message of the kernel's iopub came for {IOPUB_TRIES} kernel_info requests; its runs go without it"
+                    );
+                }
+            }
+            gate.on_iopub();
+            first
+        }
     }
 
     /// Move the events receiver out. Returns None if already taken.
@@ -1161,6 +1191,38 @@ async fn probe_ready(
     out
 }
 
+/// Waits until the kernel's iopub is seen to reach the backend (`gate`'s
+/// `on_iopub`, from the iopub loop) and returns true; while it is not, after
+/// each `wait` it asks again (`ask`: another kernel_info_request, whose busy
+/// and idle are the message that shows it), `tries` times in all counting
+/// the probe before it. False when the asks ran out or one failed (the
+/// kernel exited, the channel closed). The kernel's PUB socket drops what it
+/// publishes before it took the subscription in, so the status of the first
+/// kernel_info may never come, and that of a later one does.
+async fn confirm_iopub<F, Fut>(gate: &gate::ShellGate, wait: Duration, tries: u32, mut ask: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Duration>>,
+{
+    let mut asked = 1;
+    loop {
+        let until = Instant::now() + wait;
+        while !gate.is_live() && Instant::now() < until {
+            tokio::time::sleep(POLL).await;
+        }
+        if gate.is_live() {
+            return true;
+        }
+        if asked >= tries {
+            return false;
+        }
+        if ask().await.is_err() {
+            return false;
+        }
+        asked += 1;
+    }
+}
+
 fn five(v: Vec<u16>) -> Result<[u16; 5]> {
     v.try_into().map_err(|v: Vec<u16>| anyhow!("expected 5 ports, got {}", v.len()))
 }
@@ -1368,7 +1430,9 @@ async fn kernel_info_handshake(
 ) -> Result<(), Stop> {
     let what = "answer kernel_info";
     let key = conn.key.as_bytes();
-    let request = Message::new("kernel_info_request", session.to_string(), protocol::kernel_info_request());
+    let mut request = Message::new("kernel_info_request", session.to_string(), protocol::kernel_info_request());
+    // no run: its busy and idle are not the kernel's state (READY_PROBE_PREFIX)
+    request.header.msg_id = format!("{READY_PROBE_PREFIX}{}", Uuid::new_v4());
     let id = request.header.msg_id.clone();
     let frames = request.to_frames(key).map_err(Stop::Failed)?;
     match during(child, deadline, shell.send(frames_to_zmq(frames))).await {
@@ -1776,6 +1840,9 @@ async fn iopub_loop(
         match sock.recv().await {
             Ok(zmsg) => {
                 flow.note_received();
+                // what the kernel publishes reaches the backend: the runs the
+                // gate held until then go (gate.rs)
+                gate.on_iopub();
                 let sent = match Message::from_frames(zmq_to_frames(zmsg), &key) {
                     Ok(msg) => {
                         let parent = msg.parent_header.get("msg_id").and_then(|v| v.as_str());
@@ -3172,6 +3239,45 @@ mod tests {
         let got = probe_ready(shell_tx, pending.clone(), key, "s".into(), exited3, t_spawn).await;
         assert!(got.is_err(), "a probe resolved with no shell channel");
         assert!(pending.is_empty());
+    }
+
+    // K19b: the ready probe asks again until the kernel's iopub shows that it
+    // reaches the backend (the kernel's PUB socket drops what it publishes
+    // before it took the subscription in), and gives up after its tries
+    #[tokio::test]
+    async fn k19b_the_probe_asks_again_until_the_kernels_iopub_is_seen() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        let watch = Arc::new(ShellWatch::with_after(Duration::from_secs(60)));
+        let gate = gate::ShellGate::new(tx, Arc::new(parking_lot::Mutex::new(None)), watch, false);
+        gate.execute("run-1".into(), false, ZmqMessage::from(Bytes::from_static(b"run"))).unwrap();
+        let asks = std::cell::Cell::new(0u32);
+        let ok = confirm_iopub(&gate, Duration::from_millis(20), 30, || {
+            asks.set(asks.get() + 1);
+            // the status of the second kernel_info asked again is the first to come
+            if asks.get() == 2 {
+                gate.on_iopub();
+            }
+            async { Ok(Duration::ZERO) }
+        })
+        .await;
+        assert!(ok, "the probe gave up although the kernel's iopub came");
+        assert_eq!(asks.get(), 2, "asked again until the iopub came, and no more");
+        assert!(rx.try_recv().is_ok(), "the held run went once the iopub came");
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<ZmqMessage>();
+        let watch = Arc::new(ShellWatch::with_after(Duration::from_secs(60)));
+        let deaf = gate::ShellGate::new(tx, Arc::new(parking_lot::Mutex::new(None)), watch, false);
+        deaf.execute("run-1".into(), false, ZmqMessage::from(Bytes::from_static(b"run"))).unwrap();
+        let asks = std::cell::Cell::new(0u32);
+        let ok = confirm_iopub(&deaf, Duration::from_millis(5), 4, || {
+            asks.set(asks.get() + 1);
+            async { Ok(Duration::ZERO) }
+        })
+        .await;
+        assert!(!ok && asks.get() == 3, "a kernel whose iopub never comes: 4 tries in all, then false ({ok}, {})", asks.get());
+        assert!(rx.try_recv().is_err(), "confirm_iopub itself lets nothing go");
+        let failing = confirm_iopub(&deaf, Duration::from_millis(5), 30, || async { Err(anyhow!("the kernel exited")) }).await;
+        assert!(!failing, "an ask that fails ends the wait");
     }
 
     // K11: a kernel's stderr is kept only while it starts: once the start is

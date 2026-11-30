@@ -18,6 +18,13 @@ These cases run the backend against tests/fixtures/kernels/stallkernel.py, which
      state notes of the cell's run), and the cell has one busy and one idle
   K5 two stalls in a row both end (the watch is not used up by the first)
   K6 a kernel that stays deaf is nudged a bounded number of times, and the backend stays usable
+  K7 a run sent at once after the start, while the kernel's iopub does not reach the backend yet (its PUB socket
+     drops what it publishes until it took the subscription in, --deaf-iopub): the run is held until a status
+     comes, so it has its busy and its idle, and a kernel busy with it is not nudged (the cause of a K2 failure on
+     a GitHub macOS runner, and of H0424's lost first output)
+  K8 a kernel slow to read its first request (--late): the start's kernel_info handshake shows nowhere, the
+     kernel's state notes from the start on are the run's busy and idle (its busy and idle were noted as the
+     kernel's state, and K4 saw the idle of it after the start on a GitHub macOS runner)
 
 Every wait of these cases is a time (the nudge after 2 s, an idle within 12 s): under a load above the CPU count a case that
 fails is run again (3 tries) and then prints UNDECIDED and passes; JNV_COALESCE_DECIDE=1 turns UNDECIDED into a failure.
@@ -133,7 +140,7 @@ def wait_state(cl, cell_id, state, since, timeout):
 class Case:
     """One backend, one session on a stallkernel (its kernelspec and its log made for this case)."""
 
-    def __init__(self, name, cells, mute=False, stall_after_ms=None):
+    def __init__(self, name, cells, mute=False, stall_after_ms=None, late=None, deaf_iopub=None):
         run_root = os.environ.get("JNV_RUN_ROOT", "")
         jp = os.environ.get("JUPYTER_PATH", "")
         if not run_root or not jp.startswith(run_root):
@@ -146,6 +153,10 @@ class Case:
         argv = [os.environ["JNV_KERNEL_PYTHON"], str(FAKE), "-f", "{connection_file}", "--log", str(self.log)]
         if mute:
             argv.append("--mute")
+        if late is not None:
+            argv += ["--late", str(late)]
+        if deaf_iopub is not None:
+            argv += ["--deaf-iopub", str(deaf_iopub)]
         (d / "kernel.json").write_text(json.dumps({
             "argv": argv, "display_name": "Stall", "language": "python",
             "metadata": {"jupynvim": {"ports": "reserved"}}}))
@@ -293,10 +304,42 @@ def k6():
         c.close()
 
 
+def k7():
+    # the handshake and the next two requests get no status out (a run sent at once is one of them, unless it is
+    # held until a status came)
+    c = Case("deafpub", [("a", "sleep:3")], deaf_iopub=3)
+    try:
+        since = c.execute("a")
+        waited = wait_state(c.cl, "a", "idle", since, 15)
+        report("K7 the run sent at once after the start goes idle", waited is not None, "no idle in 15 s")
+        time.sleep(0.5)
+        states = [e.get("state") for e in cell_events(c.cl, "a", since) if e.get("kind") == "status"]
+        report("K7 it has its busy and its idle (it was not written before the kernel's iopub reached the backend)",
+               states == ["busy", "idle"], f"states {states}")
+        report("K7 a kernel busy with it is not nudged", c.nudges() == [], f"nudges {c.nudges()}")
+    finally:
+        c.close()
+
+
+def k8():
+    c = Case("late", [("a", "print late")], late=0.5)
+    try:
+        since = c.execute("a")
+        waited = wait_state(c.cl, "a", "idle", since, 15)
+        report("K8 the run goes idle", waited is not None, "no idle in 15 s")
+        time.sleep(0.3)
+        notes = [ev[2][0].get("event") or {} for ev in c.cl.events if is_note(ev, "kernel_event")]
+        shape = [(e.get("kind"), e.get("state")) for e in notes if e.get("kind") == "status"]
+        report("K8 the start's kernel_info shows nowhere: the state notes from the start on are the run's busy and idle",
+               shape == [("status", "busy"), ("status", "idle")], f"{shape}")
+    finally:
+        c.close()
+
+
 if __name__ == "__main__":
-    print("kernel stall tests (K1 to K6)")
-    only = set(sys.argv[1:])  # case names (k1_k4, k2, k3, k5, k6) to run only those
-    for case in (k1_k4, k2, k3, k5, k6):
+    print("kernel stall tests (K1 to K8)")
+    only = set(sys.argv[1:])  # case names (k1_k4, k2, k3, k5, k6, k7, k8) to run only those
+    for case in (k1_k4, k2, k3, k5, k6, k7, k8):
         if only and case.__name__ not in only:
             continue
         with_load_rule(case)
