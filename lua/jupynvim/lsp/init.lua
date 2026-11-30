@@ -380,9 +380,24 @@ local inflight = {}
 -- its initialize: its server, started detached, would run on after Neovim (a
 -- server that never answered keeps running for good). At VimLeavePre such a
 -- client is stopped here, by force (its process is sent SIGTERM), as the
--- probes are; one that is initialized is vim.lsp's to stop.
+-- probes are. One that is initialized vim.lsp's handler has asked to shut down
+-- (it runs first: it was defined when vim.lsp loaded, before the first start
+-- here), and it does not wait for the server unless the config sets
+-- exit_timeout: the server, detached, ends after Neovim, once it has read the
+-- request or the end of its input, which a loaded machine makes seconds (a
+-- pyright-langserver of the fast-open screen was still running when its
+-- section ended on CI). So the exit waits here for the process of every
+-- server started here to end, LEAVE_WAIT_MS at most (an initialized one gets
+-- its shutdown answer and then its exit notification in that time), then
+-- sends SIGTERM to what still runs and waits LEAVE_KILL_MS more.
 local started = {}
 local leave_hooked = false
+M.LEAVE_WAIT_MS = 3000
+M.LEAVE_KILL_MS = 1000
+local function rpc_closed(c)
+  local ok, closing = pcall(function() return c.rpc.is_closing() end)
+  return not ok or closing == true
+end
 local function track(id)
   if type(id) ~= "number" then return end
   started[id] = true
@@ -391,10 +406,26 @@ local function track(id)
   pcall(vim.api.nvim_create_autocmd, "VimLeavePre", {
     group = vim.api.nvim_create_augroup("jupynvim_lsp_leave", { clear = true }),
     callback = function()
+      local mine = {}
       for cid in pairs(started) do
         local c = vim.lsp.get_client_by_id(cid)
-        if c and not c.initialized and not c:is_stopped() then pcall(c.stop, c, true) end
+        if c and not rpc_closed(c) then
+          if not c.initialized and not c:is_stopped() then pcall(c.stop, c, true) end
+          mine[#mine + 1] = c
+        end
       end
+      if #mine == 0 then return end
+      local function gone()
+        for _, c in ipairs(mine) do
+          if not rpc_closed(c) then return false end
+        end
+        return true
+      end
+      if vim.wait(M.LEAVE_WAIT_MS, gone, 10) then return end
+      for _, c in ipairs(mine) do
+        if not rpc_closed(c) then pcall(c.stop, c, true) end
+      end
+      vim.wait(M.LEAVE_KILL_MS, gone, 10)
     end,
   })
 end

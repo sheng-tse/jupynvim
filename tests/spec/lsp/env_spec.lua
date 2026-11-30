@@ -1696,6 +1696,51 @@ section("E11 no server is started once Neovim is leaving, and one started before
       .. "passes it over)", gone2, "pid " .. tostring(pid2))
 end)
 
+-- A Neovim of its own opens a Julia notebook whose server answers its initialize and then takes 1 s to end once it is
+-- told to exit (or its input ends), as pyright-langserver does on a loaded machine, and quits once the client is up.
+-- vim.lsp's exit handler asks the server to shut down and does not wait for it (exit_timeout false), so the server,
+-- detached, ran on after Neovim: the fast-open screen's section ended on CI with one still running. The exit waits
+-- for the server the plugin started: when the Neovim has exited, the server has too, after its shutdown and exit.
+section("E12 a server the notebook started has ended when Neovim has, also one that takes a second to end", function()
+  local D = tmp .. "/e12"
+  local proj = D .. "/proj"
+  project(proj)
+  julia_kernel("jnv-e12", { "--project=" .. proj })
+  local nbpath = write_nb(D .. "/nb/n.ipynb", "julia", "jnv-e12")
+  local pidfile, log = D .. "/server.pid", D .. "/server.log"
+  local standin = D .. "/server"
+  write(standin, "#!/bin/sh\necho $$ > '" .. pidfile .. "'\nexec python3 -I '" .. ROOT .. "/tests/lib/lsp/fake_server.py' --log '"
+    .. log .. "' --name jnv_e12 --exit-delay 1000\n")
+  vim.fn.setfperm(standin, "rwxr-xr-x")
+  local code = table.concat({
+    "vim.opt.runtimepath:prepend(" .. ("%q"):format(ROOT) .. ")",
+    "package.path = " .. ("%q"):format(ROOT .. "/lua/?.lua;" .. ROOT .. "/lua/?/init.lua;") .. " .. package.path",
+    "require('jupynvim').setup({ log_level = 'warn', auto_install = false, auto_venv = false })",
+    "vim.lsp.config('jnv_e12', { cmd = { " .. ("%q"):format(standin) .. " }, filetypes = { 'julia' }, root_dir = "
+      .. ("%q"):format(D .. "/nb") .. " })",
+    "vim.lsp.enable('jnv_e12')",
+    "vim.cmd('edit ' .. vim.fn.fnameescape(" .. ("%q"):format(nbpath) .. "))",
+    -- (a timer that looks, not a wait: the open finishes its start only once the startup has)
+    "local t = vim.uv.new_timer(); t:start(50, 50, vim.schedule_wrap(function() if vim.lsp.get_clients({ name = 'jnv_e12' })[1] "
+      .. "then t:stop(); vim.cmd('qa!') end end)); vim.defer_fn(function() vim.cmd('qa!') end, 30000)",
+  }, "\n")
+  local res = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-c", "lua " .. code },
+    { text = true, timeout = 60000 }):wait(60000)
+  local pid = tonumber(read(pidfile) or "")
+  local alive = pid ~= nil and vim.uv.kill(pid, 0) == 0
+  if alive then poll_for(function() return vim.uv.kill(pid, 0) ~= 0 end, 5000) end
+  if pid and vim.uv.kill(pid, 0) == 0 then vim.uv.kill(pid, "sigkill") end
+  local seen = {}
+  for _, line in ipairs(lines_of(log)) do
+    local ok, rec = pcall(vim.json.decode, line)
+    if ok and type(rec) == "table" and rec.dir == "in" and type(rec.msg) == "table" and rec.msg.method then seen[rec.msg.method] = true end
+  end
+  chk("E12 the Neovim exits", res.code == 0, dump({ res.code, res.stderr }))
+  chk("E12 its server was started and answered its initialize", pid ~= nil and seen.initialize == true, dump({ pid, seen }))
+  chk("E12 the server had ended when the Neovim had (it takes 1 s to end)", pid ~= nil and not alive, "pid " .. tostring(pid))
+  chk("E12 it was asked to shut down and told to exit before it ended", seen.shutdown == true and seen.exit == true, dump(seen))
+end)
+
 section("E5 no kernelspec, an error from the backend, and a tool that is not there", function()
   reset()
   local D = tmp .. "/e5c"

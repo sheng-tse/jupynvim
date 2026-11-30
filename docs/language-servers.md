@@ -39,6 +39,8 @@ jupynvim attaches every server your configuration names for the notebook's langu
 
 A notebook has one client per server, whatever order the events that start it come in: a server enabled after the open, the kernel's attach arriving while the server starts or before it was enabled, two attaches of one notebook (the open's own and a reopen's), nvim-lspconfig's legacy framework and `vim.lsp.enable` naming the same server. A start that has not answered yet (a root walk on a remote, the probe of the kernel's environment, a server that takes seconds to initialize) counts as the client, so a second one is never started beside it, and the interpreter the kernel reports meanwhile reaches that one client in every order.
 
+When Neovim quits, a server jupynvim started for a notebook ends with it: Neovim asks it to shut down, and the quit waits for it to end, 3 s at most, then stops it (one that had not finished starting is stopped at once). A server on a loaded machine can take a moment to end after it is told to, and would otherwise run on after Neovim.
+
 A server jupynvim starts is told that Neovim does not pull diagnostics, so every server pushes them. A server you start yourself (`vim.lsp.start`) keeps the pull, which jupynvim turns into one pull per cell for a server in notebook mode.
 
 `lsp_blocklist` names servers that must stay off notebooks, for one that misbehaves on them:
