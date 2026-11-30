@@ -48,6 +48,9 @@
 #      a private tmux server, the process finder, the backend and the kernel)
 #      + spec_out_spec.sh (what spec_out below prints and keeps of a
 #      headless spec's output, so a failed spec names its failing checks)
+#      + runner_rule_spec.sh (the runner rule of a measurement in Lua, Python
+#      and the shell: on a GitHub runner a figure within 3 times its limit is
+#      reported and passes, beyond it fails; anywhere else over it fails)
 #      + release_sign_spec.sh (the release job's signing script, run with a
 #      throwaway key)
 #      + timed_beside_spec.sh (the timed checks of the stream tests beside
@@ -799,18 +802,25 @@ section() {
 # lines are shown too, so the log names the check, or its last 15 lines
 # when it stopped before reporting any (a Lua error). A FAIL line that follows
 # image escapes on the same log line (a backslash ends them) is read too.
+# Its REPORT lines (a measurement over its limit on a GitHub runner, within
+# 3 times it: tests/lib/suite/machine_factor.lua) are shown whether it passed
+# or failed, before its FAIL lines, for tests/ci/check_log.py to list.
 spec_out() {
-  local name="$1" rc="$2" out="$3" fails="" d
+  local name="$1" rc="$2" out="$3" fails="" reports d
   for d in "$JNV_RUN_ROOT/specs" ${JNV_SPEC_LOGS:+"$JNV_SPEC_LOGS/${JNV_SPEC_RUN_ID:-$JNV_RUN_ID}"}; do
     mkdir -p "$d" 2>/dev/null && printf '%s\n' "$out" > "$d/$name.log"
   done
+  reports="$(printf '%s\n' "$out" | grep -aoE '(^|\\)REPORT .*' | sed 's/^\\//' | head -n 40)"
   if [ "$rc" -ne 0 ]; then
     fails="$(printf '%s\n' "$out" | grep -aoE '(^|\\)FAIL[: ].*' | sed 's/^\\//' | head -n 40)"
     if [ -z "$fails" ]; then
       printf '%s\n' "$out" | tail -n 15
       return 0
     fi
+    [ -z "$reports" ] || printf '%s\n' "$reports"
     printf '%s\n' "$fails"
+  elif [ -n "$reports" ]; then
+    printf '%s\n' "$reports"
   fi
   printf '%s\n' "$out" | tail -n 1
 }
@@ -962,6 +972,7 @@ jnv_sec_add 2 "connection files" 48 1 python -u tests/e2e/connfiles_spec.py
 jnv_sec_add 2 "reserved execute" 60 1 python -u tests/e2e/reserved_execute_e2e.py --kernel ipy-reserved --runs 40 --fresh --c2-delay-ms 0,9
 jnv_sec_add 2 "isolation spec" 66 1 bash "$ROOT/tests/spec/suite/isolation_spec.sh"
 jnv_sec_add 2 "spec_out spec" 1 1 bash "$ROOT/tests/spec/suite/spec_out_spec.sh"
+jnv_sec_add 2 "runner rule spec" 2 1 bash "$ROOT/tests/spec/suite/runner_rule_spec.sh"
 jnv_sec_add 2 "release signing spec" 7 1 bash "$ROOT/tests/spec/signing/release_sign_spec.sh"
 jnv_sec_add 2 "timed beside spec" 130 1 bash "$ROOT/tests/spec/suite/timed_beside_spec.sh"
 jnv_sec_add 2 "image timed beside spec" 65 1 bash "$ROOT/tests/spec/suite/image_beside_spec.sh"

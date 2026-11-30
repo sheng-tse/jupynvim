@@ -2,8 +2,11 @@
 # The measured budgets of the image pipeline (spec 3 and 8, the proposal's "The image pipeline, rewritten in
 # Rust"), each decided the way tests/lib/vkitty/perfclock.py decides: a limit missed on a run the host did not
 # disturb fails, a limit missed on a run it did is UNDECIDED and the case runs again (three tries at most), and no
-# limit is ever relaxed. The editor, the backend, the library and the terminal under test are the tree this file
-# sits in; the tree before the pipeline is measured by running this file in a copy of it (tests/ put over its own).
+# limit is ever relaxed. On a GitHub runner a figure of big_png, open_time, latency_60k or the PREPARE over its
+# limit but within 3 times it is reported (a REPORT line) and passes (tests/lib/suite/machine_factor.py report;
+# image_measure.py measure-rule-check and open-rule-check run that rule first). The editor, the backend, the
+# library and the terminal under test are the tree this file sits in; the tree before the pipeline is measured by
+# running this file in a copy of it (tests/ put over its own).
 #
 #   1  before_after  IP-01, IP-11: the numbers of the tree before at 0.5, 2 and 5 MB (escape chunking, tmux wrapping,
 #                    the Lua reader's concatenation, ImageMagick and chafa per call when installed) from exact
@@ -296,6 +299,8 @@ im_big_attempt() {
 }
 case_4() {
   VK_RAN=$((VK_RAN + 1))
+  # the runner rule's own check first: made-up figures through big-report's and latency-report's checks
+  IMPY measure-rule-check || { fail_later "image_measure big_png: the runner rule's own check failed (lines above)"; return 0; }
   IMPY bigpngs "$WORK/big" "$((2 * IM_BIG_N))" || { fail_later "image_measure big_png: cannot make the pictures"; return 0; }
   IMPY nb-big "$WORK/nb_big.ipynb" "$WORK/big" "$((2 * IM_BIG_N))" || { fail_later "image_measure big_png: cannot write the notebook"; return 0; }
   im_tries big_png im_big_attempt
@@ -654,6 +659,7 @@ im_lat_attempt() {
 }
 case_6() {
   VK_RAN=$((VK_RAN + 1))
+  IMPY measure-rule-check || { fail_later "image_measure latency_60k: the runner rule's own check failed (lines above)"; return 0; }
   im_tries latency_60k im_lat_attempt
 }
 

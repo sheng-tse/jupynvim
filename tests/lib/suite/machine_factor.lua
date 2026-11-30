@@ -212,6 +212,39 @@ function M.note()
   return (" (x%.2f for this machine)"):format(f)
 end
 
+-- The runner rule of a measurement (a performance figure against its budget, never a functional check): on a GitHub
+-- runner (GITHUB_ACTIONS=true) a figure over its limit (the limit already held at the machine factor) but within
+-- RUNNER_SLACK times it prints a REPORT line that names the check, the figure and the limit, and passes; beyond that
+-- it fails. Anywhere else (this Mac, the build, a developer's machine) a figure over its limit fails, as always.
+-- tests/ci/check_log.py lists the REPORT lines of a run in its summary and does not count them as failures.
+M.RUNNER_SLACK = 3
+
+-- On a GitHub runner?
+function M.on_runner() return vim.env.GITHUB_ACTIONS == "true" end
+
+-- A figure as a REPORT line gives it: four significant digits, a whole number from 1000 on (the same in every language).
+function M.num(x) return math.abs(x) >= 1000 and ("%.0f"):format(x) or ("%.4g"):format(x) end
+
+-- M.report(check, figure, limit, opts): the verdict of a measurement over its limit, called when the check's own
+-- comparison missed (`ok = figure <= limit or MF.report(...)`). opts.unit follows each number (" ms"); opts.base is
+-- what the figure and the limit count from (0; 1 for a ratio, whose margin over 1 is what RUNNER_SLACK multiplies);
+-- opts.runner stands for GITHUB_ACTIONS (the rule's own checks); opts.say prints the line (io.write and a newline).
+-- Returns true when the miss is reported (the check passes) and false when it fails, and the REPORT line or nil.
+function M.report(check, figure, limit, opts)
+  opts = opts or {}
+  local runner = opts.runner
+  if runner == nil then runner = M.on_runner() end
+  local base = opts.base or 0
+  if not runner or figure ~= figure or limit - base <= 0 or figure - base > M.RUNNER_SLACK * (limit - base) then
+    return false, nil
+  end
+  local unit = opts.unit or ""
+  local line = ("REPORT %s: %s%s over its limit %s%s%s, within %d times it on a GitHub runner: reported, not failed")
+    :format(check, M.num(figure), unit, M.num(limit), unit, M.note(), M.RUNNER_SLACK)
+  if opts.say then opts.say(line) else io.write(line, "\n") end
+  return true, line
+end
+
 -- `--measure`: the reading's line, then the line the suite's header prints
 if _G.arg and _G.arg[1] == "--measure" and debug.getinfo(2) == nil then
   local line = M.line(M.measure())

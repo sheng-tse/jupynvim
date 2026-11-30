@@ -11,6 +11,8 @@ own and keeps it there. On this Mac at rest it is 1.00 and every limit is as wri
   ratio(r)      a ratio limit 1 + m held at it: 1 + m times the factor, at most RATIO_CAP (never under r)
   note()        " (x<f> for this machine)" after a limit, "" at 1
   pinned(f)     a context in which the factor is f (a rule's own check on made-up figures reads the same everywhere)
+  report(...)   the runner rule of a measurement over its limit (below): True when it is reported and passes
+  runner_pinned(on)  a context in which this is a GitHub runner or not (GITHUB_ACTIONS set to true, or unset)
 """
 import contextlib
 import os
@@ -89,6 +91,39 @@ def note():
     return "" if f <= 1.0 else " (x%.2f for this machine)" % f
 
 
+# The runner rule of a measurement (a performance figure against its budget, never a functional check): on a GitHub
+# runner (GITHUB_ACTIONS=true) a figure over its limit (the limit already held at the machine factor) but within
+# RUNNER_SLACK times it prints a REPORT line that names the check, the figure and the limit, and passes; beyond that
+# it fails. Anywhere else a figure over its limit fails, as always (tests/lib/suite/machine_factor.lua says the same;
+# tests/ci/check_log.py lists the REPORT lines of a run and does not count them as failures).
+RUNNER_SLACK = 3
+
+
+def on_runner():
+    """On a GitHub runner?"""
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def num(x):
+    """A figure as a REPORT line gives it: four significant digits, a whole number from 1000 on."""
+    return "%.0f" % x if abs(x) >= 1000 else "%.4g" % x
+
+
+def report(check, figure, limit, unit="", base=0.0, runner=None, say=None):
+    """The verdict of a measurement over its limit, called when the check's own comparison missed (`ok = figure <=
+    limit or report(...)`): True when the miss is reported (the REPORT line printed, through `say`, print by default:
+    the check passes), False when it fails. `base` is what the figure and the limit count from (1 for a ratio, whose
+    margin over 1 is what RUNNER_SLACK multiplies); `runner` stands for GITHUB_ACTIONS (the rule's own checks)."""
+    if runner is None:
+        runner = on_runner()
+    if not runner or figure != figure or limit - base <= 0 or figure - base > RUNNER_SLACK * (limit - base):
+        return False
+    line = "REPORT %s: %s%s over its limit %s%s%s, within %d times it on a GitHub runner: reported, not failed" % (
+        check, num(figure), unit, num(limit), unit, note(), RUNNER_SLACK)
+    (say or print)(line)
+    return True
+
+
 @contextlib.contextmanager
 def pinned(f):
     """The factor is f inside the block (JNV_MACHINE_FACTOR set, the old value back after)."""
@@ -101,3 +136,21 @@ def pinned(f):
             os.environ.pop("JNV_MACHINE_FACTOR", None)
         else:
             os.environ["JNV_MACHINE_FACTOR"] = old
+
+
+@contextlib.contextmanager
+def runner_pinned(on):
+    """Inside the block this is a GitHub runner (on: GITHUB_ACTIONS=true) or not (unset), the old value back after: a
+    rule's own check on made-up figures, which expects a miss to fail, reads the same on a runner."""
+    old = os.environ.get("GITHUB_ACTIONS")
+    if on:
+        os.environ["GITHUB_ACTIONS"] = "true"
+    else:
+        os.environ.pop("GITHUB_ACTIONS", None)
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("GITHUB_ACTIONS", None)
+        else:
+            os.environ["GITHUB_ACTIONS"] = old

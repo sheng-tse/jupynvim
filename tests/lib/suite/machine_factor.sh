@@ -43,3 +43,22 @@ jnv_mf_scale() {
 jnv_mf_note() {
   awk -v f="${JNV_MACHINE_FACTOR:-1}" 'BEGIN { if (f + 0 > 1) printf " (x%.2f for this machine)", f }'
 }
+
+# jnv_mf_report CHECK FIGURE LIMIT [UNIT] [BASE]: the runner rule of a measurement (a performance figure against its
+# budget, never a functional check), called when the check's own comparison missed. On a GitHub runner
+# (GITHUB_ACTIONS=true) a FIGURE over its LIMIT (already held at the machine factor) but within 3 times it prints a
+# REPORT line that names the CHECK, the figure and the limit, and returns 0 (the check passes); beyond that, or
+# anywhere else, it prints nothing and returns 1 (the check fails, as always). UNIT follows each number (" ms"); BASE
+# is what the two count from (0; 1 for a ratio, whose margin over 1 is what the 3 multiplies). The rule of
+# tests/lib/suite/machine_factor.lua; tests/ci/check_log.py lists the REPORT lines and counts none as a failure. A
+# FIGURE or LIMIT that is not a number fails.
+JNV_MF_RUNNER_SLACK=3
+jnv_mf_report() {
+  [ "${GITHUB_ACTIONS:-}" = true ] || return 1
+  awk -v c="$1" -v v="$2" -v l="$3" -v u="${4:-}" -v b="${5:-0}" -v s="$JNV_MF_RUNNER_SLACK" -v n="$(jnv_mf_note)" 'BEGIN {
+    if (v !~ /^-?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$/ || l !~ /^-?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$/) exit 1
+    if (l - b <= 0 || v - b > s * (l - b)) exit 1
+    printf "REPORT %s: %s%s over its limit %s%s%s, within %d times it on a GitHub runner: reported, not failed\n", c, g(v), u, g(l), u, n, s
+  }
+  function g(x) { return (x >= 1000 || x <= -1000) ? sprintf("%.0f", x) : sprintf("%.4g", x) }'
+}

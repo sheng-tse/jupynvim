@@ -51,7 +51,10 @@ jobs:
   linux:
     name: linux (webkitgtk, chrome)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Above the steps' own limits (the builds about 5 minutes, the engine
+    # suite 40, E45 and the headless pass about 1 each, fetch 45): a step
+    # that hangs meets its limit first, and the job keeps its log.
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@v7
 
@@ -72,6 +75,17 @@ jobs:
       - name: build the tests
         working-directory: core
         run: cargo test --release -p jupynvim-web --no-run
+
+      # The machine factor of the timed budgets (core/web/tests/timing.rs
+      # through tests/lib/suite/machine_factor.rs), measured as the suite
+      # measures it, by the Neovim tests/ci/provision.sh pins: without it a
+      # job with no Neovim held every budget as written on a runner 1.2 to
+      # 4.3 times slower than the Mac they were set on. On a runner a budget
+      # missed by at most 3 times is reported, not failed (the runner rule).
+      - name: the machine factor
+        timeout-minutes: 5
+        shell: bash
+        run: bash tests/ci/measure_factor.sh "$RUNNER_TEMP/mf" >> "$GITHUB_ENV"
 
       # Ubuntu 24.04 lets only programs with an AppArmor profile make user
       # namespaces, so WebKit's sandbox cannot start here: this line shows
@@ -142,9 +156,16 @@ jobs:
       # unpacked or run), a render through it from Lua, then E32, E33 and
       # E34 (the scale and viewport rules) on the fetched build, and its
       # start on Ubuntu as it ships (the browser sandbox's reason). Pushed
-      # runs only: it downloads from Google.
+      # runs only: it downloads from Google. The same commands in Ubuntu
+      # 24.04 containers took about a minute on arm64 and three on x86_64
+      # (emulated): each part has a limit of its own (timeout names the
+      # one it ends; fetch_check's is above its own waits, 900 s for the
+      # install and 60 s for the render; every download is bounded), and
+      # the step one above their sum, so a hang fails the step with its
+      # log kept.
       - name: fetch
         if: github.event_name == 'push'
+        timeout-minutes: 45
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -154,11 +175,12 @@ jobs:
           tar_name=nvim-linux-x86_64.tar.gz
           rel=https://github.com/neovim/neovim/releases/download/v0.11.5
           mkdir -p "$nv"
-          curl --proto '=https' --proto-redir '=https' -fsSL -o "$nv/$tar_name" "$rel/$tar_name"
-          if curl --proto '=https' --proto-redir '=https' -fsSL -o "$nv/shasum.txt" "$rel/shasum.txt"; then
+          get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 --retry 1 --retry-delay 2 "$@"; }
+          get -o "$nv/$tar_name" "$rel/$tar_name"
+          if get -o "$nv/shasum.txt" "$rel/shasum.txt"; then
             want=$(awk -v f="$tar_name" '$2 == f || $2 == "*" f { print $1 }' "$nv/shasum.txt")
           else
-            want=$(gh api repos/neovim/neovim/releases/tags/v0.11.5 --jq ".assets[] | select(.name == \"$tar_name\") | .digest" | sed 's/^sha256://')
+            want=$(timeout --verbose 60 gh api repos/neovim/neovim/releases/tags/v0.11.5 --jq ".assets[] | select(.name == \"$tar_name\") | .digest" | sed 's/^sha256://')
           fi
           got=$(sha256sum "$nv/$tar_name" | cut -d' ' -f1)
           echo "Neovim v0.11.5 $tar_name: want ${want:-none}, got $got"
@@ -167,18 +189,18 @@ jobs:
           tar -xzf "$nv/$tar_name" -C "$nv"
           x="$RUNNER_TEMP/xdg"
           mkdir -p "$x/config" "$x/data" "$x/state" "$x/cache"
-          env -u JUPYNVIM_CHROME XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" \
+          timeout --verbose -k 30 1080 env -u JUPYNVIM_CHROME XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" \
             XDG_CACHE_HOME="$x/cache" "$nv/nvim-linux-x86_64/bin/nvim" --headless --clean -l tests/container/web/fetch_check.lua \
             "$RUNNER_TEMP/fetch.json" | tee "$RUNNER_TEMP/fetch.log"
           chrome=$(sed -n 's/^chrome //p' "$RUNNER_TEMP/fetch.log" | tail -n 1)
           test -x "$chrome"
-          (cd core && env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
+          (cd core && timeout --verbose -k 30 600 env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
           # Ubuntu 24.04 as users have it (the engine suite step lifted the
           # user namespace restriction): the fetched build's start with its
           # sandbox ends for the sandbox, the reason the install's outcome
           # and :checkhealth give, and without it the build starts.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
-          env XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" XDG_CACHE_HOME="$x/cache" \
+          timeout --verbose -k 30 180 env XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" XDG_CACHE_HOME="$x/cache" \
             "$nv/nvim-linux-x86_64/bin/nvim" --headless --clean -l tests/container/web/fetch_check.lua --sandbox "$chrome"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
@@ -207,11 +229,24 @@ jobs:
       - name: let WebKit's sandbox start on the host
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
+      # The machine factor of the timed budgets (core/web/tests/timing.rs
+      # through tests/lib/suite/machine_factor.rs), measured on the host,
+      # the container's machine, as the suite measures it, by the Neovim
+      # tests/ci/provision.sh pins: without it a job with no Neovim held
+      # every budget as written on a runner 1.2 to 4.3 times slower than the
+      # Mac they were set on. On a runner a budget missed by at most 3 times
+      # is reported, not failed (the runner rule). The factor and
+      # GITHUB_ACTIONS reach the tests in the container by its environment.
+      - name: the machine factor
+        timeout-minutes: 5
+        shell: bash
+        run: bash tests/ci/measure_factor.sh "$RUNNER_TEMP/mf" >> "$GITHUB_ENV"
+
       - name: start debian 13
         run: |
           docker run -d --name "$CT" --init --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
             --security-opt apparmor=unconfined -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -e W="$GITHUB_WORKSPACE" \
-            -e JNV_UID="$(id -u)" debian:trixie-slim sleep 5400
+            -e JNV_UID="$(id -u)" -e JNV_MACHINE_FACTOR -e JNV_MACHINE_INFO -e GITHUB_ACTIONS debian:trixie-slim sleep 5400
 
       - name: install the engines and a build environment
         run: |
@@ -290,6 +325,17 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
+
+      # The machine factor of the timed budgets (core/web/tests/timing.rs
+      # through tests/lib/suite/machine_factor.rs), measured as the suite
+      # measures it, by the Neovim tests/ci/provision.sh pins: without it a
+      # job with no Neovim held every budget as written on a runner 1.2 to
+      # 4.3 times slower than the Mac they were set on. On a runner a budget
+      # missed by at most 3 times is reported, not failed (the runner rule).
+      - name: the machine factor
+        timeout-minutes: 5
+        shell: bash
+        run: bash tests/ci/measure_factor.sh "$RUNNER_TEMP/mf" >> "$GITHUB_ENV"
 
       - name: engine suite
         working-directory: core

@@ -23,11 +23,13 @@ Readings:
                              figures at COUNT cells judged on the sessions that state left clean (D36, below)
   open-clean WORK COUNT TAG...  open_time: the clean sessions of each kind so far (plots=P text=T)
   open-rule-check            open_time: the session rule on made-up sessions (run first by the case)
+  measure-rule-check         big_png and latency_60k: the runner rule on made-up figures (run first by each case)
   (more commands are added with their cases)
 
 A timed check is decided like the stream measure decides: when a limit is missed, the host's waits in the window
 (the sampler of tests/lib/stream/stream_sampler.py) say whether the run was disturbed. Exit status: 0 ok,
-1 failed, 3 undecided (the host was busy: run it again).
+1 failed, 3 undecided (the host was busy: run it again). On a GitHub runner a figure over its limit but within 3
+times it is reported (a REPORT line) and passes first (tests/lib/suite/machine_factor.py report).
 """
 import base64
 import importlib.util
@@ -267,13 +269,22 @@ def host_busy(run, a, b, factor=1.0):
     return sm, sm.host_window(procs, a, b, factor) if procs else {"known": False, "busy": False}
 
 
-def decide(ok, detail, run, a, b, scaled=False):
+def decide(ok, detail, run, a, b, scaled=False, measure=None):
     """(state, line): ok, fail or undecided, by the stream measure's rule. SCALED says the check's limit is held at the
     machine factor (MF.limit, MF.ratio): the host's waits for a CPU are then held at it too (stream_measure.host_window),
     so that a machine that is slower or clamped, and steady, decides the check rather than leaving it undecided every
-    time (a 3 vCPU macOS runner's processes waited 2.3 % of a window for a CPU, against the 2.1 % an M3 Max allows)."""
+    time (a 3 vCPU macOS runner's processes waited 2.3 % of a window for a CPU, against the 2.1 % an M3 Max allows).
+    MEASURE, for a performance figure against its limit (never a functional check): (check, figure, limit, unit, base)
+    of the runner rule (tests/lib/suite/machine_factor.py report): on a GitHub runner a figure over its limit within 3
+    times it is reported and passes, its REPORT line after the check's own, whatever the host did."""
     if ok:
         return "ok", "ok %s" % detail
+    if measure is not None:
+        said = []
+        check, figure, limit, unit, base = measure
+        if MF.report(check, figure, limit, unit=unit, base=base, say=said.append):
+            return "ok", "ok %s; over its limit on a GitHub runner, within 3 times it (the REPORT line below)\n%s" % (
+                detail, said[0])
     sm, w = host_busy(run, a, b, MF.factor() if scaled else 1.0)
     if w.get("busy"):
         return "undecided", ("UNDECIDED %s; the host was busy: %s-%s waited %.0f ms for a CPU in %.1f s "
@@ -352,6 +363,28 @@ def first_visible_after(rec, arrivals):
     return found
 
 
+def big_checks(med, n):
+    """The figures big-report judges, from the medians MED of its N runs ({"asis" or "settled": [arrival to the
+    screen, UI thread, RPC frame read, window CPU]}): [(ok, detail, the runner rule's (check, figure, limit))]."""
+    # (each limit held at this machine's speed: times the run's machine factor, 1.00 on the M3 Max they were set on)
+    l2, l7, l40, note = MF.limit(2.0), MF.limit(7.0), MF.limit(40.0), MF.note()
+    return [
+        (med["settled"][1] < l2, "big_png: the UI thread's Lua time for a 5 MB PNG output (the reader's garbage "
+         "collected first), median of %d: %.2f ms (limit %g ms%s)" % (n // 2, med["settled"][1], l2, note),
+         ("big_png: the UI thread's Lua time, garbage collected first", med["settled"][1], l2)),
+        (med["asis"][1] < l2, "big_png: the UI thread's Lua time for a 5 MB PNG output as the editor is (the "
+         "reader's garbage paid inside it), median of %d: %.2f ms (limit %g ms%s)"
+         % (n // 2, med["asis"][1], l2, note),
+         ("big_png: the UI thread's Lua time as the editor is", med["asis"][1], l2)),
+        (med["asis"][2] <= l7, "big_png: the pipe's reads of the 5 MB PNG output as the editor is (the reader's "
+         "copies and decoding of the frame), median of %d: %.1f ms (limit %g ms%s)"
+         % (n // 2, med["asis"][2], l7, note),
+         ("big_png: the pipe's reads as the editor is", med["asis"][2], l7)),
+        (med["asis"][0] < l40, "big_png: from the arrival of the 5 MB PNG output in Lua to its placement on "
+         "the screen, median of %d: %.1f ms (limit %g ms%s)" % (n // 2, med["asis"][0], l40, note),
+         ("big_png: from the arrival in Lua to the placement on the screen", med["asis"][0], l40))]
+
+
 def cmd_big_report(argv):
     """big-report REC RUN WORK N: N runs, the first half as the editor is, the second half with the garbage the Lua
     reader owes collected before the clock starts. Judged: the UI thread's Lua time of the second half (what the
@@ -402,20 +435,8 @@ def cmd_big_report(argv):
           "paid inside it), RPC frame read %.1f ms; garbage collected first: arrival to the screen %.1f ms, UI thread "
           "%.2f ms" % (n // 2, med["asis"][0], med["asis"][1], med["asis"][2], med["settled"][0], med["settled"][1]))
     states = []
-    # (each limit held at this machine's speed: times the run's machine factor, 1.00 on the M3 Max they were set on)
-    l2, l7, l40, note = MF.limit(2.0), MF.limit(7.0), MF.limit(40.0), MF.note()
-    for ok, detail in (
-            (med["settled"][1] < l2, "big_png: the UI thread's Lua time for a 5 MB PNG output (the reader's garbage "
-             "collected first), median of %d: %.2f ms (limit %g ms%s)" % (n // 2, med["settled"][1], l2, note)),
-            (med["asis"][1] < l2, "big_png: the UI thread's Lua time for a 5 MB PNG output as the editor is (the "
-             "reader's garbage paid inside it), median of %d: %.2f ms (limit %g ms%s)" % (n // 2, med["asis"][1], l2,
-                                                                                         note)),
-            (med["asis"][2] <= l7, "big_png: the pipe's reads of the 5 MB PNG output as the editor is (the reader's "
-             "copies and decoding of the frame), median of %d: %.1f ms (limit %g ms%s)" % (n // 2, med["asis"][2], l7,
-                                                                                          note)),
-            (med["asis"][0] < l40, "big_png: from the arrival of the 5 MB PNG output in Lua to its placement on "
-             "the screen, median of %d: %.1f ms (limit %g ms%s)" % (n // 2, med["asis"][0], l40, note))):
-        state, line = decide(ok, detail, run, "a0", "a1", scaled=True)
+    for ok, detail, measure in big_checks(med, n):
+        state, line = decide(ok, detail, run, "a0", "a1", scaled=True, measure=measure + (" ms", 0.0))
         print(line)
         states.append(state)
     return finish(states)
@@ -769,10 +790,13 @@ def cmd_open_report(argv):
                              ("edit_reader_ms", "edit_reader_bytes", "from :edit")):
             got = min(r[bf] for r in akinds["plots"])
             ok = amed["plots"][rf] <= l7 and got >= floor
+            # (the runner rule for the time only: an answer that carried too few bytes timed nothing, and fails)
+            measure = (("open_time %d as is: the pipe's reads %s" % (count, what), amed["plots"][rf], l7, " ms", 0.0)
+                       if got >= floor else None)
             state, line = decide(ok, "open_time %d as is: the pipe's reads %s to the first render with plots, median of "
                                  "%d: %.1f ms for at least %.1f kB (limit %g ms%s, at least %.1f kB)"
                                  % (count, what, asis_n, amed["plots"][rf], got / 1e3, l7, MF.note(), floor / 1e3),
-                                 run, "o1", "e", scaled=True)
+                                 run, "o1", "e", scaled=True, measure=measure)
             print(line)
             states.append(state)
     limit = open_limit()
@@ -788,7 +812,8 @@ def cmd_open_report(argv):
         ratio = p[f] / t[f]
         state, line = decide(ratio <= limit, "open_time %d %s: median ratio of %d and %d clean sessions %.3f "
                              "(%+.1f ms; %s)" % (count, what, pc, tc, ratio, p[f] - t[f], limit_text), run, "o0", "o1",
-                             scaled=True)
+                             scaled=True, measure=("open_time %d %s, plots against text" % (count, what), ratio,
+                                                   limit, "", 1.0))
         print(line)
         states.append(state)
     if missing:
@@ -960,6 +985,31 @@ def cmd_open_rule_check(argv):
                                                                                          "factor": 2.0}, 0,
          [has("ok open_time 160 as is: the pipe's reads from the read to the first render with plots, median of 3: "
               "13.0 ms for at least 40.0 kB (limit 14 ms (x2.00 for this machine), at least 16.0 kB)")]),
+        # the runner rule (machine_factor.py report): every case above runs off a runner, these on one
+        ("t: on a GitHub runner, case l's 1.176 against the limit 1.10 is within 3 times its margin: reported, not "
+         "failed", {"plots_clean_ms": 20.0, "runner": True}, 0,
+         [has("ok " + edit_first + "9 and 12 clean sessions 1.176 (+3.0 ms; limit 1.10); over its limit on a GitHub "
+              "runner"),
+          has("\nREPORT open_time 160 from :edit to the first render, plots against text: 1.176 over its limit 1.1, "
+              "within 3 times it on a GitHub runner: reported, not failed\n")]),
+        ("u: round 3's figure on the ubuntu runner, 1.205 at its factor of 1.18 (limit 1.118): reported, not failed",
+         {"plots_clean_ms": 20.485, "runner": True, "factor": 1.18}, 0,
+         [has("REPORT open_time 160 from :edit to the first render, plots against text: 1.205 over its limit 1.118 (x1.18 "
+              "for this machine), within 3 times it on a GitHub runner: reported, not failed")]),
+        ("v: on a runner, plots twice text (beyond 1.30, 3 times the margin) fails", {"plots_clean_ms": 34.0,
+                                                                                    "runner": True}, 1,
+         [has("FAIL " + edit_first + "9 and 12 clean sessions 2.000"),
+          ("no REPORT line", lambda out: "REPORT" not in out)]),
+        ("w: on a runner, the as-is pipe reads at 13 ms against 7 are reported, not failed",
+         {"asis": (13.0, 40000), "runner": True}, 0,
+         [has("REPORT open_time 160 as is: the pipe's reads from the read: 13 ms over its limit 7 ms, within 3 times it "
+              "on a GitHub runner: reported, not failed")]),
+        ("x: on a runner, an answer of under 100 bytes a plot still fails both lines (that part times nothing)",
+         {"asis": (0.1, 8000), "runner": True}, 1,
+         [has("FAIL " + asis_reads("from the read", 0.1, 8.0) + "; no host numbers"),
+          ("no REPORT line", lambda out: "REPORT" not in out)]),
+        ("y: on a runner, 42 ms pipe reads (6 times the limit) fail", {"asis": (42.0, 40000), "runner": True}, 1,
+         [has("FAIL " + asis_reads("from the read", 42.0, 40.0) + "; no host numbers")]),
     )
     bad = 0
     for what, opts, want, checks in cases:
@@ -970,9 +1020,10 @@ def cmd_open_rule_check(argv):
             os.makedirs(run)
             opts = dict(opts)
             factor = opts.pop("factor", 1.0)
+            runner = opts.pop("runner", False)
             build(work, **opts)
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), MF.pinned(factor):
+            with contextlib.redirect_stdout(buf), MF.pinned(factor), MF.runner_pinned(runner):
                 rc = cmd_open_report([work, run, "160", "3" if opts.get("asis") else "0"]
                                      + [str(t) for t in range(1, 13)])
             out = buf.getvalue()
@@ -1053,6 +1104,74 @@ def pct(values, q):
     return v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
 
 
+def latency_checks(d50, d90):
+    """The figures latency-report judges, from the echo's median D50 and 90th percentile D90 beyond the same keys with no
+    GIF (ms): [(ok, detail, the runner rule's (check, figure, limit))]."""
+    # (+40 and +80 ms on the M3 Max they were set on, held at this machine's speed: times the run's machine factor; the
+    # GIF's frames are paced by timers, which a macOS runner clamped below the default QoS wakes up to five times late)
+    l40, l80, note = MF.limit(40.0), MF.limit(80.0), MF.note()
+    return [
+        (d50 <= l40, "latency_60k: the echo's median is %+.0f ms beyond the same keys with no GIF "
+         "(limit +%g ms%s)" % (d50, l40, note), ("latency_60k: the echo's median beyond no GIF", d50, l40)),
+        (d90 <= l80, "latency_60k: the echo's 90th percentile is %+.0f ms beyond the same keys "
+         "with no GIF (limit +%g ms%s)" % (d90, l80, note),
+         ("latency_60k: the echo's 90th percentile beyond no GIF", d90, l80))]
+
+
+def cmd_measure_rule_check(argv):
+    """measure-rule-check: the runner rule (tests/lib/suite/machine_factor.py report) through the figures of big-report
+    and latency-report, made up, with an empty run folder (a missed limit then has no host numbers): on a GitHub runner
+    at the runner's machine factor round 3's figures (big_png's UI thread 3.27 ms against 2.36 on the ubuntu runner,
+    latency_60k's +178 ms against +170 on the macOS one) are reported and pass, and 3.5 times a limit fails; off a
+    runner at a factor of 1 a figure 1.1 times its limit fails. Prints "ok measure rule: ..." or "FAIL measure rule:
+    ... -- ..."; exit status 1 on any failure."""
+    import shutil
+    import tempfile
+
+    def big(asis_ui):
+        return lambda: big_checks({"asis": [33.8, asis_ui, 5.7, 0.0], "settled": [28.6, 1.08, 0.0, 0.0]}, 10)
+    cases = (
+        ("big_png on the ubuntu runner (x1.18): the UI thread's 3.27 ms against 2.36 is reported", big(3.27), 1.18,
+         True, "ok", "REPORT big_png: the UI thread's Lua time as the editor is: 3.27 ms over its limit 2.36 ms (x1.18 "
+         "for this machine), within 3 times it on a GitHub runner: reported, not failed"),
+        ("big_png on a runner: 3.5 times the limit fails", big(3.5 * 2.36), 1.18, True, "fail", None),
+        ("big_png off a runner at x1.00: 1.1 times the limit fails", big(2.2), 1.0, False, "fail", None),
+        ("latency_60k on the macos runner (x4.25): +178 ms against +170 is reported", lambda: latency_checks(178, 207),
+         4.25, True, "ok", "REPORT latency_60k: the echo's median beyond no GIF: 178 ms over its limit 170 ms (x4.25 "
+         "for this machine), within 3 times it on a GitHub runner: reported, not failed"),
+        ("latency_60k on a runner: 3.5 times the limit fails", lambda: latency_checks(3.5 * 170, 207), 4.25, True,
+         "fail", None),
+        ("latency_60k off a runner at x1.00: 1.1 times the limit fails", lambda: latency_checks(44, 50), 1.0, False,
+         "fail", None),
+    )
+    bad = 0
+    for what, figures, factor, runner, want, line in cases:
+        d = tempfile.mkdtemp(prefix="jnv_measure_rule_")
+        try:
+            out, states = [], []
+            with MF.pinned(factor), MF.runner_pinned(runner):
+                for ok, detail, measure in figures():
+                    state, said = decide(ok, detail, d, "a0", "a1", scaled=True, measure=measure + (" ms", 0.0))
+                    states.append(state)
+                    out.append(said)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        text = "\n".join(out)
+        got = "fail" if "fail" in states else "ok"
+        problems = ([] if got == want else ["%s, not %s" % (got, want)])
+        if line is not None and line not in text.split("\n"):
+            problems.append("no line %r" % line)
+        if line is None and "REPORT" in text:
+            problems.append("a REPORT line")
+        if problems:
+            bad += 1
+            print("FAIL measure rule: %s -- %s" % (what, "; ".join(problems)))
+            print("\n".join("  | " + ln for ln in text.splitlines()))
+        else:
+            print("ok measure rule: %s" % what)
+    return 1 if bad else 0
+
+
 def cmd_latency_report(argv):
     """latency-report WORK RUN REC_GIF REC_NONE N: the echo of N typed letters above the GIF against the same
     letters with no GIF in the notebook: median at most 40 ms more, 90th percentile at most 80 ms more."""
@@ -1079,14 +1198,8 @@ def cmd_latency_report(argv):
           % (statistics.median(with_gif), statistics.median(without), d50, pct(with_gif, 0.9), pct(without, 0.9),
              d90))
     states = []
-    # (+40 and +80 ms on the M3 Max they were set on, held at this machine's speed: times the run's machine factor; the
-    # GIF's frames are paced by timers, which a macOS runner clamped below the default QoS wakes up to five times late)
-    l40, l80, note = MF.limit(40.0), MF.limit(80.0), MF.note()
-    for ok, detail in ((d50 <= l40, "latency_60k: the echo's median is %+.0f ms beyond the same keys with no GIF "
-                        "(limit +%g ms%s)" % (d50, l40, note)),
-                       (d90 <= l80, "latency_60k: the echo's 90th percentile is %+.0f ms beyond the same keys "
-                        "with no GIF (limit +%g ms%s)" % (d90, l80, note))):
-        state, line = decide(ok, detail, run, "k0", "k1", scaled=True)
+    for ok, detail, measure in latency_checks(d50, d90):
+        state, line = decide(ok, detail, run, "k0", "k1", scaled=True, measure=measure + (" ms", 0.0))
         print(line)
         states.append(state)
     return finish(states)
@@ -1222,7 +1335,8 @@ def cmd_prepare_report(argv):
     limit = MF.limit(limit)
     detail = "prepare: the PREPARE of the %s (%d frames, %d bytes) took %.1f ms from its submit to its " \
         "answer (limit %g ms%s)" % (what.upper(), gifs[0]["frames"], gifs[0]["bytes"], worst, limit, MF.note())
-    state, line = decide(worst < limit, detail, run, a, b, scaled=True)
+    state, line = decide(worst < limit, detail, run, a, b, scaled=True,
+                         measure=("prepare: the PREPARE of the %s" % what.upper(), worst, limit, " ms", 0.0))
     print(line)
     return finish([state])
 
@@ -1232,6 +1346,7 @@ COMMANDS = {
     "big-report": cmd_big_report, "prepare-report": cmd_prepare_report, "nb-anim": cmd_nb_anim,
     "nb-type": cmd_nb_type, "open-report": cmd_open_report, "open-clean": cmd_open_clean,
     "open-rule-check": cmd_open_rule_check, "open-first-image": cmd_open_first_image, "latency-report": cmd_latency_report,
+    "measure-rule-check": cmd_measure_rule_check,
     "anim-rate": cmd_anim_rate, "host-busy": cmd_host_busy, "anim-window": cmd_anim_window, "nb-form": cmd_nb_form,
 }
 

@@ -351,6 +351,11 @@ def load_run(path):
     r.clean = bool(procs and procs.get("clean"))
     r.known = procs is not None
     r.phases = core_phases(os.path.join(path, "log", "core.log"))
+    try:
+        with open(os.path.join(path, "screen.txt"), encoding="utf-8", errors="replace") as fh:
+            r.screen = [ln.rstrip() for ln in fh if ln.strip()]
+    except OSError:
+        r.screen = None
     return r
 
 
@@ -493,6 +498,18 @@ def verdict(runs, target, decide, can_add, lv, launch):
     for r in nb:
         if r.error:
             fails.append("%s: %s" % (r.name, r.error))
+            # what held it: its marks after t0, every wait and backend call of its window that took 100 ms or more
+            # (whoever made it), and the last lines of the screen it ended on
+            if r.t0 is not None:
+                say("   note %s: marks %s" % (r.name, ", ".join("%s +%.0f" % (n, (t - r.t0) * 1000)
+                                                           for n, t, _ in r.marks if t >= r.t0)))
+            for w in (r.trace or {}).get("waits", []) + (r.trace or {}).get("rpc", []):
+                if w.get("win") and (w.get("ms") or 0) >= 100:
+                    say("   note %s: in the window, %s%s of %s at %s took %.0f ms" % (
+                        r.name, w.get("via"), " " + w["method"] if w.get("method") else "", w.get("who", "?"),
+                        w.get("where"), w["ms"]))
+            for line in (r.screen or [])[-4:]:
+                say("   note %s: its screen at the end: %s" % (r.name, line[:150]))
     # the medians
     paint_ok = lambda m: m < PAINT_LIMIT
     ready_limit = READY_TARGET if target else READY_LIMIT
@@ -687,6 +704,24 @@ def cmd_selftest(_args):
     case("a disturbed median over the limit with 6 clean runs under it passes",
          nbset([140.0] * 6 + [400.0] * 4, [450.0] * 10, clean=[True] * 6 + [False] * 4), 0, "decided on")
     case("no ready fails", nbset(ten, [None] * 10), 1, "FAIL ready median")
+
+    # a run that ended with no ready names what held its window: a wait of anyone's, and the screen it ended on
+    def held(root):
+        nbset(ten, [450.0] * 10, trace={
+            "version": 1, "installed": True, "window": {"read": 1000.012, "ret": 1009.9},
+            "waits": [{"via": "vim.wait", "who": "other", "where": "lazy/x.lua:12", "win": True, "ms": 9800}],
+            "procs": [], "other": {},
+            "rpc": [{"via": "call_blocking", "method": "open", "t": 1000.02, "win": True, "params": {"has_start": True},
+                     "ms": 40}]})(root)
+        d = os.path.join(root, "run-nb-03")
+        with open(os.path.join(d, "run.txt"), "a", encoding="utf-8") as fh:
+            fh.write("error=no ready within 10 s\n")
+        with open(os.path.join(d, "screen.txt"), "w", encoding="utf-8") as fh:
+            fh.write("# cell 1\n\nPress ENTER or type command to continue\n")
+    case("a run with no ready names the wait that held its window", held, 1,
+         "note run-nb-03: in the window, vim.wait of other at lazy/x.lua:12 took 9800 ms")
+    case("and the screen it ended on", held, 1, "note run-nb-03: its screen at the end: Press ENTER or type command")
+    case("and its marks after t0", held, 1, "note run-nb-03: marks bufreadcmd +12, open_return +60, ready +450")
     bad_phase = nbset(ten, [450.0] * 10, phases=(250, 1450, 1500))
     case("connected 1.2 s after the ports fails", bad_phase, 1, "FAIL connected within 50 ms of the ports")
     case("a kernel that boots late (written back at 1.3 s) is not a phase fault", nbset(ten, [450.0] * 10, phases=(1300, 1305, 1380)), 0,

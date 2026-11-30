@@ -2594,6 +2594,31 @@ def l22(src):
         need(rc == 1 and frag in out, "part 1 alone with a fault: rc %d, %r (want %r)" % (rc, out, frag))
 
 
+# the line the runner rule prints (tests/lib/suite/machine_factor.lua M.report) for a measurement over its limit on a
+# GitHub runner, within 3 times it
+RUNNER_REPORT = ("REPORT B1 the boundary check: 12.7 ms over its limit 8.2 ms (x4.10 for this machine), within 3 times "
+                 "it on a GitHub runner: reported, not failed")
+
+
+@check("L23", "check_log: a REPORT line of the runner rule is listed once after the problems and is no problem, "
+              "in a whole log and in the parts of a run")
+def l23(src):
+    body = [RUNNER_REPORT, "  lv-launch " + RUNNER_REPORT, "  ok R1 a REPORT line is printed when one is due"]
+    expect_clean(src, green_log(skip=body))
+    rc, out = cli_logs(src, [(green_log(skip=body), 0)])
+    lines = out.strip().split("\n")
+    need(rc == 0 and "RESULTS: 9 passed, 0 failed" in lines[-1], "a green log with a REPORT line: rc %d, %r" % (rc, out))
+    need(sum(1 for x in lines if x.endswith(": " + RUNNER_REPORT)) == 1, "the REPORT line is not listed once: %r" % (out,))
+    need(any(x.startswith("1 measurement over its limit on the runner") for x in lines), "no count of it: %r" % (out,))
+    need("when one is due" not in out, "a line that only quotes the word is listed: %r" % (out,))
+    rc, out = cli_logs(src, [(part_log(1), 0), (part_log(2, skip=[RUNNER_REPORT]), 0)])
+    need(rc == 0 and ("suite-part2.log: " + RUNNER_REPORT) in out, "the parts of a run: rc %d, %r" % (rc, out))
+    rc, out = cli_logs(src, [(green_log(skip=[RUNNER_REPORT], parsers="none"), 0)])
+    need(rc == 1 and RUNNER_REPORT in out and "no treesitter parsers" in out, "a failing log: rc %d, %r" % (rc, out))
+    rc, out = cli_logs(src, [(green_log(), 0)])
+    need(rc == 0 and "REPORT" not in out, "a log with no REPORT line lists one: %r" % (out,))
+
+
 # ── provision.sh against stubbed tools ─────────────────
 
 STUBS = {

@@ -2437,8 +2437,8 @@ function _G.__rbwarm()
   for _ in pairs(R._rborder_ctx(vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf(), 0, 0).memo.cols) do n = n + 1 end
   __rec("warm " .. n)
 end
--- __rbpace FLOOR: the time between two keys of a <C-f> run on this machine ("pace S MS": seconds, and the ms of the
--- control below here). A person pages at FLOOR (0.15 s) on the machine the case was set on, an M3 Max, where the
+-- __rbpace FLOOR: the time between two keys of a <C-f> run on this machine ("pace S MS F": seconds, the ms of the
+-- control below here and the run's machine factor). A person pages at FLOOR (0.15 s) on the machine the case was set on, an M3 Max, where the
 -- warm-up walks the page after the next key well before it comes. A slower machine (the CI's runners read 3.6 and
 -- 7.5 times its CPU time for a key) gives the warm-up as many times the work for a page in the same time, so the
 -- keys come as many times further apart: how much slower this machine is is read from a control of the walk's kind
@@ -2448,6 +2448,13 @@ end
 -- core/native/tests/image_perf.rs). The walk itself sets nothing here, so a warm-up that walks slower than it did, or
 -- less in its slices, falls behind the keys and fails, on every machine (each line 5 ms slower: th at 380x100 walks
 -- at its keys, where a pace taken from the walk stretched to 1.7 s and passed).
+-- The control reads the CPU at its best, and a machine is slower than that in two ways it does not see: its timers
+-- come late (a clamped process's: the warm-up's slices are 2 ms apart and start 20 ms after a redraw, render.lua
+-- RB_WARM_GAP and RB_WARM_WAIT, and on the macOS runner a 5 ms sleep takes 20) and its CPUs are busy (3 vCPUs for 3
+-- sections at once). There the control read 0.655 ms, this Mac's speed, while a key took 6 times its CPU time here,
+-- and th at 380x100 walked 92 lines at keys 0.156 s apart. So the keys are also held at the run's machine factor (the
+-- larger of the CPU and the timers against this Mac, tests/lib/suite/machine_factor.lua, read by no walk): 1.00 on
+-- this Mac, 4.25 on that runner.
 local RB_CONTROL_MS = 0.63
 local RB_CONTROL_TEXT = string.rep("การฝึกอบรมโมเดลใช้เวลานาน เราบันทึกค่าความสูญเสีย ", 6)
 function _G.__rbpace(floor)
@@ -2459,8 +2466,8 @@ function _G.__rbpace(floor)
     end
     best = math.min(best, (vim.uv.hrtime() - t0) / 1e6)
   end
-  local pace = floor * math.min(8, math.max(1, best / RB_CONTROL_MS))
-  __rec(("pace %.3f %.3f"):format(pace, best))
+  local pace = floor * math.min(8, math.max(1, best / RB_CONTROL_MS, PC.factor()))
+  __rec(("pace %.3f %.3f %.2f"):format(pace, best, PC.factor()))
 end
 function _G.__rbcmp()
   local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
@@ -2950,9 +2957,9 @@ case_12() {
 # runs between two keys (a page past what the first pass reached) is idle time: not
 # part of a key's walks and time (see rb_keys_lua). The keys come 0.15 s apart, or
 # further apart on a slower machine by as much as a control that is not the walk reads
-# slower than on an M3 Max (__rbpace: the CI's runners take 3.6 (ubuntu) and 7.5
-# (macOS) times its CPU time for a key, and at 0.15 s the warm-up falls behind the keys
-# there). Then what the memo holds is read
+# slower than on an M3 Max, or the run's machine factor when that is more (__rbpace: the
+# CI's runners take 3.6 (ubuntu) and 7.5 (macOS) times its CPU time for a key, and at
+# 0.15 s the warm-up falls behind the keys there). Then what the memo holds is read
 # against the exact walk, and the rows against the screen without the border.
 rb_cf_page() {
   local kind="$1" cols="$2" rows="$3" md="${4:-}" try i name mode="rbpage:$1:$2"

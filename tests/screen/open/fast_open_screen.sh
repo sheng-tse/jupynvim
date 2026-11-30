@@ -239,7 +239,9 @@ fo_run() {
   fi
   if [ -z "$err" ]; then
     if [ "$kind" = nb ]; then
-      fo_wait_mark "$rd/marks.txt" ready "$FO_READY_CAP" || err="no ready within $FO_READY_CAP s"
+      # (a run with no ready keeps the screen it ended on: the verdict prints what held it, a prompt say)
+      fo_wait_mark "$rd/marks.txt" ready "$FO_READY_CAP" \
+        || { err="no ready within $FO_READY_CAP s"; tmux capture-pane -t "=$S:" -p > "$rd/screen.txt" 2>/dev/null; }
     else
       sleep 0.3
     fi

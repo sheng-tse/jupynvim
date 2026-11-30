@@ -58,6 +58,19 @@ crash_out=$(for i in $(seq 1 30); do echo "line $i"; done; echo "E5113: Error wh
 got=$(JNV_RUN_ROOT="$D" spec_out crashed 3 "$crash_out")
 want=$(printf '%s\n' "$crash_out" | tail -n 15)
 [ "$got" = "$want" ]; chk "a spec that stopped before any FAIL line shows its last 15 lines" $?
+
+# a measurement over its limit on a GitHub runner, within 3 times it, prints a REPORT line and passes
+# (tests/lib/suite/machine_factor.lua): tests/ci/check_log.py lists it, so the suite's log must have it
+rep="REPORT B1 a figure: 20 ms over its limit 10 ms, within 3 times it on a GitHub runner: reported, not failed"
+rep_out=$(printf '%s\n' "  ok A1 one" "$rep" "  ok B1 a figure" '_Ga=d,q=2\'"$rep 2" "" "ALL X CHECKS PASSED")
+got=$(JNV_RUN_ROOT="$D" spec_out reported 0 "$rep_out")
+want=$(printf '%s\n' "$rep" "$rep 2" "ALL X CHECKS PASSED")
+[ "$got" = "$want" ]; chk "a passing spec shows its REPORT lines (after image escapes too), then its last line" $?
+got=$(JNV_RUN_ROOT="$D" spec_out reportfail 1 "$(printf '%s\n' "$rep" "FAIL C1 other" "" "1 CHECK FAILED")")
+want=$(printf '%s\n' "$rep" "FAIL C1 other" "1 CHECK FAILED")
+[ "$got" = "$want" ]; chk "a failing spec shows its REPORT lines, its FAIL lines, then its last line" $?
+got=$(JNV_RUN_ROOT="$D" spec_out quoted 0 "$(printf '%s\n' "  ok R1 a REPORT line is printed" "ALL X CHECKS PASSED")")
+[ "$got" = "ALL X CHECKS PASSED" ]; chk "a line that only quotes the word REPORT is not one" $?
 [ ! -e "$D/keep" ]; chk "without JNV_SPEC_LOGS nothing is written outside the run dir" $?
 
 got=$(JNV_RUN_ROOT="$D" JNV_SPEC_LOGS="$D/keep" JNV_RUN_ID=abc spec_out kept 0 "$pass_out")
@@ -84,7 +97,9 @@ for fn in marker_spec exit_spec; do
     chk "$fn() is defined in tests/run_all.sh or tests/lib/*/*.sh" 1
     continue
   fi
-  eval "$(sed -n "/^$fn() {\$/,/^}\$/p" "$hsrc")"
+  # the pattern in a variable first: bash 3.2 brace-expands {\$/,/^} inside the nested quotes
+  pat="/^$fn() {\$/,/^}\$/p"
+  eval "$(sed -n "$pat" "$hsrc")"
 done
 nv() { printf '%s\n' "-- made-up spec" "  ok one" "ALL MADE-UP CHECKS PASSED"; }
 tbl_out=$(nv)

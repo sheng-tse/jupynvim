@@ -14,7 +14,10 @@
 //! series (`support::TimerGauge`: a process clamped below the default QoS
 //! waits twice as long and more, which the load average does not show) and
 //! on a real engine the frame factor of a still view around it; each line
-//! prints the value, the budget, the factors and the limit. A debug
+//! prints the value, the budget, the factors and the limit. On a GitHub
+//! runner (`GITHUB_ACTIONS=true`) a value over its limit but within 3 times
+//! it prints a REPORT line and passes; beyond that, and anywhere else over
+//! its limit, it fails (`tests/lib/suite/machine_factor.rs` report). A debug
 //! build only says that the budgets are checked in release builds (the
 //! suite always runs release) and exits 0.
 //!
@@ -169,10 +172,22 @@ impl Report {
         self.judge(engine, id, what, value, lim, format!("budget {budget} ms, load factor {f:.2}, {ts}{frames}, limit {lim:.2} ms"));
     }
 
+    /// `value` against `lim`. On a GitHub runner a value over the limit
+    /// but within 3 times it prints a REPORT line and passes (the runner
+    /// rule, `tests/lib/suite/machine_factor.rs` report); anywhere else, or
+    /// beyond, it fails.
     fn judge(&mut self, engine: &str, id: &str, what: &str, value: f64, lim: f64, says: String) {
-        let ok = value <= lim;
-        println!("{engine} {id} {what}: {value:.2} ms ({says}) {}", if ok { "ok" } else { "OVER" });
-        if !ok {
+        let within = value <= lim;
+        let reported = !within && support::machine_factor::report(&format!("{engine} {id} {what}"), value, lim, " ms", 0.0);
+        let verdict = if within {
+            "ok"
+        } else if reported {
+            "ok, over the limit on a GitHub runner, within 3 times it (the REPORT line above)"
+        } else {
+            "OVER"
+        };
+        println!("{engine} {id} {what}: {value:.2} ms ({says}) {verdict}");
+        if !within && !reported {
             self.failed.push(format!("{engine} {id} {what}: {value:.2} ms above the limit ({says})"));
         }
     }

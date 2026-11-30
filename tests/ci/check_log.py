@@ -28,7 +28,12 @@ run: each part's own rules, parts 1 to N each with one log and the same plan,
 every step and section of that plan run exactly once in the whole run (one of
 every part once in each part), each REQUIRED section passing in one of the
 parts, and an ALLOWED line at most once in the whole run. A log of the whole
-suite (no PART line) alone is checked as it always was. Stdlib only.
+suite (no PART line) alone is checked as it always was.
+
+A measurement over its limit on a GitHub runner but within 3 times it prints a
+REPORT line and passes (tests/lib/suite/machine_factor.lua, the runner rule):
+every such line of the logs is printed after the problems, with the log it is
+in, and none is a problem. Stdlib only.
 """
 import collections
 import os
@@ -58,6 +63,10 @@ IN_PART = re.compile(r"^\s*in part (\d+)/(\d+): (.+?)\s*$")
 IN_EVERY = re.compile(r"^\s*in every part: (.+?)\s*$")
 PASS_LINE = re.compile(r"^\s*PASS: (.+?)\s*$")
 FAIL_LINE = re.compile(r"^\s*FAIL: (.+?) \(rc=\d+\)\s*$")
+# the line of the runner rule (machine_factor.lua M.report and its kin), at the start of a line or after one word
+# that tags a section's lines (fast_open_screen.sh's "lv-launch"); a line that only quotes the word is none
+REPORT_LINE = re.compile(r"^\s*(?:[\w.-]+ )?(REPORT \S.*?: .+ over its limit .+, within \d+ times it on a GitHub runner: "
+                         r"reported, not failed)\s*$", re.M)
 
 
 def status_problems(text, rc):
@@ -262,6 +271,16 @@ def run_problems(logs, system=None):
     return out
 
 
+def reports(logs):
+    """The REPORT lines of `logs` (a list of (label, text, rc)) as (label, line), each once a log, in order."""
+    out = []
+    for label, text, _rc in logs:
+        for m in REPORT_LINE.finditer(text):
+            if (label, m.group(1)) not in out:
+                out.append((label, m.group(1)))
+    return out
+
+
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
@@ -315,6 +334,12 @@ def main(argv):
         found = part_problems(text, rc) + skip_problems([text], system)
     for p in found:
         print("FAIL " + p)
+    seen = reports(logs)
+    for where, line in seen:
+        print("%s: %s" % (where, line))
+    if seen:
+        print("%d measurement%s over %s limit on the runner, within 3 times it: reported, not failed (the REPORT lines above)"
+              % (len(seen), "" if len(seen) == 1 else "s", "its" if len(seen) == 1 else "their"))
     if found:
         return 1
     name = platform.system() if system is None else system

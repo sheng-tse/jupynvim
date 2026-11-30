@@ -16,7 +16,10 @@
 -- under an alarm.
 --
 -- Timings use the low-load limit when the 1-minute load is at most 8 and
--- five times it otherwise, and print which one applied.
+-- five times it otherwise, and print which one applied; either is held at the
+-- run's machine factor (tests/lib/suite/machine_factor.lua: 1.00 on the M3 Max
+-- the limits were set on). On a GitHub runner a B18 cost over its limit but
+-- within 3 times it is reported (a REPORT line) and passes (MF.report).
 
 local fails = 0
 -- A FAIL line starts on a line of its own, so run_all.sh's spec_out finds it.
@@ -65,10 +68,12 @@ local function loadavg()
   local a, b, c = uv.loadavg()
   return ("%.2f %.2f %.2f"):format(a, b, c)
 end
+local MF = dofile(REPO .. "/tests/lib/suite/machine_factor.lua")
 local function limit(ms)
   local l = (uv.loadavg())
-  if l <= 8 then return ms, ("low-load limit %g ms"):format(ms) end
-  return ms * 5, ("limit %g ms, five times %g ms at load %.2f"):format(ms * 5, ms, l)
+  local f = MF.limit(ms)
+  if l <= 8 then return f, ("low-load limit %g ms%s"):format(f, MF.note()) end
+  return f * 5, ("limit %g ms, five times %g ms%s at load %.2f"):format(f * 5, f, MF.note(), l)
 end
 local function median(t)
   table.sort(t)
@@ -490,7 +495,8 @@ case("L8 B18 the cost of a line and of a rotation", function()
   io.write(("  B18 Log.info of a 100-byte line: median of 5 runs of 10,000: %.4f ms a line (%s), loadavg %s\n")
     :format(med, which, loadavg()))
   chk("L8 the 50,000 lines are in lua.log", size_of(logp) == 5000000, size_of(logp))
-  chk("L8 B18 a 100-byte line, median of 5 runs of 10,000, is within the budget", med <= lim,
+  chk("L8 B18 a 100-byte line, median of 5 runs of 10,000, is within the budget",
+      med <= lim or MF.report("L8 B18 a 100-byte line, median of 5 runs of 10,000", med, lim, { unit = " ms" }),
       ("%.4f ms a line, %s"):format(med, which))
 
   local _, logp2 = fresh()
@@ -504,7 +510,8 @@ case("L8 B18 the cost of a line and of a rotation", function()
   chk("L8 B18 the line that passes the 5 MiB cap rotates the log",
       size_of(logp2 .. ".1") == 5242800 and size_of(logp2) == 100,
       ("lua.log.1 %s bytes, lua.log %s bytes"):format(tostring(size_of(logp2 .. ".1")), tostring(size_of(logp2))))
-  chk("L8 B18 one rotation at 5 MiB is within the budget", exists(logp2 .. ".1") and ms <= lim2,
+  chk("L8 B18 one rotation at 5 MiB is within the budget", exists(logp2 .. ".1")
+      and (ms <= lim2 or MF.report("L8 B18 one rotation at 5 MiB", ms, lim2, { unit = " ms" })),
       ("%.2f ms, %s"):format(ms, which2))
 end)
 

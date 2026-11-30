@@ -1390,13 +1390,24 @@ do
   vim.api.nvim_buf_set_lines(b, 0, -1, false, big)
   nb._good = nil   -- take the big buffer as the new baseline
   J._guard_boundaries(nb)
+  -- each call timed too: a mean far above the median is the thread switched out, not a slower path
+  local each = {}
   local t0 = vim.uv.hrtime()
-  for _ = 1, 50 do J._guard_boundaries(nb) end
+  for i = 1, 50 do
+    local c0 = vim.uv.hrtime()
+    J._guard_boundaries(nb)
+    each[i] = (vim.uv.hrtime() - c0) / 1e6
+  end
   local ms = (vim.uv.hrtime() - t0) / 1e6 / 50
-  -- (the 2 ms of the M3 Max it was set on, held at this machine's speed: times the run's machine factor)
+  table.sort(each)
+  -- (the 2 ms of the M3 Max it was set on, held at this machine's speed: times the run's machine factor; on a GitHub
+  -- runner a mean within 3 times that is reported, not failed: machine_factor.lua M.report)
   local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
-  io.write(("  the boundary check on a 4400-line notebook: %.3f ms (limit %.2f ms%s)\n"):format(ms, MF.limit(2), MF.note()))
-  chk("the boundary check on a 4400-line notebook costs under 2ms", ms < MF.limit(2), ("%.2f ms, limit %.2f ms%s"):format(ms, MF.limit(2), MF.note()))
+  io.write(("  the boundary check on a 4400-line notebook: %.3f ms (limit %.2f ms%s; a call: min %.3f, median %.3f,"
+    .. " max %.3f ms)\n"):format(ms, MF.limit(2), MF.note(), each[1], (each[25] + each[26]) / 2, each[50]))
+  chk("the boundary check on a 4400-line notebook costs under 2ms",
+      ms < MF.limit(2) or MF.report("the boundary check on a 4400-line notebook", ms, MF.limit(2), { unit = " ms" }),
+      ("%.2f ms, limit %.2f ms%s"):format(ms, MF.limit(2), MF.note()))
   os.remove(path); pcall(vim.api.nvim_buf_delete, b, { force = true })
 end
 
@@ -1497,8 +1508,15 @@ do
       outputs = { { output_type = "stream", text = cell.outputs[1].text } } })
   end
   local build = (vim.uv.hrtime() - t0) / 1e6 / 5
+  -- (15 ms on the M3 Max it was set on, held at this machine's speed; on a GitHub runner within 3 times that is
+  -- reported, not failed)
+  local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
+  io.write(("  uncached render of the 20,000-line stream: %.1f ms per build (limit %.1f ms%s)\n")
+    :format(build, MF.limit(15), MF.note()))
   chk("uncached render is cheap: cap applied BEFORE the ANSI/CR passes",
-      build < 15, ("%.1f ms per build (was ~27ms when capped after)"):format(build))
+      build < MF.limit(15) or MF.report("uncached render is cheap (a build of the capped 20,000-line stream)", build,
+        MF.limit(15), { unit = " ms" }),
+      ("%.1f ms per build, limit %.1f ms%s (was ~27ms when capped after)"):format(build, MF.limit(15), MF.note()))
 
   -- memo: repeat calls must not redo the work, and must invalidate on change
   local first = NBm.output_lines(cell)
