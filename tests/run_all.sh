@@ -19,14 +19,21 @@
 #      ${a[@]} or ${a[*]}, which set -u in a bash before 4.4 calls unbound
 #      for an empty array: the guarded ${a[@]+"${a[@]}"} instead)
 #   1. cargo test (Rust unit tests; the web engine's are in step 1b), then
-#      cargo build --release
+#      cargo build --release. On a runner (JNV_SUITE_RERUN=1) through
+#      tests/lib/suite/cargo_rerun.py: every test executable runs
+#      (--no-fail-fast), and a failed one's failed tests run once more alone
+#      (--test-threads=1), which decides: "FLAKY: cargo test BINARY TEST
+#      failed beside other tests and passed alone" in its output and the
+#      summary, or "FAIL: ..."
 #      + the fake libraries the native tests load (cargo build --release --examples)
 #      + mathgrammar_spec.sh (the library's math grammar against its reference
 #      implementation in node: the committed goldens, and a fresh random
 #      corpus each run)
 #   1b. web_engines.sh --cases, then --timing: the web engine's suites, a
 #      process per case, right after the build while nothing else runs, as
-#      they measure wall clock and idle CPU
+#      they measure wall clock and idle CPU. On a runner (JNV_SUITE_RERUN=1)
+#      a failed case runs once more alone after the rest, which decides
+#      (its FLAKY or FAIL line in the summary, as for cargo test)
 #   2. backend_integration.py (Python harness against jupynvim-core)
 #      + widget_protocol.py (the ipywidgets comm protocol on a real kernel:
 #      widget state, callbacks, progress bars, Output widgets, binary buffers,
@@ -1283,13 +1290,23 @@ if jnv_sec_on "shell portability audit"; then
   section "shell portability audit" "$?"
 fi
 
+# A step that runs its own failed parts again alone (a runner's cargo test and
+# web engine) writes their FLAKY and FAIL lines here; the summary prints them
+# (jnv_sec_rerun_lines).
+export JNV_STEP_RERUNS="$JNV_RUN_ROOT/step_reruns"
+: > "$JNV_STEP_RERUNS"
+
 # ── 1. Rust ─────────────────────────────────────────────
 # The exit status is taken inside the subshell: outside it, PIPESTATUS only
 # holds the subshell's own status, which is tail's, which is always 0.
 echo
 echo "── 1/6 cargo test + build (Rust) ─"
 if jnv_sec_on "cargo test"; then
-  ( cd core && cargo test --release --workspace --exclude jupynvim-web 2>&1 | tail -20; exit "${PIPESTATUS[0]}" )
+  if [ "${JNV_SUITE_RERUN:-}" = 1 ]; then
+    ( cd core && python3 -I "$ROOT/tests/lib/suite/cargo_rerun.py" cargo test --release --workspace --exclude jupynvim-web )
+  else
+    ( cd core && cargo test --release --workspace --exclude jupynvim-web 2>&1 | tail -20; exit "${PIPESTATUS[0]}" )
+  fi
   section "cargo test" "$?"
 fi
 # Always build, so every later section drives the binary the source describes

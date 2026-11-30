@@ -619,7 +619,9 @@ case \$last in
 esac
 [ ! -e '$WORK/curl-fast' ] || exec '$REALCURL' "\$@"
 : > '$WORK/curl-busy'
-sleep "\${JNV_SLOW_S:-$(( LIM / 10 ))}"
+# in steps of 0.2 s: the plugin ends a download by killing this script, and a
+# single long sleep under it would run on as an orphan (the run's leftover check)
+n=0; while [ \$n -lt \$(( \${JNV_SLOW_S:-$(( LIM / 10 ))} * 5 )) ]; do sleep 0.2; n=\$((n + 1)); done
 '$REALCURL' "\$@"; rc=\$?
 rm -f '$WORK/curl-busy'
 exit \$rc

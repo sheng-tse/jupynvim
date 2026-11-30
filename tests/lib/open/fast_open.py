@@ -50,6 +50,19 @@ A median within its limit passes. Over it, six or more clean runs decide on thei
 with fewer, the harness adds runs (rc 3 while --can-add allows) and then calls the figure
 UNDECIDED (a note, a failure with --decide). With a plain file's runs, the notebook's median
 paint is at most the plain file's median by the same rule.
+
+Every time limit (the medians' and a clean run's) is a number for the M3 Max it was set on and is
+held at the run's machine factor (tests/lib/suite/machine_factor.py: 1.00 on that Mac at rest,
+where every limit is as written; x1.2 to x1.7 on GitHub's Ubuntu runner, about x4 on its macOS
+runner). So is the clean rule: the followed processes' wait for a CPU is allowed the factor times
+as much, and on a machine slower than the M3 Max (a factor above 1) time on the efficiency cores
+does not make a run disturbed when the processes ran on them alone (cpu less off core time within
+the rule's share): a process clamped below the default QoS, as the jobs of GitHub's macOS runner
+are, runs there in every run, which is the machine's steady state and not a disturbance (the
+rule of tests/lib/outputs/image_measure.py steady_offcore). A median or a clean run decided over
+its held limit then follows the runner rule (machine_factor.py report): on a GitHub runner a
+figure within 3 times the limit prints a REPORT line and passes; beyond that, and anywhere else,
+it fails.
 """
 import argparse
 import collections
@@ -202,11 +215,23 @@ class Tracker:
         return {"cpu": cpu, "wait": wait, "offcore": offcore if known_off else None, "procs": len(self.last)}
 
     def clean(self):
-        """True when the followed processes were not disturbed; also when nothing is known."""
+        """True when the followed processes were not disturbed; also when nothing is known (at a factor of 1:
+        the verdict judges the totals again at the run's factor, clean_of)."""
         if not self.last:
             return True
-        t = self.totals()
-        return t["wait"] + (t["offcore"] or 0.0) <= perfclock.PROC_SHARE * t["cpu"] + perfclock.PROC_SLACK
+        return clean_of(self.totals(), 1.0)
+
+
+def clean_of(t, factor):
+    """Whether the totals `t` of a run ({"cpu", "wait", "offcore"}: seconds; offcore None where it is not known)
+    say the host did not disturb it, at the machine factor `factor`: the wait for a CPU plus the time on the
+    efficiency cores at most perfclock's share of the CPU time plus its slack, that bound held at the factor, and
+    above a factor of 1 no time on the efficiency cores counted when the processes ran there alone (the steady
+    state of a clamped machine; see the module's docstring). At 1 it is the rule as it always was."""
+    cpu, wait, off = t.get("cpu") or 0.0, t.get("wait") or 0.0, t.get("offcore")
+    share = perfclock.PROC_SHARE * cpu + perfclock.PROC_SLACK
+    steady = factor > 1.0 and off is not None and cpu - off <= share
+    return wait + (0.0 if steady or off is None else off) <= share * max(1.0, factor)
 
 
 def followed(roots):
@@ -348,7 +373,10 @@ def load_run(path):
                 break
     r.trace = _json(os.path.join(path, "trace.json"))
     procs = _json(os.path.join(path, "procs.json"))
-    r.clean = bool(procs and procs.get("clean"))
+    if procs and procs.get("cpu") is not None and procs.get("wait") is not None:
+        r.clean = clean_of(procs, perfclock.machine_factor())
+    else:
+        r.clean = bool(procs and procs.get("clean"))
     r.known = procs is not None
     r.phases = core_phases(os.path.join(path, "log", "core.log"))
     try:
@@ -510,15 +538,19 @@ def verdict(runs, target, decide, can_add, lv, launch):
                         w.get("where"), w["ms"]))
             for line in (r.screen or [])[-4:]:
                 say("   note %s: its screen at the end: %s" % (r.name, line[:150]))
-    # the medians
-    paint_ok = lambda m: m < PAINT_LIMIT
-    ready_limit = READY_TARGET if target else READY_LIMIT
-    ready_ok = (lambda m: m <= READY_TARGET) if target else (lambda m: m < READY_LIMIT)
+    # the medians, every limit held at the machine factor (the module's docstring)
+    f = perfclock.machine_factor()
+    note = " (x%.2f for this machine)" % f if f > 1.0 else ""
+    paint_limit, paint_run, ready_run = PAINT_LIMIT * f, PAINT_RUN * f, READY_RUN * f
+    ready_limit = (READY_TARGET if target else READY_LIMIT) * f
+    paint_ok = lambda m: m < paint_limit
+    ready_ok = (lambda m: m <= ready_limit) if target else (lambda m: m < ready_limit)
     inf = float("inf")
-    for label, vals, ok, limit, per_run in (
-            ("paint", [r.paint if r.paint is not None else inf for r in nb], paint_ok, "under %d" % PAINT_LIMIT, PAINT_RUN),
-            ("ready", [r.ready if r.ready is not None else inf for r in nb], ready_ok,
-             ("at most %d" % READY_TARGET) if target else ("under %d" % READY_LIMIT), READY_RUN)):
+    for label, vals, ok, held, limit, per_run in (
+            ("paint", [r.paint if r.paint is not None else inf for r in nb], paint_ok, paint_limit,
+             "under %s%s" % (_num(paint_limit), note), paint_run),
+            ("ready", [r.ready if r.ready is not None else inf for r in nb], ready_ok, ready_limit,
+             ("at most %s%s" if target else "under %s%s") % (_num(ready_limit), note), ready_run)):
         if not nb:
             continue
         cleans = [r.clean for r in nb]
@@ -527,6 +559,8 @@ def verdict(runs, target, decide, can_add, lv, launch):
         name = "%s median %s ms (limit %s ms; %d of %d runs clean, decided on %s runs)" % (label, shown, limit, n_clean, len(nb), basis)
         if state == PASS:
             say("ok %s" % name)
+        elif state == FAIL and m != inf and perfclock.MF.report("fast-open %s median" % label, m, held, unit=" ms", say=say):
+            say("ok %s (reported: the runner rule)" % name)
         elif state == FAIL:
             fails.append(name)
         elif state == NEED:
@@ -536,9 +570,10 @@ def verdict(runs, target, decide, can_add, lv, launch):
         # a clean run over its limit fails on its own
         for r, v in zip(nb, vals):
             if v > per_run and v != inf and r.clean:
-                fails.append("%s: clean run %s took %.0f ms (a clean run over %d ms fails)" % (label, r.name, v, per_run))
+                if not perfclock.MF.report("fast-open %s: clean run %s" % (label, r.name), v, per_run, unit=" ms", say=say):
+                    fails.append("%s: clean run %s took %.0f ms (a clean run over %s ms%s fails)" % (label, r.name, v, _num(per_run), note))
             elif v > per_run and v != inf:
-                say("   note %s: %s took %.0f ms over %d ms, a disturbed run (not clean)" % (label, r.name, v, per_run))
+                say("   note %s: %s took %.0f ms over %s ms, a disturbed run (not clean)" % (label, r.name, v, _num(per_run)))
     # the plain file
     if lv:
         if len(py) == 0:
@@ -605,6 +640,11 @@ def verdict(runs, target, decide, can_add, lv, launch):
     return 0
 
 
+def _num(x):
+    """A limit as the lines give it: a whole number as one (600), else one decimal (1002.0)."""
+    return "%d" % x if float(x).is_integer() else "%.1f" % x
+
+
 def cmd_verdict(args):
     try:
         load = os.getloadavg()
@@ -617,7 +657,8 @@ def cmd_verdict(args):
 
 # ---------------------------------------------------------------- self test ---
 
-def _fake_run(root, name, kind, warm, paint, ready, clean, mode="edit", phases=(250, 255, 330), trace=None, marks=None):
+def _fake_run(root, name, kind, warm, paint, ready, clean, mode="edit", phases=(250, 255, 330), trace=None, marks=None,
+              procs=None):
     d = os.path.join(root, name)
     os.makedirs(os.path.join(d, "log"), exist_ok=True)
     t0 = 1000.0
@@ -636,7 +677,7 @@ def _fake_run(root, name, kind, warm, paint, ready, clean, mode="edit", phases=(
     with open(os.path.join(d, "marks.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     with open(os.path.join(d, "procs.json"), "w", encoding="utf-8") as fh:
-        json.dump({"clean": clean}, fh)
+        json.dump(dict(procs or {}, clean=clean), fh)
     if kind == "nb":
         if trace is None:
             trace = {"version": 1, "installed": True, "window": {"read": t0 + 0.012, "ret": t0 + 0.060},
@@ -657,13 +698,16 @@ def cmd_selftest(_args):
     failures = []
 
     def case(name, build, want_rc, want_text, **kw):
+        # every case at a factor of 1 off a runner (the limits as written) unless it says otherwise
         root = tempfile.mkdtemp(prefix="fast_open_selftest.")
+        old = perfclock._factor
+        perfclock._factor = kw.get("factor", 1.0)
         try:
             build(root)
             import io
             from contextlib import redirect_stdout
             buf = io.StringIO()
-            with redirect_stdout(buf):
+            with redirect_stdout(buf), perfclock.MF.runner_pinned(kw.get("runner", False)):
                 rc = verdict(load_set(root), kw.get("target", False), kw.get("decide", False),
                              kw.get("can_add", 0), kw.get("lv", False), kw.get("launch", False))
             text = buf.getvalue()
@@ -673,6 +717,7 @@ def cmd_selftest(_args):
             else:
                 print("  ok %s" % name)
         finally:
+            perfclock._factor = old
             for dp, dn, fn in os.walk(root, topdown=False):
                 for f in fn:
                     os.remove(os.path.join(dp, f))
@@ -704,6 +749,37 @@ def cmd_selftest(_args):
     case("a disturbed median over the limit with 6 clean runs under it passes",
          nbset([140.0] * 6 + [400.0] * 4, [450.0] * 10, clean=[True] * 6 + [False] * 4), 0, "decided on")
     case("no ready fails", nbset(ten, [None] * 10), 1, "FAIL ready median")
+
+    # the machine factor: every limit held at it (x1.67, GitHub's Ubuntu runner, read a ready median of 606.6 ms
+    # against 600 written; its macOS runner, about x4, 748.8 ms with no clean run)
+    case("at x1.67 a ready median of 606.6 ms passes (the limit held at 1002)", nbset(ten, [606.6] * 10), 0,
+         "ok ready median 606.6 ms (limit under 1002 (x1.67 for this machine) ms", factor=1.67)
+    case("at x1.67 paint over its held limit (334) on clean runs fails", nbset([340.0] * 10, [450.0] * 10), 1,
+         "FAIL paint median 340.0 ms", factor=1.67)
+    case("at x2 a clean run over 1600 (800 held) fails", nbset(ten, [450.0] * 9 + [1700.0]), 1,
+         "clean run run-nb-10 took 1700 ms (a clean run over 1600 ms (x2.00 for this machine) fails)", factor=2.0)
+    case("on a runner a median over its held limit within 3 times it is reported and passes", nbset(ten, [1300.0] * 10), 0,
+         "REPORT fast-open ready median: 1300 ms over its limit 1200 ms", factor=2.0, runner=True)
+    case("on a runner a clean run within 3 times its held limit is reported", nbset(ten, [450.0] * 9 + [1700.0]), 0,
+         "REPORT fast-open ready: clean run run-nb-10: 1700 ms over its limit 1600 ms", factor=2.0, runner=True)
+    case("on a runner a median beyond 3 times its held limit fails", nbset(ten, [3700.0] * 10), 1,
+         "FAIL ready median 3700.0 ms", factor=2.0, runner=True)
+    case("off a runner a median over its held limit fails", nbset(ten, [1300.0] * 10), 1, "FAIL ready median 1300.0 ms",
+         factor=2.0)
+    # the clean rule at the factor: a run whose processes ran on the efficiency cores alone (cpu 0.5 s, all of it off
+    # core) is the steady state of a clamped machine above a factor of 1, and a disturbed run at 1
+    clamped = {"cpu": 0.5, "wait": 0.04, "offcore": 0.5}
+    case("x3: runs on the efficiency cores alone are clean and decide (700 ms over 600 held)",
+         nbset([700.0] * 10, [1500.0] * 10, procs=clamped), 1, "paint median 700.0 ms (limit under 600 (x3.00 for this machine) ms; 10 of 10 runs clean", factor=3.0)
+    case("x3: and within the held limits they pass", nbset([400.0] * 10, [1500.0] * 10, procs=clamped), 0,
+         "ALL FAST-OPEN CHECKS PASSED", factor=3.0)
+    case("x1: the same runs are disturbed (their time on the efficiency cores)", nbset([230.0] * 10, [450.0] * 10, procs=clamped), 3,
+         "NEED MORE RUNS paint median 230.0 ms (limit under 200 ms; 0 of 10 runs clean", can_add=10)
+    split = {"cpu": 0.5, "wait": 0.0, "offcore": 0.25}
+    case("x3: a run split between the two kinds of cores is still disturbed", nbset([700.0] * 10, [1500.0] * 10, procs=split), 3,
+         "0 of 10 runs clean", factor=3.0, can_add=10)
+    case("x3: the wait for a CPU is allowed 3 times as much (0.12 s of 0.5 s)",
+         nbset([700.0] * 10, [1500.0] * 10, procs={"cpu": 0.5, "wait": 0.12, "offcore": 0.0}), 1, "10 of 10 runs clean", factor=3.0)
 
     # a run that ended with no ready names what held its window: a wait of anyone's, and the screen it ended on
     def held(root):

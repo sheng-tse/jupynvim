@@ -2668,6 +2668,144 @@ def l24(src):
     need(rc == 0 and "FLAKY" not in out and "flaky" not in out, "a run with no FLAKY line lists one: %r" % (out,))
 
 
+WEB_FLAKY = "FLAKY: web engine case %s failed beside other cases and passed alone"
+RUST_FLAKY = "FLAKY: cargo test %s failed beside other tests and passed alone"
+
+
+@check("L24b", "check_log: the FLAKY lines of the two steps that run a failed part again alone on a runner (a web engine "
+               "case, tests/spec/web/web_engines.sh; a Rust test, tests/lib/suite/cargo_rerun.py) are listed like a "
+               "section's, each kind counted on its own line, and are no failure; one outside a summary is not listed")
+def l24b(src):
+    one = with_rerun_lines(part_log(1), 1, [WEB_FLAKY % "chrome::e18_javascript_false_runs_no_page_script",
+                                            RUST_FLAKY % "image_perf image_budgets"])
+    two = with_rerun_lines(part_log(2, skip=["  " + WEB_FLAKY % "fake::e01_quoted"]), 2,
+                           [FLAKY % "widget_e2e", WEB_FLAKY % "wkwebview::e34_e"])
+    rc, out = cli_logs(src, [(one, 0), (two, 0)])
+    lines = out.strip().split("\n")
+    need(rc == 0 and lines[-1].startswith("the suite ran whole in 2 parts: "), "a green run with step FLAKY lines: rc %d, %r" % (rc, out))
+    for log, line in (("suite-part1.log", WEB_FLAKY % "chrome::e18_javascript_false_runs_no_page_script"),
+                      ("suite-part1.log", RUST_FLAKY % "image_perf image_budgets"),
+                      ("suite-part2.log", WEB_FLAKY % "wkwebview::e34_e"), ("suite-part2.log", FLAKY % "widget_e2e")):
+        need(sum(1 for x in lines if x.endswith(log + ": " + line)) == 1, "%r is not listed once, with its log: %r" % (line, out))
+    for count in ("1 section failed beside other sections and passed alone: flaky, not failed",
+                  "2 web engine cases failed beside other cases and passed alone: flaky, not failed",
+                  "1 Rust test failed beside other tests and passed alone: flaky, not failed"):
+        need(sum(1 for x in lines if x.startswith(count)) == 1, "no single count %r: %r" % (count, out))
+    need("fake::e01_quoted" not in out, "a FLAKY line outside the summary is listed: %r" % (out,))
+
+
+CARGO_RERUN = "tests/lib/suite/cargo_rerun.py"
+
+# A stand-in for cargo: `test ... --no-run --message-format=json` names the three test executables in $FAKE/deps and
+# their package directory $FAKE/pkg; `test ...` prints the output of a run in which the executables in $FAKE/fail
+# failed (alpha: a::flaky and a::broken failed, beside a::one), records its arguments, and ends 101 (0 with no fail file).
+# nh has no test harness (harness = false, as no_stderr and worker_env): a line of its own and no "test result:" line,
+# and cargo's "error: test failed" line after it when $FAKE/nh_fail is there, as after alpha when it failed.
+FAKE_CARGO = r"""#!/bin/sh
+echo "$*" >> "$FAKE/cargo.args"
+case " $* " in
+  *" --no-run "*)
+    for b in alpha two nh; do
+      printf '{"reason":"compiler-artifact","executable":"%s/deps/%s-0123456789abcdef","profile":{"test":true},"manifest_path":"%s/pkg/Cargo.toml"}\n' "$FAKE" "$b" "$FAKE"
+    done
+    exit 0 ;;
+esac
+[ -f "$FAKE/build_error" ] && { echo "error[E0425]: cannot find value"; exit 101; }
+echo "     Running unittests src/main.rs ($FAKE/deps/alpha-0123456789abcdef)"
+echo "running 3 tests"
+echo "test a::one ... ok"
+if [ -s "$FAKE/fail" ]; then
+  while read -r t; do echo "test $t ... FAILED"; done < "$FAKE/fail"
+  echo "test result: FAILED. 1 passed; 2 failed; 0 ignored"
+  echo "error: test failed, to rerun pass \`--bin alpha\`"
+else
+  echo "test result: ok. 3 passed; 0 failed; 0 ignored"
+fi
+echo "     Running tests/two.rs ($FAKE/deps/two-0123456789abcdef)"
+echo "test b ... ok"
+echo "test result: ok. 1 passed; 0 failed; 0 ignored"
+echo "     Running tests/nh.rs ($FAKE/deps/nh-0123456789abcdef)"
+echo "nh prints a line of its own"
+[ -f "$FAKE/nh_fail" ] && echo "error: test failed, to rerun pass \`--test nh\`"
+if [ -s "$FAKE/fail" ] || [ -f "$FAKE/nh_fail" ]; then echo "error: 1 target failed:"; exit 101; fi
+exit 0
+"""
+# a test executable: records its arguments and directory; a test in $FAKE/again fails when run again
+FAKE_TEST_BIN = r"""#!/bin/sh
+echo "$PWD $*" >> "$FAKE/bin.args"
+rc=0
+for a in "$@"; do
+  case "$a" in --*) continue ;; esac
+  if grep -qxF "$a" "$FAKE/again" 2>/dev/null; then echo "test $a ... FAILED"; rc=101; else echo "test $a ... ok"; fi
+done
+[ "$rc" = 0 ] && echo "test result: ok." || echo "test result: FAILED."
+exit $rc
+"""
+
+
+def cargo_rerun(src, fail=(), again=(), build_error=False, nh_fail=False):
+    """cargo_rerun.py, as `src` gives it, on the fake cargo: (rc, stdout, the JNV_STEP_RERUNS file, the cargo calls,
+    the test executable's calls)."""
+    d = tempfile.mkdtemp(prefix="ci-spec-cargo-")
+    try:
+        put(os.path.join(d, "cargo_rerun.py"), src(CARGO_RERUN), 0o644)
+        put(os.path.join(d, "cargo"), FAKE_CARGO, 0o755)
+        os.makedirs(os.path.join(d, "deps"))
+        os.makedirs(os.path.join(d, "pkg"))
+        for b in ("alpha", "two", "nh"):
+            put(os.path.join(d, "deps", b + "-0123456789abcdef"), FAKE_TEST_BIN, 0o755)
+        if nh_fail:
+            put(os.path.join(d, "nh_fail"), "", 0o644)
+        put(os.path.join(d, "fail"), "".join(t + "\n" for t in fail), 0o644)
+        put(os.path.join(d, "again"), "".join(t + "\n" for t in again), 0o644)
+        if build_error:
+            put(os.path.join(d, "build_error"), "", 0o644)
+        reruns = os.path.join(d, "step_reruns")
+        put(reruns, "", 0o644)
+        env = dict(os.environ, FAKE=d, JNV_STEP_RERUNS=reruns)
+        p = subprocess.run([sys.executable, "-I", os.path.join(d, "cargo_rerun.py"), os.path.join(d, "cargo"), "test",
+                            "--release", "--workspace"], capture_output=True, text=True, env=env, cwd=d, timeout=120)
+
+        def read(name):
+            path = os.path.join(d, name)
+            return open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+        return p.returncode, p.stdout, read("step_reruns"), read("cargo.args"), read("bin.args")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@check("L24c", "cargo_rerun.py (the runner's cargo test): every executable runs (--no-fail-fast); a failed one's failed "
+               "tests run once more alone (--exact, --test-threads=1, from the package's directory) and decide: FLAKY "
+               "and rc 0 when they pass, FAIL and the run's status when one fails again, each line in JNV_STEP_RERUNS "
+               "too; a green run and a build that failed run nothing again")
+def l24c(src):
+    rc, out, reruns, calls, bins = cargo_rerun(src, fail=["a::flaky", "a::broken"])
+    need("--no-fail-fast" in calls.split("\n")[0], "the run is not --no-fail-fast: %r" % calls)
+    need(rc == 0, "two tests that pass alone: rc %d, %r" % (rc, out))
+    for t in ("a::flaky", "a::broken"):
+        line = RUST_FLAKY % ("alpha " + t)
+        need(line in out.split("\n") and line in reruns.split("\n"), "no %r in the output and the file: %r %r" % (line, out, reruns))
+    need(bins.count("\n") == 1 and bins.endswith("/pkg --exact a::flaky a::broken --test-threads=1\n"),
+         "not one run again alone of the two from the package's directory: %r" % bins)
+    need("two" not in bins and "a::one" not in bins, "a test that passed ran again: %r" % bins)
+    need("cargo test: nh is run again" not in out and "cargo test nh" not in reruns,
+         "an executable without the test harness (no result line) that passed ran again: %r %r" % (out, reruns))
+    rc, out, reruns, calls, bins = cargo_rerun(src, nh_fail=True)
+    need(rc == 0 and reruns == RUST_FLAKY % "nh" + "\n" and bins.count("\n") == 1
+         and bins.endswith("/pkg --test-threads=1\n"),
+         "an executable without the test harness that failed (cargo's error line) does not run again whole and "
+         "decide: rc %d, %r %r" % (rc, reruns, bins))
+    rc, out, reruns, calls, bins = cargo_rerun(src, fail=["a::flaky", "a::broken"], again=["a::broken"])
+    need(rc == 101, "a test that fails again alone: rc %d, %r" % (rc, out))
+    need(RUST_FLAKY % "alpha a::flaky" in reruns.split("\n")
+         and "FAIL: cargo test alpha a::broken failed beside other tests and again alone" in reruns.split("\n"),
+         "the lines of a FLAKY and a FAIL test: %r" % reruns)
+    rc, out, reruns, calls, bins = cargo_rerun(src)
+    need(rc == 0 and reruns == "" and bins == "" and calls.count("\n") == 1, "a green run: rc %d, %r %r %r" % (rc, reruns, bins, calls))
+    rc, out, reruns, calls, bins = cargo_rerun(src, build_error=True)
+    need(rc == 101 and reruns == "" and bins == "", "a build that failed: rc %d, %r %r" % (rc, reruns, bins))
+
+
 # ── provision.sh against stubbed tools ─────────────────
 
 STUBS = {
@@ -3474,6 +3612,11 @@ MUTATIONS = (
      "    JL_CPU='generic;neoverse-n1,clone_all' ;;\n", "    JL_CPU='native' ;;\n"),
     ("M135", "the load check of Julia's caches given a CPU target", "V1", PROVISION,
      "  env -u JULIA_CPU_TARGET -u JULIA_PROJECT", '  env JULIA_CPU_TARGET="$JL_CPU" -u JULIA_PROJECT'),
+    ("M137", "an executable with no result line taken as failed (no_stderr and worker_env, which have no test "
+             "harness, run again and named FLAKY whenever any Rust test failed)", "L24c", CARGO_RERUN,
+     'sec["crashed"] or sec["cargo_failed"]\n', 'sec["crashed"] or sec["cargo_failed"] or sec["result"] is None\n'),
+    ("M138", "cargo's error line after a failed executable not read", "L24c", CARGO_RERUN,
+     '            cur["cargo_failed"] = True\n', "            pass\n"),
 )
 
 

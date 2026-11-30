@@ -26,6 +26,18 @@
 # The crash reports are compared across the whole run (report_baseline,
 # then no_new_reports, in core/web/tests/engines.rs).
 #
+# On a GitHub runner (JNV_SUITE_RERUN=1, which tests/ci/run_suite.sh gives
+# there and nothing else does) a case that failed beside the others runs once
+# more, alone, after every queue ended (before no_new_reports, so its crash
+# reports count), with the engines of its queue, and that run decides: its
+# log is cases/NAME.alone.txt beside the first, and the case gets the line
+# "FLAKY: web engine case NAME failed beside other cases and passed alone"
+# (counted as passed) or "FAIL: web engine case NAME failed beside other
+# cases and again alone" (failed, with the second run's last lines), each
+# printed and also written to $JNV_STEP_RERUNS when set (tests/run_all.sh
+# names the file and its summary prints it). The whole executables (units,
+# client, raw_protocol) are not run again. Anywhere else nothing is.
+#
 # --timing: `timing` once per listed engine, that engine alone in
 # JNV_WEB_ENGINES, at the same time with 2 lanes or more; its budget lines
 # are printed.
@@ -33,6 +45,7 @@
 # Exit 1 on any failure, with each failure's name and last 40 lines. The last
 # line says what ran:
 #   web engine: <n> cases (<engines>), <f> failed, lanes <k>, <s> s
+# (and ", <m> flaky" before the lanes when cases passed only alone)
 #   web timing: <engines>, <s> s
 #
 # Environment:
@@ -58,12 +71,16 @@
 set -u
 
 # One case, started by xargs below, in the run its parent made.
+# JNV_WE_ALONE=1: the run again alone of a case that failed (its own log and
+# results file).
 if [ "${1:-}" = --one ]; then
-  log="$JNV_WE_DIR/cases/$(printf %s "$3" | tr ':' '_').txt"
+  alone=""
+  [ "${JNV_WE_ALONE:-}" != 1 ] || alone=.alone
+  log="$JNV_WE_DIR/cases/$(printf %s "$3" | tr ':' '_')$alone.txt"
   JNV_WEB_ENGINES=$2 perl -e 'alarm shift; exec @ARGV' "$JNV_WE_CAP" "$JNV_WE_BINS/engines" --exact "$3" --nocapture > "$log" 2>&1 < /dev/null
   rc=$?
   if [ "$rc" = 0 ] && ! grep -q '1 passed' "$log"; then rc=no-pass; fi
-  echo "$rc $3" >> "$JNV_WE_DIR/results"
+  echo "$rc $3" >> "$JNV_WE_DIR/results$alone"
   exit 0
 fi
 
@@ -151,6 +168,7 @@ keep_logs() {
   [ -n "${JNV_SPEC_LOGS:-}" ] || return 0
   local d="$JNV_SPEC_LOGS/$JNV_RUN_ID/web-engines-${mode#--}"
   mkdir -p "$d" && cp -R "$D/cases" "$D/results" "$d/" && cp "$D"/*.txt "$d/" 2>/dev/null
+  [ ! -f "$D/results.alone" ] || cp "$D/results.alone" "$d/"
   return 0
 }
 
@@ -161,8 +179,15 @@ failed() {
   nfail=$((nfail + 1))
 }
 
-# result <name>: its line in results, or nothing.
-result() { awk -v n="$1" '$2 == n { print $1; exit }' "$D/results"; }
+# result <name> [file]: its line in results (or in file), or nothing.
+result() { awk -v n="$1" '$2 == n { print $1; exit }' "${2:-$D/results}"; }
+
+# rerun_line <line>: a case's FLAKY or FAIL line, printed and kept for the
+# suite's summary.
+rerun_line() {
+  echo "$1"
+  [ -z "${JNV_STEP_RERUNS:-}" ] || printf '%s\n' "$1" >> "$JNV_STEP_RERUNS"
+}
 
 nfail=0
 
@@ -207,13 +232,17 @@ order() {
        { split($0, a, "::"); split(a[2], b, "_"); print ((b[1] in r) ? r[b[1]] : n + 1), $0 }' | sort -k1,1n -k2,2 | cut -d' ' -f2-
 }
 
+# queued: every case; engine-of: "<engines> <case>", what its queue runs it with
 : > "$D/queued"
+: > "$D/engine-of"
 for e in $ENGINES; do
   grep -E "^$e(_mac)?::" "$D/names" | order > "$D/queue-$e"
   cat "$D/queue-$e" >> "$D/queued"
+  sed "s/^/$e /" "$D/queue-$e" >> "$D/engine-of"
 done
 grep -vE '^(fake|wkwebview|chrome|chrome_mac|webkitgtk|wpe)::' "$D/names" | order > "$D/queue-rest"
 cat "$D/queue-rest" >> "$D/queued"
+sed "s/^/$LIST /" "$D/queue-rest" >> "$D/engine-of"
 
 pool() { # pool <engines> <lanes> <queue file>
   xargs -P "$2" -I{} "$BASH" "$SELF" --one "$1" {} < "$3"
@@ -257,23 +286,53 @@ else
   whole raw_protocol
 fi
 
+# On a runner, each case that failed runs once more, alone (see the top).
+if [ "${JNV_SUITE_RERUN:-}" = 1 ]; then
+  : > "$D/results.alone"
+  while IFS= read -r c; do
+    rc="$(result "$c")"
+    [ "$rc" != 0 ] || continue
+    echo "web engine: $c is run again alone: it failed beside other cases (${rc:-no result})"
+    JNV_WE_ALONE=1 "$BASH" "$SELF" --one "$(awk -v n="$c" '$2 == n { print $1; exit }' "$D/engine-of")" "$c"
+  done < "$D/queued"
+fi
+
 "$BINS/engines" --exact no_new_reports --ignored --nocapture > "$D/no_new_reports.txt" 2>&1 < /dev/null
 rc=$?
 if [ "$rc" = 0 ] && ! grep -q '1 passed' "$D/no_new_reports.txt"; then rc=no-pass; fi
 echo "$rc no_new_reports" >> "$D/results"
 
-# Every queued case must have a result, whatever happened to its queue.
+# Every queued case must have a result, whatever happened to its queue. One
+# that failed and ran again alone has the second run's verdict.
 n=0
+nflaky=0
 while IFS= read -r c; do
   n=$((n + 1))
   rc="$(result "$c")"
-  [ "$rc" = 0 ] || failed "$c" "$rc" "$D/cases/$(printf %s "$c" | tr ':' '_').txt"
+  [ "$rc" != 0 ] || continue
+  log="$D/cases/$(printf %s "$c" | tr ':' '_')"
+  if [ -f "$D/results.alone" ]; then
+    rc2="$(result "$c" "$D/results.alone")"
+    if [ "$rc2" = 0 ]; then
+      echo "web engine: $c failed beside other cases (${rc:-no result}) and passed alone; the first run's last lines:"
+      [ ! -f "$log.txt" ] || tail -n 40 "$log.txt"
+      rerun_line "FLAKY: web engine case $c failed beside other cases and passed alone"
+      nflaky=$((nflaky + 1))
+      continue
+    fi
+    rerun_line "FAIL: web engine case $c failed beside other cases and again alone"
+    failed "$c" "${rc2:-$rc}" "$log.alone.txt"
+    continue
+  fi
+  failed "$c" "$rc" "$log.txt"
 done < "$D/queued"
 for w in units client raw_protocol no_new_reports; do
   rc="$(result "$w")"
   [ "$rc" = 0 ] || failed "$w" "$rc" "$D/$w.txt"
 done
 keep_logs
-echo "web engine: $n cases ($LIST), $nfail failed, lanes $lanes, $SECONDS s"
+flaky=""
+[ "$nflaky" = 0 ] || flaky=", $nflaky flaky"
+echo "web engine: $n cases ($LIST), $nfail failed$flaky, lanes $lanes, $SECONDS s"
 [ "$nfail" = 0 ]
 exit $?

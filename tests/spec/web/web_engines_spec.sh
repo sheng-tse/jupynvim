@@ -22,6 +22,11 @@
 #   8  no_new_reports failing gives rc 1
 #   9  JNV_WEB_LANES=1: no two processes overlap, with --cases and --timing
 #  10  JNV_SPEC_LOGS keeps the case logs past the run
+#  11  on a runner (JNV_SUITE_RERUN=1) a failed case runs once more alone,
+#      after every other case and before no_new_reports, with its queue's
+#      engines, and decides: FLAKY when it passes (rc 0), FAIL when it fails
+#      again (rc 1), each line also in JNV_STEP_RERUNS; off a runner the
+#      same case fails once and runs once
 #
 #   bash tests/spec/web/web_engines_spec.sh
 set -u
@@ -33,7 +38,7 @@ if [ ! -f "$S" ]; then
   exit 1
 fi
 # what a run of the real suite was given must not reach the stubs
-unset JNV_SPEC_LOGS JNV_WEB_ENGINES JNV_WEB_LANES JNV_WEB_CASE_CAP JUPYNVIM_CHROME JNV_SUITE_COPIES
+unset JNV_SPEC_LOGS JNV_WEB_ENGINES JNV_WEB_LANES JNV_WEB_CASE_CAP JUPYNVIM_CHROME JNV_SUITE_COPIES JNV_SUITE_RERUN JNV_STEP_RERUNS
 # and every cap is as written (case 4b sets its own factor)
 export JNV_MACHINE_FACTOR=1.00 JNV_MACHINE_INFO="1.00 (web_engines_spec.sh)"
 
@@ -47,7 +52,8 @@ chk() { if [ "$2" = 0 ]; then echo "  ok $1"; else echo "FAIL $1"; fails=$((fail
 # The stand-in for a test executable. It lists what $STUB_DIR/<name>.all and
 # .ignored hold, records each run in $STUB_DIR/rec (time, start or end, its
 # name, the case, the engines, JUPYNVIM_CHROME, its directory) and does what
-# the files fail, zero and hang say for the case.
+# the files fail, zero and hang say for the case; a case in flaky fails the
+# first time it runs and passes after.
 cat > "$JNV_WEB_TEST_BINS/engines" <<'STUB'
 #!/bin/sh
 me=${0##*/}
@@ -77,6 +83,11 @@ fi
 sleep "${STUB_SLEEP:-0}"
 ! listed "$name" slow || sleep 2
 rec end
+if listed "$name" flaky && [ ! -f "$STUB_DIR/flaked.$name" ]; then
+  : > "$STUB_DIR/flaked.$name"
+  echo "flaky $name, failing once"
+  exit 101
+fi
 if listed "$name" fail; then
   echo "first line of $name"
   n=0
@@ -130,7 +141,7 @@ E29=chrome::e29_two_views
 } > "$STUB_DIR/engines.ignored"
 
 # reset: no behaviour set, nothing recorded
-reset() { rm -f "$STUB_DIR/rec" "$STUB_DIR/fail" "$STUB_DIR/zero" "$STUB_DIR/hang" "$STUB_DIR/hang.pid" "$STUB_DIR/slow"; : > "$STUB_DIR/rec"; }
+reset() { rm -f "$STUB_DIR/rec" "$STUB_DIR/fail" "$STUB_DIR/zero" "$STUB_DIR/hang" "$STUB_DIR/hang.pid" "$STUB_DIR/slow" "$STUB_DIR/flaky" "$STUB_DIR"/flaked.*; : > "$STUB_DIR/rec"; }
 run() { out="$("$BASH" "$S" "$@" 2>&1)"; rc=$?; last="$(printf '%s\n' "$out" | tail -n 1)"; }
 ran() { awk -v n="$1" '$2 == "start" && $4 == n' "$STUB_DIR/rec" | wc -l | tr -d ' '; }
 
@@ -328,6 +339,66 @@ reset
 JNV_SPEC_LOGS="$D/keep" JNV_WEB_LANES=2 run --cases
 f="$D/keep/$JNV_RUN_ID/web-engines-cases/cases/fake__e01_a.txt"
 [ -f "$f" ] && grep -q '1 passed' "$f"; chk "10 a case's log is kept" $?
+
+echo "-- 11 a failed case runs again alone on a runner"
+# what the runs alone were: "<n> <after> <apart> <before> <case>=<engines> ...", from rec (the second start of a
+# case is its run alone; after: each began once every first run had ended; apart: no two overlap; before: each ended
+# before no_new_reports began)
+cat > "$D/alone.py" <<'PY'
+import sys
+start, spans = {}, []
+for w in (line.split() for line in open(sys.argv[1])):
+    key = (w[2], w[3])
+    if w[1] == "start":
+        start.setdefault(key, []).append(float(w[0]))
+    else:
+        spans.append((start[key].pop(0), float(w[0]), w[2], w[3], w[4]))
+seen, alone = {}, []
+for a in sorted(spans):
+    seen[a[2:4]] = seen.get(a[2:4], 0) + 1
+    if a[2] == "engines" and seen[a[2:4]] == 2:
+        alone.append(a)
+firsts = [a for a in spans if a not in alone and a[3] != "no_new_reports"]
+nnr = [a for a in spans if a[3] == "no_new_reports"]
+after = all(b[0] >= max(f[1] for f in firsts) for b in alone)
+apart = all(not (x[0] < y[1] and y[0] < x[1]) for i, x in enumerate(alone) for y in alone[i + 1:])
+before = bool(nnr) and all(b[1] <= nnr[0][0] for b in alone)
+print(len(alone), int(after), int(apart), int(before), " ".join("%s=%s" % (a[3], a[4]) for a in alone))
+PY
+reset
+echo chrome::e13_d > "$STUB_DIR/flaky"
+echo fake::e01_a > "$STUB_DIR/fail"
+: > "$D/reruns"
+JNV_SUITE_RERUN=1 JNV_STEP_RERUNS="$D/reruns" JNV_WEB_LANES=2 run --cases
+[ "$rc" = 1 ]; chk "11 a case that fails again alone gives rc 1 ($rc)" $?
+FL="FLAKY: web engine case chrome::e13_d failed beside other cases and passed alone"
+FA="FAIL: web engine case fake::e01_a failed beside other cases and again alone"
+printf '%s\n' "$out" | grep -qxF "$FL"; chk "11 the case that passed alone has its FLAKY line" $?
+printf '%s\n' "$out" | grep -qxF "$FA"; chk "11 the case that failed again has its FAIL line" $?
+[ "$(grep -cxF "$FL" "$D/reruns")" = 1 ] && [ "$(grep -cxF "$FA" "$D/reruns")" = 1 ] && [ "$(wc -l < "$D/reruns" | tr -d ' ')" = 2 ]
+chk "11 both lines, and nothing else, in JNV_STEP_RERUNS" $?
+[ "$(ran chrome::e13_d)" = 2 ] && [ "$(ran fake::e01_a)" = 2 ] && [ "$(ran chrome::e01_a)" = 1 ]
+chk "11 each failed case ran twice, a passing one once" $?
+case "$last" in "web engine: $LISTED_CASES cases ($LIST), 1 failed, 1 flaky, lanes 2, "*" s") r=0 ;; *) r=1 ;; esac
+chk "11 the summary counts the verdicts of the runs alone: $last" "$r"
+read -r n_alone after apart before engines < <(python3 -I "$D/alone.py" "$STUB_DIR/rec")
+[ "$n_alone" = 2 ] && [ "$after" = 1 ]; chk "11 the runs alone came after every other case ended ($n_alone, $after)" $?
+[ "$apart" = 1 ]; chk "11 one at a time" $?
+[ "$before" = 1 ]; chk "11 and before no_new_reports" $?
+case " $engines " in *" chrome::e13_d=chrome "*) r=0 ;; *) r=1 ;; esac
+case " $engines " in *" fake::e01_a=fake "*) ;; *) r=1 ;; esac
+chk "11 each with its queue's engines ($engines)" "$r"
+reset
+echo chrome::e13_d > "$STUB_DIR/flaky"
+: > "$D/reruns"
+JNV_SUITE_RERUN=1 JNV_STEP_RERUNS="$D/reruns" JNV_WEB_LANES=2 run --cases
+[ "$rc" = 0 ] && grep -qxF "$FL" "$D/reruns"; chk "11 a case that only passed alone: rc 0, FLAKY ($rc): $last" $?
+reset
+echo chrome::e13_d > "$STUB_DIR/flaky"
+: > "$D/reruns"
+JNV_STEP_RERUNS="$D/reruns" JNV_WEB_LANES=2 run --cases
+[ "$rc" = 1 ] && [ "$(ran chrome::e13_d)" = 1 ] && [ ! -s "$D/reruns" ] && ! printf '%s\n' "$out" | grep -qE 'FLAKY|run again alone'
+chk "11 off a runner the case fails once and runs once, no line ($rc, $(ran chrome::e13_d) runs)" $?
 
 echo
 if [ "$fails" -gt 0 ]; then

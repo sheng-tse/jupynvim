@@ -39,10 +39,14 @@ On a GitHub runner a section that failed beside the other sections runs once
 more alone, and that run decides (tests/lib/suite/sections.sh, JNV_SUITE_RERUN):
 a summary then holds "FLAKY: NAME failed beside other sections and passed
 alone" (its PASS line is the verdict) or "FAIL: NAME failed beside other
-sections and again alone" (beside its FAIL line, which is the verdict). Every
-FLAKY line of the summaries is printed after the REPORT lines, with the log it
-is in, and none is a failure; RESULTS and the PASS and FAIL lines count each
-section once, by its last run. Stdlib only.
+sections and again alone" (beside its FAIL line, which is the verdict). Two
+steps do the same for their own parts (tests/spec/web/web_engines.sh, each web
+engine case: "FLAKY: web engine case NAME failed beside other cases and passed
+alone"; tests/lib/suite/cargo_rerun.py, each Rust test: "FLAKY: cargo test
+BINARY TEST failed beside other tests and passed alone"), their lines in the
+summary too. Every FLAKY line of the summaries is printed after the REPORT
+lines, with the log it is in, and none is a failure; RESULTS and the PASS and
+FAIL lines count each section once, by its last run. Stdlib only.
 """
 import collections
 import os
@@ -80,9 +84,10 @@ REPORT_LINE = re.compile(r"^\s*(?:[\w.-]+ )?(REPORT \S.*?: .+ over its limit .+,
 # tests/lib/cells/perfclock.lua): "NAME: cpu X (p50, ...), limit Y  REPORTED: over its limit, within 3 times it
 # on a GitHub runner"
 REPORTED_LINE = re.compile(r"^\s*(\S.*?:.*  REPORTED: over its limit, within \d+ times it on a GitHub runner)\s*$", re.M)
-# a section that failed beside the others on a runner and passed when it ran again alone (jnv_sec_rerun_lines), read in
-# a summary alone: a spec's own output may quote it
-FLAKY_LINE = re.compile(r"^\s*(FLAKY: .+? failed beside other sections and passed alone)\s*$")
+# a section that failed beside the others on a runner and passed when it ran again alone (jnv_sec_rerun_lines), or a web
+# engine case or a Rust test of a step that did (beside other cases, other tests), read in a summary alone: a spec's own
+# output may quote it
+FLAKY_LINE = re.compile(r"^\s*(FLAKY: .+? failed beside other (sections|cases|tests) and passed alone)\s*$")
 
 
 def status_problems(text, rc):
@@ -309,6 +314,19 @@ def flaky(logs):
     return out
 
 
+def flaky_counts(fl):
+    """The count lines of the FLAKY lines `fl` ((label, line) as flaky gives them), one per kind in the order
+    sections, cases, tests: "1 section failed beside other sections and passed alone: flaky, not failed (...)"."""
+    out = []
+    for kind in ("sections", "cases", "tests"):
+        n = sum(1 for _where, line in fl if FLAKY_LINE.match(line).group(2) == kind)
+        if n:
+            one = {"sections": "section", "cases": "web engine case", "tests": "Rust test"}[kind]
+            out.append("%d %s%s failed beside other %s and passed alone: flaky, not failed (the FLAKY lines above)"
+                       % (n, one, "" if n == 1 else "s", kind))
+    return out
+
+
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
@@ -371,9 +389,8 @@ def main(argv):
     fl = flaky(logs)
     for where, line in fl:
         print("%s: %s" % (where, line))
-    if fl:
-        print("%d section%s failed beside other sections and passed alone: flaky, not failed (the FLAKY lines above)"
-              % (len(fl), "" if len(fl) == 1 else "s"))
+    for line in flaky_counts(fl):
+        print(line)
     if found:
         return 1
     name = platform.system() if system is None else system

@@ -1233,7 +1233,14 @@ mod tests {
         let got = collect(&h, 2, Duration::from_secs(2));
         assert_eq!(got.len(), 2);
         // A post from another thread: one wake byte, then poll returns it.
+        // The worker's own wakes end first: it signals after it publishes,
+        // so collect can take the last completion before that signal, which
+        // then writes a byte (or counts one) late. Once the worker is idle,
+        // drain and poll, as the caller polls after every drain: poll
+        // re-arms the wake that a byte drained unpolled would leave pending.
+        wait_idle(&h, 1);
         drain(&h.rx);
+        assert!(h.pool.poll(8).is_empty(), "both completions were collected");
         let before = h.pool.wake_writes();
         let t = std::thread::spawn(move || {
             hd.post(Done { job: r, kind: KIND_WEB, status: OK, result: Some(b"{}".to_vec()) });

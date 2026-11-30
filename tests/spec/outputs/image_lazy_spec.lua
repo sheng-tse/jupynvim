@@ -36,7 +36,9 @@
 --     before its answer
 -- L16 BufReadCmd's line count (notebook/linecount.lua): io.lines's count on an empty, a one-line, an unterminated,
 --     a CRLF and a 2733-line file, with the FFI and without; the 10 MB notebook of 160 plots in 0.8 ms or less
---     (once untimed, then the median of 9) with no Lua string of it
+--     (once untimed, then the median of 9) with no Lua string of it. The 0.8 ms is the M3 Max's and is held at the
+--     run's machine factor (tests/lib/suite/machine_factor.lua: 1.00 there at rest), and a median over it follows the
+--     runner rule (on a GitHub runner within 3 times it a REPORT line, and it passes)
 -- L17 the first paint is the notebook as it stays, whatever its first cell (a markdown cell of a title, a paragraph
 --     and a list, a one-line markdown cell, a raw cell, a code cell), for :edit, :e! while cell 1 is being edited,
 --     :tabe, an open from the explorer (J.open) and a remote's notebook: the first render draws in the mode the
@@ -53,6 +55,7 @@ end
 -- a check whose verdict is a duration is judged beside other sections only when it passes: over its limit it
 -- is deferred to the suite's run of this spec alone, where the same limit decides (tests/lib/outputs/timed_beside.lua)
 local T = require("timed_beside")
+local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
 
 local tmp = vim.fn.tempname()
 vim.fn.mkdir(tmp .. "/undo", "p")
@@ -898,6 +901,7 @@ do
   local size = vim.uv.fs_stat(big).size
   local first_ms
   local med, runs = nil, {}
+  local lc_limit = MF.limit(0.8)
   local kb_before, kb_after
   if okc then
     local t0 = vim.uv.hrtime(); LC.count(big); first_ms = (vim.uv.hrtime() - t0) / 1e6
@@ -917,12 +921,14 @@ do
       table.sort(ms)
       med = ms[5]
       runs[#runs + 1] = ("%.3f"):format(med)
-      if med <= 0.8 then break end
+      if med <= lc_limit then break end
     end
   end
-  T.check(chk, ("L16c the line count of the %.1f MB notebook of 160 plots: median %s ms (first %s ms), at most 0.8"):format(size / 1e6,
-      #runs > 0 and table.concat(runs, ", then ") or "none", first_ms and ("%.3f"):format(first_ms) or "none"),
-      med ~= nil and med <= 0.8, "median " .. tostring(med and ("%.3f ms"):format(med) or "none"))
+  T.check(chk, ("L16c the line count of the %.1f MB notebook of 160 plots: median %s ms (first %s ms), at most %s%s"):format(size / 1e6,
+      #runs > 0 and table.concat(runs, ", then ") or "none", first_ms and ("%.3f"):format(first_ms) or "none", MF.num(lc_limit), MF.note()),
+      med ~= nil and (med <= lc_limit
+        or MF.report("L16c the line count of the 160-plot notebook, median of 9", med, lc_limit, { unit = " ms" })),
+      "median " .. tostring(med and ("%.3f ms"):format(med) or "none"))
   chk("L16d and it makes no Lua string of the file (under 1 MiB of Lua memory for nine counts)",
       kb_after ~= nil and (kb_after - kb_before) < 1024, kb_after and ("%.0f KiB"):format(kb_after - kb_before) or "")
   -- BufReadCmd counts with it

@@ -44,7 +44,12 @@
 #                              alone" when every such run passed alone, else
 #                              "FAIL: NAME failed beside other sections and
 #                              again alone", indented for the summary;
-#                              nothing otherwise
+#                              nothing otherwise. Before them the lines a
+#                              step that runs its own failed parts again
+#                              alone wrote to $JNV_STEP_RERUNS (the web
+#                              engine's cases, the cargo test's tests: FLAKY
+#                              or FAIL, one per part; tests/run_all.sh names
+#                              the file)
 #   jnv_sec_hygiene            for each section run whose leftover check
 #                              found something or never ran, its name and
 #                              what the check printed; 1 when one failed (a
@@ -628,7 +633,7 @@ _jnv_sec_env() {
   # (a section's run is the same whatever part of the suite it is in: JNV_SUITE_PART is the suite's alone, and so is
   # JNV_SUITE_RERUN, which would reach the fake suites of the sections spec)
   _JS_ENV=(env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SHARD -u JNV_SECTION_QUIET -u JNV_STOP_TRACE
-           -u JNV_SUITE_PART -u JNV_SUITE_RERUN "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
+           -u JNV_SUITE_PART -u JNV_SUITE_RERUN -u JNV_STEP_RERUNS "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
            "JNV_EXIT_STATUS=$_JS_DIR/$j.rc")
   # (the variable only for a first run with others running; the second run and JNV_JOBS=1 decide)
   if [ "$JNV_SEC_JOBS" -gt 1 ] && [ "${_JJ_TRY[$j]:-0}" = 0 ]; then
@@ -880,6 +885,7 @@ jnv_sec_run() {
 # jnv_sec_rerun_lines: the FLAKY and FAIL lines of the sections whose failed runs ran again alone, for the summary
 jnv_sec_rerun_lines() {
   local s
+  [ -z "${JNV_STEP_RERUNS:-}" ] || [ ! -s "$JNV_STEP_RERUNS" ] || sed 's/^/    /' "$JNV_STEP_RERUNS"
   for s in ${_JS_RERUNS[@]+"${_JS_RERUNS[@]}"}; do echo "    $s"; done
 }
 

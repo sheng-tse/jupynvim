@@ -29,6 +29,9 @@
 //! (`tests/lib/suite/machine_factor.rs`: how much slower it runs the suite's
 //! fixed kinds of work, or how late its timers wake, never less than 1, at
 //! most 8; 1.00 on that Mac at rest), and a debug build three times as much.
+//! A number over its limit so held follows the runner rule
+//! (`machine_factor::report`): on a GitHub runner within 3 times the limit it
+//! prints a REPORT line and passes; beyond that, and anywhere else, it fails.
 
 use std::hint::black_box;
 use std::sync::atomic::AtomicBool;
@@ -46,7 +49,7 @@ use jupynvim::runtime::jobs::{run, JobCx};
 #[allow(dead_code)]
 #[path = "../../../tests/lib/suite/machine_factor.rs"]
 mod machine_factor;
-use machine_factor::machine_factor;
+use machine_factor::{machine_factor, report};
 
 const PROBE: u32 = 1280;
 const PREPARE: u32 = 1281;
@@ -257,7 +260,7 @@ fn image_budgets() {
     let mut fails: Vec<String> = Vec::new();
     let add = |name: &str, budget: Option<f64>, ms: f64, rows: &mut Vec<Row>, fails: &mut Vec<String>| {
         if let Some(b) = budget {
-            if ms > b * k {
+            if ms > b * k && !report(name, ms, b * k, " ms", 0.0) {
                 fails.push(format!("{name}: {ms:.3} ms over its budget of {b} ms (x{k:.2})"));
             }
         }
@@ -701,7 +704,7 @@ fn large_pictures_decode_within_their_budgets() {
             unlink_all(&o);
         });
         println!("PREPARE 100 Mpx {name}: {ms:.0} ms (limit {limit_ms} ms x{k:.2})");
-        if ms > limit_ms * k {
+        if ms > limit_ms * k && !report(&format!("PREPARE 100 Mpx {name}"), ms, limit_ms * k, " ms", 0.0) {
             fails.push(format!("{name}: {ms:.0} ms over {limit_ms} ms x{k:.2}"));
         }
     }

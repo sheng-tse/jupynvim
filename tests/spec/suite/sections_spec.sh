@@ -4926,8 +4926,19 @@ rr_wait() {
   chk "RERUN (10) and no run dir is left, nor a process of one${left:+ (left:$left)}${alive:+ (still running:$alive)}" \
     eval '[ -z "$left" ] && [ -z "$alive" ] && grep -q "^start A " "$W/log"'
 }
+# RERUN (12): the lines a step wrote to JNV_STEP_RERUNS (a runner's web engine and cargo test run their own failed
+# parts again alone) are in the summary, before the FLAKY and FAIL lines of the sections
+rr_step() {
+  local rc
+  printf '%s\n' "FLAKY: web engine case chrome::e18_x failed beside other cases and passed alone" > "$W/steps"
+  suite again "$W/out" JNV_JOBS=4 JNV_SUITE_RERUN=1 JNV_STEP_RERUNS="$W/steps" FAKE_HOLD_OTHERS=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
+  rc=$?
+  chk "RERUN (12) a step's FLAKY line from JNV_STEP_RERUNS is in the summary, before the sections' (rc $rc)" \
+    eval '[ "$rc" = 0 ] && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out" | grep -E "^    FLAKY: " | tr "\n" "|")" = "    FLAKY: web engine case chrome::e18_x failed beside other cases and passed alone|    FLAKY: B failed beside other sections and passed alone|" ]'
+}
 CASE_RUNS=""
 case_bg RRFLAKY rr_flaky
+case_bg RRSTEP rr_step
 case_bg RRFAIL rr_fail
 case_bg RROFF rr_off
 case_bg RRHYG rr_hygiene

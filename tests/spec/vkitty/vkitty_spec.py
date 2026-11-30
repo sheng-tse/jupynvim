@@ -7965,8 +7965,11 @@ def _wait_for(pred, what, timeout=15.0, run=None, cap=900.0, clock=time.monotoni
               nap=time.sleep):
     """Wait until pred() holds. Without `run` the bound is the clock: `timeout` seconds. With the
     relay run `run` the bound is progress (_wait_progress with _run_progress): the wait fails when
-    nothing of the run moved for `timeout` seconds, or after `cap` seconds in all, so a host that
-    is slow but serves the run is waited for."""
+    nothing of the run moved for `timeout` seconds held at the run's machine factor
+    (tests/lib/suite/machine_factor.py through perfclock: 15 s on the M3 Max at rest, 60 s on a
+    machine that runs 4 times slower, as GitHub's macOS runner, where a replay's mark took more
+    than 15 s to be acknowledged with nothing wrong), or after `cap` seconds in all, so a host
+    that is slow but serves the run is waited for."""
     if run is None:
         deadline = time.monotonic() + timeout
         while not pred():
@@ -7974,9 +7977,11 @@ def _wait_for(pred, what, timeout=15.0, run=None, cap=900.0, clock=time.monotoni
                 raise AssertionError("timed out waiting for %s" % what)
             time.sleep(0.02)
         return
-    if not _wait_progress(pred, lambda: _run_progress(run), timeout, cap, clock=clock, nap=nap):
+    from vkitty import perfclock
+    stall = timeout * perfclock.machine_factor()
+    if not _wait_progress(pred, lambda: _run_progress(run), stall, cap, clock=clock, nap=nap):
         raise AssertionError("timed out waiting for %s (the run made no progress for %g s, or "
-                             "%g s passed)" % (what, timeout, cap))
+                             "%g s passed)" % (what, stall, cap))
 
 
 def _run_progress(run):
@@ -10378,8 +10383,14 @@ def _relay_run_progress_wait():
     run whose recording keeps growing is waited for past the stall bound, one that moves no byte
     and uses no CPU is given up on after the stall bound, and the cap ends a run that moves
     forever. The "run" is a folder (no relay, no pid) that the virtual clock's sleep appends a byte
-    to every 0.1 s while it is "alive"; the stall bound is 0.5 s, so the case takes no time."""
+    to every 0.1 s while it is "alive"; the stall bound is 0.5 s, so the case takes no time. The
+    stall bound is held at the machine factor: the case runs at a factor of 1, and at 4 a run
+    that moves nothing for 1.5 s and then moves on is waited for (2 s), one that stops is given up
+    on 2 s after its last byte."""
+    from vkitty import perfclock
     tmp = _spec_tempdir()
+    old_factor = perfclock._factor
+    perfclock._factor = 1.0
     try:
         rec = os.path.join(tmp, "rec")
         os.makedirs(rec)
@@ -10433,7 +10444,33 @@ def _relay_run_progress_wait():
         _wait_for(lambda: True, "a run that is done at the first look", timeout=0.5, run=run,
                   clock=clock, nap=nap)
         eq(now[0], 0.0, "nothing is waited for when the condition already holds")
+        # at a factor of 4: a pause of 1.5 s (over 0.5 s, within 2 s) is waited through
+        perfclock._factor = 4.0
+        clock, nap = make(alive_until=0.0)
+        resumed = [False]
+
+        def nap_pause(seconds):
+            nap(seconds)
+            if now[0] >= 1.5 and not resumed[0]:
+                resumed[0] = True
+                with open(grown, "ab") as fh:
+                    fh.write(b"y")
+        _wait_for(lambda: now[0] >= 2.0, "a run that pauses 1.5 s at a factor of 4", timeout=0.5,
+                  run=run, clock=clock, nap=nap_pause)
+        check(2.0 <= now[0] < 2.2,
+              "a pause of 1.5 s is waited through at a factor of 4 (the bound 2 s): %.2f s"
+              % now[0])
+        clock, nap = make(alive_until=0.55)
+        try:
+            _wait_for(lambda: False, "a run that stops moving at a factor of 4", timeout=0.5,
+                      run=run, clock=clock, nap=nap)
+        except AssertionError as exc:
+            check("no progress for 2 s" in str(exc), "the failure names the held bound: %s" % exc)
+        else:
+            raise AssertionError("a run that moves nothing did not end the wait at a factor of 4")
+        check(2.5 <= now[0] < 2.7, "given up on 2 s after the last byte (0.5 s): %.2f s" % now[0])
     finally:
+        perfclock._factor = old_factor
         _drop_spec_dir(tmp)
 
 
