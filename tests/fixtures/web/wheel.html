@@ -20,6 +20,14 @@ html,body{margin:0;padding:0}
 // deltas are then theirs together); jnvSettled() resolves to the scroller's
 // [scrollLeft, scrollTop] once they stayed the same for 30 animation frames
 // (or after 3 s).
+// jnvSlow, set by the test to the suite's machine factor, stretches the 1 s
+// and 3 s fallbacks on a slower machine (at most 4 times, so a wait stays
+// within the test's 15 s job): a wheel that never scrolls still records its
+// unmoved offsets, only later.
+function jnvSlowBy(w) {
+  var f = w.jnvSlow || (w.parent && w.parent.jnvSlow) || 1;
+  return Math.min(Math.max(f, 1), 4);
+}
 function jnvRecord(w) {
   var s = w.document.getElementById('s'), L = [], waiting = [], last = [0, 0], sum = [0, 0];
   function wake() {
@@ -39,7 +47,7 @@ function jnvRecord(w) {
       var now = [s.scrollLeft, s.scrollTop];
       var moved = now[0] !== last[0] || now[1] !== last[1];
       var still = now[0] === prev[0] && now[1] === prev[1];
-      if ((moved && still) || w.performance.now() - t0 > 1000) {
+      if ((moved && still) || w.performance.now() - t0 > 1000 * jnvSlowBy(w)) {
         last = now;
         L.push(r.concat(now));
         wake();
@@ -59,7 +67,7 @@ function jnvRecord(w) {
         var now = [s.scrollLeft, s.scrollTop];
         same = prev && now[0] === prev[0] && now[1] === prev[1] ? same + 1 : 0;
         prev = now;
-        if (same >= 30 || w.performance.now() - t0 > 3000) {
+        if (same >= 30 || w.performance.now() - t0 > 3000 * jnvSlowBy(w)) {
           resolve(now);
         } else {
           w.requestAnimationFrame(step);
@@ -70,7 +78,7 @@ function jnvRecord(w) {
   };
   w.jnvWheelWait = function (n) {
     return new w.Promise(function (resolve) {
-      var t = w.setTimeout(function () { resolve(L); }, 3000);
+      var t = w.setTimeout(function () { resolve(L); }, 3000 * jnvSlowBy(w));
       function check() {
         if (L.length >= n) {
           w.clearTimeout(t);

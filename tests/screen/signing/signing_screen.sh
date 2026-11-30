@@ -1949,12 +1949,17 @@ quit_case G15
 # too.
 echo "-- G16 one Ctrl-C while the probe stalls, then one while the upload stalls, 80x24"
 mkdir -p "$WORK/stallbin"
+# The stall ends with the shell that ran it (30 s at most), as a remote's cat
+# ends when its ssh session hangs up: a plain sleep outlived the editor's
+# Ctrl-C here, where no session hangs up, and the run's leftover check
+# found it.
 cat > "$WORK/stallbin/cat" <<SH
 #!/bin/sh
-if [ \$# -ne 0 ] && [ -e '$WORK/probe-stall' ]; then : > '$WORK/probe-stalled'; exec /bin/sleep 30; fi
+stall() { p=\$PPID; n=0; while [ \$n -lt 150 ] && kill -0 \$p 2>/dev/null; do /bin/sleep 0.2; n=\$((n + 1)); done; exit 0; }
+if [ \$# -ne 0 ] && [ -e '$WORK/probe-stall' ]; then : > '$WORK/probe-stalled'; stall; fi
 [ \$# -eq 0 ] || exec /bin/cat "\$@"
 : > '$WORK/upload-stalled'
-exec /bin/sleep 30
+stall
 SH
 chmod 755 "$WORK/stallbin/cat"
 seed_home g16 "$BIN"

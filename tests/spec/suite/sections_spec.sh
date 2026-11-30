@@ -3438,8 +3438,10 @@ pane_case() {
 # dir was left to the next sweep. With the PIPE trap of test_env.sh the
 # suite exits 141 through its hooks: the stop ends the runs, each removes
 # its dir, and the suite removes its own. The two sections that start first
-# are S6 (60 s here, blocked in its sleep when the first write fails: the
-# stop ends it) and S1 (1.5 s, whose output is the first write). Were S6 to
+# are S6 (60 s held at the machine factor: the clamped macOS runner took
+# 106 to 136 s to reach the first failed write, and a S6 of a fixed 60 s ended
+# first; blocked in its sleep when the first write fails, the stop ends it)
+# and S1 (1.5 s, whose output is the first write). Were S6 to
 # end with S1, as it did with its own 1.5 s, the stop would take it in the
 # middle of its exit, and TERM to the processes of its own cleanup (the
 # python that stops its leftovers, the find and rm that remove its dir) cut
@@ -3458,7 +3460,7 @@ pipe_case() {
   t0=$SECONDS
   env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_KEEP_RUN \
     -u JUPYNVIM_TEST_KERNEL_PYTHON -u JUPYNVIM_TEST_TS_SITE -u JNV_SEED_LINK \
-    FAKE_REPO="$REPO" FAKE_SELF="$SUITE_PATH" FAKE_SET=conc FAKE_LOG="$W/log" JNV_JOBS=2 FAKE_TOP=2 FAKE_S6SLEEP=60 \
+    FAKE_REPO="$REPO" FAKE_SELF="$SUITE_PATH" FAKE_SET=conc FAKE_LOG="$W/log" JNV_JOBS=2 FAKE_TOP=2 FAKE_S6SLEEP="$(jnv_mf_scale 60)" \
     perl -e 'setpgrp(0, 0) or exit 126; $SIG{$_} = "DEFAULT" for qw(INT TERM HUP PIPE); exec @ARGV or exit 127' \
     "$BASH" "$SUITE_PATH" > "$W/pipe.fifo" 2>&1 < /dev/null &
   sp=$!

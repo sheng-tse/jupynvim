@@ -4157,6 +4157,12 @@ fn wheel_view(l: &mut Lib, e: &Eng, view: u64, scale: f64) {
 /// `[deltaX, deltaY, deltaMode, wheelDeltaY, scrollLeft, scrollTop]` (none
 /// from the test engine), or why there is none.
 fn one_wheel(l: &mut Lib, e: &Eng, view: u64, ev: &Value, n: usize) -> Result<Option<Vec<f64>>, String> {
+    if e.real {
+        // the page's settle fallbacks follow the machine factor (wheel.html jnvSlowBy)
+        let f = support::machine_factor::machine_factor();
+        let r = eval(l, view, &format!("window.jnvSlow = {f}"));
+        assert_eq!(r.status, OK, "setting jnvSlow: {}", r.text);
+    }
     let j = l.send(WEB_VIEW_INPUT, view, 0, &json!({ "event": ev }).to_string(), b"");
     if !e.real {
         l.ok(j, T);
