@@ -1696,12 +1696,24 @@ fn e17_close_ends_every_process_and_the_temp_dir(l: &mut Lib, e: &Eng) {
 fn e18_javascript_false_runs_no_page_script(l: &mut Lib, e: &Eng) {
     let doc = fixture("async.html");
     let r = render(l, &doc, json!({ "width": 100, "javascript": false, "timeout_ms": 3000 }));
+    println!("E18 {}: load {} ms, loaded to ready {} ms", e.name, r["ms"]["load"], r["ms"]["settle"]);
     assert_eq!(r["timed_out"], false, "{r}");
     if e.real {
         // The script that would add the box (and hold the render) never ran.
         assert_eq!(r["height"], 1, "an empty page: {r}");
-        assert!(r["ms"]["settle"].as_f64().unwrap_or(1e9) < 250.0, "no ready promise held it: {r}");
         assert_eq!(frame_of(l, &r).at(0, 0), CLEAR);
+        // No ready promise held it: a document whose promise never
+        // resolves (E6 holds it to its timeout) settles before its timeout.
+        // Not a time under the 300 ms async.html holds: a settle nothing
+        // holds waits four animation frames, measured at 254 ms on a
+        // loaded Mac and 488 ms on a macOS runner. The timeout scales by
+        // the machine factor (at most 10 s, inside the job's 15 s), so only
+        // a held render reaches it.
+        let timeout = (3000.0 * support::machine_factor::machine_factor()).min(10_000.0) as u64;
+        let r = render(l, &fixture("never.html"), json!({ "width": 100, "javascript": false, "timeout_ms": timeout }));
+        println!("E18 {}: a page never ready, scripts off: loaded to ready {} ms, timeout {timeout} ms", e.name, r["ms"]["settle"]);
+        assert_eq!(r["timed_out"], false, "no ready promise held it: {r}");
+        assert_eq!(r["height"], 20, "the document's own box: {r}");
     }
     let r = render(l, &doc, json!({ "width": 100 }));
     assert_eq!(r["height"], 40, "scripts on again: {r}");
@@ -3025,8 +3037,10 @@ fn e53_a_measured_frame_is_its_contents_size_at_every_scale(l: &mut Lib, e: &Eng
 /// viewports the pages painted at are printed. Then a live view moves
 /// across 1 (opened at 0.5, resized to 2 and back, a new document loaded
 /// after each): its frames, the ratio and viewport its page sees and a
-/// wheel's deltas are right at each step. And a page that hides the WPE
-/// engine's sync mark is captured after a change at 0.5.
+/// wheel's deltas are right at each step; a Chrome view rescaled in its
+/// Chrome scrolls wherever a wheel lands (`rescaled_view_scrolls_where_a_wheel_lands`).
+/// And a page that hides the WPE engine's sync mark is captured after a
+/// change at 0.5.
 fn e54_a_scale_below_1_renders_its_frame(l: &mut Lib, e: &Eng) {
     let mut wrong = Vec::new();
     let n = measured_at_scales(l, &E53_DOCS, &[0.5, 0.9], 5400, &mut wrong);
@@ -3101,6 +3115,9 @@ fn e54_a_scale_below_1_renders_its_frame(l: &mut Lib, e: &Eng) {
         }
     }
     close_view(l, view);
+    if e.name == "chrome" {
+        rescaled_view_scrolls_where_a_wheel_lands(l, &mut wrong);
+    }
     // A page whose CSS hides the WPE engine's sync mark, below 1: a capture
     // after a change shows it (WPE syncs by its size toggle there, whose
     // page side waits for the viewport the page really has).
@@ -3124,6 +3141,57 @@ fn e54_a_scale_below_1_renders_its_frame(l: &mut Lib, e: &Eng) {
     }
     close_view(l, view);
     assert!(wrong.is_empty(), "{}: {wrong:#?}\n{}", e.name, l.log_tail());
+}
+
+/// A scroller as large as its 200 x 200 view. `jnvAfter(n, top, slow)`
+/// resolves to `[wheels seen, scrollTop]` once `n` trusted wheels came and
+/// the scroller stayed at `top` (within a pixel) for 3 animation frames, or
+/// 2 s times `slow` (at most 10 s) after the call.
+const SCROLLER: &[u8] = br#"<!doctype html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0}#s{width:200px;height:200px;overflow:auto}#t{width:4000px;height:4000px}</style></head>
+<body><div id="s"><div id="t"></div></div><script>
+var s = document.getElementById('s'), seen = 0;
+s.addEventListener('wheel', function (e) { if (e.isTrusted) { seen++; } }, { passive: true });
+function jnvAfter(n, top, slow) {
+  return new Promise(function (resolve) {
+    var t0 = performance.now(), still = 0;
+    (function step() {
+      still = seen >= n && Math.abs(s.scrollTop - top) <= 1 ? still + 1 : 0;
+      if (still >= 3 || performance.now() - t0 > Math.min(2000 * slow, 10000)) {
+        resolve([seen, s.scrollTop]);
+      } else {
+        requestAnimationFrame(step);
+      }
+    })();
+  });
+}
+</script></body></html>"#;
+
+/// A Chrome view rescaled in its Chrome (opened at 0.5, resized to 2)
+/// scrolls wherever a wheel lands: three wheels of `dy` 40, at points whose
+/// position in the scaled view's pixels (four times the CSS one) is beyond
+/// the view's 200 x 200, each scroll it by 40. The view is hidden first, so
+/// no screenshot of its changes runs: Chrome sizes the view whole for each
+/// one, and a wheel that came then scrolled even while Chrome left the view
+/// at its CSS size between screenshots (`metrics`), where the others
+/// scrolled nothing.
+fn rescaled_view_scrolls_where_a_wheel_lands(l: &mut Lib, wrong: &mut Vec<String>) {
+    let view = 5492;
+    open_view(l, view, SCROLLER, json!({ "width": 200, "height": 200, "scale": 0.5, "clip": "viewport" }));
+    l.ok(l.send(WEB_VIEW_RESIZE, view, 0, &json!({ "width": 200, "height": 200, "scale": 2.0 }).to_string(), b""), T);
+    l.ok(l.send(WEB_VIEW_VISIBLE, view, 0, &json!({ "visible": false }).to_string(), b""), T);
+    let slow = support::machine_factor::machine_factor();
+    for (i, (x, y)) in [(190.0, 190.0), (100.0, 50.0), (150.0, 120.0)].into_iter().enumerate() {
+        let (n, top) = (i + 1, 40 * (i + 1));
+        input(l, view, json!({ "type": "wheel", "x": x, "y": y, "dy": 40 }));
+        let r = eval(l, view, &format!("jnvAfter({n}, {top}, {slow})"));
+        assert_eq!(r.status, OK, "{}", r.text);
+        let v = r.json()["value"].clone();
+        if v[0].as_u64() != Some(n as u64) || v[1].as_f64().is_none_or(|t| (t - top as f64).abs() > 1.0) {
+            wrong.push(format!("a view rescaled from 0.5 to 2 in its Chrome: a wheel of dy 40 at ({x}, {y}): [wheels seen, scrollTop] {v}, not [{n}, {top}]"));
+        }
+    }
+    close_view(l, view);
 }
 
 /// A document whose block is 300 CSS px high until the `frames`-th

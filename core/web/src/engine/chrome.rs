@@ -252,12 +252,13 @@ enum Action {
     /// The page script's `_scales` of a rescaled view: goes behind the
     /// metrics change (see [`Wait`]), a failure is logged.
     Scales,
-    /// A view's `Emulation.setDeviceMetricsOverride` after its setup
-    /// (`Proc::resize`, `CView::metrics_out`): a failure is logged. Chrome
-    /// answers it from the page's renderer once the override is applied,
-    /// so the commands that wait for the view's viewport
-    /// (`CView::after_metrics`) go once none of its metrics changes is left
-    /// unanswered.
+    /// A view's `Emulation.setDeviceMetricsOverride` after its setup, or
+    /// the `Emulation.setVisibleSize` that follows one at a scale other
+    /// than the real one (`Proc::resize`, `CView::metrics_out`): a failure
+    /// is logged. Chrome answers the first from the page's renderer once
+    /// the override is applied, so the commands that wait for the view's
+    /// viewport (`CView::after_metrics`) go once none of its metrics
+    /// changes is left unanswered.
     ///
     /// With `rescaled` (it changed the view's device scale factor) the
     /// page's media queries are evaluated again first. Chrome updates
@@ -476,20 +477,24 @@ const CAPTURE: &str = "Page.captureScreenshot";
 
 const METRICS: &str = "Emulation.setDeviceMetricsOverride";
 
+/// The view's own size (`visible_size`).
+const VISIBLE: &str = "Emulation.setVisibleSize";
+
 const NAVIGATE: &str = "Page.navigate";
 
 /// How a view's command waits for the screenshot of the view in flight.
 /// Chrome takes each screenshot under device emulation of its own: it
-/// saves the view's emulation as it finds it, sets the screenshot's, and
-/// puts the saved one back when the screenshot ends, with nothing that
-/// keeps two screenshots apart. So a view has one screenshot in flight at
-/// a time (a second one would save the first one's emulation), and its
-/// device metrics change only between screenshots (one set meanwhile would
-/// be undone by that end). Input waits only behind such a change or
-/// screenshot, to stay in order with it: the screenshot's emulation is the
-/// view's own (`metrics`), so input during a screenshot lands where it is
-/// sent. The wheel factor of a metrics change stays behind that change, in
-/// order with the input around it. A load waits too: a navigation ends a
+/// saves the view's emulation and size as it finds them, sets the
+/// screenshot's, and puts the saved ones back when the screenshot ends,
+/// with nothing that keeps two screenshots apart. So a view has one
+/// screenshot in flight at a time (a second one would save the first one's
+/// emulation), and its device metrics and size change only between
+/// screenshots (one set meanwhile would be undone by that end). Input
+/// waits only behind such a change or screenshot, to stay in order with
+/// it: the screenshot's emulation is the view's own (`metrics`), so input
+/// during a screenshot lands where it is sent. The wheel factor of a
+/// metrics change stays behind that change, in order with the input around
+/// it. A load waits too: a navigation ends a
 /// screenshot in flight without an answer, and all that waits for that
 /// answer would wait for good. Scripts never wait.
 enum Wait {
@@ -503,7 +508,7 @@ enum Wait {
 
 fn wait_of(q: &Queued) -> Wait {
     let method = q.0;
-    if method == CAPTURE || method == METRICS || method == NAVIGATE {
+    if method == CAPTURE || method == METRICS || method == VISIBLE || method == NAVIGATE {
         Wait::Shot
     } else if method.starts_with("Input.") || matches!(q.2, Some(Action::Scales)) {
         Wait::Behind
@@ -849,10 +854,16 @@ fn route(st: &mut State, view: ViewId, q: Queued) -> Option<(String, Queued)> {
 /// in place (Chrome handles input before the message that restores it)
 /// landed at half its position, even when sent after the screenshot's
 /// answer; and every screenshot drew the page again at the other scale.
-/// Mouse positions are then in the scaled view's pixels (`Proc::mouse`), a
-/// wheel's DOM deltas differ from the ones sent by [`wheel_factor`], and
-/// Chrome hit-tests where a wheel scrolls at the dispatched position taken
-/// as CSS pixels, until the next load moves the view.
+/// Mouse positions are then in the scaled view's pixels (`Proc::mouse`),
+/// and a wheel's DOM deltas differ from the ones sent by [`wheel_factor`],
+/// until the next load moves the view. The view itself is sized as drawn
+/// ([`visible_size`], so Chrome is told not to size it): Chrome sizes it
+/// to `width` x `height`, `scale` times smaller than the view it draws,
+/// and a wheel the compositor got beyond that size scrolled nothing, its
+/// DOM event still dispatched, save while a screenshot had the view sized
+/// whole (measured, Chrome 158, a view moved from 0.5 to 2: a wheel
+/// scrolled only where its dispatched position, four times the CSS one,
+/// was within 200 x 200).
 ///
 /// Under either emulation the page's viewport is Chrome's own, which at a
 /// fractional real scale can be a pixel larger than the view: the page
@@ -865,8 +876,23 @@ fn metrics(spec: &ViewSpec, real: f64, pad: u32) -> Value {
     if spec.scale == real {
         json!({ "width": w, "height": h, "deviceScaleFactor": 0, "scale": 1, "mobile": false })
     } else {
-        json!({ "width": w, "height": h, "deviceScaleFactor": spec.scale, "scale": spec.scale / real, "mobile": false })
+        json!({ "width": w, "height": h, "deviceScaleFactor": spec.scale, "scale": spec.scale / real, "mobile": false, "dontSetVisibleSize": true })
     }
+}
+
+/// The `Emulation.setVisibleSize` of a view at a scale other than its
+/// Chrome's real scale `real` (none at the real scale, where Chrome sizes
+/// the view to the metrics' own size): the view as drawn, the metrics'
+/// size times their `scale`, in f32 and rounded down as Chrome sizes the
+/// view for each screenshot (`ScaleToFlooredSize`), so that a screenshot
+/// changes its size no more than its emulation (see [`metrics`]).
+fn visible_size(spec: &ViewSpec, real: f64, pad: u32) -> Option<Value> {
+    if spec.scale == real {
+        return None;
+    }
+    let k = spec.scale as f32 / real as f32;
+    let side = |css: f64| ((css.ceil().max(1.0) as f32 + pad as f32) * k).floor() as i64;
+    Some(json!({ "width": side(spec.css_width), "height": side(spec.css_height) }))
 }
 
 /// What makes the DOM deltas of a view of scale `s` in a Chrome of real
@@ -1687,7 +1713,10 @@ fn frame_setup(sh: &Shared, pipe: &Pipe, st: &mut State, view: ViewId, session: 
 
 fn setup_cmds(v: &mut CView, session: String, script: &str, real: f64, pad: u32) -> Vec<Queued> {
     let spec = &v.spec;
-    let setup: Vec<Queued> = [
+    // A view starts in the Chrome of its scale, so with no visible size
+    // (`visible_size`), but metrics at another scale always come with one.
+    let size = visible_size(spec, real, pad).map(|s| (VISIBLE, s));
+    let mut setup: Vec<Queued> = [
         ("Page.enable", json!({})),
         // How a load is told complete (`Load`): replays the lifecycle of
         // the document the page has by the time it applies this.
@@ -1707,6 +1736,10 @@ fn setup_cmds(v: &mut CView, session: String, script: &str, real: f64, pad: u32)
     .into_iter()
     .map(|(m, p)| (m, p, None))
     .collect();
+    if let Some((m, p)) = size {
+        let at = setup.iter().position(|q| q.0 == METRICS).map_or(setup.len(), |i| i + 1);
+        setup.insert(at, (m, p, None));
+    }
     v.claimed(session, setup.len());
     setup
 }
@@ -2278,8 +2311,12 @@ impl Proc {
         v.spec.css_height = css_h;
         v.spec.scale = scale;
         let m = metrics(&v.spec, self.real, self.sh.pad);
-        v.metrics_out += 1;
+        let size = visible_size(&v.spec, self.real, self.sh.pad);
+        v.metrics_out += 1 + u32::from(size.is_some());
         view_cmd(&self.pipe, &mut st, view, METRICS, m, Some(Action::Metrics { view, rescaled }));
+        if let Some(size) = size {
+            view_cmd(&self.pipe, &mut st, view, VISIBLE, size, Some(Action::Metrics { view, rescaled: false }));
+        }
         if rescaled {
             let expr = format!("jupynvim._scales({}, 0)", wheel_factor(scale, self.real));
             view_cmd(&self.pipe, &mut st, view, "Runtime.evaluate", json!({ "expression": expr }), Some(Action::Scales));
@@ -3371,13 +3408,23 @@ mod tests {
         p.sh.lock().views.insert(5, ready_view());
         p.paint(5, "7");
         assert_eq!(expr(&next(&sent)), painted("7"), "none out: at once");
+        // The stand-in's real scale is 1: at 2 and 1.5 each metrics change
+        // comes with the view's size as drawn, answered before the paint.
+        let size = |sent: &mpsc::Receiver<Incoming>, w: u32, h: u32| {
+            let s = next(sent);
+            assert_eq!((s.method.as_deref(), &s.body), (Some(VISIBLE), &json!({ "width": w, "height": h })), "the view's size");
+            s
+        };
         p.resize(5, 93.0, 40.0, 2.0);
         let m = next(&sent);
         assert_eq!(m.method.as_deref(), Some(METRICS));
+        let vs = size(&sent, 186, 80);
         p.paint(5, "8");
         assert!(quiet(&sent), "behind the resize");
         on_reply(&p.sh, &p.pipe, m.id.unwrap(), reply(json!({})));
-        assert_eq!(expr(&next(&sent)), painted("8"), "once it was answered");
+        assert!(quiet(&sent), "and behind the view's size");
+        on_reply(&p.sh, &p.pipe, vs.id.unwrap(), reply(json!({})));
+        assert_eq!(expr(&next(&sent)), painted("8"), "once both were answered");
         p.snapshot(5, [0.0, 0.0, 10.0, 10.0], 1);
         let shot = next(&sent);
         assert_eq!(shot.method.as_deref(), Some(CAPTURE));
@@ -3387,8 +3434,10 @@ mod tests {
         on_reply(&p.sh, &p.pipe, shot.id.unwrap(), reply(json!({})));
         let m = next(&sent);
         assert_eq!(m.method.as_deref(), Some(METRICS), "after the screenshot");
+        let vs = size(&sent, 188, 80);
         assert!(quiet(&sent), "the paint still waits");
         on_reply(&p.sh, &p.pipe, m.id.unwrap(), reply(json!({})));
+        on_reply(&p.sh, &p.pipe, vs.id.unwrap(), reply(json!({})));
         assert_eq!(expr(&next(&sent)), painted("9"));
         let flip = |sent: &mpsc::Receiver<Incoming>, media: &str| {
             let f = next(sent);
@@ -3397,23 +3446,37 @@ mod tests {
         p.resize(5, 94.0, 40.0, 1.5);
         let m = next(&sent);
         assert_eq!(m.method.as_deref(), Some(METRICS), "a rescale");
+        let vs = size(&sent, 141, 60);
         assert!(expr(&next(&sent)).1.starts_with("jupynvim._scales("));
         p.paint(5, "10");
         assert!(quiet(&sent));
         on_reply(&p.sh, &p.pipe, m.id.unwrap(), reply(json!({})));
         flip(&sent, "screen");
+        assert!(quiet(&sent), "the view's size is still out");
+        on_reply(&p.sh, &p.pipe, vs.id.unwrap(), reply(json!({})));
         assert_eq!(expr(&next(&sent)), painted("10"), "after the media flip");
         p.resize(5, 95.0, 40.0, 1.5);
         let m2 = next(&sent);
+        let vs2 = size(&sent, 142, 60);
         p.resize(5, 95.0, 40.0, 2.0);
         let m3 = next(&sent);
+        let vs3 = size(&sent, 190, 80);
         assert!(expr(&next(&sent)).1.starts_with("jupynvim._scales("));
         p.paint(5, "11");
         on_reply(&p.sh, &p.pipe, m3.id.unwrap(), reply(json!({})));
         flip(&sent, "");
         assert!(quiet(&sent), "one metrics change is still out");
         on_reply(&p.sh, &p.pipe, m2.id.unwrap(), reply(json!({})));
-        assert_eq!(expr(&next(&sent)), painted("11"), "once both were answered");
+        on_reply(&p.sh, &p.pipe, vs3.id.unwrap(), reply(json!({})));
+        assert!(quiet(&sent), "one size is still out");
+        on_reply(&p.sh, &p.pipe, vs2.id.unwrap(), reply(json!({})));
+        assert_eq!(expr(&next(&sent)), painted("11"), "once all were answered");
+        p.resize(5, 95.0, 40.0, 1.0);
+        let m4 = next(&sent);
+        assert_eq!((m4.method.as_deref(), m4.body.get("dontSetVisibleSize")), (Some(METRICS), None), "at the real scale Chrome sizes the view");
+        assert!(expr(&next(&sent)).1.starts_with("jupynvim._scales("), "no size of its own before the scales");
+        on_reply(&p.sh, &p.pipe, m4.id.unwrap(), reply(json!({})));
+        flip(&sent, "screen");
         p.resize(5, 96.0, 40.0, 1.5);
         let m = next(&sent);
         p.paint(5, "12");
@@ -3427,8 +3490,11 @@ mod tests {
         v.session = None;
         p.sh.lock().views.insert(6, v);
         claim(&p.sh, &p.pipe, &mut p.sh.lock(), 6, "S2".into());
-        let setup: Vec<Incoming> = (0..11).map(|_| next(&sent)).collect();
+        // 11 commands and, the view being at 2 in a Chrome at 1, its size.
+        let setup: Vec<Incoming> = (0..12).map(|_| next(&sent)).collect();
         assert!(quiet(&sent), "the setup alone");
+        let i = setup.iter().position(|m| m.method.as_deref() == Some(METRICS)).expect("the setup's metrics");
+        assert_eq!(setup[i + 1].method.as_deref(), Some(VISIBLE), "the view's size right after them");
         p.paint(6, "13");
         assert!(quiet(&sent));
         let (metrics, rest): (Vec<Incoming>, Vec<Incoming>) = setup.into_iter().partition(|m| m.method.as_deref() == Some(METRICS));
@@ -3551,8 +3617,16 @@ mod tests {
     fn a_view_is_emulated_for_size_at_its_chromes_scale_and_steadily_at_another() {
         let spec = ViewSpec { css_width: 799.5, css_height: 40.0, scale: 2.0, network: false, javascript: true, live: true };
         assert_eq!(metrics(&spec, 2.0, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 0, "scale": 1, "mobile": false }));
-        assert_eq!(metrics(&spec, 1.0, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 2.0, "scale": 2.0, "mobile": false }));
-        assert_eq!(metrics(&spec, 1.5, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 2.0, "scale": 2.0 / 1.5, "mobile": false }));
+        assert_eq!(metrics(&spec, 1.0, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 2.0, "scale": 2.0, "mobile": false, "dontSetVisibleSize": true }));
+        assert_eq!(metrics(&spec, 1.5, 0), json!({ "width": 800, "height": 40, "deviceScaleFactor": 2.0, "scale": 2.0 / 1.5, "mobile": false, "dontSetVisibleSize": true }));
+        // The view as drawn, as Chrome sizes it for a screenshot: none at
+        // the real scale; 0.5 to 2 (E54's live view) four times its size.
+        assert_eq!(visible_size(&spec, 2.0, 0), None);
+        assert_eq!(visible_size(&spec, 1.0, 0), Some(json!({ "width": 1600, "height": 80 })));
+        assert_eq!(visible_size(&spec, 1.5, 0), Some(json!({ "width": 1066, "height": 53 })));
+        let e54 = ViewSpec { css_width: 200.0, css_height: 200.0, scale: 2.0, network: false, javascript: true, live: true };
+        assert_eq!(visible_size(&e54, 0.5, 0), Some(json!({ "width": 800, "height": 800 })));
+        assert_eq!(visible_size(&e54, 0.5, 2), Some(json!({ "width": 808, "height": 808 })), "the tests' pad too");
         assert!(!FLAGS.iter().any(|f| f.starts_with("--force-device-scale-factor")), "each process gets its own scale");
     }
 
