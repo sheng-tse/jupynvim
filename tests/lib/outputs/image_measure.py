@@ -612,6 +612,26 @@ def session_line(count, kind, r):
                               "clean" if r["clean"] else "left out (%s)" % "; ".join(r["faults"])))
 
 
+def cmd_open_clock_check(argv):
+    """open-clock-check OPEN EDIT HOLD: the clock's own check (image_measure.sh im_open_clock). The loop was held HOLD ms
+    right after the redraw that drew the first render of each open: the first render is timed at the end of that redraw
+    (clock "redraw"), before the hold, so the loop's timer saw the render at least HOLD ms after it (loop_first_ms)."""
+    hold = float(argv[2])
+    states = []
+    for path, what in ((argv[0], "the open"), (argv[1], "the :edit")):
+        with open(path) as fh:
+            row = json.load(fh)
+        first, loop_first = row.get("first_ms"), row.get("loop_first_ms")
+        ok = (row.get("clock") == "redraw" and first is not None and loop_first is not None
+              and loop_first - first >= 0.9 * hold)
+        print("%s open_time clock: %s timed its first render at %s ms by %s, the loop's timer saw it at %s ms, after the "
+              "loop was held %g ms past that redraw (at least %g ms apart)"
+              % ("ok" if ok else "FAIL", what, "-" if first is None else "%.1f" % first, row.get("clock") or "the timer",
+                 "-" if loop_first is None else "%.1f" % loop_first, hold, 0.9 * hold))
+        states.append("ok" if ok else "fail")
+    return finish(states)
+
+
 def cmd_open_clean(argv):
     """open-clean WORK COUNT TAG...: how many sessions of each kind the CPU's state left clean (plots=P text=T)."""
     work, count, tags = argv[0], int(argv[1]), argv[2:]
@@ -1344,7 +1364,7 @@ def cmd_prepare_report(argv):
 COMMANDS = {
     "nb-demo": cmd_nb_demo, "nb-big": cmd_nb_big, "nb-open": cmd_nb_open, "bigpngs": cmd_bigpngs,
     "big-report": cmd_big_report, "prepare-report": cmd_prepare_report, "nb-anim": cmd_nb_anim,
-    "nb-type": cmd_nb_type, "open-report": cmd_open_report, "open-clean": cmd_open_clean,
+    "nb-type": cmd_nb_type, "open-report": cmd_open_report, "open-clean": cmd_open_clean, "open-clock-check": cmd_open_clock_check,
     "open-rule-check": cmd_open_rule_check, "open-first-image": cmd_open_first_image, "latency-report": cmd_latency_report,
     "measure-rule-check": cmd_measure_rule_check,
     "anim-rate": cmd_anim_rate, "host-busy": cmd_host_busy, "anim-window": cmd_anim_window, "nb-form": cmd_nb_form,

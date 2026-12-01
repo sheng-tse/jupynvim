@@ -58,7 +58,10 @@
 #                    own log line and the pipe's reads, the early render, the image calls with IM_DIAG, the rest of
 #                    the editor, the start of the session before the read and the time after the first render where
 #                    the figure has them, the answer's size and the backend's fill after it), so that a miss names
-#                    its stage
+#                    its stage. The first render is timed at the end of Neovim's redraw that draws it, never by
+#                    the loop's timer, which comes after whatever else the loop takes first (the last render is the
+#                    timer's: its images go to the terminal outside the redraw); the clock's own check
+#                    (im_open_clock) holds the loop 40 ms after that redraw and expects the render timed before it
 #   6  latency_60k   G3-131, G3-132: 20 keys typed in the cell above a 480 x 320, 16 frame, 80 ms GIF over a 60 KB/s
 #                    link: the echo's median at most 40 ms and its 90th percentile at most 80 ms beyond the same keys
 #                    typed with no GIF in the notebook
@@ -112,7 +115,7 @@ vim.opt.runtimepath:prepend("$ROOT")
 vim.o.swapfile = false
 local IM = dofile("$ROOT/tests/lib/outputs/image_measure.lua")
 IM.hooks({ out = "$WORK", ctl = "$WORK/ctl_$name", open = ${IM_OPEN:-false}, edit = ${IM_EDIT:-nil}, reader = "${IM_READER:-asis}",
-           keys = ${IM_KEYS:-false} })
+           keys = ${IM_KEYS:-false}, late_redraw_ms = ${IM_LATE_REDRAW_MS:-nil} })
 require("jupynvim").setup({ core_path = "$BIN", auto_venv = false, image_scale = 1${1:-} })
 ${2:-}
 LUA
@@ -536,6 +539,23 @@ im_open_attempt() {
   fi
   IMPY open-report "$WORK" "$RUN" "$n" "$IM_OPEN_ASIS_N" $(seq 1 "$pairs")
 }
+# im_open_clock COUNT: the clock's own check. One session of text at COUNT cells and its :edit, the loop held 40 ms right
+# after the redraw that draws the first render of each (IM_LATE_REDRAW_MS): the first render is timed at the end of that
+# redraw, before the hold, where the loop's timer comes only after it (image_measure.py open-clock-check). The timer's
+# moment once split a runner's sessions into two groups about 14 ms apart.
+im_open_clock() {
+  local n="$1" name="open_clock_$1"
+  rm -f "$WORK/open.json" "$WORK/edit.json"
+  IM_LATE_REDRAW_MS=40 IM_OPEN=true IM_READER=linear IM_EDIT="'$WORK/nb_text_${n}_e.ipynb'" im_init "$name"
+  vk_launch "$name" "$WORK/nb_text_${n}.ipynb" 0
+  if ! _jnv_poll 90 test -s "$WORK/edit.json"; then
+    vk_quit "$name"
+    echo "FAIL image_measure open_time: the clock's own check had no open time within 90 s"
+    return 1
+  fi
+  vk_quit "$name"
+  IMPY open-clock-check "$WORK/open.json" "$WORK/edit.json" 40
+}
 # im_open_enough "plots=P text=T": at least nine clean sessions of each kind
 im_open_enough() {
   local p t
@@ -554,6 +574,9 @@ case_5() {
     # (both kinds as Jupyter writes a notebook: the figures compare what users open)
     IMPY nb-form "$WORK/nb_plots_$n.ipynb" "$WORK/nb_text_$n.ipynb" "$WORK/nb_plots_${n}_e.ipynb" "$WORK/nb_text_${n}_e.ipynb" \
       || { fail_later "image_measure open_time: the notebooks of $n cells are not as Jupyter writes them (lines above)"; return 0; }
+    if [ "$n" = "${IM_OPEN_COUNTS%% *}" ]; then
+      im_open_clock "$n" || { fail_later "image_measure open_time: the clock's own check failed (lines above)"; return 0; }
+    fi
     im_tries "open_time_$n" im_open_attempt "$n"
   done
 }

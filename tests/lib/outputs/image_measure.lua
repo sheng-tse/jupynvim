@@ -337,6 +337,8 @@ end
 --                               the last one of the first second, and what the backend's pipe cost until the first
 --   o.edit                      with o.open, a second notebook the running editor opens with :edit once the first has
 --                               settled: OUT/edit.json, the same clock from its read
+--   o.late_redraw_ms            with o.open, the loop held that long right after the redraw that draws the first
+--                               render of each open (the clock's own check)
 --   o.keys                      __keys(on): the editor's clock for each key it takes (OUT/keys.json when switched off),
 --                               and OUT/status.json every 300 ms (the images the library holds, written by the
 --                               editor's own timer, which a slow link in front of the TUI does not hold up)
@@ -601,11 +603,19 @@ function M.hooks(o)
   end
   -- The open time: from the read of the notebook (BufReadCmd, before the plugin's own handler runs) and, for the first
   -- notebook of the session, from the start of the session (a cold open, `nvim notebook.ipynb`), to the first render
-  -- that is drawn and to the last one of the first second after it (the loop's timer sees a render when the one that
-  -- ran has returned): OUT/open.json {first_ms, last_ms, renders, cpu_ms, cold_first_ms, cold_last_ms, reader_ms,
-  -- reader_reads, reader_bytes, open_rpc_ms, reader_linear}. With o.edit (a path), once that open has settled the running editor
-  -- opens o.edit with :edit in the same window (the first notebook stays, hidden) and the same clock times it into
-  -- OUT/edit.json. reader_* is what the backend's pipe cost the UI thread from the read to the first render, and
+  -- that is drawn and to the last one of the first second after it: OUT/open.json {first_ms, last_ms, renders,
+  -- cpu_ms, cold_first_ms, cold_last_ms, reader_ms, reader_reads, reader_bytes, open_rpc_ms, reader_linear, clock}.
+  -- The first render is drawn at the end of Neovim's redraw that follows it (a decoration provider's on_end: clock
+  -- "redraw"). The loop's timer is no clock for it: it runs after that redraw and after whatever else the loop takes
+  -- first (the follow-up renders and their redraws, the UI's flush), 4 to 12 ms in steps of about 4 on Linux, which
+  -- split a GitHub runner's sessions into two groups about 14 ms apart and moved the medians of a first render of
+  -- about 40 ms across its limit. The last render is the timer's (it sees a render when the one that ran has
+  -- returned): it is often one that draws nothing of Neovim's grid (the images' rows and transmissions go to the
+  -- terminal outside the redraw), and those few ms are small against its few hundred. With no UI attached, where
+  -- Neovim does not redraw, or a UI that drew no render, the first render is the timer's too (clock "loop").
+  -- loop_first_ms is when the timer first saw a render, for the clock's own check.
+  -- With o.edit (a path), once that open has settled the running editor opens o.edit with :edit in the same window
+  -- (the first notebook stays, hidden) and the same clock times it into OUT/edit.json. reader_* is what the backend's pipe cost the UI thread from the read to the first render, and
   -- open_rpc_ms the wait for the answer to "open" in that time (M.reader). The stages of that window, beside them:
   -- count_ms (the read's line count), render_ms (the synchronous renders up to the first, the open's early render),
   -- image_ms (with IM_DIAG: the pipeline's calls the accounting counts, its `lua` total), and from the backend's own
@@ -639,6 +649,31 @@ function M.hooks(o)
       end
       return got
     end
+    -- the clock of the first render: the end of the first redraw of Neovim after a render of this open (the counters of
+    -- the window are read at it)
+    local drawn = nil
+    local Rdraw = require("jupynvim.notebook.render")
+    vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace("jnv_im_drawn"), { on_end = function()
+      local w = drawn
+      local n = w and (Rdraw._render_n or 0) or 0
+      if w and not w.first and n > w.seen then
+        w.first = uv.hrtime()
+        w.at_first()
+      end
+    end })
+    -- o.late_redraw_ms (the clock's own check, image_measure.sh case 5): the loop is held that long right after the
+    -- first redraw that draws a render of each open, behind the clock's provider (made after it, so called after it),
+    -- as the work the loop can take after a redraw and before its timer. The first render must be timed before it.
+    local late_base = nil
+    if o.late_redraw_ms then
+      vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace("jnv_im_late"), { on_end = function()
+        if late_base and (Rdraw._render_n or 0) > late_base then
+          late_base = nil
+          local th = uv.hrtime()
+          while uv.hrtime() - th < o.late_redraw_ms * 1e6 do end
+        end
+      end })
+    end
     local function start_clock(tag, file)
       local t0 = uv.hrtime()
       -- (a log the backend has not made yet at the read holds only lines written after it)
@@ -656,6 +691,21 @@ function M.hooks(o)
       local R = require("jupynvim.notebook.render")
       local base = R._render_n or 0
       local seen, first, last, at_first, stuck_at = base, nil, nil, nil, nil
+      local by_first = nil
+      -- (the counters of the window at the first render: read when it is drawn, or with no UI when the timer sees it)
+      local function take_first()
+        s1 = state_now()
+        at_first = { ms = rd.ms - rd0, reads = rd.reads - reads0, bytes = rd.bytes - bytes0, open = rd.open_ms - open0,
+                     count = rd.counted and rd.count_ms - count0 or nil, render = rd.render_ms - render0,
+                     image = acc and acc.lua or nil }
+        -- (IM_DIAG: the calls up to this moment, written once the timer runs)
+        if acc then by_first = { by = vim.deepcopy(acc.by), calls = vim.deepcopy(acc.calls), lua = acc.lua, trace = rd.trace } end
+      end
+      local w = #vim.api.nvim_list_uis() > 0 and { seen = base, at_first = take_first } or nil
+      late_base = o.late_redraw_ms and base or nil
+      drawn = w
+      local handled = false   -- the first render's diagnostics written
+      local tfirst = nil      -- when the timer first saw a render
       -- (IM_PROFILE: where the time of the first open of the session goes, LuaJIT's sampler at 1 ms from the read to
       -- the first render, the top frames of the stacks with their counts, into OUT/open_profile.txt; LuaJIT's
       -- profiler is not started twice in one editor here)
@@ -673,16 +723,17 @@ function M.hooks(o)
         local n = R._render_n or 0
         if n > seen then
           seen, last = n, now
-          if not first then
-            first = now
-            s1 = state_now()
-            at_first = { ms = rd.ms - rd0, reads = rd.reads - reads0, bytes = rd.bytes - bytes0, open = rd.open_ms - open0,
-                         count = rd.counted and rd.count_ms - count0 or nil, render = rd.render_ms - render0,
-                         image = acc and acc.lua or nil }
-            if acc then
-              write_file(tag .. "_by.json", vim.json.encode({ by = acc.by, calls = acc.calls, lua = acc.lua, trace = rd.trace }))
-              acc, rd.trace = nil, nil
-            end
+          if not tfirst then
+            tfirst = now
+            if not w then take_first() end
+          end
+        end
+        first = (w and w.first) or (not w and tfirst) or nil
+        if first and not handled then
+          handled = true
+          if by_first then
+            write_file(tag .. "_by.json", vim.json.encode(by_first))
+            acc, rd.trace = nil, nil
           end
           if prof then
             prof.stop()
@@ -709,7 +760,18 @@ function M.hooks(o)
         if last and now - last > 1.0e9 then
           timer:stop()
           timer:close()
-          local row = { first_ms = (first - t0) / 1e6, last_ms = (last - t0) / 1e6, renders = seen - base,
+          drawn = nil
+          -- (a UI that drew no render in all that time: the timer's moments, as with no UI)
+          local clock = "redraw"
+          if not (w and w.first) then
+            clock = "loop"
+            if not first then
+              first = tfirst
+              take_first()
+            end
+          end
+          local row = { first_ms = (first - t0) / 1e6, last_ms = (last - t0) / 1e6, renders = seen - base, clock = clock,
+                        loop_first_ms = (tfirst - t0) / 1e6,
                         cpu_ms = (cpu_ns() - cpu0) / 1e6, reader_ms = at_first.ms, reader_reads = at_first.reads,
                         reader_bytes = at_first.bytes, open_rpc_ms = at_first.open, reader_linear = rd.linear == true,
                         count_ms = at_first.count, render_ms = at_first.render, image_ms = at_first.image }
