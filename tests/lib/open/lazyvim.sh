@@ -182,6 +182,24 @@ _jnv_lv_fail() {
 
 # _jnv_lv_step NAME PARTIAL LOG LOCK CMD...: CMD in the partial home's XDG dirs, with the
 # network on, under the cap; the lock's heartbeat is kept while it runs.
+# _jnv_lv_step_net NAME PARTIAL LOG LOCK CMD...: a step that downloads (install, restore, mason): one that failed
+# for a moment of the network is tried again, up to JNV_LAZYVIM_NET_TRIES (3) times, JNV_LAZYVIM_NET_WAIT (15) s
+# apart; one stopped by its cap is not. (A CI runner's mason once failed GitHub's download of ruff, wget exit 8,
+# and on the next try ended 1 without a word.)
+_jnv_lv_step_net() {
+  local name="$1" log="$3" try=1 tries="${JNV_LAZYVIM_NET_TRIES:-3}" pause="${JNV_LAZYVIM_NET_WAIT:-15}" rc
+  while :; do
+    _jnv_lv_step "$@"
+    rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 142 ] && return "$rc"
+    [ "$try" -ge "$tries" ] && return "$rc"
+    try=$((try + 1))
+    echo "== step $name failed (rc=$rc): try $try of $tries in $pause s" >> "$log"
+    sleep "$pause"
+  done
+}
+
 _jnv_lv_step() {
   local name="$1" partial="$2" log="$3" lock="$4" cap="${JNV_LAZYVIM_STEP_CAP:-900}" rc
   shift 4
@@ -219,7 +237,7 @@ _jnv_lv_bootstrap() {
     return 1
   fi
   echo "lazyvim fixture: bootstrapping $home (the network is used; log $log)" >&2
-  if ! _jnv_lv_step install "$partial" "$log" "$lock" "$nvim" --headless +qa; then
+  if ! _jnv_lv_step_net install "$partial" "$log" "$lock" "$nvim" --headless +qa; then
     _jnv_lv_fail install "$log" "the nvim that installs the plugins did not end well"
     return 1
   fi
@@ -228,11 +246,11 @@ _jnv_lv_bootstrap() {
     _jnv_lv_fail install "$log" "could not put the fixture's lazy-lock.json back"
     return 1
   fi
-  if ! _jnv_lv_step restore "$partial" "$log" "$lock" "$nvim" --headless "+Lazy! restore" +qa; then
+  if ! _jnv_lv_step_net restore "$partial" "$log" "$lock" "$nvim" --headless "+Lazy! restore" +qa; then
     _jnv_lv_fail restore "$log" "the nvim that restores the plugins did not end well"
     return 1
   fi
-  if ! _jnv_lv_step mason "$partial" "$log" "$lock" "$nvim" --headless "+Lazy! load mason.nvim" +MasonUpdate \
+  if ! _jnv_lv_step_net mason "$partial" "$log" "$lock" "$nvim" --headless "+Lazy! load mason.nvim" +MasonUpdate \
     "+MasonInstall pyright ruff json-lsp" +qa; then
     _jnv_lv_fail mason "$log" "the nvim that installs pyright, ruff and json-lsp did not end well"
     return 1

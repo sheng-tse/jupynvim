@@ -125,6 +125,8 @@ case "$2" in
     ;;
   "+Lazy! load mason.nvim")
     [ "${STUB_MODE:-ok}" != fail_mason ] || exit 1
+    # flaky_mason: the first try fails (a network that failed for a moment), the next one works
+    if [ "${STUB_MODE:-ok}" = flaky_mason ] && [ ! -e "$XDG_DATA_HOME/mason.tried" ]; then : > "$XDG_DATA_HOME/mason.tried"; exit 1; fi
     # as mason does: each tool's files in its package, a relative link to it under bin
     m="$XDG_DATA_HOME/nvim/mason"
     mkdir -p "$m/bin"
@@ -158,7 +160,7 @@ run_home() {
   local base="$1" fx="$2"
   shift 2
   mkdir -p "$base"
-  env JNV_LAZYVIM_DIR="$base" JNV_LAZYVIM_FIXTURE="$fx" JNV_LAZYVIM_NVIM="$W/stub/nvim" \
+  env JNV_LAZYVIM_DIR="$base" JNV_LAZYVIM_FIXTURE="$fx" JNV_LAZYVIM_NVIM="$W/stub/nvim" JNV_LAZYVIM_NET_WAIT=0 \
     STUB_LOG="$base.stublog" STUB_ARGS="$base.stubargs" STUB_PID="$base.stubpid" STUB_TPL="$TPL" "$@" \
     bash -c 'source "$1"; jnv_lazyvim_home; rc=$?; echo "RC=$rc"; echo "HOME=${JNV_LAZYVIM_HOME-}"' _ "$LIB" 2>&1
 }
@@ -249,12 +251,17 @@ failcase() { # MODE STEP [VAR=VALUE...]
 failcase fail_install install
 failcase fail_restore restore
 failcase fail_mason mason
+case "$FAILOUT" in *"try 3 of 3"*) ok "B4 fail_mason: a download step that keeps failing is tried 3 times, then fails" ;; *) bad "B4 fail_mason: not tried 3 times" "$FAILOUT" ;; esac
 failcase wrongpin pins
 case "$FAILOUT" in *"alpha is at"*) ok "B4 wrongpin: names the plugin and both commits" ;; *) bad "B4 wrongpin: the plugin is not named" "$FAILOUT" ;; esac
 failcase drift lock
 failcase notools tools
 case "$FAILOUT" in *ruff*) ok "B4 notools: names the missing tool" ;; *) bad "B4 notools: the tool is not named" "$FAILOUT" ;; esac
 failcase hang restore JNV_LAZYVIM_STEP_CAP=2
+# a download step that fails once and then works is tried again and the home is made
+out="$(run_home "$W/flaky_mason" "$FX" STUB_MODE=flaky_mason)"
+{ [ "$(field "$out" RC)" = 0 ] && [ -f "$(field "$out" HOME)/.complete" ]; } && ok "B4 flaky_mason: a step that failed once is tried again and the home is made" \
+  || bad "B4 flaky_mason: a step that failed once is tried again and the home is made" "$out"
 case "$FAILOUT" in *"stopped by the 2 s cap"*) ok "B4 hang: the log says the cap stopped it" ;; *) bad "B4 hang: no cap line" "$FAILOUT" ;; esac
 
 # ── B5 stale locks, dead partials, an incomplete home ───
