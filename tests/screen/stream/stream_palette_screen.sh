@@ -43,7 +43,17 @@
 #                   paced segments, so the question waits for less than the limit there and the case is the guard; on
 #                   0.11 (slow_static011) the pieces go at once and the question waits behind all of them
 #   slow_redraw     no image: the screen's own output, the full redraw that :set background=light makes and the first
-#                   draw, over 24 KB/s (16 KB/s on 0.11: slow_redraw011), which nothing paces
+#                   draw, over 24 KB/s (16 KB/s on 0.11: slow_redraw011), which nothing paces. On macOS slow_redraw011
+#                   also has the terminal busy when the change is typed, as a GitHub runner's starved one was: the
+#                   relay reads none of the editor's output for 1.5 s (times the machine factor) after the Enter, so the
+#                   tty's output queue (1 KB) is full while the UI process writes the redraw, and the palette reacts to
+#                   the change once the UI process has begun to write it (JNV_STPAL_LATE, what the runner's scheduling
+#                   did). On 0.11 the question and its marker are written beside the UI process (no nvim_ui_send):
+#                   written then, the marker landed inside the redraw (a border character cut) and the question was
+#                   lost on the full queue (never answered); they must wait until the terminal has read the redraw.
+#                   Checked too: the UI process was writing the redraw when the palette's turn came (the precondition).
+#                   Linux keeps the case as it was: a pty's queue cannot be read there (it holds about 20 KB), and the
+#                   question goes at once
 #   noxtv           a terminal that answers OSC 11 and status requests but never XTVERSION (tmux before 3.2, Apple
 #                   Terminal, mosh; the relay drops the answers) on a fast link: the palette is asked as before and the
 #                   editor quits at once (a marker that is waited for there would hold the quit for seconds)
@@ -63,6 +73,7 @@ BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_palette: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
 source "$(dirname "$0")/../../lib/vkitty/python.sh"
+source "$(dirname "$0")/../../lib/suite/machine_factor.sh"
 GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_palette: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
 "$NVIM_BIN" --headless -u NONE -c 'lua io.stdout:write(vim.api.nvim_ui_send and "y" or "n")' -c 'qa!' 2>/dev/null \
@@ -219,6 +230,34 @@ local P = require("jupynvim.palette")
 -- when the palette writes a question (the last one is the user's change)
 local real_send = P._send
 P._send = function(s, noflush) put("events", ms() .. " qwrite\n"); return real_send(s, noflush) end
+-- JNV_STPAL_LATE=1 (macOS): the palette reacts to the user's change once the UI process has begun to write the redraw
+-- the change makes, as on a GitHub runner, where the editor's turn came after the UI process had written the first 1 KB
+-- of it: the tty's output queue (TIOCOUTQ on the editor's stderr, the terminal) holds bytes the terminal has not read.
+-- At most JNV_STPAL_LATE_MS; events: uiwriting, or uinotwriting (the cap)
+if os.getenv("JNV_STPAL_LATE") == "1" then
+  local ffi = require("ffi")
+  pcall(ffi.cdef, "int ioctl(int fd, unsigned long request, ...);")
+  local qbuf = ffi.new("int[1]")
+  local function outq()
+    if ffi.C.ioctl(2, 0x40047473, qbuf) ~= 0 then return 0 end
+    return tonumber(qbuf[0])
+  end
+  local cap = tonumber(os.getenv("JNV_STPAL_LATE_MS")) or 3000
+  local real_on_bg = P._on_option_background
+  P._on_option_background = function(old, new)
+    if old == new then return real_on_bg(old, new) end
+    local t0, poll = vim.uv.hrtime(), vim.uv.new_timer()
+    poll:start(1, 1, vim.schedule_wrap(function()
+      if poll:is_closing() then return end
+      local q = outq()
+      if q > 0 or (vim.uv.hrtime() - t0) / 1e6 > cap then
+        poll:stop(); poll:close()
+        put("events", ms() .. (q > 0 and " uiwriting" or " uinotwriting") .. "\n")
+        real_on_bg(old, new)
+      end
+    end))
+  end
+end
 local before_answers = nil
 function _G.__state(tag)
   local info = P.info()
@@ -305,20 +344,22 @@ SH
   jnv_stop_session "$S" || echo "LEAK" >> "$P/leak"
 }
 
-# run_slow NAME NVIM NOTEBOOK RATE READY [RELAY ARGS [SETTLE SECONDS]]: nvim on NOTEBOOK behind the link (RATE KB/s) in a dark pane, the colorscheme
+# run_slow NAME NVIM NOTEBOOK RATE READY [RELAY ARGS [SETTLE SECONDS [LATE]]]: nvim on NOTEBOOK behind the link (RATE KB/s) in a dark pane, the colorscheme
 # transparent. READY says when the question is asked: upload, once 150 KB of the plot's upload are written (it takes about
 # 8 s to leave), or screen, once the pane shows the notebook's first cell. The case snapshots the palette and types
 # :set background=light, which has the palette ask the terminal again; it then waits (for the image to be up, with
-# upload) until the palette's question is answered, and snapshots again.
+# upload) until the palette's question is answered, and snapshots again. LATE=1: the palette reacts to the change once
+# the UI process has begun to write its redraw (JNV_STPAL_LATE, see slow_init.lua).
 STPAL_S=""
 _stpal_screen_has() { tmux capture-pane -t "=$STPAL_S:" -p | grep -qF -- "$1"; }
 run_slow() {
-  local name="$1" nvimbin="$2" nb="$3" rate="$4" ready="$5" relay_extra="${6:-}" settle="${7:-0}" P="$WORK/$1" S="jupy_stpal_$1_$$"
+  local name="$1" nvimbin="$2" nb="$3" rate="$4" ready="$5" relay_extra="${6:-}" settle="${7:-0}" late="${8:-0}" P="$WORK/$1" S="jupy_stpal_$1_$$"
   STPAL_S="$S"
   mkdir -p "$P/state"
   cat > "$P/run.sh" <<SH
 while [ ! -e "$P/go" ]; do sleep 0.02; done
 exec python3 -I "$ROOT/tests/lib/stream/tty_relay.py" --confirm-direct --out-rate $rate $relay_extra -- env -u TMUX -u TMUX_PANE JNV_DIR=$P \
+  JNV_STPAL_LATE=$late JNV_STPAL_LATE_MS=$(jnv_mf_scale 3000) \
   TERM=xterm-256color XDG_STATE_HOME="$P/state" "$nvimbin" -i NONE -u "$WORK/slow_init.lua" "$WORK/$nb"
 SH
   tmux new-session -d -s "$S" -x 160 -y 50 "sh $(q "$P/run.sh")"
@@ -375,7 +416,11 @@ if [ -n "$d011" ]; then
   echo "note slow_*011: $("$d011/nvim" --version | head -1)"
   if want noxtv011; then run_slow noxtv011 "$d011/nvim" nb_text.ipynb 10240 screen --drop-xtversion 2; PHASES="$PHASES noxtv011"; fi
   if want slow_static011; then run_slow slow_static011 "$d011/nvim" nb_static.ipynb 256 upload; PHASES="$PHASES slow_static011"; fi
-  if want slow_redraw011; then run_slow slow_redraw011 "$d011/nvim" nb_text.ipynb "${STPAL_REDRAW_RATE011:-16}" screen; PHASES="$PHASES slow_redraw011"; fi
+  # (macOS: the terminal busy for a moment after the change, and the palette's turn after the UI process began to write
+  # the redraw; see the top of this file)
+  stall011="" late011=0
+  if [ "$(uname -s)" = Darwin ]; then stall011="--stall-after-input background=light:$(jnv_mf_scale 1500)"; late011=1; fi
+  if want slow_redraw011; then run_slow slow_redraw011 "$d011/nvim" nb_text.ipynb "${STPAL_REDRAW_RATE011:-16}" screen "$stall011" 0 "$late011"; PHASES="$PHASES slow_redraw011"; fi
 fi
 leak=0
 for ph in $PHASES; do [ -e "$WORK/$ph/leak" ] && leak=1; done
@@ -435,6 +480,11 @@ for ph in os.environ["PHASES"].split():
         osc_after = [t for k, t in zip(tr, tr_ms) if k == "osc" and t >= t_set]
         wait = (osc_after[0] - t_set) if osc_after else -1
         print("  the question written at %d ms was answered at %s ms (waited %d ms; the limit is 1000)" % (t_set, osc_after[:1], wait))
+        if "uiwriting" in ev or "uinotwriting" in ev:
+            # (JNV_STPAL_LATE) the precondition of the busy terminal: the palette's turn came while the UI process was
+            # writing the change's redraw into the full queue
+            chk(ph + ": the UI process was writing the change's redraw when the palette's turn came (the case this test is for)",
+                "uiwriting" in ev, str(ev))
         if ph in ("slow_static011", "slow_redraw", "slow_redraw011"):
             # the precondition of the case: the terminal reaches the question later than its limit, whatever is
             # done about it. (Neovim 0.12 writes the plot's upload in paced segments, so there the question waits for

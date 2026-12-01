@@ -74,6 +74,7 @@ end
 
 M._stats = {
   derives = 0, skipped_same = 0, queries = 0, held = 0, answers = 0, forwarded = 0, fallbacks = 0, events = 0, limits = 0,
+  rooms = 0,
   last_ms = nil,
 }
 local stats = M._stats
@@ -103,7 +104,9 @@ local stats = M._stats
 --                  written without a flush of the screen, see flush_ui), fence and skip
 --                  (the status answers of the gif frames written before our question,
 --                  which come first and are not ours, see M._fence), cmd (the id of
---                  our own TermResponse autocmd)
+--                  our own TermResponse autocmd), room (a question that waits for
+--                  the terminal to read its queue, Neovim 0.11 on macOS: see
+--                  wait_for_room)
 --   overrides      setup()'s token -> "#rrggbb"
 --   ignored        what setup() ignored, for :checkhealth
 --   float          { win, buf } of the open :JupynvimPalette window
@@ -508,6 +511,23 @@ function M._msgs_waiting() return vim.fn.state("s") ~= "" end
 -- tmux, and it writes only while a terminal UI is attached. `noflush`: the
 -- question is asked while Neovim starts (see flush_ui). The second value is
 -- true when the write waits in Neovim for its next flush of the screen.
+--
+-- Without nvim_ui_send (Neovim 0.11) `s` goes to the editor's own stdout, the
+-- terminal its UI process writes the screen to: one open file that process
+-- made non-blocking, whose output queue is small (1 KB on macOS, about 20 KB
+-- on Linux). While the terminal has not read it, a write takes part of `s` or
+-- none of it (EAGAIN). io.stdout said only that the write failed, not how much
+-- of it went (Neovim makes stdout unbuffered, so the rest was dropped): the
+-- question counted as written and never arrived whole. It is still one write
+-- to stdout, through vim.uv.fs_write, which says how much the terminal took;
+-- what it did not take is kept (rest) and written, ahead of anything written
+-- after it, as soon as the terminal has room (a try each M._rest_poll_ms, so
+-- the editor never waits for it). Such a write is held (the second value is
+-- true) and the question's limit counts again once the rest is out
+-- (on_rest_written).
+local rest, rest_timer
+local on_rest_written
+M._rest_poll_ms = 10
 function M._send(s, noflush)
   local w, n = writer()
   if w == "ui_send" then
@@ -518,10 +538,41 @@ function M._send(s, noflush)
     return n, false
   end
   if w == "stdout" then
-    return (pcall(function()
-      io.stdout:write(s)
-      io.stdout:flush()
-    end)) and 1 or false
+    -- one write of `b`: how many bytes the terminal took (0 when its queue is
+    -- full), nil when the write failed otherwise
+    local function put(b)
+      local ok, k, _, name = pcall(vim.uv.fs_write, 1, b)
+      if not ok then return nil end
+      if type(k) == "number" then return k end
+      return name == "EAGAIN" and 0 or nil
+    end
+    if rest then
+      rest = rest .. s
+      return 1, true
+    end
+    local k = put(s)
+    if not k then return false end
+    if k >= #s then return 1, false end
+    rest = s:sub(k + 1)
+    local timer = vim.uv.new_timer()
+    rest_timer = timer
+    timer:start(M._rest_poll_ms, M._rest_poll_ms, vim.schedule_wrap(function()
+      if rest_timer ~= timer or not rest then return end
+      -- (no terminal UI to finish it on any more, or a write that failed
+      -- otherwise: it is dropped)
+      local j = writer() == "stdout" and put(rest) or nil
+      if j and j < #rest then
+        rest = rest:sub(j + 1)
+        return
+      end
+      rest, rest_timer = nil, nil
+      pcall(function()
+        timer:stop()
+        if not timer:is_closing() then timer:close() end
+      end)
+      if j then on_rest_written() end
+    end))
+    return 1, true
   end
   return false
 end
@@ -567,6 +618,9 @@ end
 -- which run before it.
 function M._started() return vim.v.vim_did_enter == 1 end
 
+-- Is a question in flight, waiting for room or for VimEnter? A seam for the tests.
+function M._asking() return S.term.pending == true or S.term.deferred == true end
+
 local kick
 
 -- The terminal told, or failed to tell, its background: derive again when
@@ -579,6 +633,19 @@ end
 local function stop_timer()
   local t = S.term.timer
   S.term.timer = nil
+  if t then
+    pcall(function()
+      t:stop()
+      if not t:is_closing() then t:close() end
+    end)
+  end
+end
+
+-- A question that waits for the terminal to read its queue (see wait_for_room) waits no more: it is not written.
+local function stop_room()
+  local w = S.term.room
+  S.term.room = nil
+  local t = w and w.timer
   if t then
     pcall(function()
       t:stop()
@@ -737,6 +804,7 @@ end
 
 -- Forget a query in flight (its answer, if it still comes, is read as any other).
 local function cancel_query()
+  stop_room()
   S.term.pending = false
   S.term.held = nil
   end_window()
@@ -764,6 +832,12 @@ local function arm_limit()
     -- limit counts from when the fence is passed (see on_term_response).
     if S.term.pending and S.term.fence and not S.term.fence()
         and (hrtime() - (S.term.sent_at or hrtime())) / 1e6 < M._fence_limit_ms then
+      return arm_limit()
+    end
+    -- Nor has it taken the whole question yet (its queue was full, Neovim
+    -- 0.11, see M._send): its limit counts again once the rest is written
+    -- (on_rest_written).
+    if S.term.pending and rest and (hrtime() - (S.term.sent_at or hrtime())) / 1e6 < M._fence_limit_ms then
       return arm_limit()
     end
     local was_pending = S.term.pending
@@ -801,16 +875,121 @@ local function hold_limit()
   end)
 end
 
+-- The rest of a question the terminal did not take whole is written (Neovim
+-- 0.11, see M._send): the question in flight gets its whole limit again,
+-- counted from now. (Not one that waits for room: it is not written yet.)
+on_rest_written = function()
+  if S.term.pending and not S.term.room then arm_limit() end
+end
+
+-- ── Neovim 0.11 on macOS: the question beside the UI process ─────────────
+-- Without nvim_ui_send the question (and the fence's marker before it, see
+-- M._fence) is written beside the UI process, not in order with it. That
+-- process writes a redraw in pieces as the terminal reads it: on macOS the
+-- terminal's output queue holds 1 KB, its write stops wherever the queue is
+-- full, inside one of its escape sequences or characters as likely as not, and
+-- goes on once the terminal has read. What the editor writes meanwhile lands
+-- there and cuts it. The question after a change of 'background' was written
+-- in the same turn as the redraw the change makes: on a terminal that reads
+-- slowly (a GitHub runner's starved one) the marker landed between the bytes
+-- of a border character, and the question found the queue full (see M._send).
+-- So on macOS, where the editor can read that queue (TIOCOUTQ on its stderr,
+-- M._outq), a question asked once Neovim has started while the queue holds
+-- bytes the terminal has not read waits until the queue was empty at every
+-- look (one each M._drain_poll_ms) for M._drain_ms and no redraw started for
+-- M._quiet_ms (the screen's own quiet, which notebook/image.lua's frames wait
+-- for on 0.11 too; a screen that keeps redrawing gets the question
+-- M._quiet_max_ms after the queue was read empty). It is then written at once,
+-- the marker first; its limit counts from the marker's answer as always (the
+-- fence), so the wait costs nothing of it. It waits while the editor is
+-- suspended, and is never written once it quits (the shell would get the
+-- answer): notebook/image.lua's books, which the plugin loads with it, and
+-- v:exiting say so. A terminal that has not read everything for
+-- M._fence_limit_ms gets it then. An OSC 11 answer that comes while it waits
+-- (Neovim's own start-up question's) is not its own: Neovim's handler, still
+-- in place (the window opens with the write), has it, and the question is
+-- still written (the first one carries the request for the terminal's name
+-- that the fence of every later one rests on). A question asked while the
+-- queue is empty goes at once, as before: nothing is being written that it
+-- could land in, and its few bytes go in whole. So does one asked while Neovim
+-- starts (`noflush`): the first screen is not being written yet, and held
+-- behind all of it on a slow link its answer came after its limit (which
+-- counts from the write until a terminal has answered XTVERSION) and reached
+-- Neovim's handler. On Linux a pty's queue always reads empty (TIOCOUTQ
+-- answers 0) and holds about 20 KB: the question goes at once, as it always
+-- did. On Neovim 0.12 nvim_ui_send writes in order with the screen and nothing
+-- waits. What is left is known issue 33: a UI process kept from running can be
+-- in the middle of a redraw while the queue reads empty.
+M._quiet_ms = 150
+M._quiet_max_ms = 1000
+M._drain_ms = 100
+M._drain_poll_ms = 20
+
+-- when the last redraw started (hrtime), seen by a decoration provider that
+-- setup() makes on macOS without nvim_ui_send
+local last_redraw = 0
+local redraws_watched = false
+local function watch_redraws()
+  if redraws_watched then return end
+  redraws_watched = true
+  pcall(vim.api.nvim_set_decoration_provider, vim.api.nvim_create_namespace("jupynvim_palette_redraw"), {
+    on_start = function() last_redraw = hrtime(); return false end,
+  })
+end
+-- a redraw starts now (a seam for the tests, which have no screen)
+function M._note_redraw() last_redraw = hrtime() end
+
+-- The bytes written to the terminal (the editor's stderr, the same open file
+-- as its stdout) that it has not read yet, or nil where that cannot be told:
+-- a system other than macOS (a Linux pty answers 0 whatever it holds), no
+-- FFI, a stderr that is not a terminal. A seam for the tests.
+local outq_io
+function M._outq()
+  if outq_io == nil then
+    outq_io = false
+    local ok, ffi = pcall(require, "ffi")
+    if ok and type(jit) == "table" and jit.os == "OSX"
+        and pcall(ffi.cdef, "int ioctl(int fd, unsigned long request, ...);") then
+      outq_io = { ffi = ffi, buf = ffi.new("int[1]") }
+    end
+  end
+  if not outq_io then return nil end
+  local b = outq_io.buf
+  b[0] = 0
+  -- (TIOCOUTQ, _IOR('t', 115, int))
+  local ok, r = pcall(function() return outq_io.ffi.C.ioctl(2, 0x40047473, b) end)
+  if not ok or r ~= 0 then return nil end
+  return tonumber(b[0])
+end
+
+-- Is the question written beside the UI process (no nvim_ui_send, the
+-- terminal UI that started this editor)? A seam for the tests.
+function M._beside_ui() return writer() == "stdout" end
+
+-- The shell has the terminal (the editor is suspended) or will (it quits);
+-- the second value: it quits.
+local function terminal_away()
+  if vim.v.exiting ~= vim.NIL then return true, true end
+  local img = package.loaded["jupynvim.notebook.image"]
+  if type(img) ~= "table" then return false, false end
+  return img._suspended == true or img._leaving == true, img._leaving == true
+end
+
+local wait_for_room
+
 -- Write the query now, with Neovim's handler away until every answer to it is
 -- in. True when a query is in flight (its answer, the terminal's refusal or
 -- the timer calls for a derivation again); false when it cannot be asked (no
 -- terminal UI, a write that failed): the canvas falls back and info() says why.
--- `noflush`: asked while Neovim starts (see flush_ui).
-local function send_query(noflush)
+-- `noflush`: asked while Neovim starts (see flush_ui). Else, on macOS beside
+-- the UI process, while the terminal's queue holds bytes it has not read, it
+-- waits for the terminal to read them first (wait_for_room); `now`: it has.
+local function send_query(noflush, now)
   if not M._has_tty_ui() then
     give_up("no terminal is attached to ask for its background (OSC 11)")
     return false
   end
+  if not (now or noflush) and (M._outq() or 0) > 0 and M._beside_ui() then return wait_for_room() end
   local passed, owed = M._fence()
   local written, held = M._send(QUERY, noflush)
   if not written then
@@ -832,6 +1011,47 @@ local function send_query(noflush)
   mute_neovim()
   arm_limit()
   if held then hold_limit() end
+  return true
+end
+
+-- Hold the question until the terminal has read its queue and the screen is
+-- quiet (see above): it is in flight from now for everyone who asks
+-- (S.term.pending), and written by send_query then. True.
+wait_for_room = function()
+  stop_room()
+  -- since: when it began to wait; clear, looks: since when, and at how many looks in a row, the queue was empty
+  local w = { since = hrtime(), clear = nil, looks = 0 }
+  S.term.room = w
+  S.term.pending = true
+  stats.rooms = stats.rooms + 1
+  local timer = vim.uv.new_timer()
+  w.timer = timer
+  timer:start(M._drain_poll_ms, M._drain_poll_ms, vim.schedule_wrap(function()
+    if S.term.room ~= w then return end
+    local away, quits = terminal_away()
+    if quits then
+      stop_room()
+      S.term.pending = false
+      return
+    end
+    local now = hrtime()
+    local q = M._outq()
+    if away or (q or 0) > 0 then
+      w.clear, w.looks = nil, 0
+    else
+      w.clear, w.looks = w.clear or now, w.looks + 1
+    end
+    -- (as many looks as the time asks for too: a host that runs the timer late looks less often, and a look that
+    -- comes late can miss a piece of the redraw)
+    -- (a screen that keeps redrawing gets it M._quiet_max_ms after the queue was read empty)
+    local ready = w.clear and (now - w.clear) / 1e6 >= M._drain_ms and w.looks > M._drain_ms / M._drain_poll_ms
+      and ((now - last_redraw) / 1e6 >= M._quiet_ms or (now - w.clear) / 1e6 >= M._quiet_max_ms)
+    local overdue = not away and (now - w.since) / 1e6 >= M._fence_limit_ms
+    if not (ready or overdue) then return end
+    stop_room()
+    S.term.pending = false
+    if not send_query(false, true) and S.wanted then terminal_settled() end
+  end))
   return true
 end
 
@@ -960,7 +1180,9 @@ local function on_term_response(ev)
   -- window stays open for them, for a moment when only DSR answers are to
   -- come, until the limit while an OSC 11 answer is still owed (window_left)
   if S.term.open > 0 then arm(window_left(), end_window) end
-  if S.term.pending then
+  -- (a question that waits for room, see wait_for_room, is not written yet: this answer is another's, Neovim's own
+  -- question's, and the question still goes, its own answer settling it)
+  if S.term.pending and not S.term.room then
     S.term.ms = (hrtime() - (S.term.sent_at or hrtime())) / 1e6
     S.term.pending = false
     terminal_settled()
@@ -1169,6 +1391,8 @@ function M.setup(opts)
   })
   S.term.cmd = nil -- it went with the group
   register_term_response()
+  -- (Neovim 0.11 on macOS: the screen's redraws are watched for a question that waits for room, see wait_for_room)
+  if not vim.api.nvim_ui_send and type(jit) == "table" and jit.os == "OSX" then watch_redraws() end
   M.refresh()
   -- Ask the terminal now when the canvas needs it and nothing is known of it,
   -- so that the answer is there when a consumer wants the palette. Not when
