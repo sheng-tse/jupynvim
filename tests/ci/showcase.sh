@@ -8,10 +8,11 @@
 # container run, and numbers.txt with the times and result lines). Needs docker
 # and python3, and takes as long as two whole suites. Not part of run_all.sh.
 #
-# The workflow runs the suite in PARTS parts, a job each (JNV_SUITE_PART), so a
-# pass below is one container run for each part (container.sh --part K/N, each
-# a job's steps, each capped at the workflow's timeout-minutes) and the check
-# of their logs as one run, as the workflow's job whole checks them.
+# The workflow runs the suite on Linux in PARTS parts, a job each
+# (JNV_SUITE_PART; on macOS in more), so a pass below is one Linux container
+# run for each part (container.sh --part K/N, each a job's steps, each capped
+# at the workflow's timeout-minutes) and the check of their logs as one run, as
+# the workflow's job whole checks them.
 #
 #   (0) the log checks below catch what they claim (made-up logs, one fault each)
 #   (a) actionlint 1.7.12 finds nothing in either workflow
@@ -60,7 +61,7 @@ SPEC_MAX_MS=3000
 CACHE_MAX_KB=3670016
 ARM=w1ci-arm
 AMD=w1ci-amd
-# the parts the workflow runs the suite in (its matrix's part list, 1 to PARTS; tests/spec/ci/ci_spec.py W4)
+# the parts the workflow runs the suite in on Linux (its ubuntu-24.04 matrix rows, parts 1 to PARTS; tests/spec/ci/ci_spec.py W4)
 PARTS=4
 
 has() { grep -q -F -- "$2" "$1"; }

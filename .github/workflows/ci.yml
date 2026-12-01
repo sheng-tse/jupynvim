@@ -4,19 +4,27 @@ name: ci
 # Everything after the toolchain and the caches is a script under tests/ci, so
 # tests/ci/container.sh runs these same steps in a clean Ubuntu container.
 #
-# The suite runs in four parts, a job each, side by side on each system: every
-# step and section of tests/run_all.sh is in one part or in every part (the
-# build and the leftover check of the part's own run), split by their costs so
-# each part takes about a quarter of the time (JNV_SUITE_PART,
-# tests/lib/suite/sections.sh), and each job holds the 180 minutes alone. A job
-# runs two sections at a time (JNV_JOBS), so a section shares the runner with
-# one other at most, and on a runner a section that failed beside another runs
-# once more alone at the end of its part, whose verdict it then is (a FLAKY
-# line in the summary when it passed alone; tests/ci/run_suite.sh gives the
-# suite JNV_SUITE_RERUN=1). The job whole then checks the four parts' logs as
-# one run: every part green, every step and section run exactly once, the
-# required sections passed, no SKIP line but the one allowed on macOS, and
-# each FLAKY line listed.
+# The suite runs in parts, a job each, side by side on each system: every step
+# and section of tests/run_all.sh is in one part or in every part (the build
+# and the leftover check of the part's own run), split by their costs so the
+# parts cost about the same (JNV_SUITE_PART, tests/lib/suite/sections.sh), and
+# each job holds the 180 minutes alone. The matrix lists every job, as part K
+# of N of the suite on its system with the sections it runs at a time
+# (JNV_JOBS):
+#   ubuntu-24.04: 4 parts, two sections at a time, so a section shares the
+#     runner with one other at most. On a runner a section that failed beside
+#     another runs once more alone at the end of its part, whose verdict it then
+#     is (a FLAKY line in the summary when it passed alone;
+#     tests/ci/run_suite.sh gives the suite JNV_SUITE_RERUN=1).
+#   macos-15: 8 parts, one section at a time. Its runner (3 vCPUs held to
+#     about utility QoS, about 4 times slower than the machine the timed checks
+#     were set on) spoils the timed checks of a section that runs beside
+#     another. Every section already runs alone there, so none is run again: a
+#     section that fails is a failure (cargo test and the web engine still run
+#     a failed case of theirs once more alone, whatever JNV_JOBS is).
+# The job whole then checks each system's parts' logs as one run: every part
+# green, every step and section run exactly once, the required sections passed,
+# no SKIP line but the one allowed on macOS, and each FLAKY line listed.
 
 on:
   push:
@@ -27,20 +35,69 @@ permissions:
 
 jobs:
   suite:
-    name: suite ${{ matrix.os }}, part ${{ matrix.part }} of 4
+    name: suite ${{ matrix.os }}, part ${{ matrix.part }} of ${{ matrix.parts }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
     env:
-      JNV_SUITE_PART: ${{ matrix.part }}/4
-      JNV_JOBS: 2
+      JNV_SUITE_PART: ${{ matrix.part }}/${{ matrix.parts }}
+      JNV_JOBS: ${{ matrix.jobs }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
-        part: [1, 2, 3, 4]
+        # each job: its system, its part K of the suite's N parts there, and
+        # the sections it runs at a time
+        include:
+          - os: ubuntu-24.04
+            part: 1
+            parts: 4
+            jobs: 2
+          - os: ubuntu-24.04
+            part: 2
+            parts: 4
+            jobs: 2
+          - os: ubuntu-24.04
+            part: 3
+            parts: 4
+            jobs: 2
+          - os: ubuntu-24.04
+            part: 4
+            parts: 4
+            jobs: 2
+          - os: macos-15
+            part: 1
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 2
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 3
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 4
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 5
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 6
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 7
+            parts: 8
+            jobs: 1
+          - os: macos-15
+            part: 8
+            parts: 8
+            jobs: 1
     steps:
       - uses: actions/checkout@v7
 

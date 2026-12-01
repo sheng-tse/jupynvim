@@ -34,7 +34,9 @@ export JNV_NVIM_0115="$C/nvim-0.11.5/bin" JUPYNVIM_TEST_LSP_ENV="$C/lsp"
 export JNV_SPEC_LOGS="$L/specs"
 # On a GitHub runner (GITHUB_ACTIONS=true) a section that fails beside the others runs once more alone at the end of
 # the run, and that run decides (JNV_SUITE_RERUN, tests/lib/suite/sections.sh): the summary names it FLAKY or FAIL.
-# Anywhere else nothing is run again; a JNV_SUITE_RERUN of the caller's is dropped.
+# Anywhere else nothing is run again; a JNV_SUITE_RERUN of the caller's is dropped. With one section at a time
+# (JNV_JOBS=1, the workflow's macOS jobs) every section already runs alone, so none is run again: a section that fails
+# there is a failure (cargo test and the web engine still run a failed case of theirs once more alone).
 unset JNV_SUITE_RERUN
 [ "${GITHUB_ACTIONS:-}" != true ] || export JNV_SUITE_RERUN=1
 # On Linux the suite runs on an X display of its own (xvfb-run -a, from the

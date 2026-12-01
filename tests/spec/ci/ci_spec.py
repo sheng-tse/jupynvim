@@ -264,13 +264,18 @@ def w3(src):
     need(p == {"contents": "read"}, "permissions is %r" % (p,))
 
 
-# The suite's parts on each system and the sections at a time in each part's job: four jobs of two sections, so that
-# a section shares a runner with one other at most (each job holds a runner of its own).
-SUITE_PARTS = 4
-SUITE_JOBS = 2
+# The suite's jobs on each system, in the order the matrix lists them: its parts N and the sections at a time in each
+# part's job (JNV_JOBS; each job holds a runner of its own). Linux in four parts of two sections, so that a section
+# shares a runner with one other at most; macOS in eight parts of one, as its runner (3 vCPUs at about utility QoS)
+# spoils the timed checks of a section that runs beside another.
+SUITE_SHAPE = (("ubuntu-24.04", 4, 2), ("macos-15", 8, 1))
+SUITE_ROW_KEYS = ["os", "part", "parts", "jobs"]
+SUITE_NAME = "suite ${{ matrix.os }}, part ${{ matrix.part }} of ${{ matrix.parts }}"
+SUITE_JOB_ENV = {"JNV_SUITE_PART": "${{ matrix.part }}/${{ matrix.parts }}", "JNV_JOBS": "${{ matrix.jobs }}"}
 
 
-@check("W4", "the job suite on ubuntu-24.04 and macos-15 in four parts, a job each of two sections at a time, then the job whole")
+@check("W4", "the job suite on ubuntu-24.04 and macos-15, a job for each row of its matrix's include list (os, part K, "
+             "parts N, jobs) running part K/N of the suite at the row's JNV_JOBS, then the job whole")
 def w4(src):
     d = ci(src)
     need(list(d["jobs"]) == ["suite", "whole"], "jobs are %r, not [suite, whole]" % (list(d["jobs"]),))
@@ -280,34 +285,98 @@ def w4(src):
     need(isinstance(st, dict) and set(st) == {"fail-fast", "matrix"}, "strategy is %r" % (st,))
     need(st["fail-fast"] is False, "fail-fast is %r, not false" % (st["fail-fast"],))
     m = st["matrix"]
-    need(isinstance(m, dict) and list(m) == ["os", "part"], "the matrix is %r, not os by part" % (m,))
-    need(m["os"] == ["ubuntu-24.04", "macos-15"], "the matrix's os is %r" % (m["os"],))
-    n = parts_of(src)
-    need(n == SUITE_PARTS, "the matrix's part is %r, not the parts 1 to %d" % (m["part"], SUITE_PARTS))
-    # each job runs its own part of the suite (tests/run_all.sh reads JNV_SUITE_PART), every step of it, two sections at
-    # a time (JNV_JOBS)
-    need(j.get("env") == {"JNV_SUITE_PART": "${{ matrix.part }}/%d" % n, "JNV_JOBS": SUITE_JOBS},
-         "the job's env is %r, not JNV_SUITE_PART: ${{ matrix.part }}/%d and JNV_JOBS: %d" % (j.get("env"), n, SUITE_JOBS))
+    need(isinstance(m, dict) and list(m) == ["include"], "the matrix is %r, not an include list" % (m,))
+    need(j.get("name") == SUITE_NAME, "the job's name is %r, not %r" % (j.get("name"), SUITE_NAME))
+    rows = m["include"]
+    need(isinstance(rows, list) and rows and all(isinstance(r, dict) and list(r) == SUITE_ROW_KEYS
+                                                 and all(isinstance(r[k], int) and not isinstance(r[k], bool)
+                                                         for k in SUITE_ROW_KEYS[1:]) for r in rows),
+         "the matrix's rows are %r, not each os, part, parts and jobs, the last three whole numbers" % (rows,))
+    need(list(suite_runs(src)) == ["ubuntu-24.04", "macos-15"], "the matrix's systems are %r" % (list(suite_runs(src)),))
+    # each job runs its own part of the suite (tests/run_all.sh reads JNV_SUITE_PART), every step of it, its row's
+    # sections at a time (JNV_JOBS)
+    need(j.get("env") == SUITE_JOB_ENV, "the job's env is %r, not %r" % (j.get("env"), SUITE_JOB_ENV))
     t = j.get("timeout-minutes")
     need(isinstance(t, int) and not isinstance(t, bool) and t >= 180,
          "timeout-minutes is %r, under the 180 each part's job needs" % (t,))
     need(j.get("defaults") == {"run": {"shell": "bash"}}, "defaults is %r" % (j.get("defaults"),))
     # The showcase's container runs of each part (a loop over its PARTS, a line for the first runs and one for the
-    # second) are capped at the workflow's own limit, in seconds, and it runs as many parts as the workflow.
+    # second) are capped at the workflow's own limit, in seconds, and it runs as many parts as the workflow's Linux
+    # jobs (its containers are Linux).
     caps = re.findall(r'^\s*run_container "\$ARM" "[^"]*" (\d+) ', src(SHOWCASE), re.M)
     need(len(caps) == 2, "%s has %d run_container \"$ARM\" lines with a cap, not 2" % (SHOWCASE, len(caps)))
     for cap in caps:
         need(int(cap) == t * 60, "a run_container \"$ARM\" cap in %s is %s s, not timeout-minutes (%d) times 60" % (SHOWCASE, cap, t))
+    linux = linux_os(src)
+    n = parts_of(src, linux)
     got = re.findall(r"^PARTS=(\d+)$", src(SHOWCASE), re.M)
-    need(got == [str(n)], "%s has PARTS=%r, not the workflow's %d parts" % (SHOWCASE, got, n))
+    need(n and got == [str(n)], "%s has PARTS=%r, not the %d parts of the workflow's %s" % (SHOWCASE, got, n, linux))
 
 
-def parts_of(src):
-    """N, of the suite job's matrix part: [1, 2, ..., N]; 0 when it is not that list."""
-    p = suite_job(src).get("strategy", {}).get("matrix", {}).get("part")
-    if isinstance(p, list) and p and p == list(range(1, len(p) + 1)):
-        return len(p)
+@check("W12", "macos-15 runs the suite in eight parts of one section at a time (JNV_JOBS 1) and ubuntu-24.04 in four "
+              "parts of two, each job named part K of N")
+def w12(src):
+    runs = suite_runs(src)
+    need(list(runs) == [o for o, _, _ in SUITE_SHAPE], "the matrix's systems are %r" % (list(runs),))
+    for os_, n, jobs in SUITE_SHAPE:
+        want = [("suite %s, part %d of %d" % (os_, k, n), "%d/%d" % (k, n), str(jobs)) for k in range(1, n + 1)]
+        need(runs[os_] == want, "the jobs of %s (name, JNV_SUITE_PART, JNV_JOBS) are %r, not its %d parts of %d at a "
+             "time: %r" % (os_, runs[os_], n, jobs, want))
+
+
+def suite_matrix(src):
+    """Each job of the suite job's matrix, as the dict of its matrix values, in GitHub's order: the rows of an include
+    list, or every combination of the matrix's lists. An include beside lists, or an exclude, is outside what this
+    spec reads."""
+    m = suite_job(src).get("strategy", {}).get("matrix")
+    need(isinstance(m, dict) and m, "the suite job's matrix is %r" % (m,))
+    need("exclude" not in m and ("include" not in m or list(m) == ["include"]),
+         "the suite job's matrix %r mixes an include or exclude list with others, which this spec does not read" % (m,))
+    if "include" in m:
+        rows = m["include"]
+        need(isinstance(rows, list) and rows and all(isinstance(r, dict) for r in rows),
+             "the suite job's include list is %r" % (rows,))
+        return rows
+    need(all(isinstance(v, list) and v for v in m.values()), "the suite job's matrix is %r, not lists" % (m,))
+    out = [{}]
+    for k, vs in m.items():
+        out = [dict(r, **{k: v}) for r in out for v in vs]
+    return out
+
+
+def suite_runs(src):
+    """{os: [(name, JNV_SUITE_PART, JNV_JOBS) of each job on that system, in the matrix's order]}, the systems in the
+    order the matrix first names them: the suite job's name and env with each job's matrix values put in."""
+    j = suite_job(src)
+    env = j.get("env") if isinstance(j.get("env"), dict) else {}
+    out = {}
+    for r in suite_matrix(src):
+        put = lambda text: expand(str(text), **r)
+        out.setdefault(str(r.get("os")), []).append((put(j.get("name")), put(env.get("JNV_SUITE_PART")),
+                                                     put(env.get("JNV_JOBS"))))
+    return out
+
+
+def parts_of(src, os_):
+    """N, when the jobs on system os_ run its parts 1/N to N/N, in order, all at one JNV_JOBS; 0 when they do not."""
+    runs = suite_runs(src).get(os_) or []
+    n = len(runs)
+    if n and [p for _, p, _ in runs] == ["%d/%d" % (k, n) for k in range(1, n + 1)] and len({jb for _, _, jb in runs}) == 1:
+        return n
     return 0
+
+
+def jobs_of(src, os_):
+    """The JNV_JOBS of every job on system os_ (parts_of holds them to one)."""
+    return (suite_runs(src).get(os_) or [(None, None, None)])[0][2]
+
+
+def linux_os(src):
+    """The one ubuntu system of the suite job's matrix, whose jobs the Linux containers of tests/ci/container.sh and
+    tests/ci/showcase.sh stand for."""
+    rows = [o for o in suite_runs(src) if o.startswith("ubuntu-")]
+    need(len(rows) == 1, "the suite job's matrix has %d ubuntu systems, not 1" % len(rows))
+    return rows[0]
 
 
 CACHE_PATH = "~/.cache/jupynvim-ci"
@@ -429,7 +498,7 @@ def w10(src):
     need(j.get("runs-on") == "${{ matrix.os }}", "the job whole runs on %r, not on each system: check_log.py "
          "allows what it allows on the system it runs on" % (j.get("runs-on"),))
     st = j.get("strategy")
-    oses = suite_job(src)["strategy"]["matrix"]["os"]
+    oses = list(suite_runs(src))
     need(st == {"fail-fast": False, "matrix": {"os": oses}}, "the job whole's strategy is %r, not fail-fast false on "
          "the suite's systems %r" % (st, oses))
     need(j.get("defaults") == {"run": {"shell": "bash"}}, "the job whole's defaults are %r" % (j.get("defaults"),))
@@ -449,11 +518,13 @@ def w10(src):
     need(len(upload) == 1, "%d steps of the job suite upload always, not the one of the part's log" % len(upload))
     up = upload[0]["with"]
     failed = [s for s in suite_job(src)["steps"] if s.get("if") == "failure()"]
-    n = parts_of(src)
+    # (each system's own number of parts: every part of each, 4 of Linux and 8 of macOS)
+    n_of = {o: parts_of(src, o) for o in oses}
+    need(all(n_of.values()), "the suite's jobs are not parts 1 to N of each system: %r" % (n_of,))
     for os_ in oses:
         pattern = expand(WHOLE_PATTERN, os=os_)
         for other in oses:
-            for k in range(1, n + 1):
+            for k in range(1, n_of[other] + 1):
                 name = expand(up["name"], os=other, part=k)
                 need(fnmatch.fnmatchcase(name, pattern) == (other == os_),
                      "the job whole of %s %s the part's log %s" % (os_, "takes" if other != os_ else "misses", name))
@@ -461,7 +532,7 @@ def w10(src):
                     name = expand(s["with"]["name"], os=other, part=k)
                     need(not fnmatch.fnmatchcase(name, pattern), "the job whole of %s takes the logs %s" % (os_, name))
     # the upload takes the files run_suite.sh writes for part K, and --dir reads the folder the download fills
-    for k in range(1, n + 1):
+    for k in range(1, max(n_of.values()) + 1):
         for f in ("suite-part%d.log" % k, "suite-part%d.rc" % k):
             need(fnmatch.fnmatchcase("/T/jupynvim-ci-logs/" + f, expand(up["path"], part=k)),
                  "the part's upload %r does not take %s" % (up["path"], f))
@@ -513,41 +584,72 @@ def split_of(src, n):
         shutil.rmtree(d, ignore_errors=True)
 
 
-@check("W11", "the split into the workflow's parts: every step and section of run_all.sh in exactly one part or "
-              "in every part (the build, the leftover check), the parts' costs within 2% of the suite's")
-def w11(src):
-    n = parts_of(src)
-    need(n >= 2, "the workflow's matrix has no parts 1 to N of two or more")
-    plan, table = split_of(src, n)
-    need(plan and all(len(r) == 3 for r in plan), "the split gives %r" % (plan[:3],))
-    names = [r[1] for r in plan]
-    twice = sorted({x for x in names if names.count(x) > 1})
-    need(not twice, "in the split more than once: %r" % (twice,))
-    # the steps the script's own shell reports (its `section "NAME" "$?"` lines) and the table are the whole suite
-    code = "\n".join(line for line in src(RUN_ALL).split("\n") if not line.lstrip().startswith("#"))
-    steps = re.findall(r'^\s*section "([^"]+)" "\$', code, re.M)
-    need(len(steps) >= len(SPLIT_EVERY), "run_all.sh reports %r of its own steps" % (steps,))
-    whole = set(table) | set(steps)
-    need(set(names) == whole, "the split lacks %r of the suite and has %r that it does not run"
-         % (sorted(whole - set(names)), sorted(set(names) - whole)))
-    every = {r[1] for r in plan if r[0] == "every"}
-    need(every == SPLIT_EVERY, "every part runs %r, not %r" % (sorted(every), sorted(SPLIT_EVERY)))
-    cost = collections.Counter()
+def split_cost_problem(plan, n):
+    """None when the n parts of `plan` (rows of part or every, name, cost) cost about the same, else what is wrong: no
+    two parts differ by more than the costliest row (the split's own bound), and, on this suite, by more than 2% of
+    the whole. A part that one row fills alone, which costs more than an nth of the whole, is outside the 2%: the
+    split gives such a row a part of its own (web engine in 8 parts), and nothing could balance it."""
+    cost, rows = collections.Counter(), collections.Counter()
     for p, name, c in plan:
         if p == "every":
             continue
-        need(p.isdigit() and 1 <= int(p) <= n and c.isdigit(), "%s is in part %r of %d, cost %r" % (name, p, n, c))
+        if not (p.isdigit() and 1 <= int(p) <= n and c.isdigit()):
+            return "%s is in part %r of %d, cost %r" % (name, p, n, c)
         cost[int(p)] += int(c)
+        rows[int(p)] += 1
     for k in range(1, n + 1):
-        need(cost[k] > 0, "part %d/%d runs nothing of its own" % (k, n))
+        if cost[k] <= 0:
+            return "part %d/%d runs nothing of its own" % (k, n)
     total = sum(cost.values())
-    spread = max(cost.values()) - min(cost.values())
     biggest = max(int(c) for p, _, c in plan if p != "every")
-    # (the split's own guarantee: no more than the cost of one step or section; and on this suite, 2% of the whole)
-    need(spread <= biggest and spread * 50 <= total, "the parts cost %s: they differ by %d, over 2%% of the "
-         "suite's %d" % (", ".join("%d" % cost[k] for k in range(1, n + 1)), spread, total))
-    missing = [x for x in load_check_log(src).REQUIRED if x not in names]
-    need(not missing, "check_log.py requires %r, which no part runs" % (missing,))
+    alone = [k for k in range(1, n + 1) if rows[k] == 1 and cost[k] * n > total]
+    rest = [cost[k] for k in range(1, n + 1) if k not in alone]
+    costs = ", ".join("%d" % cost[k] for k in range(1, n + 1))
+    if max(cost.values()) - min(cost.values()) > biggest:
+        return "the %d parts cost %s: they differ by more than the costliest row, %d" % (n, costs, biggest)
+    if len(rest) >= 2 and (max(rest) - min(rest)) * 50 > total:
+        return "the %d parts cost %s: those that are not one row alone (%s) differ by over 2%% of the suite's %d" % (
+            n, costs, ", ".join("%d" % c for c in rest), total)
+    return None
+
+
+@check("W11", "the split into the workflow's parts on each system: every step and section of run_all.sh in exactly one "
+              "part or in every part (the build, the leftover check), the parts' costs within 2% of the suite's "
+              "(but a part one step or section costlier than an Nth of the suite fills alone)")
+def w11(src):
+    # the cost rule on made-up splits: a row alone that outweighs an nth of the whole is let be, the rest is held to 2%
+    mk = lambda *rows: [(str(p), "r%d" % i, str(c)) for i, (p, c) in enumerate(rows)]
+    for plan, n, ok in ((mk((1, 500), (2, 300), (3, 296)), 3, True),
+                        (mk((1, 500), (2, 300), (3, 250)), 3, False),
+                        (mk((1, 300), (1, 200), (2, 300), (3, 296)), 3, False),
+                        (mk((1, 100), (1, 100), (1, 100), (2, 50), (3, 50)), 3, False),
+                        (mk((1, 900), (2, 800), (3, 300), (4, 296)), 4, True)):
+        got = split_cost_problem(plan, n)
+        need((got is None) == ok, "split_cost_problem(%r, %d) is %r" % (plan, n, got))
+    oses = list(suite_runs(src))
+    n_of = {o: parts_of(src, o) for o in oses}
+    need(n_of and all(n >= 2 for n in n_of.values()), "the workflow's systems do not each run parts 1 to N of two or "
+         "more: %r" % (n_of,))
+    for n in sorted(set(n_of.values())):
+        on = " and ".join(o for o in oses if n_of[o] == n)
+        plan, table = split_of(src, n)
+        need(plan and all(len(r) == 3 for r in plan), "the split into %d parts (%s) gives %r" % (n, on, plan[:3]))
+        names = [r[1] for r in plan]
+        twice = sorted({x for x in names if names.count(x) > 1})
+        need(not twice, "in the split into %d parts more than once: %r" % (n, twice))
+        # the steps the script's own shell reports (its `section "NAME" "$?"` lines) and the table are the whole suite
+        code = "\n".join(line for line in src(RUN_ALL).split("\n") if not line.lstrip().startswith("#"))
+        steps = re.findall(r'^\s*section "([^"]+)" "\$', code, re.M)
+        need(len(steps) >= len(SPLIT_EVERY), "run_all.sh reports %r of its own steps" % (steps,))
+        whole = set(table) | set(steps)
+        need(set(names) == whole, "the split into %d parts lacks %r of the suite and has %r that it does not run"
+             % (n, sorted(whole - set(names)), sorted(set(names) - whole)))
+        every = {r[1] for r in plan if r[0] == "every"}
+        need(every == SPLIT_EVERY, "every part of %d runs %r, not %r" % (n, sorted(every), sorted(SPLIT_EVERY)))
+        problem = split_cost_problem(plan, n)
+        need(problem is None, "%s: %s" % (on, problem))
+        missing = [x for x in load_check_log(src).REQUIRED if x not in names]
+        need(not missing, "check_log.py requires %r, which no part of %d runs" % (missing, n))
 
 
 @check("W7", "release.yml parses and keeps its tag trigger and jobs")
@@ -1233,8 +1335,7 @@ def docker_instructions(text):
 
 @check("D1", "the container image is the ubuntu release the workflow's matrix runs on")
 def d1(src):
-    rows = [o for o in suite_job(src)["strategy"]["matrix"]["os"] if o.startswith("ubuntu-")]
-    need(len(rows) == 1, "the matrix has %d ubuntu rows, not 1" % len(rows))
+    rows = [linux_os(src)]
     want = "ubuntu:" + rows[0][len("ubuntu-"):]
     froms = [i.split() for i in docker_instructions(src(DOCKERFILE)) if i.split()[0].upper() == "FROM"]
     need(len(froms) == 1, "the Dockerfile has %d FROM lines, not 1" % len(froms))
@@ -2232,12 +2333,13 @@ def d21(src):
         need(say in r.steps_log, "%s: steps.log does not say %r: %r" % (what, say, r.steps_log[:300]))
 
 
-@check("D22", "container.sh --part K/N gives every step JNV_SUITE_PART=K/N and the job's JNV_JOBS, as the workflow's "
-              "job of part K gives its steps; a part that is not K/N is refused before docker runs")
+@check("D22", "container.sh --part K/N gives every step JNV_SUITE_PART=K/N and the JNV_JOBS of the workflow's Linux "
+              "jobs (its container is Linux), as the workflow's job of part K gives its steps; a part that is not K/N "
+              "is refused before docker runs")
 def d22(src):
-    want = suite_job(src)["env"]["JNV_SUITE_PART"]
-    need(expand(want, part=2) == "2/%d" % parts_of(src), "the workflow gives part 2 %r" % (expand(want, part=2),))
-    jobs = str(suite_job(src)["env"].get("JNV_JOBS"))
+    linux = linux_os(src)
+    need(parts_of(src, linux) >= 2, "the workflow's %s jobs are %r, not its parts K/N" % (linux, suite_runs(src)[linux]))
+    jobs = jobs_of(src, linux)
     r = box(src, ["L", "--part", "2/2"])
     need(r.rc == 0, "rc %d: %s" % (r.rc, r.out[-300:]))
     execs = step_calls(r)
@@ -3368,12 +3470,18 @@ def v17(src):
 
 # ── mutations ──────────────────────────────────────────
 
+def suite_rows_text(os_, n, jobs):
+    """The text of ci.yml's include rows of system os_ in n parts at `jobs` sections at a time, as it writes them."""
+    return "".join("          - os: %s\n            part: %d\n            parts: %d\n            jobs: %d\n" % (os_, k, n, jobs)
+                   for k in range(1, n + 1))
+
+
+SUITE_ROWS = {os_: suite_rows_text(os_, n, jobs) for os_, n, jobs in SUITE_SHAPE}
 HASH = "-${{ hashFiles('tests/ci/environment.yml', 'tests/ci/provision.sh', 'tests/lib/lsp/provision.sh', 'tests/fixtures/lsp/**') }}"
 MUTATIONS = (
     ("M1", "drop pull_request:", "W2", WORKFLOW, "  pull_request:\n", ""),
     ("M2", "push: gains branches: [main]", "W2", WORKFLOW, "  push:\n", "  push:\n    branches: [main]\n"),
-    ("M3", "drop macos-15", "W4", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2, 3, 4]\n",
-     "        os: [ubuntu-24.04]\n        part: [1, 2, 3, 4]\n"),
+    ("M3", "drop macos-15", ("W4", "W12"), WORKFLOW, SUITE_ROWS["macos-15"], ""),
     ("M4", "continue-on-error: true on the suite step", "W6", WORKFLOW,
      "        run: bash tests/ci/run_suite.sh\n", "        run: bash tests/ci/run_suite.sh\n        continue-on-error: true\n"),
     ("M5", "|| true after the suite command", "W6", WORKFLOW,
@@ -3462,8 +3570,8 @@ MUTATIONS = (
     ("M56", "the first arm64 run's cap back to 9000", "W4", SHOWCASE,
      'run_container "$ARM" "$OUT/arm-1/part$k" 10800 ', 'run_container "$ARM" "$OUT/arm-1/part$k" 9000 '),
     # A retired runner label, in the workflow that runs the suite and in both places the release builds on macOS.
-    ("M57", "ci.yml's matrix back to macos-14", "W9", WORKFLOW, "        os: [ubuntu-24.04, macos-15]\n        part: [1, 2, 3, 4]\n",
-     "        os: [ubuntu-24.04, macos-14]\n        part: [1, 2, 3, 4]\n"),
+    ("M57", "ci.yml's matrix back to macos-14", "W9", WORKFLOW, "          - os: macos-15\n            part: 1\n",
+     "          - os: macos-14\n            part: 1\n"),
     ("M58", "build-lib's arm64 macOS entry back to macos-14", "W9", RELEASE,
      "- os: macos-15\n            target: aarch64-apple-darwin\n            ext: dylib",
      "- os: macos-14\n            target: aarch64-apple-darwin\n            ext: dylib"),
@@ -3556,8 +3664,9 @@ MUTATIONS = (
     ("M99", "the part's log uploaded only when it failed", "W5", WORKFLOW,
      "        if: always()\n        uses: actions/upload-artifact@v7", "        if: failure()\n        uses: actions/upload-artifact@v7"),
     ("M100", "the job whole skipped when a part is red", ("W6", "W10"), WORKFLOW, "    needs: suite\n    if: always()\n", "    needs: suite\n"),
-    ("M101", "the suite in one part", "W4", WORKFLOW, "        part: [1, 2, 3, 4]\n", "        part: [1]\n"),
-    ("M102", "each job told it is a part of 3", "W4", WORKFLOW, "JNV_SUITE_PART: ${{ matrix.part }}/4", "JNV_SUITE_PART: ${{ matrix.part }}/3"),
+    ("M101", "the suite in one part on Linux", "W12", WORKFLOW, SUITE_ROWS["ubuntu-24.04"], suite_rows_text("ubuntu-24.04", 1, 2)),
+    ("M102", "each job told it is a part of 3", ("W4", "W12"), WORKFLOW, "JNV_SUITE_PART: ${{ matrix.part }}/${{ matrix.parts }}",
+     "JNV_SUITE_PART: ${{ matrix.part }}/3"),
     ("M103", "the job whole fetches the logs of a failed run", "W10", WORKFLOW,
      "pattern: part-log-${{ matrix.os }}-*", "pattern: suite-logs-${{ matrix.os }}-*"),
     ("M104", "the job whole on Linux alone", "W10", WORKFLOW,
@@ -3569,6 +3678,7 @@ MUTATIONS = (
     ("M108", "the split puts each step and section in the last part", "W11", SECTIONS_LIB,
      'if [ "${_JP_COST[$k]}" -lt "${_JP_COST[$best]}" ]; then best="$k"; fi', 'best="$k"'),
     ("M109", "the showcase runs another number of parts", "W4", SHOWCASE, "\nPARTS=4\n", "\nPARTS=3\n"),
+    ("M139", "the showcase's Linux containers run as many parts as macOS", "W4", SHOWCASE, "\nPARTS=4\n", "\nPARTS=8\n"),
     ("M110", "a part's log kept as suite.log", ("V15", "W10"), RUN_SUITE,
      '[ -z "$PART" ] || LOG="$L/suite-part${PART%%/*}.log"\n', ""),
     ("M111", "a part's status not kept", ("V15", "W10"), RUN_SUITE, '[ -z "$PART" ] || echo "$rc" > "${LOG%.log}.rc"\n', ""),
@@ -3588,10 +3698,20 @@ MUTATIONS = (
     ("M119", "--dir takes every status as 0", "L19", CHECK_LOG, 'status_in(path[:-len(".log")] + ".rc")', "0"),
     ("M120", "a part's own sections not held to its plan", ("L16", "L22"), CHECK_LOG,
      "        if (p is None or p[0] == k) and ran[name] == 0:\n", "        if False:\n"),
-    # Four parts of two sections at a time, the run again alone of a section that failed beside others on a runner, and
-    # Julia's package caches for every CPU of the arch.
-    ("M124", "the suite back in two parts", "W4", WORKFLOW, "        part: [1, 2, 3, 4]\n", "        part: [1, 2]\n"),
-    ("M125", "each job runs four sections at a time", ("W4", "D22"), WORKFLOW, "      JNV_JOBS: 2\n", "      JNV_JOBS: 4\n"),
+    # The parts and the sections at a time on each system, the run again alone of a section that failed beside others on a
+    # runner, and Julia's package caches for every CPU of the arch.
+    ("M124", "macOS back in four parts", "W12", WORKFLOW, SUITE_ROWS["macos-15"], suite_rows_text("macos-15", 4, 1)),
+    ("M125", "each job runs four sections at a time", ("W4", "W12", "D22"), WORKFLOW, "      JNV_JOBS: ${{ matrix.jobs }}\n",
+     "      JNV_JOBS: 4\n"),
+    # One section at a time on macOS in eight parts, two at a time on Linux in four, each job named for its part of N.
+    ("M140", "macOS back to two sections at a time", "W12", WORKFLOW, SUITE_ROWS["macos-15"], suite_rows_text("macos-15", 8, 2)),
+    ("M141", "Linux at one section at a time", ("W12", "D22"), WORKFLOW, SUITE_ROWS["ubuntu-24.04"],
+     suite_rows_text("ubuntu-24.04", 4, 1)),
+    ("M142", "every job named a part of 4", "W12", WORKFLOW, "part ${{ matrix.part }} of ${{ matrix.parts }}\n",
+     "part ${{ matrix.part }} of 4\n"),
+    ("M143", "container.sh's steps at macOS's one section at a time", "D22", CONTAINER, "\nJOBS=2\n", "\nJOBS=1\n"),
+    ("M144", "a macOS part twice and its part 1 in none", "W12", WORKFLOW, "          - os: macos-15\n            part: 1\n",
+     "          - os: macos-15\n            part: 2\n"),
     ("M126", "the steps of a part not told the job's JNV_JOBS", "D22", CONTAINER,
      ' -e "JNV_JOBS=$JOBS")\n', ")\n"),
     ("M127", "the FLAKY lines not listed", "L24", CHECK_LOG, "    fl = flaky(logs)\n", "    fl = []\n"),

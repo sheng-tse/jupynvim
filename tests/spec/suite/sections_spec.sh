@@ -5373,13 +5373,15 @@ b14_ra() {
 # b14_names FILE: the names of a --list (its second column), one per line, in order
 b14_names() { cut -f 2 "$1"; }
 b14_ra_case() {
-  local k bad n v out c1 c2 wn
+  local k bad n v out c1 c2 wn wos wns
   b14_ra "$W/parts2" -- --parts 2 > /dev/null 2>&1 || :
   b14_ra "$W/parts2b" -- --parts 2 > /dev/null 2>&1 || :
   b14_ra "$W/parts3" -- --parts 3 > /dev/null 2>&1 || :
-  # the workflow's parts: its suite job's matrix part list, 1 to WN
-  wn="$(sed -n 's/^ *part: \[\([0-9, ]*\)\]$/\1/p' "$REPO/.github/workflows/ci.yml" | tr ',' '\n' | grep -c '[0-9]')"
-  b14_ra "$W/partsw" -- --parts "$wn" > /dev/null 2>&1 || :
+  # the workflow's parts on each system: the parts N of each row of its suite job's matrix include list, by the row's
+  # os ("ubuntu-24.04 4", "macos-15 8"), and the split into each N
+  wos="$(awk '/^ *- os: / { os = $3 } /^ *parts: [0-9]+$/ { print os " " $2 }' "$REPO/.github/workflows/ci.yml" | LC_ALL=C sort -u)"
+  wns="$(printf '%s\n' "$wos" | awk 'NF == 2 { print $2 }' | LC_ALL=C sort -un)"
+  for wn in $wns; do b14_ra "$W/partsw$wn" -- --parts "$wn" > /dev/null 2>&1 || :; done
   b14_ra "$W/list" -- --list > /dev/null 2>&1 || :
   # every row: a part 1 to N or every, a name, a cost (- for every); every name once
   b14_rows_ok() {
@@ -5404,17 +5406,39 @@ b14_ra_case() {
   }
   chk "PARTS (2) the parts of --parts 2 and of --parts 3 together are the whole suite: the sections of --list and the jnv_sec_step steps, the build and the leftover check in every part" \
     eval 'b14_whole "$W/parts2" && b14_whole "$W/parts3"'
-  # each part's cost: within the cost of one step or section of the others (the split's own bound), and for the two
-  # parts of the workflow within 2% of the whole suite's cost
+  # each part's cost: within the cost of one step or section of the others (the split's own bound), and for the
+  # workflow's parts within PCT% of the whole suite's cost, but a part that one step or section fills alone and that
+  # costs more than an Nth of the suite (web engine in 8 parts): the split gives it a part of its own, and nothing could
+  # balance it
   b14_balance() {
     awk -F '\t' -v n="$2" -v pct="$3" '
-      $1 != "every" { c[$1] += $3; t += $3; if ($3 > big) big = $3 }
-      END { lo = -1; for (k = 1; k <= n; k++) { if (!(k in c)) c[k] = 0; if (c[k] > hi) hi = c[k]; if (lo < 0 || c[k] < lo) lo = c[k] }
-            printf "    the parts of %d cost", n; for (k = 1; k <= n; k++) printf " %d", c[k]; printf " of %d (the largest one %d)\n", t, big
-            exit !(lo > 0 && hi - lo <= big && (pct == "" || (hi - lo) * 100 <= pct * t)) }' "$1"
+      $1 != "every" { c[$1] += $3; r[$1]++; t += $3; if ($3 > big) big = $3 }
+      END { lo = -1; blo = -1; for (k = 1; k <= n; k++) { if (!(k in c)) c[k] = 0; if (c[k] > hi) hi = c[k]; if (lo < 0 || c[k] < lo) lo = c[k]
+              if (r[k] == 1 && c[k] * n > t) { alone = alone " " k; continue }
+              if (c[k] > bhi) bhi = c[k]; if (blo < 0 || c[k] < blo) blo = c[k] }
+            printf "    the parts of %d cost", n; for (k = 1; k <= n; k++) printf " %d", c[k]; printf " of %d (the largest one %d", t, big
+            printf "%s)\n", (alone == "" ? "" : "; one alone, out of the " pct "%: part" alone)
+            exit !(lo > 0 && hi - lo <= big && (pct == "" || blo < 0 || (bhi - blo) * 100 <= pct * t)) }' "$1"
   }
-  chk "PARTS (3) balanced: the parts' costs differ by at most one step's or section's (2 and 3 parts), and the workflow's $wn parts by at most 2% of the suite" \
-    eval 'b14_balance "$W/parts2" 2 2 && b14_balance "$W/parts3" 3 "" && [ "$wn" -ge 2 ] && b14_balance "$W/partsw" "$wn" 2'
+  # the workflow's parts on every system it names, each split within 2%
+  b14_wf_balance() {
+    local n bad=0
+    [ -n "$wns" ] || { echo "    the workflow's matrix names no parts N of a system"; return 1; }
+    for n in $wns; do
+      if [ "$n" -lt 2 ]; then echo "    the workflow runs a system in $n part"; bad=1
+      else b14_balance "$W/partsw$n" "$n" 2 || bad=1; fi
+    done
+    return "$bad"
+  }
+  # the rule itself on made-up splits: a part one row fills alone and outweighs an Nth of the whole is let be, the
+  # others are held to the 2%; a costly part of two rows is not alone
+  printf '1\ta\t500\n2\tb\t300\n3\tc\t296\n' > "$W/bal_alone"
+  printf '1\ta\t500\n2\tb\t300\n3\tc\t250\n' > "$W/bal_rest"
+  printf '1\ta\t300\n1\td\t200\n2\tb\t300\n3\tc\t296\n' > "$W/bal_two"
+  chk "PARTS (3) balanced: the parts' costs differ by at most one step's or section's (2 and 3 parts), and the workflow's parts on each system ($(printf '%s' "$wos" | tr '\n' ',' | sed 's/,/, /g')) by at most 2% of the suite, but a part one step or section fills alone (costlier than an Nth of the suite)" \
+    eval 'b14_balance "$W/parts2" 2 2 && b14_balance "$W/parts3" 3 "" && b14_wf_balance'
+  chk "PARTS (3) the 2% rule on made-up splits: a row alone that outweighs an Nth is let be, unbalanced others fail, and so does a costly part of two rows" \
+    eval 'b14_balance "$W/bal_alone" 3 2 && ! b14_balance "$W/bal_rest" 3 2 && ! b14_balance "$W/bal_two" 3 2'
   chk "PARTS (4) deterministic: --parts 2 twice gives the same split, row for row" \
     eval 'b14_rows_ok "$W/parts2" 2 > /dev/null && cmp -s "$W/parts2" "$W/parts2b"'
   # the bash of macOS (3.2, which the GitHub runner starts every section with) splits the same way as this one
