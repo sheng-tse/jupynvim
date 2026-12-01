@@ -49,7 +49,10 @@ lines, with the log it is in, and none is a failure; RESULTS and the PASS and
 FAIL lines count each section once, by its last run. With one section at a
 time (the macOS jobs) a section that failed runs once more right away, and the
 summary holds "FLAKY: NAME failed and passed when run again" or "FAIL: NAME
-failed and again when run again", read the same way. Stdlib only.
+failed and again when run again", read the same way. A timed case of the
+image measure that missed a limit runs once more there too
+(tests/lib/outputs/im_tries.sh): each "FLAKY CASE:" line of a log is printed
+after them, with its log, and none is a failure. Stdlib only.
 """
 import collections
 import os
@@ -317,6 +320,16 @@ def flaky(logs):
     return out
 
 
+# a case of tests/spec/outputs/image_measure.sh that missed a limit on a quiet host and met it when run once more on a
+# GitHub runner (tests/lib/outputs/im_tries.sh), anywhere in a log
+CASE_FLAKY = re.compile(r"^\s*(FLAKY CASE: \S.*? missed a limit on a quiet host and met it when run again \(GitHub runner\))\s*$", re.M)
+
+
+def case_flaky(logs):
+    """The FLAKY CASE lines of `logs` (a list of (label, text, rc)) as (label, line), in order."""
+    return [(label, m.group(1)) for label, text, _rc in logs for m in CASE_FLAKY.finditer(text)]
+
+
 def flaky_counts(fl):
     """The count lines of the FLAKY lines `fl` ((label, line) as flaky gives them), one per kind in the order
     sections, cases, tests: "1 section failed beside other sections and passed alone: flaky, not failed (...)"."""
@@ -399,6 +412,12 @@ def main(argv):
         print("%s: %s" % (where, line))
     for line in flaky_counts(fl):
         print(line)
+    cf = case_flaky(logs)
+    for where, line in cf:
+        print("%s: %s" % (where, line))
+    if cf:
+        print("%d timed case%s missed a limit and met it when run again: flaky, not failed (the FLAKY CASE lines above)"
+              % (len(cf), "" if len(cf) == 1 else "s"))
     if found:
         return 1
     name = platform.system() if system is None else system

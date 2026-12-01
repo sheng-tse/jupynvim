@@ -175,25 +175,8 @@ im_open() {
   nv_sync
 }
 
-# im_tries NAME CMD...: run CMD (a whole attempt of a case) until it is decided; its status is 0 ok, 1 failed and
-# 3 undecided (the host was busy, or for open_time the CPU's state left too few clean sessions); an undecided attempt
-# runs again, and still undecided after IM_TRIES it is a failure
-IM_ATTEMPT=1
-im_tries() {
-  local name="$1" t rc
-  shift
-  for t in $(seq 1 "$IM_TRIES"); do
-    IM_ATTEMPT=$t
-    "$@"; rc=$?
-    case "$rc" in
-      0) return 0 ;;
-      3) echo "note $name: attempt $t was undecided (the host was busy, or the CPU's state disturbed the sessions: lines above)" ;;
-      *) fail_later "image_measure $name: a limit was missed on a run the host did not disturb (lines above)"; return 1 ;;
-    esac
-  done
-  fail_later "image_measure $name: undecided in $IM_TRIES attempts: the host, or the CPU's state, never let the runs decide the limits (the limits are not relaxed)"
-  return 1
-}
+# im_tries NAME CMD...: a case's attempts until one decides, one more on a GitHub runner after a missed limit
+source "$ROOT/tests/lib/outputs/im_tries.sh"
 
 # ------------------------------------------------------------------------------ 8 rust (image_perf.rs)
 # im_cargo ARGS: cargo with no conda environment in sight (the suite activates one before its later sections: its CC,

@@ -2795,6 +2795,26 @@ def l24e(src):
          "a section that failed again when run again: %r" % (got,))
 
 
+CASE_FLAKY_LINE = "FLAKY CASE: image_measure open_time_160 missed a limit on a quiet host and met it when run again (GitHub runner)"
+
+
+@check("L24f", "check_log: the FLAKY CASE line of a timed case of the image measure that missed a limit and met it when "
+               "run once more on a runner (tests/lib/outputs/im_tries.sh) is listed once with its log and counted, and is "
+               "no failure; a line that only quotes it is not listed")
+def l24f(src):
+    flaky_case = part_log(2, skip=[CASE_FLAKY_LINE])
+    quoted = part_log(1, skip=["  ok im_tries: says '" + CASE_FLAKY_LINE + "'"])
+    rc, out = cli_logs(src, [(quoted, 0), (flaky_case, 0)])
+    lines = out.strip().split("\n")
+    need(rc == 0 and lines[-1].startswith("the suite ran whole in 2 parts: "), "a green run with a FLAKY CASE line: rc %d, %r" % (rc, out))
+    need(sum(1 for x in lines if x.endswith("suite-part2.log: " + CASE_FLAKY_LINE)) == 1 and out.count("FLAKY CASE: ") == 1,
+         "the FLAKY CASE line is not listed once, with its log: %r" % (out,))
+    need(any(x.startswith("1 timed case missed a limit and met it when run again: flaky, not failed") for x in lines),
+         "no count of the FLAKY CASE line: %r" % (out,))
+    rc, out = cli_logs(src, [(part_log(1), 0), (part_log(2), 0)])
+    need(rc == 0 and "FLAKY CASE" not in out and "timed case" not in out, "a run with no FLAKY CASE line lists one: %r" % (out,))
+
+
 WEB_FLAKY = "FLAKY: web engine case %s failed beside other cases and passed alone"
 RUST_FLAKY = "FLAKY: cargo test %s failed beside other tests and passed alone"
 

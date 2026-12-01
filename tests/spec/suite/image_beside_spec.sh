@@ -32,6 +32,10 @@
 #      then no) and W1's scan time: with both variables it ends 0 and writes one line naming
 #      the three, with JNV_IMAGE_FORCE_OVER=1 alone it ends 1 with a FAIL line for each
 #
+#   f  image_measure.sh's attempts of a case (tests/lib/outputs/im_tries.sh) with made-up attempts: on a
+#      GitHub runner a missed limit runs the case once more and that attempt decides (a FLAKY CASE line when
+#      it is met), undecided attempts do not use that up; anywhere else a missed limit fails at once
+#
 #   bash tests/spec/suite/image_beside_spec.sh
 #
 # Needs the binary and the library (cd core && cargo build --release), as the
@@ -205,6 +209,41 @@ else
   [ "$(wc -l < "$D/d21.quiet" | tr -d ' ')" = 1 ] && grep -qF "lf011: the first transmit within its limit" "$D/d21.quiet"
   chk "image_screen.sh case 21: and JNV_SECTION_QUIET names the transmit check" $? "$(head -c 300 "$D/d21.quiet")"
 fi
+
+# f: image_measure.sh's attempts of a case (tests/lib/outputs/im_tries.sh), with made-up attempts that end with the
+# statuses of TRIES_SEQ in turn (0 ok, 1 a missed limit on a quiet host, 3 undecided): on a GitHub runner a missed limit
+# runs the case once more and that attempt decides, with a FLAKY CASE line when it is met; anywhere else it fails at once
+tries_run() { # OUT GITHUB_ACTIONS SEQ...: the attempts' count, the status and what was said, into OUT
+  local out="$1" gha="$2"
+  shift 2
+  ( export GITHUB_ACTIONS="$gha" IM_TRIES=3 TRIES_SEQ="$*"
+    source "$ROOT/tests/lib/outputs/im_tries.sh"
+    fail_later() { echo "FAILED_LATER $*"; }
+    n=0
+    attempt() { n=$((n + 1)); set -- $TRIES_SEQ; eval "return \${$n}"; }
+    im_tries fakecase attempt
+    rc=$?
+    echo "RC=$rc ATTEMPTS=$n" ) > "$out" 2>&1
+}
+tries_run "$D/f1" true 1 0
+grep -qx "RC=0 ATTEMPTS=2" "$D/f1" && grep -qx "FLAKY CASE: image_measure fakecase missed a limit on a quiet host and met it when run again (GitHub runner)" "$D/f1" \
+  && ! grep -q FAILED_LATER "$D/f1"
+chk "im_tries: on a runner a missed limit runs the case once more, which passes it with a FLAKY CASE line" $? "$(tr '\n' '|' < "$D/f1")"
+tries_run "$D/f2" true 1 1
+grep -qx "RC=1 ATTEMPTS=2" "$D/f2" && grep -q "^FAILED_LATER image_measure fakecase: a limit was missed .*, and again when run once more$" "$D/f2" && ! grep -q "FLAKY CASE" "$D/f2"
+chk "im_tries: on a runner a limit missed again fails the case, no FLAKY CASE line" $? "$(tr '\n' '|' < "$D/f2")"
+tries_run "$D/f3" "" 1 0
+grep -qx "RC=1 ATTEMPTS=1" "$D/f3" && grep -q "^FAILED_LATER image_measure fakecase: a limit was missed on a run the host did not disturb (lines above)$" "$D/f3"
+chk "im_tries: off a runner a missed limit fails at once, one attempt" $? "$(tr '\n' '|' < "$D/f3")"
+tries_run "$D/f4" true 3 1 3 0
+grep -qx "RC=0 ATTEMPTS=4" "$D/f4" && grep -q "^FLAKY CASE: " "$D/f4"
+chk "im_tries: undecided attempts do not use up the one run again" $? "$(tr '\n' '|' < "$D/f4")"
+tries_run "$D/f5" true 3 3 3 0
+grep -qx "RC=1 ATTEMPTS=3" "$D/f5" && grep -q "^FAILED_LATER image_measure fakecase: undecided in 3 attempts" "$D/f5"
+chk "im_tries: still undecided after IM_TRIES attempts it fails, on a runner too" $? "$(tr '\n' '|' < "$D/f5")"
+tries_run "$D/f6" "" 0
+grep -qx "RC=0 ATTEMPTS=1" "$D/f6" && ! grep -q "FLAKY CASE\|FAILED_LATER" "$D/f6"
+chk "im_tries: a case met at once passes with nothing more said" $? "$(tr '\n' '|' < "$D/f6")"
 
 if [ "$fails" = 0 ]; then
   echo
