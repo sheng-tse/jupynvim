@@ -370,6 +370,22 @@ local function best_of_sets(rounds, sets, give_up)
   return best
 end
 
+-- B3's judgment of a reader's best times t and this machine's own copies m (both by size: 1, 2, 4 and 8 MB). The
+-- doublings are printed; the verdict is the growth per doubling over the whole span, (t[8] / t[1]) ^ (1/3), against
+-- 2.2 times the machine's own over the span over 2 (never less than 2.2). A reader that copies the frame at every read
+-- is about 4x at every doubling and fails it anywhere. A single doubling is no verdict: the allocator hands blocks over
+-- about 1 MiB back to the system when the collector frees them, so one size pays page faults the next does not
+-- (GitHub's macOS runner: 1 to 2 MB 5.7x and 2 to 4 MB 1.2x, the span 2.5x per doubling against its own 2.7x).
+-- Returns the span's growth, its limit, and the doublings of the reader and of the machine (by the larger size).
+local function b3_judge(t, m)
+  local r, s = {}, {}
+  for _, b in ipairs({ 2, 4, 8 }) do
+    r[b], s[b] = t[b] / t[b / 2], m[b] / m[b / 2]
+  end
+  local span, own = (t[8] / t[1]) ^ (1 / 3), (m[8] / m[1]) ^ (1 / 3)
+  return span, 2.2 * math.max(1, own / 2), r, s, own
+end
+
 local function big_stream(bytes)
   return frame(mpack.encode({ 2, "bench", { { text = rep("x", bytes) } } }))
 end
@@ -410,6 +426,17 @@ end
 
 try("B", function()
   chk("B0 the library is loaded (for the library's reader)", N.available() == true, vim.inspect(N.status()))
+  -- B3's judgment on made-up times (ms by MB): GitHub's macOS runner's two rounds of the library's reader, one
+  -- allocator step at 1 to 2 MB each, pass; a reader that copies the frame at every read (4x a doubling) fails; so
+  -- does the ubuntu runner's 8 MB that took 26x its 4 MB
+  local mac_m = { [1] = 0.09, [2] = 0.18, [4] = 0.70, [8] = 1.74 }
+  local sp1, l1 = b3_judge({ [1] = 0.11, [2] = 0.61, [4] = 0.73, [8] = 1.74 }, mac_m)
+  local sp2, l2 = b3_judge({ [1] = 0.17, [2] = 1.07, [4] = 0.90, [8] = 1.76 }, { [1] = 0.09, [2] = 0.20, [4] = 0.72, [8] = 1.85 })
+  local sp3, l3 = b3_judge({ [1] = 0.11, [2] = 0.44, [4] = 1.76, [8] = 7.04 }, mac_m)
+  local sp4, l4 = b3_judge({ [1] = 0.06, [2] = 0.14, [4] = 0.25, [8] = 6.58 }, { [1] = 0.06, [2] = 0.11, [4] = 0.22, [8] = 0.62 })
+  chk("B3j B3's judgment: one allocator step in a doubling passes, a reader that copies at every read fails, an 8 MB of 26x fails",
+    sp1 <= l1 and sp2 <= l2 and sp3 > l3 and sp4 > l4,
+    ("%.2f/%.2f %.2f/%.2f %.2f/%.2f %.2f/%.2f"):format(sp1, l1, sp2, l2, sp3, l3, sp4, l4))
   local readers = { { "the Lua reader", "lua" }, { "the library's reader", nil } }
   -- B3: both readers, before the big payloads of the family exist
   local mbs = { 1, 2, 4, 8 }
@@ -438,21 +465,16 @@ try("B", function()
           if mine < m[mb] then m[mb] = mine end
         end
       end
-      local ok, r, s, l = true, {}, {}, {}
-      -- on a GitHub runner a doubling over its limit by at most 3 times its margin over 1 is reported, not
-      -- failed (machine_factor.lua M.report, base 1): the runner's own copies and its reader share no clock
+      -- (b3_judge: the span decides; on a GitHub runner a span over its limit by at most 3 times its margin over 1
+      -- is reported, not failed: machine_factor.lua M.report, base 1, the runner's own copies and its reader share
+      -- no clock)
       local MF = dofile((vim.env.JNV_REPO or vim.fn.getcwd()) .. "/tests/lib/suite/machine_factor.lua")
-      for k = 2, 4 do
-        local a, b = mbs[k - 1], mbs[k]
-        r[k], s[k] = t[b] / t[a], m[b] / m[a]
-        l[k] = 2.2 * math.max(1, s[k] / 2)
-        if r[k] > l[k] and not MF.report(("B3 %s, %d to %d MB"):format(label, a, b), r[k], l[k], { base = 1 }) then
-          ok = false
-        end
-      end
-      return ok, ("1/2/4/8 MB in %.2f/%.2f/%.2f/%.2f ms, ratios %.2f %.2f %.2f; this machine's own copies of the same"
-        .. " bytes %.2f/%.2f/%.2f/%.2f ms, ratios %.2f %.2f %.2f, so the limits %.2f %.2f %.2f"):format(
-        t[1], t[2], t[4], t[8], r[2], r[3], r[4], m[1], m[2], m[4], m[8], s[2], s[3], s[4], l[2], l[3], l[4])
+      local span, lim, r, s, own = b3_judge(t, m)
+      local ok = span <= lim or MF.report(("B3 %s, 1 to 8 MB per doubling"):format(label), span, lim, { base = 1 })
+      return ok, ("1/2/4/8 MB in %.2f/%.2f/%.2f/%.2f ms, doublings %.2f %.2f %.2f, over the span %.2f per doubling;"
+        .. " this machine's own copies of the same bytes %.2f/%.2f/%.2f/%.2f ms, doublings %.2f %.2f %.2f, over the"
+        .. " span %.2f, so the limit %.2f"):format(t[1], t[2], t[4], t[8], r[2], r[4], r[8], span, m[1], m[2], m[4],
+        m[8], s[2], s[4], s[8], own, lim)
     end)
     budget(("B3 %s: a frame of 6.7 MB in at most 4 ms"):format(label), function()
       local t = math.huge
