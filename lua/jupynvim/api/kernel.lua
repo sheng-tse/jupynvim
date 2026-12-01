@@ -68,6 +68,9 @@ local Kernel = {}
 Kernel.__index = Kernel
 
 local K = {}
+-- How long a run that the backend answered "kernel not started" during a restart waits for the restart's outcome
+-- to end it, before it ends with those words (send_run).
+K.HELD_MS = 30000
 
 local handles = {}                                         -- id -> handle, once its first start is answered
 local nbhandles = {}                                       -- notebook buffer -> its handle (also in handles)
@@ -249,7 +252,18 @@ local function send_run(k, run)
   }, function(err)
     if k._inflight == run then k._inflight = nil end
     -- the run may be over already (its notes can come before this answer)
-    if err ~= nil and err ~= vim.NIL then finish(run.id, errtext(err)) end
+    if err ~= nil and err ~= vim.NIL then
+      local text = errtext(err)
+      local now = state_of(k)
+      if text:find("kernel not started", 1, true) and now ~= "idle" and now ~= "busy" then
+        -- the backend had no kernel for it because the notebook's kernel is restarting or its restart failed:
+        -- the restart's outcome ends it (its reason, or "the kernel restarted"), which can come after this answer
+        -- on a slow machine; past HELD_MS it ends with the backend's own words
+        vim.defer_fn(function() finish(run.id, text) end, K.HELD_MS)
+      else
+        finish(run.id, text)
+      end
+    end
     -- a restart waited for this answer: the run is in the old kernel's queue now
     local after = k._after_inflight
     if after and not k._inflight then
@@ -268,7 +282,11 @@ end
 -- with the restart (the new kernel's `started` note, or the failure), where it
 -- went to a backend with no kernel for it and ended "kernel not started".
 pump = function(k)
-  while not k._inflight and k._state ~= "starting" and k._state ~= "dead" and state_of(k) ~= "starting" do
+  -- (nor to a notebook whose kernel is not running: a restart that failed is known to the notebook before the
+  -- handle hears of it, and a run sent then ended with the backend's "kernel not started" in place of the
+  -- restart's reason; the handle's end, or the next kernel, takes the runs that wait)
+  while not k._inflight and k._state ~= "starting" and k._state ~= "dead"
+      and state_of(k) ~= "starting" and state_of(k) ~= "dead" do
     local run = k._queue[k._qhead]
     if run == nil then return end
     k._queue[k._qhead] = nil

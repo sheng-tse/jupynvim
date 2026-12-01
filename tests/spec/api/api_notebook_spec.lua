@@ -1032,6 +1032,79 @@ section("F5b a run queued behind one whose answer comes after :JupynvimRestart i
   vim.fn.delete(spec_dir, "rf")
 end)
 
+section("F5c a run let go after the notebook knows its restart failed, before the handle does, ends with the reason", function()
+  if not api then chk("F5c the API is there", false); return end
+  -- The macOS runner's order: the restart failed and the notebook knows (its kernel is not running), the handle has
+  -- not heard yet, and the running cell's answer comes then. The run behind it was sent to a backend with no kernel
+  -- and ended with "kernel not started" in place of the restart's reason. Here the handle's news of the failure is
+  -- put off by 300 ms and the running cell's answer let through right after the restart's own answer.
+  local spec_dir = SPECS .. "/jnvnb-gone-c"
+  vim.fn.mkdir(spec_dir, "p")
+  write(spec_dir .. "/kernel.json", vim.json.encode({
+    argv = { KPY, "-m", "ipykernel_launcher", "-f", "{connection_file}" }, display_name = "Gone soon c", language = "python",
+  }))
+  local path = tmp .. "/nb/f5c.ipynb"
+  write_nb(path, { kernelspec = "jnvnb-gone-c", language = "no-such-language-f5c" })
+  local buf = open_nb(path)
+  local r = start({ notebook = buf })
+  local k = r.k
+  chk("F5c the handle of a notebook of that kernelspec", k ~= nil and k.name == "jnvnb-gone-c", vim.inspect({ r.err, k and k.name }))
+  if not k then return end
+  idle(k)
+  local K = require("jupynvim.api.kernel")
+  local real_failed = K._on_notebook_failed
+  K._on_notebook_failed = function(...)
+    local a = vim.F.pack_len(...)
+    vim.defer_fn(function() real_failed(vim.F.unpack_len(a)) end, 300)
+  end
+  local cl = k._client
+  local held, behind = nil, { sent = false }
+  local own = cl.call
+  cl.call = function(self, method, params, cb)
+    if method == "execute_code" and type(params) == "table" and params.code:find("time.sleep(30)", 1, true) and not held then
+      return own(self, method, params, function(...)
+        local a = vim.F.pack_len(...)
+        held = function() cb(vim.F.unpack_len(a)) end
+      end)
+    end
+    if method == "execute_code" and type(params) == "table" and params.code == "print('behind c')" then
+      behind.sent = true
+    end
+    if method == "restart_kernel" then
+      return own(self, method, params, function(...)
+        local out = cb(...)
+        -- the notebook knows the restart failed; the handle hears of it 300 ms from now: the answer comes now
+        vim.wait(10000, function() return held ~= nil end, 5)
+        if held then held() end
+        return out
+      end)
+    end
+    return own(self, method, params, cb)
+  end
+  local ok, err = pcall(function()
+    local exits = events(k, "exit")
+    local pend = sleeper(k)
+    local queued = exec(k, "print('behind c')", { nowait = true })
+    vim.fn.delete(spec_dir, "rf")
+    focus(buf)
+    vim.cmd("JupynvimRestart")
+    wait(function() return #exits >= 1 end, 30000)
+    wait(function() return queued.done > 0 end, 5000)
+    vim.wait(150)
+    chk("F5c the running cell's answer came after the notebook knew of the failure (precondition)", held ~= nil)
+    chk("F5c the run queued behind it ended with the restart's reason, never sent", queued.done == 1
+      and tostring(queued.err):find("no kernelspec found", 1, true) ~= nil and not behind.sent,
+      vim.inspect({ queued.done, queued.err, sent = behind.sent }))
+    chk("F5c the pending run ended with the reason", pend.done == 1 and tostring(pend.err):find("no kernelspec found", 1, true) ~= nil,
+      vim.inspect({ pend.done, pend.err }))
+  end)
+  cl.call = own
+  K._on_notebook_failed = real_failed
+  chk("F5c the round ran", ok, tostring(err))
+  vim.cmd("bwipeout! " .. buf)
+  vim.fn.delete(spec_dir, "rf")
+end)
+
 section("F6 :e! gives the notebook a new session and kernel: the pending run ends, one restart event", function()
   if not FK then chk("F6 a handle is there", false); return end
   local nb0 = NB.get(FBUF)
