@@ -188,6 +188,12 @@ fn seed_profile(profile: &Path) -> std::io::Result<()> {
 
 /// How long Chrome may take to answer its first command.
 const START_WAIT: Duration = Duration::from_secs(12);
+/// How long in all a Chrome that has not answered within [`START_WAIT`] is
+/// waited for while its process still runs: a cold start on a loaded machine
+/// (a CI runner with two suite sections at once) took more than 12 s, and
+/// the user was told no web engine was available. A Chrome that died fails
+/// at once (its pipe closes); one that runs and never answers fails here.
+const START_CAP: Duration = Duration::from_secs(60);
 /// How long `shutdown` waits for Chrome to exit after `Browser.close`
 /// before it ends Chrome's process group (Chrome exits in 70 to 120 ms
 /// measured, but takes seconds on a very busy machine). The whole shutdown
@@ -1195,8 +1201,26 @@ impl Proc {
     /// The browser-wide setup of the first Chrome, waiting for its first
     /// answer: its version, and whether it took the target filter.
     fn start(&self) -> Result<(String, bool), String> {
-        let end = Instant::now() + START_WAIT;
-        let v = self.call("Browser.getVersion", json!({}), START_WAIT)?;
+        self.start_within(START_WAIT, START_CAP)
+    }
+
+    /// [`Proc::start`] with its waits given: `wait` for the first answer,
+    /// `cap` in all while the process still runs.
+    fn start_within(&self, wait: Duration, cap: Duration) -> Result<(String, bool), String> {
+        let t0 = Instant::now();
+        let v = match self.call("Browser.getVersion", json!({}), wait) {
+            Ok(v) => v,
+            // SAFETY: signal 0 to Chrome's own pid only asks whether it runs.
+            Err(e) if e.starts_with("Chrome did not answer") && unsafe { libc::kill(self.pipe.pid, 0) } == 0 => {
+                log!(Level::Info, "Chrome (pid {}) has not answered in {:.1} s and still runs; waiting up to {:.0} s in all",
+                    self.pipe.pid, t0.elapsed().as_secs_f64(), cap.as_secs_f64());
+                let rest = cap.saturating_sub(t0.elapsed()).max(Duration::from_millis(100));
+                self.call("Browser.getVersion", json!({}), rest)
+                    .map_err(|e2| format!("{e2} (no answer in {:.1} s while it ran)", t0.elapsed().as_secs_f64()))?
+            }
+            Err(e) => return Err(e),
+        };
+        let end = Instant::now() + wait;
         let version = v["product"].as_str().ok_or("Chrome's version answer has no product")?.to_string();
         // Every page target is attached and paused before it runs: a
         // view's own is set up first, a window a page opened is closed.
@@ -3072,6 +3096,38 @@ mod tests {
 
     fn quiet(sent: &mpsc::Receiver<Incoming>) -> bool {
         sent.recv_timeout(Duration::from_millis(100)).is_err()
+    }
+
+    /// A Chrome that has not answered its version within the first wait,
+    /// and still runs, is waited for and used; one that never answers fails
+    /// at the cap, saying how long it ran.
+    #[test]
+    fn a_chrome_slow_to_answer_its_version_is_waited_for_while_it_runs() {
+        let (p, sent, _host) = stand_in();
+        let p = Arc::new(p);
+        let answerer = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || {
+                // the first ask goes unanswered past the first wait; the second is answered, then the filter
+                let first = next(&sent);
+                assert_eq!(first.method.as_deref(), Some("Browser.getVersion"));
+                let second = next(&sent);
+                assert_eq!(second.method.as_deref(), Some("Browser.getVersion"));
+                on_reply(&p.sh, &p.pipe, second.id.unwrap(), reply(json!({ "product": "HeadlessChrome/156.0" })));
+                let filter = next(&sent);
+                on_reply(&p.sh, &p.pipe, filter.id.unwrap(), reply(json!({})));
+            })
+        };
+        let got = p.start_within(Duration::from_millis(200), Duration::from_secs(10));
+        answerer.join().unwrap();
+        assert_eq!(got.map(|(v, f)| (v, f)), Ok(("HeadlessChrome/156.0".to_string(), true)));
+
+        let (q, sent2, _host2) = stand_in();
+        let t = Instant::now();
+        let e = q.start_within(Duration::from_millis(200), Duration::from_millis(600)).expect_err("never answered");
+        assert!(t.elapsed() >= Duration::from_millis(550), "gave up after {:?}", t.elapsed());
+        assert!(e.starts_with("Chrome did not answer Browser.getVersion") && e.contains("while it ran"), "{e}");
+        drop(sent2);
     }
 
     fn reply(result: Value) -> Incoming {
