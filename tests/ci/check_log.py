@@ -46,7 +46,10 @@ alone"; tests/lib/suite/cargo_rerun.py, each Rust test: "FLAKY: cargo test
 BINARY TEST failed beside other tests and passed alone"), their lines in the
 summary too. Every FLAKY line of the summaries is printed after the REPORT
 lines, with the log it is in, and none is a failure; RESULTS and the PASS and
-FAIL lines count each section once, by its last run. Stdlib only.
+FAIL lines count each section once, by its last run. With one section at a
+time (the macOS jobs) a section that failed runs once more right away, and the
+summary holds "FLAKY: NAME failed and passed when run again" or "FAIL: NAME
+failed and again when run again", read the same way. Stdlib only.
 """
 import collections
 import os
@@ -87,7 +90,7 @@ REPORTED_LINE = re.compile(r"^\s*(\S.*?:.*  REPORTED: over its limit, within \d+
 # a section that failed beside the others on a runner and passed when it ran again alone (jnv_sec_rerun_lines), or a web
 # engine case or a Rust test of a step that did (beside other cases, other tests), read in a summary alone: a spec's own
 # output may quote it
-FLAKY_LINE = re.compile(r"^\s*(FLAKY: .+? failed beside other (sections|cases|tests) and passed alone)\s*$")
+FLAKY_LINE = re.compile(r"^\s*(FLAKY: .+? (?:failed beside other (sections|cases|tests) and passed alone|failed and passed when run again))\s*$")
 
 
 def status_problems(text, rc):
@@ -324,6 +327,11 @@ def flaky_counts(fl):
             one = {"sections": "section", "cases": "web engine case", "tests": "Rust test"}[kind]
             out.append("%d %s%s failed beside other %s and passed alone: flaky, not failed (the FLAKY lines above)"
                        % (n, one, "" if n == 1 else "s", kind))
+    # one section at a time (the macOS runner): a failed section ran again right away
+    n = sum(1 for _where, line in fl if FLAKY_LINE.match(line).group(2) is None)
+    if n:
+        out.append("%d section%s failed and passed when run again: flaky, not failed (the FLAKY lines above)"
+                   % (n, "" if n == 1 else "s"))
     return out
 
 

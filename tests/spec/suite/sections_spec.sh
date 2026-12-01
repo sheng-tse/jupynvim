@@ -4854,10 +4854,10 @@ rr_fail() {
       && has "$W/out" "run_all: B is run again alone: it failed beside other sections (rc=3)" \
       && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out" | grep -E "^    (FAIL|FLAKY): " | tr "\n" "|")" = "    FAIL: B (rc=4)|    FAIL: B failed beside other sections and again alone|" ]'
 }
-# rr_off: the same failure with no JNV_SUITE_RERUN (off a runner), with one that is not 1, and with JNV_JOBS=1: B is
-# never run again
+# rr_off: the same failure with no JNV_SUITE_RERUN (off a runner) or one that is not 1: B is never run again; with
+# JNV_JOBS=1 on a runner it runs once more right away (the macOS runner's one at a time)
 rr_off() {
-  local rc rc0 rc1
+  local rc rc0 rc1 rc2
   suite again "$W/out" JNV_JOBS=4 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
   rc=$?
   cp "$W/log" "$W/log.off"
@@ -4866,13 +4866,20 @@ rr_off() {
   cp "$W/log" "$W/log.off0"
   suite again "$W/out1" JNV_JOBS=1 JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3
   rc1=$?
+  cp "$W/log" "$W/log.one"
+  suite again "$W/out2" JNV_JOBS=1 JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3 FAKE_B2_RC=4
+  rc2=$?
   chk "RERUN (6) off a runner (no JNV_SUITE_RERUN, or one that is not 1) a section that fails is not run again: it fails as it ended, with no FLAKY or second FAIL line (rc $rc $rc0)" \
     eval 'for o in out out0; do { has "$W/$o" "✗ B (rc=3)" && lacks "$W/$o" "is run again alone" && lacks "$W/$o" "failed beside other sections" \
         && has "$W/$o" "RESULTS: 4 passed, 1 failed"; } || exit 1; done; [ "$rc" = 1 ] && [ "$rc0" = 1 ] \
       && ! grep -q "^start B#2 " "$W/log.off" && ! grep -q "^start B#2 " "$W/log.off0"'
-  chk "RERUN (7) JNV_JOBS=1 with JNV_SUITE_RERUN=1: every section ran alone already, so B is not run again (rc $rc1)" \
-    eval '[ "$rc1" = 1 ] && has "$W/out1" "✗ B (rc=3)" && lacks "$W/out1" "is run again alone" && lacks "$W/out1" "FLAKY" \
-      && ! grep -q "^start B#2 " "$W/log"'
+  chk "RERUN (7) JNV_JOBS=1 with JNV_SUITE_RERUN=1 (the macOS runner): B that failed runs once more right away, that run decides, and the summary names it FLAKY (rc $rc1)" \
+    eval '[ "$rc1" = 0 ] && has "$W/out1" "run_all: B is run again: it failed (rc=3)" && has "$W/out1" "✓ B" \
+      && grep -q "^start B#2 " "$W/log.one" && has "$W/out1" "RESULTS: 5 passed, 0 failed" \
+      && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out1" | grep -cE "^    FLAKY: B failed and passed when run again$")" = 1 ]'
+  chk "RERUN (7b) JNV_JOBS=1 with JNV_SUITE_RERUN=1: B that fails again fails with the second run's status, and the summary names it FAIL (rc $rc2)" \
+    eval '[ "$rc2" = 1 ] && has "$W/out2" "✗ B (rc=4)" && has "$W/out2" "RESULTS: 4 passed, 1 failed" \
+      && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out2" | grep -cE "^    FAIL: B failed and again when run again$")" = 1 ]'
 }
 # rr_hygiene: B's first run fails and leaves a process behind; its run alone passes
 rr_hygiene() {

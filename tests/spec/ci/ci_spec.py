@@ -2770,6 +2770,31 @@ def l24(src):
     need(rc == 0 and "FLAKY" not in out and "flaky" not in out, "a run with no FLAKY line lists one: %r" % (out,))
 
 
+FLAKY_ONE = "FLAKY: %s failed and passed when run again"
+FAIL_ONE = "FAIL: %s failed and again when run again"
+
+
+@check("L24e", "check_log: one section at a time (the macOS jobs), the FLAKY line of a section that failed and passed "
+               "when run again is listed and counted and is no failure; the FAIL line of one that failed again is no "
+               "second run of it, and its FAIL verdict fails the run")
+def l24e(src):
+    flaky_two = with_rerun_lines(part_log(2), 2, [FLAKY_ONE % "widget_e2e"])
+    rc, out = cli_logs(src, [(part_log(1), 0), (flaky_two, 0)])
+    lines = out.strip().split("\n")
+    need(rc == 0 and lines[-1].startswith("the suite ran whole in 2 parts: "), "a green run with a FLAKY line: rc %d, %r" % (rc, out))
+    need(sum(1 for x in lines if x.endswith("suite-part2.log: " + FLAKY_ONE % "widget_e2e")) == 1,
+         "the FLAKY line is not listed once, with its log: %r" % (out,))
+    need(any(x.startswith("1 section failed and passed when run again: flaky, not failed") for x in lines)
+         and not any("beside other sections and passed alone: flaky" in x for x in lines),
+         "no count of the FLAKY line, or one of the wrong kind: %r" % (out,))
+    ran = [("FAIL" if x == "widget_e2e" else "PASS", x) for p, x in PLAN if p is None or p == 2]
+    again = with_rerun_lines(part_log(2, ran=ran), 2, [FAIL_ONE % "widget_e2e"])
+    got = run_found(src, both(two=again, rc2=1))
+    need(got and all("ran 2 times" not in g and "times in the run" not in g for g in got)
+         and any("1 sections failed" in g for g in got) and any("section did not pass: widget_e2e" in g for g in got),
+         "a section that failed again when run again: %r" % (got,))
+
+
 WEB_FLAKY = "FLAKY: web engine case %s failed beside other cases and passed alone"
 RUST_FLAKY = "FLAKY: cargo test %s failed beside other tests and passed alone"
 

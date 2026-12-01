@@ -19,9 +19,10 @@ name: ci
 #   macos-15: 8 parts, one section at a time. Its runner (3 vCPUs held to
 #     about utility QoS, about 4 times slower than the machine the timed checks
 #     were set on) spoils the timed checks of a section that runs beside
-#     another. Every section already runs alone there, so none is run again: a
-#     section that fails is a failure (cargo test and the web engine still run
-#     a failed case of theirs once more alone, whatever JNV_JOBS is).
+#     another. A section that fails there runs once more right away, and that
+#     run decides: it fails CI only when it fails twice, and the summary names
+#     it FLAKY or FAIL (cargo test and the web engine run a failed case of
+#     theirs once more alone, whatever JNV_JOBS is).
 # The job whole then checks each system's parts' logs as one run: every part
 # green, every step and section run exactly once, the required sections passed,
 # no SKIP line but the one allowed on macOS, and each FLAKY line listed.

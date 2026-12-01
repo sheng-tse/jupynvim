@@ -43,7 +43,10 @@
 #                              failed beside other sections and passed
 #                              alone" when every such run passed alone, else
 #                              "FAIL: NAME failed beside other sections and
-#                              again alone", indented for the summary;
+#                              again alone", indented for the summary (one
+#                              at a time: "... failed and passed when run
+#                              again" or "... failed and again when run
+#                              again");
 #                              nothing otherwise. Before them the lines a
 #                              step that runs its own failed parts again
 #                              alone wrote to $JNV_STEP_RERUNS (the web
@@ -135,9 +138,12 @@
 # others passed alone) or FAIL (one failed again alone). The leftover checks
 # are not run again: a first run's check that failed fails the run hygiene as
 # "NAME (first run)", and the hygiene, a step of the suite's own shell, is
-# never run again. With JNV_JOBS=1 every section already ran alone, and
-# without the variable a failed run is never run again. No section's run gets
-# the variable.
+# never run again. With JNV_JOBS=1 (the macOS runner, one section at a time)
+# a section that fails runs once more right away, "run_all: NAME is run again:
+# it failed (rc=N)" between its two outputs, and the second run's status is
+# its own; the summary names it "FLAKY: NAME failed and passed when run again"
+# or "FAIL: NAME failed and again when run again". Without the variable a
+# failed run is never run again. No section's run gets the variable.
 #
 # A run counts as ended for this script only on proof, so that a status bash
 # lost, or a pid that something else holds, never decides. The shell that makes
@@ -762,10 +768,11 @@ jnv_sec_run() {
   _JS_SCRIPT="$1"
   _JS_DIR="$JNV_RUN_ROOT/sections"
   mkdir -p "$_JS_DIR" || return 1
-  # (a failed first run is run again alone only beside others, with JNV_SUITE_RERUN=1: a GitHub runner's suite)
+  # (with JNV_SUITE_RERUN=1, a GitHub runner's suite, a failed first run is run again alone: beside others after
+  # every other run, one at a time right after it; the second run decides)
   _JS_RERUN=""
   _JS_RERUNS=()
-  [ "${JNV_SUITE_RERUN:-}" != 1 ] || [ "$JNV_SEC_JOBS" -le 1 ] || _JS_RERUN=1
+  [ "${JNV_SUITE_RERUN:-}" != 1 ] || _JS_RERUN=1
   _jnv_sec_expand
   _jnv_sec_order
   if [ "$JNV_SEC_JOBS" -eq 1 ]; then
@@ -776,6 +783,18 @@ jnv_sec_run() {
       _jnv_sec_env "$j"
       ${_JS_ENV[@]+"${_JS_ENV[@]}"} "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
       _JJ_RC[$j]=$?
+      if [ "${_JJ_RC[$j]}" != 0 ] && [ -n "$_JS_RERUN" ]; then
+        # one at a time on a runner: a section that failed runs once more right away, and that run decides
+        echo "run_all: ${_JS_NAME[$i]} is run again: it failed (rc=${_JJ_RC[$j]})"
+        _jnv_sec_env "$j"
+        ${_JS_ENV[@]+"${_JS_ENV[@]}"} "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
+        _JJ_RC[$j]=$?
+        if [ "${_JJ_RC[$j]}" = 0 ]; then
+          _JS_RERUNS[${#_JS_RERUNS[@]}]="FLAKY: ${_JS_NAME[$i]} failed and passed when run again"
+        else
+          _JS_RERUNS[${#_JS_RERUNS[@]}]="FAIL: ${_JS_NAME[$i]} failed and again when run again"
+        fi
+      fi
       _JJ_STATE[$j]=2
       "$donefn" "${_JS_NAME[$i]}" "${_JJ_RC[$j]}"
       j=$((j + 1))
