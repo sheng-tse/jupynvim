@@ -142,8 +142,13 @@
 # a section that fails runs once more right away, "run_all: NAME is run again:
 # it failed (rc=N)" between its two outputs, and the second run's status is
 # its own; the summary names it "FLAKY: NAME failed and passed when run again"
-# or "FAIL: NAME failed and again when run again". Without the variable a
-# failed run is never run again. No section's run gets the variable.
+# or "FAIL: NAME failed and again when run again". A run alone that a first
+# run which passed asked for (it could not decide its timing beside the others)
+# has not failed before: on a runner it gets JNV_SECTION_AGAIN, and when it
+# fails it runs once more right away, in itself (jnv_sec_child), "run_all: NAME
+# is run again: it failed alone (rc=N)" between its outputs; the summary names
+# it with the same FLAKY or FAIL line. Without the variable a failed run is
+# never run again. No section's run gets JNV_SUITE_RERUN.
 #
 # A run counts as ended for this script only on proof, so that a status bash
 # lost, or a pid that something else holds, never decides. The shell that makes
@@ -638,9 +643,13 @@ _jnv_sec_env() {
   local j="$1"
   # (a section's run is the same whatever part of the suite it is in: JNV_SUITE_PART is the suite's alone, and so is
   # JNV_SUITE_RERUN, which would reach the fake suites of the sections spec)
-  _JS_ENV=(env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SHARD -u JNV_SECTION_QUIET -u JNV_STOP_TRACE
+  _JS_ENV=(env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SHARD -u JNV_SECTION_QUIET -u JNV_SECTION_AGAIN -u JNV_STOP_TRACE
            -u JNV_SUITE_PART -u JNV_SUITE_RERUN -u JNV_STEP_RERUNS "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
            "JNV_EXIT_STATUS=$_JS_DIR/$j.rc")
+  # (the run alone that a first run which passed asked for, on a runner: it runs again once if it fails, in itself)
+  if [ -n "$_JS_RERUN" ] && [ "${_JJ_TRY[$j]:-0}" = 1 ] && [ "${_JJ_RC1[$j]:-}" = 0 ]; then
+    _JS_ENV[${#_JS_ENV[@]}]="JNV_SECTION_AGAIN=$_JS_DIR/$j.again"
+  fi
   # (the variable only for a first run with others running; the second run and JNV_JOBS=1 decide)
   if [ "$JNV_SEC_JOBS" -gt 1 ] && [ "${_JJ_TRY[$j]:-0}" = 0 ]; then
     _JS_ENV[${#_JS_ENV[@]}]="JNV_SECTION_QUIET=$_JS_DIR/$j.quiet"
@@ -764,7 +773,7 @@ _jnv_sec_header() {
 }
 
 jnv_sec_run() {
-  local donefn="$2" j i running=0 next=0 psec=0 why held pids kids pcheck line fell
+  local donefn="$2" j i running=0 next=0 psec=0 why held pids kids pcheck line fell again
   _JS_SCRIPT="$1"
   _JS_DIR="$JNV_RUN_ROOT/sections"
   mkdir -p "$_JS_DIR" || return 1
@@ -871,8 +880,10 @@ jnv_sec_run() {
       # does not have the stop print its "test env: " lines a second time)
       _JS_PRINTED[$psec]=1
       j="${_JS_FIRST[$psec]}"
-      # (flaky when every run of the section that failed beside the others passed alone, fail when one failed again)
+      # (flaky when every run of the section that failed beside the others passed alone, fail when one failed again;
+      # again: the same for a run alone that the section asked for, failed and ran once more in itself)
       fell=""
+      again=""
       while [ "$j" -lt "$(( ${_JS_FIRST[$psec]} + ${_JS_RUNS[$psec]} ))" ]; do
         cat "$_JS_DIR/$j.out"
         if [ "${_JJ_TRY[$j]:-0}" = 1 ]; then
@@ -886,6 +897,10 @@ jnv_sec_run() {
             echo "run_all: $_JS_LABEL is run again alone: $why"
           fi
           cat "$_JS_DIR/$j.out2"
+          if [ -s "$_JS_DIR/$j.again" ]; then
+            IFS= read -r why < "$_JS_DIR/$j.again" || :
+            if [ "$why" = flaky ]; then again="${again:-flaky}"; else again=fail; fi
+          fi
         fi
         j=$((j + 1))
       done
@@ -893,6 +908,10 @@ jnv_sec_run() {
       case "$fell" in
         flaky) _JS_RERUNS[${#_JS_RERUNS[@]}]="FLAKY: ${_JS_NAME[$psec]} failed beside other sections and passed alone" ;;
         fail) _JS_RERUNS[${#_JS_RERUNS[@]}]="FAIL: ${_JS_NAME[$psec]} failed beside other sections and again alone" ;;
+      esac
+      case "$again" in
+        flaky) _JS_RERUNS[${#_JS_RERUNS[@]}]="FLAKY: ${_JS_NAME[$psec]} failed and passed when run again" ;;
+        fail) _JS_RERUNS[${#_JS_RERUNS[@]}]="FAIL: ${_JS_NAME[$psec]} failed and again when run again" ;;
       esac
       psec=$((psec + 1))
     done
@@ -978,8 +997,10 @@ _jnv_sec_check() {
 }
 
 jnv_sec_child() {
-  local name="${1:-}" rec="${JNV_SECTION_REC:-}" i=0 rc
-  unset JNV_SECTION_REC
+  local name="${1:-}" rec="${JNV_SECTION_REC:-}" again="${JNV_SECTION_AGAIN:-}" i=0 rc
+  unset JNV_SECTION_REC JNV_SECTION_AGAIN
+  # (only with the runner's JNV_SECTION_REC, as JNV_SECTION_QUIET)
+  [ -n "$rec" ] || again=""
   # (a JNV_SECTION_QUIET comes only with the runner's JNV_SECTION_REC: by
   # hand, one exported in the caller's shell asks no runner for anything)
   [ -n "$rec" ] || unset JNV_SECTION_QUIET
@@ -990,6 +1011,15 @@ jnv_sec_child() {
   fi
   eval "${_JS_CMD[$i]}"
   rc=$?
+  # JNV_SECTION_AGAIN=FILE (the runner gives it on a GitHub runner to a run alone that the section asked for itself,
+  # its first run having passed and asked): a run that fails is run once more right away, alone as it already is,
+  # in a subshell, and that run decides; FILE gets "flaky" or "fail" for the summary's line
+  if [ "$rc" != 0 ] && [ -n "$again" ]; then
+    echo "run_all: $name is run again: it failed alone (rc=$rc)"
+    ( eval "${_JS_CMD[$i]}" )
+    rc=$?
+    if [ "$rc" = 0 ]; then echo flaky > "$again"; else echo fail > "$again"; fi
+  fi
   if [ -n "$rec" ]; then
     { _jnv_sec_check; echo "$?" > "$rec.hrc.part"; } > "$rec.hyg" 2>&1
     mv -f "$rec.hrc.part" "$rec.hrc"

@@ -609,14 +609,15 @@ holder() {
 # ("NAME#1", found by a marker file of its own) writes why into $JNV_SECTION_QUIET when the runner gave it one,
 # and ends with FAKE_B1_RC (0), leaving an orphan first when FAKE_B1_LEAK is set, or ending its run's shell
 # before the run's leftover check (exec true) when FAKE_B1_GONE is set; a later execution ("NAME#2",
-# what the runner starts for a run again alone) decides: FAKE_B2_SLEEP (0.5) s, then FAKE_B2_RC (0). Every
+# what the runner starts for a run again alone) decides: FAKE_B2_SLEEP (0.5) s, then FAKE_B2_RC (0); a third
+# ("NAME#3", that run once more in itself with JNV_SECTION_AGAIN) ends with FAKE_B3_RC (0). Every
 # execution marks its start and end under its name (NAME[S/K] for a block) and says in FAKE_LOG whether it had
 # JNV_SECTION_QUIET; a runner that gives none (JNV_JOBS=1, or one that has no such rule) runs it once, as NAME#1,
 # with the status of a first run.
 qfake() {
   local n=1 id ran
   ran="$FAKE_LOG.ran.$FAKE_SUITE_PID.$1${JNV_SHARD:+.${JNV_SHARD%/*}-${JNV_SHARD#*/}}"
-  [ ! -e "$ran" ] || n=2
+  if [ -e "$ran.2" ]; then n=3; elif [ -e "$ran" ]; then n=2; : > "$ran.2"; fi
   : > "$ran"
   id="$1${JNV_SHARD:+[$JNV_SHARD]}#$n"
   mark start "$id"
@@ -632,6 +633,13 @@ qfake() {
     [ -z "${FAKE_B1_GONE:-}" ] || exec true
     return "${FAKE_B1_RC:-0}"
   fi
+  if [ "$n" = 3 ]; then
+    # a third execution: the run alone run once more in itself (JNV_SECTION_AGAIN), FAKE_B3_RC (0)
+    echo "$1 third run"
+    mark end "$id"
+    return "${FAKE_B3_RC:-0}"
+  fi
+  printf 'againenv %s %s\n' "$id" "$([ -n "${JNV_SECTION_AGAIN:-}" ] && echo set || echo unset)" >> "$FAKE_LOG"
   echo "$1 alone run${JNV_SHARD:+ block $JNV_SHARD}"
   [ -z "${FAKE_B2_TESTENV:-}" ] || echo "test env: $1 alone run could not remove its run dir"
   nap "${FAKE_B2_SLEEP:-0.5}"
@@ -4854,6 +4862,32 @@ rr_fail() {
       && has "$W/out" "run_all: B is run again alone: it failed beside other sections (rc=3)" \
       && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out" | grep -E "^    (FAIL|FLAKY): " | tr "\n" "|")" = "    FAIL: B (rc=4)|    FAIL: B failed beside other sections and again alone|" ]'
 }
+# rr_asked: B's first run passes and asks to run alone (it could not decide beside the others); that run alone fails
+rr_asked() {
+  local rc rc2 rc3 rc4
+  suite again "$W/out" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_B2_RC=3
+  rc=$?
+  cp "$W/log" "$W/log.asked"
+  suite again "$W/out2" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_B2_RC=3 FAKE_B3_RC=4
+  rc2=$?
+  cp "$W/log" "$W/log.asked2"
+  suite again "$W/out3" JNV_JOBS=4 FAKE_B2_RC=3
+  rc3=$?
+  cp "$W/log" "$W/log.asked3"
+  suite again "$W/out4" JNV_JOBS=4 JNV_SUITE_RERUN=1 FAKE_B1_EMPTY=1 FAKE_B1_RC=3 FAKE_B2_RC=4
+  rc4=$?
+  chk "RERUN (13) on a runner a run alone that B asked for and that fails runs once more right away in itself (the section's own command never sees JNV_SECTION_AGAIN), that run decides, and the summary names it FLAKY (rc $rc)" \
+    eval '[ "$rc" = 0 ] && has "$W/out" "run_all: B is run again: it failed alone (rc=3)" && has "$W/out" "B third run" && has "$W/out" "✓ B" \
+      && grep -q "^end B#3 " "$W/log.asked" && grep -qx "againenv B#2 unset" "$W/log.asked" && has "$W/out" "RESULTS: 5 passed, 0 failed" \
+      && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out" | grep -E "^    (FAIL|FLAKY): " | tr "\n" "|")" = "    FLAKY: B failed and passed when run again|" ]'
+  chk "RERUN (14) when that run fails again B fails with its status and the summary names it FAIL (rc $rc2)" \
+    eval '[ "$rc2" = 1 ] && has "$W/out2" "✗ B (rc=4)" && has "$W/out2" "RESULTS: 4 passed, 1 failed" \
+      && [ "$(sed -n "/^RESULTS: /,\$p" "$W/out2" | grep -E "^    (FAIL|FLAKY): " | tr "\n" "|")" = "    FAIL: B (rc=4)|    FAIL: B failed and again when run again|" ]'
+  chk "RERUN (15) off a runner the run alone decides as it ends, never run once more; nor is a run alone after a failure beside the others (rc $rc3 $rc4)" \
+    eval '[ "$rc3" = 1 ] && has "$W/out3" "✗ B (rc=3)" && lacks "$W/out3" "it failed alone" \
+      && ! grep -q "^start B#3 " "$W/log.asked3" && [ "$rc4" = 1 ] && ! grep -q "^start B#3 " "$W/log" \
+      && lacks "$W/out4" "it failed alone"'
+}
 # rr_off: the same failure with no JNV_SUITE_RERUN (off a runner) or one that is not 1: B is never run again; with
 # JNV_JOBS=1 on a runner it runs once more right away (the macOS runner's one at a time)
 rr_off() {
@@ -4947,6 +4981,7 @@ CASE_RUNS=""
 case_bg RRFLAKY rr_flaky
 case_bg RRSTEP rr_step
 case_bg RRFAIL rr_fail
+case_bg RRASKED rr_asked
 case_bg RROFF rr_off
 case_bg RRHYG rr_hygiene
 case_bg RRSPLIT rr_split

@@ -15,7 +15,9 @@ name: ci
 #     runner with one other at most. On a runner a section that failed beside
 #     another runs once more alone at the end of its part, whose verdict it then
 #     is (a FLAKY line in the summary when it passed alone;
-#     tests/ci/run_suite.sh gives the suite JNV_SUITE_RERUN=1).
+#     tests/ci/run_suite.sh gives the suite JNV_SUITE_RERUN=1), and a timed
+#     section that ran alone at its own request and failed there runs once
+#     more right away.
 #   macos-15: 8 parts, one section at a time. Its runner (3 vCPUs held to
 #     about utility QoS, about 4 times slower than the machine the timed checks
 #     were set on) spoils the timed checks of a section that runs beside
