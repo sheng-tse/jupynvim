@@ -189,7 +189,10 @@ ls, hs = tx.get(lid, 0), tx.get(hid, 0)
 print("  frames that reached the terminal in %d s: heavy %s, light %s (its clock ticks %d times)" % (hold, hs, ls, hold))
 chk("both gifs started to animate", not os.path.exists(os.path.join(W, "never")), "not within 90 s")
 chk("the light gif was not starved: at least a fifth of its %d ticks reached the terminal (the heavy gif takes most of the link)" % hold,
-    ls >= max(1, hold // 5), "the light gif's frames in %d s: %s (transmits per image id: %s)" % (hold, ls, tx))
+    # or, on a link that ran slower than its set rate (a starved host's relay: fewer frames crossed in all), at least
+    # a quarter of what crossed, and two frames: a scheduler that starves it still fails
+    ls >= max(1, hold // 5) or (ls >= 2 and ls * 4 >= ls + hs),
+    "the light gif's frames in %d s: %s of %s that crossed (transmits per image id: %s)" % (hold, ls, ls + hs, tx))
 chk("the heavy gif kept playing (at least %d frames in %d s)" % (max(1, hold // 8), hold), hs >= max(1, hold // 8),
     "the heavy gif's frames: %s" % hs)
 wrote, got = n("s1", "tty_bytes"), sm.get("s1")

@@ -1102,14 +1102,24 @@ section("a name already open from another backend is refused", function()
   local n1 = #notes
   m = mark()
   local oke, erre = pcall(vim.cmd, "edit " .. vim.fn.fnameescape(R))
+  -- the messages the :edit gave: a kernel start of an earlier step that ends in this window (a slower
+  -- machine, the CI runner: "jupynvim: kernel 'python3' started") is none of them
+  local function edit_notes()
+    local k = 0
+    for i = n1 + 1, #notes do
+      if not notes[i]:find("kernel '[^']*' started") then k = k + 1 end
+    end
+    return k
+  end
   -- an open would come from a scheduled callback: give it the chance to run
   wait(500, function() return got("remote", "open", m) + got("local", "open", m) > 0 end)
   chk(":edit of a remote notebook's path goes to the notebook already open",
       oke and vim.api.nvim_get_current_buf() == bufR and NB.get(bufR) == nbR and nbR.session_id == sidR
         and nbR.alias == "stub" and got("remote", "open", m) + got("local", "open", m) == 0
-        and got("remote", "close", m) + got("local", "close", m) == 0 and #notes == n1,
+        and got("remote", "close", m) + got("local", "close", m) == 0 and edit_notes() == 0,
       ("%s, current buffer %d, wanted %d, %d opens, %d new messages"):format(oke and "ok" or tostring(erre):sub(1, 80),
-        vim.api.nvim_get_current_buf(), bufR, got("remote", "open", m) + got("local", "open", m), #notes - n1))
+        vim.api.nvim_get_current_buf(), bufR, got("remote", "open", m) + got("local", "open", m), edit_notes())
+        .. (edit_notes() > 0 and (": " .. table.concat(vim.list_slice(notes, n1 + 1), " | ")) or ""))
 end)
 
 section("a remote notebook is one notebook however its path is spelled", function()
