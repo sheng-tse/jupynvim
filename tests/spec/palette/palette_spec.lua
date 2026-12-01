@@ -951,12 +951,15 @@ end
 -- B6: typing and moving derive nothing and ask nothing. Nothing in the
 -- palette's augroup listens to the cursor or to text changes (a headless
 -- feedkeys does not run every such autocmd, so the list is checked too).
+-- (Without nvim_ui_send, Neovim 0.11, a suspend, a resume and the quit are
+-- listened to as well, for a question that waits for room: once each.)
 do
-  local allowed, stray = { ColorScheme = true, OptionSet = true, TermResponse = true }, {}
+  local allowed, stray = { ColorScheme = true, OptionSet = true, TermResponse = true,
+                           VimSuspend = true, VimResume = true, VimLeavePre = true }, {}
   for _, a in ipairs(vim.api.nvim_get_autocmds({ group = "jupynvim_palette" })) do
     if not allowed[a.event] then stray[#stray + 1] = a.event end
   end
-  chk("C B6 the palette listens only to ColorScheme, OptionSet and TermResponse", #stray == 0, table.concat(stray, ", "))
+  chk("C B6 the palette listens only to ColorScheme, OptionSet and TermResponse (and, on Neovim 0.11, a suspend, a resume and the quit)", #stray == 0, table.concat(stray, ", "))
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_set_current_buf(buf)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.fn["repeat"]({ "a line of text" }, 300))

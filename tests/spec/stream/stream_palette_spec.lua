@@ -28,7 +28,10 @@
 --    from its answer however long the terminal needs for what came before, a marker not proved answered is not waited
 --    for, markers off write none, and the status answers owed to an upload's segments are counted like the frames'
 -- G  Neovim 0.11 (no nvim_ui_send): the marker goes through the editor's stderr (tty_write), also past an upload that is
---    open, and the palette's limit counts from its DCS answer
+--    open, and the palette's limit counts from its DCS answer; the question waits until the terminal has read
+--    everything written to it and the screen is quiet (the UI process writes a redraw in pieces, and anything written
+--    meanwhile lands inside one), and is written with Neovim's own write to its stderr, never io.stdout (which lost
+--    it on a full queue)
 -- H  an upload in segments (Neovim 0.12) is in flight when the palette asks: its segments' status answers come before
 --    the marker's, and the question's limit counts from the marker's
 
@@ -266,6 +269,8 @@ local function run(o)
   local n0 = #ui_out
   if o.unproven then Image._mark_seen = false end
   P.setup({})                                  -- asks OSC 11 and DSR
+  -- (Neovim 0.11: the question waits until the terminal has read everything, M._drain_ms of empty looks at its queue)
+  if o.v011 then vim.wait(2000, function() return #sent_q > 0 end, 5) end
   Image._mark_seen = true
   local asked = P._stats.queries
   local fence_marker = marks_out() + count(chan_out, is_mark) - m0
@@ -500,6 +505,132 @@ do
   for _, x in ipairs(chan_out) do if x:find("\27_G", 1, true) == 1 then sent[#sent + 1] = x end end
   chk("G7 the upload that was open goes on after the marker and ends whole (nothing was cut or closed)",
     done == true and not Image._acks_info().up.open and table.concat(sent) == bytes, vim.inspect({ done = done, pieces = #sent }))
+  ui_changed(); reset()
+end
+
+-- G8 to G15: the question beside the UI process (still no nvim_ui_send; the terminal UI on channel 1 started this
+-- editor). The UI process writes a redraw in pieces as the terminal reads it, each piece stopped wherever the
+-- terminal's output queue was full; what the editor writes meanwhile lands inside the redraw. The real writer is used:
+-- the editor's stderr is the recorder chan_out, and io.stdout a recorder that must stay empty.
+do
+  local QUERY = "\27]11;?\7\27[5n"
+  local function questions() return count(chan_out, function(s) return s:find("\27]11;?", 1, true) ~= nil end) end
+  local stdout_got, real_stdout = {}, io.stdout
+  -- (seams a tree before the wait has none of: its checks fail one by one)
+  local function asking(P) return P._asking ~= nil and P._asking() end
+  io.stdout = { write = function(self, s) stdout_got[#stdout_got + 1] = s; return self end, flush = function(self) return self end }
+  -- a palette of its own, whose view of the terminal's queue is `q` (the bytes it has not read)
+  local q = 1024
+  local function fresh()
+    ui_changed(); reset()
+    nv_calls = {}
+    nvim_tty_handler()
+    package.loaded["jupynvim.palette"] = nil
+    local P = require("jupynvim.palette")
+    P._started = function() return true end
+    P._msgs_waiting = function() return false end
+    P._osc_timeout_ms, P._grace_ms = 1000, 100
+    P._drain_ms, P._drain_poll_ms, P._quiet_ms = 60, 10, 150
+    P._outq = function() return q end
+    vim.api.nvim_set_hl(0, "Normal", {})
+    Image._mark_off, Image._mark_seen = false, true
+    return P
+  end
+  -- (a colour known: the instance asks no more, and nothing of it waits, when the next one starts)
+  local function done(P)
+    P._set_terminal_bg("#222436")
+    vim.wait(50)
+    pcall(vim.api.nvim_del_augroup_by_name, "jupynvim_palette")
+    settle_books(); ui_changed(); reset()
+  end
+
+  q = 1024
+  local P = fresh()
+  P.setup({})                                  -- asks: 1 KB the UI process wrote is not read yet
+  vim.wait(300)
+  P.get()                                      -- a consumer asks meanwhile
+  vim.wait(50)
+  chk("G8 Neovim 0.11, the terminal's queue not empty (1 KB the UI process wrote, not read yet): neither the marker nor the question is written, the question is in flight for everyone who asks (P.get() asks no second one) and Neovim's handler stays",
+    #chan_out == 0 and #stdout_got == 0 and asking(P) and P._stats.queries == 0 and (P._stats.rooms or 0) == 1
+      and #vim.api.nvim_get_autocmds({ group = "nvim.tty", event = "TermResponse" }) == 1,
+    vim.inspect({ chan = chan_out, stdout = stdout_got, rooms = (P._stats.rooms or 0) }))
+  -- the queue empties and fills by turns, as while the UI process goes on writing the redraw
+  local turn = 0
+  P._outq = function() turn = turn + 1; return turn % 3 == 0 and 1024 or 0 end
+  vim.wait(300)
+  chk("G9 the queue empty at some looks and full at others (the UI process still writing): not written", #chan_out == 0, vim.inspect(chan_out))
+  P._outq = function() return 0 end
+  -- the screen keeps redrawing: not written while a redraw started under M._quiet_ms ago
+  for _ = 1, 20 do if P._note_redraw then P._note_redraw() end; vim.wait(10) end
+  chk("G10 the queue empty but the screen redrawing all the while: not written", #chan_out == 0, vim.inspect(chan_out))
+  vim.wait(1000, function() return questions() > 0 end, 5)
+  chk("G11 the terminal has read everything (its queue empty at every look for M._drain_ms) and the screen is quiet: the marker, then the question, written once, with Neovim's own write to its stderr (it waits for room; io.stdout's dropped a question on a full queue) and nothing on io.stdout",
+    #chan_out == 2 and chan_out[1] == MARK and chan_out[2] == QUERY and #stdout_got == 0 and P._stats.queries == 1,
+    vim.inspect({ chan = chan_out, stdout = stdout_got }))
+  answer_mark(); tr(OSC11); tr(DSR_ANSWER)
+  vim.wait(200)
+  chk("G11b its answers are the palette's: Neovim's handler gets none and is back after the window",
+    #nv_calls == 0 and P._stats.answers == 1 and not asking(P)
+      and #vim.api.nvim_get_autocmds({ group = "nvim.tty", event = "TermResponse" }) == 1, vim.inspect(nv_calls))
+  done(P)
+
+  -- an OSC 11 answer while the question waits (Neovim's own start-up question's): not the palette's, and the question
+  -- still goes (the first carries the request for the terminal's name, which the later fences rest on)
+  q = 1024
+  P = fresh()
+  P.setup({})
+  vim.wait(100)
+  tr(OSC11)
+  local nv_then, chan_then, asking_then = #nv_calls, #chan_out, asking(P)
+  q = 0
+  vim.wait(1000, function() return questions() > 0 end, 5)
+  answer_mark(); tr("\27]11;rgb:2222/2424/3636"); tr(DSR_ANSWER)
+  local t
+  vim.wait(3000, function() t = P.get(); return t ~= nil and not asking(P) end, 10)
+  chk("G12 an OSC 11 answer while the question waits is another's (Neovim's own question's): Neovim's handler gets it and the question still waits; written once there is room, its own answer is the palette's and the canvas",
+    nv_then == 1 and chan_then == 0 and asking_then and questions() == 1 and #nv_calls == 1 and P._stats.queries == 1
+      and t and t.canvas == "#222436",
+    vim.inspect({ nv_then = nv_then, chan_then = chan_then, asking_then = asking_then, chan = chan_out, nv = nv_calls, canvas = t and t.canvas }))
+  done(P)
+
+  -- suspended: the shell has the terminal; resumed: written
+  q = 1024
+  P = fresh()
+  P.setup({})
+  vim.wait(50)
+  vim.api.nvim_exec_autocmds("VimSuspend", { group = "jupynvim_palette" })
+  q = 0
+  vim.wait(400)
+  local while_suspended = #chan_out
+  vim.api.nvim_exec_autocmds("VimResume", { group = "jupynvim_palette" })
+  vim.wait(1000, function() return questions() > 0 end, 5)
+  chk("G13 suspended (the shell has the terminal) the question waits, also with an empty queue; resumed, it is written",
+    while_suspended == 0 and questions() == 1, vim.inspect({ suspended = while_suspended, chan = chan_out }))
+  done(P)
+
+  -- the editor quits while the question waits: never written (its answer would go to the shell)
+  q = 1024
+  P = fresh()
+  P.setup({})
+  vim.wait(50)
+  vim.api.nvim_exec_autocmds("VimLeavePre", { group = "jupynvim_palette" })
+  q = 0
+  vim.wait(400)
+  chk("G14 the editor quits while the question waits: it is never written", #chan_out == 0 and not asking(P), vim.inspect(chan_out))
+  done(P)
+
+  -- a terminal that never reads everything: the question goes after M._fence_limit_ms
+  q = 1024
+  P = fresh()
+  P._fence_limit_ms = 250
+  P.setup({})
+  vim.wait(150)
+  local early = #chan_out
+  vim.wait(1500, function() return questions() > 0 end, 5)
+  chk("G15 a terminal whose queue never empties gets the question after M._fence_limit_ms, not before",
+    early == 0 and questions() == 1 and chan_out[#chan_out] == QUERY, vim.inspect({ early = early, chan = chan_out }))
+  done(P)
+  io.stdout = real_stdout
   ui_send_api = true; install(); ui_changed(); reset()
 end
 
