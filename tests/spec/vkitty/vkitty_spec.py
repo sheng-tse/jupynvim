@@ -10675,9 +10675,13 @@ def _relay_replay_cli():
         proc = _replay_cli("--capture", capture, "--size", "80x24", "--at", "m1")
         eq(proc.returncode, 2, "--at with --capture is a usage error")
 
-        steps = [{"sleep": 0.05}]
+        # (the child runs until the quit: the relay reads its control FIFO only while the child
+        # runs, and a child of 50 ms was gone before the lines on GitHub's macOS runner, the mark
+        # unread)
+        steps = [{"print_pid": True}, {"sleep": 30}]
         bad = _relay_start(tmp, steps, ["--hop", "none", "--respond", "none"])
         try:
+            _wait_for(lambda: _child_pid_from_rec(bad) is not None, "the child's pid", run=bad)
             _fifo_write(bad["ctl"], b"bogus control line\n")
             _mark(bad, "e1")
             _fifo_write(bad["ctl"], b"quit\n")
