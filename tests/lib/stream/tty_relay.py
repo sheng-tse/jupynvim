@@ -37,10 +37,7 @@ the input was passed on, in ms). With
 --out-rate the output is instead read as soon as the program writes it and
 passed on at that rate from a buffer of any size, as over a link with large
 buffers (SSH): the program's writes finish at once, and the terminal gets
-them seconds later. The rate is passed in bursts of 20 ms, one a turn of the relay's loop, so on a
-busy host whose loop turns late (a GitHub runner: a 5 ms sleep takes 20 ms) the link passes less than its rate;
-with --steady-rate a turn that comes late passes what the time since the last one allows (at most 1 s of it), and
-the link keeps its rate. With --confirm-direct the relay answers the program's
+them seconds later. With --confirm-direct the relay answers the program's
 graphics questions (a=q) as a terminal behind an ssh link does: the shared
 memory and file questions are refused (EINVAL) and the direct one is
 confirmed (OK), so the program has a medium at once instead of waiting
@@ -58,13 +55,6 @@ With --drop-xtversion the terminal's answers to an
 XTVERSION request (ESC P > | name ESC \\) never reach the program, standing
 in for a terminal that answers status requests but not that (tmux before 3.2,
 Apple Terminal).
-With --stall-after-input TEXT:MS the relay stops reading the program's output
-for MS once it has passed on input that holds TEXT and then a carriage return
-(a command the user typed and its Enter), once: a terminal busy at that moment
-(decoding a picture), or a host that gives the terminal no CPU then. The tty's
-output queue (1 KB on macOS) is full meanwhile, so what the program writes then
-blocks or is cut short, as under a GitHub runner's starved terminal. Input and
-the output already read still pass on.
 """
 import argparse, fcntl, os, pty, select, signal, sys, termios, time, tty
 
@@ -98,14 +88,8 @@ ap.add_argument("--confirm-direct", action="store_true",
                 help="answer the program's a=q questions: t=s and t=t refused, t=d confirmed")
 ap.add_argument("--out-rate", type=float, default=0.0,
                 help="KB/s: read the program's output at once and pass it on at this rate")
-ap.add_argument("--steady-rate", action="store_true",
-                help="with --out-rate: a loop turn that comes late passes what the time since the last allows "
-                     "(at most 1 s of it), not only a 20 ms burst, so a busy host keeps the rate")
 ap.add_argument("--pace-log", default="",
                 help="write one line here at the end: the pace the relay kept (see the top of this file)")
-ap.add_argument("--stall-after-input", default="",
-                help="TEXT:MS - once input holding TEXT and then a carriage return was passed on, read none of the "
-                     "program's output for MS (once)")
 ap.add_argument("cmd", nargs=argparse.REMAINDER)
 a = ap.parse_args()
 cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
@@ -130,23 +114,6 @@ signal.signal(signal.SIGWINCH, on_winch)
 period = pause = 0.0
 if a.pause:
     period, pause = [float(x) / 1000.0 for x in a.pause.split(":")]
-# --stall-after-input: what to look for in the input, the stall's length, the input's last bytes, when the stall ends
-stall_text, stall_s = b"", 0.0
-if a.stall_after_input:
-    t, _, ms = a.stall_after_input.rpartition(":")
-    stall_text, stall_s = t.encode() + b"\r", float(ms) / 1000.0
-stall_tail, stall_until = b"", None
-def watch_stall(d):
-    # the input just passed on holds the text and its Enter: the stall starts now
-    global stall_tail, stall_until, stall_text
-    if not stall_text:
-        return
-    buf = stall_tail + d
-    stall_tail = buf[-len(stall_text):]
-    if stall_text in buf:
-        stall_until, stall_text = time.monotonic() + stall_s, b""
-def stalled():
-    return stall_until is not None and time.monotonic() < stall_until
 last_pause = time.monotonic()
 held = []  # input held back, oldest first: [time it is due, bytes]
 t_start = time.monotonic()
@@ -287,12 +254,11 @@ out = bytearray()  # with --out-rate: output read, not passed on yet
 rate = a.out_rate * 1024.0
 tokens, last_t = 0.0, time.monotonic()
 def pass_out(final=False):
-    # pass on what the rate allows since the last call (bursts of 20 ms; --steady-rate: of the time since it, up to 1 s)
+    # pass on what the rate allows since the last call (bursts of 20 ms)
     global tokens, last_t
     while out:
         now = time.monotonic()
-        burst = max(0.02, min(now - last_t, 1.0)) if a.steady_rate else 0.02
-        tokens = min(tokens + (now - last_t) * rate, rate * burst)
+        tokens = min(tokens + (now - last_t) * rate, rate * 0.02)
         last_t = now
         k = min(len(out), int(tokens))
         if k > 0:
@@ -331,15 +297,9 @@ try:
             wait = w if wait is None else min(wait, w)
         if out or confirm_q:
             wait = 0.005 if wait is None else min(wait, 0.005)
-        # (--stall-after-input: the program's output is not read until the stall ends)
-        rlist = [0, master]
-        if stalled():
-            rlist = [0]
-            w = max(0.0, stall_until - time.monotonic())
-            wait = w if wait is None else min(wait, w)
         t_sel = time.monotonic()
         try:
-            r, _, _ = select.select(rlist, [], [], wait)
+            r, _, _ = select.select([0, master], [], [], wait)
         except InterruptedError:
             pace_wait += time.monotonic() - t_sel
             continue
@@ -358,7 +318,6 @@ try:
                 hold_input(d)
             else:
                 os.write(master, d)
-            watch_stall(d)
         if period > 0 and time.monotonic() - last_pause >= period:
             time.sleep(pause)
             last_pause = time.monotonic()
