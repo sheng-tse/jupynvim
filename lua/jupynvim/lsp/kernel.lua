@@ -46,13 +46,18 @@ local function code_and_cursor_for(buf, pos, nb)
   local cell = nb:get_cell(cell_id)
   if not cell or cell.cell_type ~= "code" then return nil end
   local lines = vim.api.nvim_buf_get_lines(buf, r.start, r.stop, false)
-  -- Cursor is in `pos` (0-based). Compute byte offset within the cell text.
+  -- Cursor is in `pos` (0-based). The kernel's cursor_pos counts code points (characters), not bytes.
   local cell_row = pos.line - r.start
   local code = table.concat(lines, "\n")
   if cell_row < 0 or cell_row >= #lines then return nil end
-  local before_rows = 0
-  for i = 1, cell_row do before_rows = before_rows + #lines[i] + 1 end
-  local cursor_pos = before_rows + math.min(pos.character, #(lines[cell_row + 1] or ""))
+  local line = lines[cell_row + 1]
+  local before = 0
+  for i = 1, cell_row do before = before + #lines[i] + 1 end
+  local char = math.max(0, math.min(pos.character, vim.str_utfindex(line, "utf-16")))
+  local in_line = vim.str_byteindex(line, "utf-16", char, false)
+  -- Count the characters before the cursor: gsub counts the first byte of
+  -- each UTF-8 character (never in 128-191), which equals the code points.
+  local _, cursor_pos = (code:sub(1, before + in_line)):gsub("[^\128-\191]", "")
   return code, cursor_pos
 end
 
@@ -270,5 +275,6 @@ function M.attach(buf, nb_getter, rpc_getter)
 end
 
 M._make_cmd = make_cmd   -- exposed for tests
+M._code_and_cursor_for = code_and_cursor_for   -- exposed for tests
 
 return M

@@ -138,6 +138,10 @@
 #      and while one starts; with the kernel idle its answer joins, also once
 #      a cell deleted while it ran or waited is gone, and after a restart;
 #      budget B22)
+#      + kernel_cursor_spec.lua (the cursor position the kernel's client sends
+#      with completion and hover is in code points, not bytes: a multibyte row
+#      above the cursor, a character outside the BMP, a character past the row's
+#      end, and a cell that is not the buffer's first rows)
 #      + translate_spec.lua (requests and edits across cells in notebook mode:
 #      hover, completion, locations, rename, code actions, symbols, semantic
 #      tokens, inlay hints and the server's applyEdit and showDocument, each
@@ -1028,6 +1032,7 @@ jnv_sec_add 4 reopen_lsp_spec 16 1 exit_spec spec/lsp/reopen_lsp_spec
 jnv_sec_add 4 bridge_text_spec 24 1 exit_spec spec/lsp/bridge_text_spec
 jnv_sec_add 4 bridge_notebook_spec 42 1 exit_spec spec/lsp/bridge_notebook_spec
 jnv_sec_add 4 kernel_wait_spec 45 1 exit_spec spec/lsp/kernel_wait_spec
+jnv_sec_add 4 kernel_cursor_spec 1 1 exit_spec spec/lsp/kernel_cursor_spec
 jnv_sec_add 4 translate_spec 30 1 exit_spec spec/lsp/translate_spec
 jnv_sec_add 4 edit_spec 25 1 exit_spec spec/lsp/edit_spec
 jnv_sec_add 4 save_spec 60 1 exit_spec spec/lsp/save_spec
