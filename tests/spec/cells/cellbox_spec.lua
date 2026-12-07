@@ -14,9 +14,10 @@
 --       placement is right only when the new line is one row too)
 --
 --   S1  the blank row under a code cell's last line is the first filler row
---       after that line: the statuscolumn gives it the bar (selected cell) and
---       the left border, the other filler rows the bar only, and every gutter
---       is 7 cells
+--       after that line (v:virtnum = -1): the statuscolumn gives it the bar
+--       (selected cell), 4 spaces and the left border, and every gutter is
+--       7 cells. The leftcol filler rows below it (bottom border, gap) are
+--       never evaluated by the statuscolumn.
 --   S2  a running cell's blank row is in the busy color, gutter and right edge
 --   S3  the blank row is its own left-gravity mark, before the bottom border's
 --       mark, one row as wide as the text area and not over the gutter
@@ -27,8 +28,6 @@
 --   F1  a render that changes the rows above line 1 takes along a view on all of
 --       them and leaves every other view; a move to the first cell asks for no
 --       window redraw when the view is already there
---   B5  CellMode._rows_after takes at most 5 microseconds (it runs in the
---       statuscolumn once per visible cell)
 --
 --   R1 to R28  the right border's screen columns for a line (Render._rborder_cols
 --       over Render._rborder_ctx), in a window with the notebook's options and
@@ -399,41 +398,42 @@ end
 
 section("S1", function()
   local buf, nb, win, last1, last3, md = open_three("s1")
-  local n = CellMode._rows_after(buf, last1)
+  -- filler rows under `l` (the last line of a cell): spacer, bottom border, gap
+  local function fill_under(l)
+    local th = vim.api.nvim_win_text_height
+    if l < vim.api.nvim_buf_line_count(buf) then
+      return th(win, { start_row = l, end_row = l }).fill
+    end
+    return th(win, { start_row = l - 1 }).fill - th(win, { start_row = l - 1, end_row = l - 1 }).fill
+  end
+  local n = fill_under(last1)
   chk("S1 three filler rows under the first cell's last line (blank row, bottom border, gap before the next cell)",
     n == 3, n)
   local g = function(l, v) return strip(CellMode._statuscol_for(buf, l, v)) end
-  chk("S1 selected cell: the first filler row has the bar, 4 spaces and the left border",
-    g(last1, -n) == "\u{258C}    \u{2502} ", vim.inspect(g(last1, -n)))
-  chk("S1 selected cell: the next filler row has the bar only", g(last1, -n + 1) == "\u{258C}      ",
-    vim.inspect(g(last1, -n + 1)))
-  chk("S1 selected cell: the last filler row has the bar only", g(last1, -1) == "\u{258C}      ",
-    vim.inspect(g(last1, -1)))
-  local n3 = CellMode._rows_after(buf, last3)
+  chk("S1 selected cell: the blank row under the last line (the first filler row, virtnum -1) has the bar, 4 spaces and the left border",
+    g(last1, -1) == "\u{258C}    \u{2502} ", vim.inspect(g(last1, -1)))
+  local n3 = fill_under(last3)
   chk("S1 the last cell's last line is the buffer's last line, with three filler rows too", n3 == 3, n3)
-  chk("S1 an unselected cell, the buffer's last line: the first filler row has the left border and no bar",
-    g(last3, -n3) == "     \u{2502} ", vim.inspect(g(last3, -n3)))
-  chk("S1 an unselected cell: the next filler row is blank", g(last3, -n3 + 1) == string.rep(" ", 7),
-    vim.inspect(g(last3, -n3 + 1)))
-  chk("S1 a row that is not under the cell's last line has no left border (virtnum -1 on its first line)",
-    g(last1 - 1, -1) == "\u{258C}      ", vim.inspect(g(last1 - 1, -1)))
+  chk("S1 an unselected cell: the blank row has the left border and no bar",
+    g(last3, -1) == "     \u{2502} ", vim.inspect(g(last3, -1)))
+  chk("S1 a filler row of a boxed source line keeps the left border (and takes no number)",
+    g(last1 - 1, -1) == "\u{258C}    \u{2502} ", vim.inspect(g(last1 - 1, -1)))
   chk("S1 the markdown cell's line: seven spaces", g(md, 0) == string.rep(" ", 7), vim.inspect(g(md, 0)))
   local all = {}
-  for _, lv in ipairs({ { last1, -n }, { last1, -n + 1 }, { last1, -1 }, { last3, -n3 }, { last3, -1 },
-    { last1, 0 }, { last1, 1 }, { md, 0 }, { md, -1 } }) do
+  for _, lv in ipairs({ { last1, -1 }, { last1, 0 }, { last1, 1 }, { last3, -1 }, { last3, 0 },
+    { md, 0 }, { md, -1 } }) do
     all[#all + 1] = vim.fn.strwidth(g(lv[1], lv[2]))
   end
-  chk("S1 every gutter is 7 cells wide", vim.deep_equal(all, { 7, 7, 7, 7, 7, 7, 7, 7, 7 }), vim.inspect(all))
+  chk("S1 every gutter is 7 cells wide", vim.deep_equal(all, { 7, 7, 7, 7, 7, 7, 7 }), vim.inspect(all))
   pcall(vim.api.nvim_buf_delete, buf, { force = true })
 end)
 
 section("S2", function()
   local buf, nb, win, last1 = open_three("s2")
-  local n = CellMode._rows_after(buf, last1)
   nb.cell_state["s1"] = nb.cell_state["s1"] or {}
   nb.cell_state["s1"].exec_state = "busy"
   Render.refresh_sync(nb, win)
-  local raw = CellMode._statuscol_for(buf, last1, -n)
+  local raw = CellMode._statuscol_for(buf, last1, -1)
   chk("S2 a running cell: the blank row's gutter holds the busy highlight", raw:find("%#JupynvimBusy#", 1, true) ~= nil, raw)
   local marks = rows_marks(buf, nb, last1)
   local spacer = marks[1]
@@ -596,8 +596,10 @@ end)
 
 section("B5", function()
   local buf, nb, win, last1 = open_three("b5")
-  local v, line = budget_us("B5 CellMode._rows_after", function() CellMode._rows_after(buf, last1) end, 5)
-  chk("B5 CellMode._rows_after takes at most 5 us (CPU, median of 20 batches of 100)", PC.ok(v), line)
+  local v, line = budget_us("B5 CellMode.statuscol", function()
+    CellMode._statuscol_for(buf, last1, -1)
+  end, 5)
+  chk("B5 CellMode.statuscol takes at most 5 us (it runs once per visible row)", PC.ok(v), line)
   pcall(vim.api.nvim_buf_delete, buf, { force = true })
 end)
 

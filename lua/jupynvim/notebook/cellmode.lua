@@ -149,28 +149,6 @@ end
 -- 'statuscolumn' this module sets (the "%!" form), on Neovim 0.11 and 0.12.
 M._stc_top = {}
 
--- The filler rows between line `lnum` (1-based) and the next one, all of
--- them: the virtual rows of any plugin under this line and above the next.
--- Neovim gives each of them v:lnum = lnum and v:virtnum = -(the rows left,
--- itself included), so the first one is virtnum = -rows. A leftcol row
--- counts here and is never evaluated by the statuscolumn. Inside a pcall
--- because an error in a 'statuscolumn' expression makes Neovim drop the
--- option.
-function M._rows_after(buf, lnum)
-  local win = vim.fn.bufwinid(buf)
-  if win == -1 then return 0 end
-  local th = vim.api.nvim_win_text_height
-  local ok, n = pcall(function()
-    if lnum < vim.api.nvim_buf_line_count(buf) then
-      return th(win, { start_row = lnum, end_row = lnum }).fill
-    end
-    -- rows under the last line count only in a call with no end_row
-    return th(win, { start_row = lnum - 1 }).fill
-      - th(win, { start_row = lnum - 1, end_row = lnum - 1 }).fill
-  end)
-  return ok and n or 0
-end
-
 -- Pure form (testable): gutter content for (buf, lnum, virtnum).
 function M._statuscol_for(buf, lnum, virtnum)
   local nb = Notebook.get(buf)
@@ -200,18 +178,20 @@ function M._statuscol_for(buf, lnum, virtnum)
   -- none; that is also why the blank row is not one of them.
   local bar = (idx == sel) and "%#JupynvimBarSel#▌%*" or " "
   local in_src = line0 < r.stop
-  -- The blank row under the last line is the first filler row after it
-  -- (virtnum = -the rows under the line): it also gets the left border.
-  local spacer = virtnum < 0 and boxed and lnum == r.stop and virtnum == -M._rows_after(buf, lnum)
-  if (virtnum < 0 and not spacer) or not in_src or not boxed then
+  -- Output rows and the separator have no frame edge; only source and
+  -- virtual rows of a boxed cell do.
+  if not in_src or not boxed then
     return bar .. string.rep(" ", M.GUTTER - 1)
   end
   local cbusy = cell and nb.cell_state and nb.cell_state[cell.id]
     and nb.cell_state[cell.id].exec_state == "busy"
   local edge = "%#" .. (cbusy and "JupynvimBusy" or "JupynvimBorder") .. "#│%* "
+  -- Every virtual row inside the box (the blank row under the last source
+  -- line, a wrapped continuation, markdown's spacing) carries the left
+  -- border but no number. Neovim numbers the FIRST filler row under a line
+  -- v:virtnum = -1, counting down to the last; its leftcol rows (header,
+  -- footer, images, the gap rows) are never evaluated here at all.
   if virtnum ~= 0 then
-    -- wrap continuation rows (virtnum > 0) carry no number; the blank row
-    -- under the last line (virtnum < 0, the spacer) none either
     return bar .. "    " .. edge
   end
   -- RELATIVE numbering in EVERY cell, anchored on the cell's "current line",
