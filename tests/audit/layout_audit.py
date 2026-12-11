@@ -95,6 +95,10 @@ ALLOW = [
     ("README.md", "read at the root"),
     ("LICENSE", "license detection"),
     ("CHANGELOG.md", "release history, at its conventional path"),
+    ("CODE_OF_CONDUCT.md", "GitHub reads it there"),
+    ("CONTRIBUTING.md", "GitHub reads it there"),
+    ("SECURITY.md", "GitHub reads it there"),
+    (".github/pull_request_template.md", "GitHub reads it there"),
     (".gitignore", "git reads it there"),
     ("tests/README.md", "where each kind of test goes"),
     ("tests/*/README.md", "a kind folder's own guide"),
@@ -1055,7 +1059,8 @@ def audit(root, environ=None):
 # example of every ALLOW entry, plus each case's files. A rule that stops
 # catching what it is meant to catch fails the audit.
 SELF_TEST_TREE = """
-README.md LICENSE CHANGELOG.md .github/workflows/release.yml
+README.md LICENSE CHANGELOG.md CODE_OF_CONDUCT.md CONTRIBUTING.md SECURITY.md
+.github/pull_request_template.md .github/workflows/release.yml
 tests/README.md tests/lib/README.md tests/run_all.sh tests/run_concurrent.sh
 tests/audit/layout_audit.py tests/e2e/a_e2e.lua tests/e2e/driver.py
 tests/spec/cells/a_spec.lua tests/spec/suite/b_spec.py tests/spec/suite/c_spec.sh

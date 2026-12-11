@@ -39,7 +39,7 @@
 --    limit), several terminal UIs, a main loop blocked past the limit, a
 --    terminal that answers the DSR before the OSC 11 answer, the write
 --    being flushed
--- O  the README's list of ports
+-- O  the list of ports in docs/colors.md
 --
 -- From C on the terminal is simulated: P._send records what would be written,
 -- P._has_tty_ui is a flag, and the terminal's answers are TermResponse events.
@@ -2589,16 +2589,16 @@ do
   pcall(vim.api.nvim_del_augroup_by_name, "nvim.tty")
 end
 
--- ── O. the README's list of ports ────────────────────────────────────────
-section("O. the README names exactly the colorscheme names that have a port")
+-- ── O. the list of ports in docs/colors.md ────────────────────────────────────────
+section("O. docs/colors.md names exactly the colorscheme names that have a port")
 do
   tty_on = true
   local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h:h")
-  local lines = vim.fn.readfile(root .. "/README.md")
+  local lines = vim.fn.readfile(root .. "/docs/colors.md")
   local text = table.concat(lines, "\n")
   local s = text:find("3. The colors of the colorscheme's VS Code port", 1, true)
   local e = s and text:find("4. VS Code's own defaults", s, true)
-  chk("O the README has the numbered step for the VS Code port", s ~= nil and e ~= nil)
+  chk("O docs/colors.md has the numbered step for the VS Code port", s ~= nil and e ~= nil)
   local item = (s and e) and text:sub(s, e - 1):gsub("%s+", " ") or ""
   local function names_of(s2)
     local out = {}
@@ -2611,7 +2611,7 @@ do
   local any_s = item:match("whatever `background` says: (.-)%. With a dark")
   local dark_s = item:match("With a dark `background`, (.-) have one%.")
   local kind_s = item:match("In the light or dark kind that `background` says, (.-) have one%.")
-  chk("O the README lists the three groups of names", any_s ~= nil and dark_s ~= nil and kind_s ~= nil,
+  chk("O docs/colors.md lists the three groups of names", any_s ~= nil and dark_s ~= nil and kind_s ~= nil,
       tostring(any_s) .. " | " .. tostring(dark_s) .. " | " .. tostring(kind_s))
   local function port_of(name, kind)
     local tokens, info = P._derive_input(P._input_from({ colors_name = name, background = kind, terminal = "#222436",
@@ -2633,10 +2633,10 @@ do
     local pd, pl = port_of(n, "dark"), port_of(n, "light")
     if not (pd and pl and pd ~= pl) then wrong[#wrong + 1] = n .. " (by kind)" end
   end
-  chk("O every name the README lists has a port as it says (any background, dark only, or one per kind)", #wrong == 0,
+  chk("O every name docs/colors.md lists has a port as it says (any background, dark only, or one per kind)", #wrong == 0,
       table.concat(wrong, ", "))
   -- the names of the library's table (core/native/src/palette/ports.rs): a name
-  -- with a port that the README does not list is a README that lies by omission
+  -- with a port that docs/colors.md does not list is a page that lies by omission
   local table_names = {
     "tokyonight-storm", "tokyonight-night", "catppuccin-mocha", "catppuccin-latte", "gruvbox", "dracula", "onedark",
     "onedark_vivid", "onedark_dark", "nord", "kanagawa", "kanagawa-wave", "rose-pine", "rose-pine-main", "rose-pine-dawn",
@@ -2646,14 +2646,14 @@ do
   for _, n in ipairs(table_names) do
     if (port_of(n, "dark") or port_of(n, "light")) and not listed[n] then omitted[#omitted + 1] = n end
   end
-  chk("O no name that has a port is missing from the README", #omitted == 0, table.concat(omitted, ", "))
+  chk("O no name that has a port is missing from docs/colors.md", #omitted == 0, table.concat(omitted, ", "))
   local variants = { "tokyonight-moon", "tokyonight-day", "catppuccin-frappe", "catppuccin-macchiato", "kanagawa-dragon",
     "kanagawa-lotus", "catppuccin" }
   local with_port = {}
   for _, n in ipairs(variants) do
     if port_of(n, "dark") or port_of(n, "light") then with_port[#with_port + 1] = n end
   end
-  chk("O the variants the README says have none (and catppuccin) have none", #with_port == 0, table.concat(with_port, ", "))
+  chk("O the variants docs/colors.md says have none (and catppuccin) have none", #with_port == 0, table.concat(with_port, ", "))
 end
 
 P._send, P._has_tty_ui, P._started = orig_send, orig_has_tty, orig_started

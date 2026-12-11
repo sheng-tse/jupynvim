@@ -4634,39 +4634,37 @@ do
   chk("the plugin's allowed_signers is put back", read_file(ALLOWED) == ALLOWED_TEXT)
 end
 
--- ── the README's mini.deps example pins the release this copy is ─────────
+-- ── docs/installation.md's mini.deps example pins the release this copy is ─
 do
-  local readme = table.concat(vim.fn.readfile(REPO .. "/README.md"), "\n")
-  local pin = readme:match('checkout%s*=%s*"(v[^"]+)"')
+  local page = table.concat(vim.fn.readfile(REPO .. "/docs/installation.md"), "\n")
+  local pin = page:match('checkout%s*=%s*"(v[^"]+)"')
   if VERSION:find("-", 1, true) then
-    -- a pre-release: the README keeps pointing at the last stable release
-    chk("README's mini.deps checkout is a stable release during a pre-release",
+    -- a pre-release: the page keeps pointing at the last stable release
+    chk("docs/installation.md's mini.deps checkout is a stable release during a pre-release",
         pin ~= nil and not pin:find("-", 1, true), tostring(pin))
   else
-    chk("README's mini.deps checkout is v" .. VERSION, pin == "v" .. VERSION, tostring(pin))
+    chk("docs/installation.md's mini.deps checkout is v" .. VERSION, pin == "v" .. VERSION, tostring(pin))
   end
 end
 
--- ── the README on signed releases and the signed remote deploy ───────────
--- What the README tells a user about the prebuilts, their signatures and
+-- ── the docs on signed releases and the signed remote deploy ─────────────
+-- What docs/installation.md, docs/downloads.md, docs/remote.md and
+-- docs/remote-details.md tell a user about the prebuilts, their signatures and
 -- the remote deploy, checked against the code where the code decides it:
 -- the platforms that get a jupynvim-core prebuilt, the repository the
 -- installer downloads from, the manual check (run here, as written, with
 -- the real ssh-keygen and this run's release key), the release cache's
 -- keep time, the characters core_path takes (asked of the deploy's own
--- check), and every notice the two sections quote (its text is in the code
+-- check), and every notice those pages quote (its text is in the code
 -- that shows it). Text is compared with its line breaks and indents taken
 -- as one space, the way Markdown renders them.
 do
-  local raw = table.concat(vim.fn.readfile(REPO .. "/README.md"), "\n")
+  local function page(rel) return table.concat(vim.fn.readfile(REPO .. "/" .. rel), "\n") end
+  local readme = page("README.md")
+  local req, sec = page("docs/installation.md"), page("docs/downloads.md")
+  local rem = page("docs/remote.md") .. "\n\n" .. page("docs/remote-details.md")
+  local raw = table.concat({ readme, req, sec, rem }, "\n\n")
   local function flat(s) return (tostring(s or ""):gsub("%s+", " ")) end
-  -- a "## <title>" section up to the next "## " heading, as written
-  local function section(title)
-    local s = raw:find("\n## " .. title .. "\n", 1, true)
-    if not s then return nil end
-    local e = raw:find("\n## ", s + 4, true)
-    return raw:sub(s + 1, e and e - 1 or #raw)
-  end
   local function has(text, phrase) return flat(text):find(phrase, 1, true) ~= nil end
   local function missing(text, phrases)
     local out = {}
@@ -4685,10 +4683,9 @@ do
     for span in (flat(text):gsub("```.-```", " ")):gmatch("`([^`]+)`") do out[#out + 1] = span end
     return out
   end
-  local req, sec = section("Requirements"), section("Security of the prebuilt binary")
-  local rem, hl = section("Remote workspace (SSH)"), section("Highlights")
-  chk("README has its Highlights, Requirements, Security of the prebuilt binary and Remote workspace (SSH) sections",
-      req and sec and rem and hl)
+  chk("README links docs/installation.md, docs/downloads.md and docs/remote.md, which links docs/remote-details.md",
+      readme:find("(docs/installation.md)", 1, true) ~= nil and readme:find("(docs/downloads.md)", 1, true) ~= nil
+        and readme:find("(docs/remote.md)", 1, true) ~= nil and rem:find("(remote-details.md)", 1, true) ~= nil)
 
   -- Requirements: the platforms with a core prebuilt are exactly those the
   -- installer has one for.
@@ -4700,25 +4697,25 @@ do
     local made = #as_uname(p[2], p[3], Install._detect_targets) > 0
     local said = list ~= nil and list:find(p[1], 1, true) ~= nil
     if made ~= said then
-      wrong[#wrong + 1] = p[1] .. (made and " has a prebuilt the README does not list" or " is listed but has no prebuilt")
+      wrong[#wrong + 1] = p[1] .. (made and " has a prebuilt the page does not list" or " is listed but has no prebuilt")
     end
   end
-  chk("README requirements name exactly the platforms with a jupynvim-core prebuilt (" .. tostring(list) .. ")",
+  chk("installation.md names exactly the platforms with a jupynvim-core prebuilt (" .. tostring(list) .. ")",
       list ~= nil and #wrong == 0, table.concat(wrong, "; "))
   local m = missing(req, { "OpenSSH 8.1 or newer", "`ssh-keygen`", "no prebuilt is used and cargo builds the backend instead" })
-  chk("README requirements: OpenSSH 8.1 or newer checks the signatures, else cargo builds", #m == 0,
+  chk("installation.md: OpenSSH 8.1 or newer checks the signatures, else cargo builds", #m == 0,
       "missing: " .. table.concat(m, " | "))
   local p = present(raw, { "Mac arm64 and Linux x86_64 download a prebuilt", "macOS x86_64 and Linux arm64",
                            "Linux arm64, where `jupynvim-core`" })
-  chk("README no longer says Linux arm64 has no jupynvim-core prebuilt", #p == 0, "still: " .. table.concat(p, " | "))
+  chk("docs no longer says Linux arm64 has no jupynvim-core prebuilt", #p == 0, "still: " .. table.concat(p, " | "))
   local mirror
   for para in (raw .. "\n\n"):gmatch("(.-)\n\n") do
     if para:find("`JUPYNVIM_RELEASE_BASE` points", 1, true) then mirror = flat(para) end
   end
-  chk("README: a JUPYNVIM_RELEASE_BASE mirror must carry each asset's .sig, and SHA256SUMS is not its check",
+  chk("docs: a JUPYNVIM_RELEASE_BASE mirror must carry each asset's .sig, and SHA256SUMS is not its check",
       mirror ~= nil and mirror:find("`<asset>.sig`", 1, true) ~= nil and mirror:find("SHA256SUMS", 1, true) == nil,
       tostring(mirror))
-  chk("README: dev_core's cross build needs cargo-zigbuild 0.23 or newer", has(rem, "it needs zig and cargo-zigbuild 0.23 or newer"), flat(rem):match("it needs zig[^)]*") or "no such phrase")
+  chk("docs: dev_core's cross build needs cargo-zigbuild 0.23 or newer", has(rem, "it needs zig and cargo-zigbuild 0.23 or newer"), flat(rem):match("it needs zig[^)]*") or "no such phrase")
 
   -- Security of the prebuilt binary
   m = missing(sec, { "Ed25519", "protected GitHub environment", "`<asset>.sig`", "`ssh-keygen -Y verify`",
@@ -4727,7 +4724,7 @@ do
                      "`SHA256SUMS`", "`SHA256SUMS.sig`", "The installer does not use them",
                      "gh attestation verify <file> --repo sheng-tse/jupynvim", "`valid-before`",
                      "plain line with no option" })
-  chk("README security: signatures from a protected environment, ssh-keygen -Y verify against keys/allowed_signers, "
+  chk("downloads.md: signatures from a protected environment, ssh-keygen -Y verify against keys/allowed_signers, "
       .. "refusal then cargo or a message, SHA256SUMS for people, attestation, rotation", #m == 0,
       "missing: " .. table.concat(m, " | "))
   -- a library this machine cannot check: said once, with the two ways on
@@ -4741,30 +4738,30 @@ do
     "`:JupynvimInstall` asks again whatever is kept.",
   }
   m = missing(sec, unchecked)
-  chk("README security: a library that cannot be checked here is said once, with its line, and the way on is named:"
+  chk("downloads.md: a library that cannot be checked here is said once, with its line, and the way on is named:"
       .. " cargo build --release in core/, or native = false", #m == 0, "missing: " .. table.concat(m, " | "))
   p = present(raw, { "on the roadmap", "warns and proceeds", "listed in `SHA256SUMS`",
                      "against the release's published `SHA256SUMS`", "`sha256sum` on the machine",
                      "`SHA256SUMS` check applies" })
-  chk("README no longer describes the SHA256SUMS check", #p == 0, "still: " .. table.concat(p, " | "))
+  chk("docs no longer describes the SHA256SUMS check", #p == 0, "still: " .. table.concat(p, " | "))
   local wf = read_file(REPO .. "/.github/workflows/release.yml") or ""
   local saved_base = vim.env.JUPYNVIM_RELEASE_BASE
   vim.env.JUPYNVIM_RELEASE_BASE = nil
   local default_base = Install._release_base()
   vim.env.JUPYNVIM_RELEASE_BASE = saved_base
-  chk("README's attestation repo is the one the installer downloads from and the workflow attests",
+  chk("docs' attestation repo is the one the installer downloads from and the workflow attests",
       default_base == "https://github.com/sheng-tse/jupynvim/releases/download"
         and wf:find("actions/attest-build-provenance", 1, true) ~= nil
         and wf:find("gh attestation verify <asset> --repo sheng-tse/jupynvim", 1, true) ~= nil,
       tostring(default_base))
 
-  -- The manual check, run as the README writes it in a directory laid out
+  -- The manual check, run as docs/downloads.md writes it in a directory laid out
   -- like the plugin's, for an asset this run signed: good as it is, refused
   -- once the asset changes or for another release's tag.
   local WANT = "ssh-keygen -Y verify -f keys/allowed_signers -I jupynvim-release -n jupynvim-release-v<version>"
     .. " -s <asset>.sig < <asset>"
   local manual = (sec or ""):match("\n(ssh%-keygen %-Y verify [^\n]*)\n")
-  chk("README gives the manual check as one command line: " .. WANT, manual == WANT, tostring(manual))
+  chk("docs give the manual check as one command line: " .. WANT, manual == WANT, tostring(manual))
   if manual then
     local vdir = tmp .. "/readme-verify"
     write_file(vdir .. "/keys/allowed_signers", ALLOWED_TEXT)
@@ -4779,14 +4776,14 @@ do
     end
     local good = ('Good "jupynvim-release-v%s" signature for jupynvim-release with ED25519 key'):format(VERSION)
     local r = run_manual(VERSION)
-    chk("README's manual check verifies a good asset and prints the line the README shows",
+    chk("docs' manual check verifies a good asset and prints the line the page shows",
         r.code == 0 and starts(r.stdout, good)
           and has(sec, 'Good "jupynvim-release-v<version>" signature for jupynvim-release with ED25519 key'),
         ("exit %s: %s %s"):format(tostring(r.code), tostring(r.stdout), tostring(r.stderr)))
     local rt = run_manual("0.0.1")
     write_file(apath, "#!/bin/sh\necho jupynvim-core " .. VERSION .. " \n")
     local rc = run_manual(VERSION)
-    chk("README's manual check refuses a changed asset and another release's tag",
+    chk("docs' manual check refuses a changed asset and another release's tag",
         rc.code ~= 0 and rt.code ~= 0, ("changed: exit %s, other tag: exit %s"):format(tostring(rc.code), tostring(rt.code)))
   end
 
@@ -4801,15 +4798,15 @@ do
                      '`stdpath("cache")/jupynvim/release/<tag>/`', "non-ASCII", "quote", "backslash", "backtick",
                      "tab", "newline", "-- TERMINAL --",
                      "dev_core = true, -- upload your own build, not the signed release" })
-  chk("README remote: the signed release checked here and on the remote, dev_core and local_core, core_path one path, "
+  chk("remote pages: the signed release checked here and on the remote, dev_core and local_core, core_path one path, "
       .. "the retry by :JupynvimConnect, the cache, the auth split", #m == 0, "missing: " .. table.concat(m, " | "))
   p = present(raw, { "is cross-built (`:JupynvimCrossBuild`) and uploaded to `core_path` automatically",
                      "The Linux backend is cross-built and uploaded on connect" })
-  chk("README no longer says the remote gets a cross build by default", #p == 0, "still: " .. table.concat(p, " | "))
-  chk("the release cache keeps another tag's folder for a day, as the README says",
+  chk("docs no longer says the remote gets a cross build by default", #p == 0, "still: " .. table.concat(p, " | "))
+  chk("the release cache keeps another tag's folder for a day, as the page says",
       Install.RELEASE_KEEP_S == 86400, tostring(Install.RELEASE_KEEP_S))
 
-  -- core_path: the characters the README lists are the ones the deploy's
+  -- core_path: the characters the page lists are the ones the deploy's
   -- check (_core_path_arg) takes. Its two lists are the backticked runs of single
   -- punctuation characters: the one with + is taken, the one with & refused.
   -- (connect.lua puts its functions on the jupynvim module.)
@@ -4858,7 +4855,7 @@ do
   for _, s in ipairs({ "~/données/jupynvim-core", "~/作業/jupynvim-core" }) do
     if arg_of(s) == nil then bad[#bad + 1] = s .. " is refused" end
   end
-  chk(("README's core_path characters are the deploy's (taken: %s; refused: %s)"):format(tostring(taken_list),
+  chk(("docs' core_path characters are the deploy's (taken: %s; refused: %s)"):format(tostring(taken_list),
       tostring(refused_list)), taken_list ~= nil and refused_list ~= nil and #bad == 0, table.concat(bad, "; "))
   local _, char_why = arg_of("~/a;b/jupynvim-core")
   local dollar_ok, dollar_bad = {}, {}
@@ -4871,25 +4868,25 @@ do
     dollar_why = dollar_why or why
     if not has(rem, "`" .. s .. "`") or w ~= nil or why ~= dollar_why then dollar_bad[#dollar_bad + 1] = s end
   end
-  chk("README's core_path $ forms are the deploy's: taken as it says, refused as it says, with its two notices",
+  chk("docs' core_path $ forms are the deploy's: taken as it says, refused as it says, with its two notices",
       #dollar_ok == 0 and #dollar_bad == 0 and char_why ~= nil and dollar_why ~= nil
         and has(rem, "`jupynvim: <alias>: " .. tostring(char_why) .. "`")
         and has(rem, "`jupynvim: <alias>: " .. tostring(dollar_why) .. "`"),
       ("not as said: %s | %s; notices %s, %s"):format(table.concat(dollar_ok, " "), table.concat(dollar_bad, " "),
         tostring(char_why), tostring(dollar_why)))
-  chk("README says the remote's sh expands core_path once, and the deploy and the backend's start use that path",
+  chk("docs say the remote's sh expands core_path once, and the deploy and the backend's start use that path",
       has(rem, "`/bin/sh` expands it once") and has(rem, "The path it finds is what the deploy writes and the backend's start runs"))
   -- only what the remote's environment has: a shell variable that is not
   -- exported is empty for its /bin/sh
-  chk("README says core_path expands environment variables, and that one not exported is empty there",
+  chk("docs say core_path expands environment variables, and that one not exported is empty there",
       has(rem, "environment variables such as `$HOME`, `$WORK` or `${SCRATCH}`")
         and has(rem, "a shell variable set without `export` is empty there"))
-  chk("README gives the forms of a ~ an expansion leaves: ${SCRATCH:-~}, ${SCRATCH:-~/s} and a ~user",
+  chk("docs give the forms of a ~ an expansion leaves: ${SCRATCH:-~}, ${SCRATCH:-~/s} and a ~user",
       has(rem, "A `~` that an expansion leaves at the start is expanded as a login shell would")
         and has(rem, "`${SCRATCH:-~}/bin` with no `SCRATCH` is `$HOME/bin`") and has(rem, "`${SCRATCH:-~/s}` is `$HOME/s`")
         and has(rem, "a `~user` from an expansion is that user's home when the remote has such a user"))
   local _, home_why = arg_of("~bob")
-  chk("README's ~user with no / is the deploy's: refused, with its notice",
+  chk("docs' ~user with no / is the deploy's: refused, with its notice",
       home_why ~= nil and home_why ~= char_why and has(rem, "a `~user` with no `/`")
         and has(rem, "`jupynvim: <alias>: " .. tostring(home_why) .. "`"), tostring(home_why))
 
@@ -5045,30 +5042,30 @@ do
   local nbad = {}
   for _, n in ipairs(NOTICES) do
     if not has((sec or "") .. "\n" .. (rem or ""), "`" .. n[1] .. "`") then
-      nbad[#nbad + 1] = "not in the README: " .. n[1]
+      nbad[#nbad + 1] = "not in the docs: " .. n[1]
     end
     for _, s in ipairs(n[3]) do
       if not n[2]:find(s, 1, true) then nbad[#nbad + 1] = "not in the code: " .. s end
     end
   end
-  chk(("README quotes %d notices, each as the code writes it"):format(#NOTICES), #nbad == 0, table.concat(nbad, "\n    "))
-  chk("every notice the README's security and remote sections quote is one of those", #quoted == 0,
+  chk(("docs quote %d notices, each as the code writes it"):format(#NOTICES), #nbad == 0, table.concat(nbad, "\n    "))
+  chk("every notice downloads.md and the remote pages quote is one of those", #quoted == 0,
       table.concat(quoted, "\n    "))
-  chk("README: with auto_install = false a connect neither downloads nor uploads the release, and says nothing of it",
+  chk("docs: with auto_install = false a connect neither downloads nor uploads the release, and says nothing of it",
       has(rem, "With `auto_install = false` a connect neither downloads nor uploads the release")
         and has(rem, "and says nothing of it (the log has a line)"))
-  chk("README: a backend kept where this user cannot write is said once; once it can be written, the next"
+  chk("docs: a backend kept where this user cannot write is said once; once it can be written, the next"
       .. " :JupynvimConnect tries the upload again at once, with the explorer open or not",
       has(rem, "That is said once in a Neovim for each alias, host and `core_path`")
         and has(rem, "Each connect looks again: once the directory can be written, the next `:JupynvimConnect` tries"
           .. " the upload again at once, with the explorer open or not.")
         and not has(raw, "the first use of the backend after it"))
-  chk("README: after it is said, a later connect logs it, with only the check for a directory that cannot be written"
+  chk("docs: after it is said, a later connect logs it, with only the check for a directory that cannot be written"
       .. " and the upload's try for one that is full",
       has(rem, "That is said once in a Neovim for each alias, host and `core_path`, and a later connect puts the line in"
           .. " the log: for a directory that cannot be written it spends only the check, and for one that is full (a"
           .. " home over its quota, a full disk) it tries the upload again."))
-  chk("README: with auto_install = false and nothing at core_path, a narrow message line keeps the reason, and the"
+  chk("docs: with auto_install = false and nothing at core_path, a narrow message line keeps the reason, and the"
       .. " exit of a backend behind a setup_cmd or slurm names it",
       has(rem, "the backend's start says `jupynvim: <alias>: auto_install is off; no backend started`, which on a narrow"
           .. " message line keeps the reason first, for example `jupynvim: <alias>: auto_install is off` or, narrower"
@@ -5077,7 +5074,7 @@ do
           .. " while no backend has answered from that `core_path` since Neovim started or the last"
           .. " `:JupynvimDisconnect`:"
           .. " `jupynvim-core (<alias>) exited (code=N); auto_install is off`."))
-  chk("README: with auto_install = false, once a backend there has answered, a wrapper's exit is said alone, and a"
+  chk("docs: with auto_install = false, once a backend there has answered, a wrapper's exit is said alone, and a"
       .. " start that exits before it answers names :JupynvimUseJob first for an alias in a Slurm job",
       has(rem, "Once one has, such an exit of a backend that was running (a job that has ended) is said alone, as"
           .. " `jupynvim-core (<alias>) exited (code=N)`, and a start that exits before it answers is said alone as a"
@@ -5088,13 +5085,13 @@ do
           .. " with no `srun`, say), that line names a new job first: `jupynvim: the <alias> backend could not be started"
           .. " (code=N). :JupynvimUseJob <alias> <new jobid> if its job ended, :JupynvimConnect <alias> if the connection"
           .. " is gone`, or a shorter form down to `jupynvim: <alias> did not start; :JupynvimUseJob <alias> <new jobid>`."))
-  chk("README: behind a setup_cmd or slurm the exit is said, and with auto_install = false, which says nothing before,"
+  chk("docs: behind a setup_cmd or slurm the exit is said, and with auto_install = false, which says nothing before,"
       .. " the exit's line names it",
       has(rem, "with one, the exit is said and `:messages` keeps the notice; `auto_install = false` says no notice before"
           .. " it, so there the exit's line names it."))
   -- Each of these sentences is quoted whole: what a remote with no backend
   -- says, and when a failed download is tried again.
-  chk("README: the auto_install paragraph, whole",
+  chk("docs: the auto_install paragraph, whole",
       has(rem, "With `auto_install = false` a connect neither downloads nor uploads the release, not even one cached"
           .. " here, and says nothing of it (the log has a line). A backend already at `core_path` goes on running; with"
           .. " none there, the backend's start says `jupynvim: <alias>: auto_install is off; no backend started`, which"
@@ -5112,19 +5109,19 @@ do
           .. " (code=N). :JupynvimUseJob <alias> <new jobid> if its job ended, :JupynvimConnect <alias> if the connection"
           .. " is gone`, or a shorter form down to `jupynvim: <alias> did not start; :JupynvimUseJob <alias> <new jobid>`."
           .. " `dev_core` and `local_core` are a build you asked for, so they still go up."))
-  chk("README: with auto_install = false, the exit of a backend behind a setup_cmd or slurm names the reason while"
+  chk("docs: with auto_install = false, the exit of a backend behind a setup_cmd or slurm names the reason while"
       .. " none has answered from that core_path: the sentence, whole",
       has(rem, "With a `setup_cmd` or `slurm`, which can be what exits, the backend's exit is said with the reason"
           .. " while no backend has answered from that `core_path` since Neovim started or the last"
           .. " `:JupynvimDisconnect`: `jupynvim-core (<alias>) exited (code=N); auto_install is off`."))
-  chk("README: with no ssh master no deploy runs, so a remote with no backend says only that its backend could not be"
+  chk("docs: with no ssh master no deploy runs, so a remote with no backend says only that its backend could not be"
       .. " started, auto_install on or off: the sentence, whole",
       has(rem, "With no ssh master (a key login before any `:JupynvimConnect <alias>`, or after the master has gone) no"
           .. " deploy runs: a remote with no backend says only that its backend could not be started"
           .. " (`jupynvim: the <alias> backend could not be started (code=N). :JupynvimConnect <alias> if the connection is"
           .. " gone`), with `auto_install` on or off, and nothing is downloaded, uploaded or tried again until"
           .. " `:JupynvimConnect <alias>`."))
-  chk("README: a failed release download is not tried again for 60 s by a connect not asked for, and is tried again"
+  chk("docs: a failed release download is not tried again for 60 s by a connect not asked for, and is tried again"
       .. " 60 s after it over a live ssh master: the sentences, whole",
       has(rem, "A release download that fails,"
           .. " `jupynvim: <alias>: backend download failed; set dev_core or local_core`, is not tried again for 60 s by"
@@ -5134,12 +5131,12 @@ do
           .. " `jupynvim: <alias>: backend download failed; :JupynvimConnect retries` at once. Such a connect 60 s after"
           .. " the failure, over a live ssh master, tries the download again. While a backend is running for the alias,"
           .. " those actions use it and try nothing."))
-  chk("README: :JupynvimConnect restarts the backend for the alias and tries the download at once, and the kernels"
+  chk("docs: :JupynvimConnect restarts the backend for the alias and tries the download at once, and the kernels"
       .. " that backend runs end, also after a login again: the sentence, whole",
       has(rem, "`:JupynvimConnect` restarts the backend for the alias and tries the download at once, with no restart of"
           .. " Neovim; the kernels that backend runs end, also when the command has to log in again while that backend"
           .. " still runs on a connection of its own."))
-  chk("README: a Ctrl-C during the deploy is not remembered, and while a failed download is held back its line"
+  chk("docs: a Ctrl-C during the deploy is not remembered, and while a failed download is held back its line"
       .. " names :JupynvimConnect as what retries: the sentences, whole",
       has(rem, "A Ctrl-C during the deploy is not remembered:"
           .. " `jupynvim: <alias>: remote check interrupted; the next connect retries`,"
@@ -5149,10 +5146,9 @@ do
           .. " back for its 60 s, such a line ends `; :JupynvimConnect retries` instead: a connect you did not ask"
           .. " for would skip the download until then."))
 
-  -- Highlights and the setup examples
-  m = missing(hl, { "signed", "`ssh-keygen`" })
-  chk("README highlights say the release binaries are signed and checked with ssh-keygen", #m == 0,
-      "missing: " .. table.concat(m, " | "))
+  -- The requirements and the setup examples
+  m = missing(readme, { "`curl` and `ssh-keygen`" })
+  chk("README requirements name the two tools the installer needs", #m == 0, "missing: " .. table.concat(m, " | "))
   local init = read_file(REPO .. "/lua/jupynvim/init.lua") or ""
   chk("init.lua's remote example shows dev_core",
       init:find("--       -- dev_core = true,  -- upload your own build, not the signed release\n", 1, true) ~= nil)

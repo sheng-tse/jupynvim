@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or discussion
+    url: https://github.com/sheng-tse/jupynvim/discussions
+    about: Ask how something works, or talk an idea through before it becomes an issue.
+  - name: Security problem
+    url: https://github.com/sheng-tse/jupynvim/blob/main/SECURITY.md
+    about: Report it privately by email, never in a public issue.

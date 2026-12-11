@@ -1,0 +1,84 @@
+name: Bug report
+description: Something in jupynvim doesn't work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The [troubleshooting guide](https://github.com/sheng-tse/jupynvim/blob/main/docs/troubleshooting.md) may already have the answer. For a security problem, please don't open an issue and see [SECURITY.md](https://github.com/sheng-tse/jupynvim/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did and what jupynvim did. Paste messages as text. A screenshot helps when something looks wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest steps that show it. A small notebook helps a lot.
+      placeholder: |
+        1. Open a new notebook with :JupynvimOpen test.ipynb
+        2. Type print(1) in the first cell
+        3. Press Shift+Enter
+        4. ...
+    validations:
+      required: true
+  - type: textarea
+    id: health
+    attributes:
+      label: ":checkhealth jupynvim"
+      description: Paste all of its output. It starts with the version of jupynvim. Remove anything you'd rather not share, such as a folder path.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: neovim
+    attributes:
+      label: Neovim version
+      description: The first line of `nvim --version`.
+      placeholder: NVIM v0.12.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: terminal
+    attributes:
+      label: Terminal
+      options:
+        - Ghostty
+        - kitty
+        - WezTerm
+        - iTerm2
+        - Another one (say which below)
+    validations:
+      required: true
+  - type: checkboxes
+    id: where
+    attributes:
+      label: Where it happens
+      options:
+        - label: Inside tmux
+        - label: Over SSH, with Neovim running on the server
+        - label: In a notebook opened with :JupynvimOpenRemote
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Your plugin manager and your setup() options, or the end of the [log files](https://github.com/sheng-tse/jupynvim/blob/main/docs/logs-and-files.md). Leave out passwords, keys and private code.

@@ -15,7 +15,7 @@
 -- the fake one and sends println(1 + 1) to it; the start may take 180 s.
 --
 -- R1 the block of the doc: at most 30 lines, one marker above it, only the
---    public API; the README section and the links; no em or en dash in the docs
+--    public API; the README's links; no em or en dash in the docs
 -- R2 running the block adds exactly its three keymaps
 -- R3 send-line, send-selection (V, v and blockwise) and send-cell (in a first,
 --    a middle and a last cell, on a marker, in a file with none) on a real
@@ -389,16 +389,15 @@ section("R1 the doc, the block and the README", function()
       and vim.uv.fs_stat(REPO .. "/docs/api.md") ~= nil and vim.uv.fs_stat(REPO .. "/docs/PROTOCOL.md") ~= nil)
 
   local readme = read(REPO .. "/README.md") or ""
-  local at = readme:find("\n## Scripts and the kernel API\n", 1, true)
-  local cfg = readme:find("\n## Configuration\n", 1, true)
-  chk("R1 README has '## Scripts and the kernel API' right before '## Configuration'",
-    at ~= nil and cfg ~= nil and at < cfg and not readme:sub(at + 4, cfg):find("\n## ", 1, true), vim.inspect({ at, cfg }))
-  local section_text = (at and cfg) and readme:sub(at, cfg) or ""
-  chk("R1 the README section links docs/api.md, docs/scripts.md and docs/PROTOCOL.md",
-    section_text:find("(docs/api.md)", 1, true) ~= nil and section_text:find("(docs/scripts.md)", 1, true) ~= nil
-      and section_text:find("(docs/PROTOCOL.md)", 1, true) ~= nil)
-  chk("R1 the README section says notebook-first and no REPL or output in scripts",
-    section_text:lower():find("notebook", 1, true) ~= nil and section_text:find("REPL", 1, true) ~= nil)
+  local at = readme:find("\n## Guides\n", 1, true)
+  local stop = at and readme:find("\n## ", at + 4, true)
+  local guides = at and readme:sub(at, stop or #readme) or ""
+  chk("R1 the README's Guides section links docs/api.md, docs/scripts.md and docs/PROTOCOL.md",
+    guides:find("(docs/api.md)", 1, true) ~= nil and guides:find("(docs/scripts.md)", 1, true) ~= nil
+      and guides:find("(docs/PROTOCOL.md)", 1, true) ~= nil, vim.inspect({ at, stop }))
+  chk("R1 docs/scripts.md says notebook editor first and no REPL or output in scripts",
+    DOC:find("notebook editor", 1, true) ~= nil and DOC:find("no REPL", 1, true) ~= nil
+      and DOC:find("no output under its lines", 1, true) ~= nil)
 end)
 
 -- ── R2 ──────────────────────────────────────────────────────────────────

@@ -956,9 +956,9 @@ do
     end
   end
   chk("F10 neither u nor <C-r> is in the keymaps table", K.defaults ~= nil and not in_table, vim.inspect(K.defaults and vim.tbl_keys(K.defaults)))
-  local f = io.open("README.md", "r"); local readme = f:read("*a"); f:close()
-  chk("F10 the README names <C-r> next to u", readme:find("and `<C-r>`\nredoes it", 1, true) ~= nil
-      or readme:find("`<C-r>` redoes it", 1, true) ~= nil)
+  local function text(p) local f = io.open(p, "r"); local t = f and f:read("*a") or ""; if f then f:close() end; return t end
+  chk("F10 the README's command mode table names <C-r> next to u", text("README.md"):find("\n| `u` `<C-r>` | Undo or redo ", 1, true) ~= nil)
+  chk("F10 the notebook guide names <C-r> next to u", text("docs/notebooks.md"):find("and `<C-r>` redoes it", 1, true) ~= nil)
   close(b, path)
 end
 

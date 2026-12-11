@@ -4,30 +4,36 @@
     python3 -I tests/audit/image_docs_audit.py [REPO]
     python3 -I tests/audit/image_docs_audit.py --self-test
 
-Every sentence the README states about images is true of the code. The audit
-ties each claim to the code it is about, so a change on either side fails it:
+Every sentence the docs state about images is true of the code. The docs are
+the README, CONTRIBUTING.md, SECURITY.md and the pages of docs/ (doc_files),
+read as one text: the README is the short version, and the detail is in the
+pages. The audit ties each claim to the code it is about, so a change on either
+side fails it:
 
   D1 names    nothing names ImageMagick or chafa but the alias: the lines of
               ALIAS_LINES (the old name of the text renderer, accepted and
-              mapped), one README line that says so, and the tests that prove
-              no such process starts (PROOF_FILES). The README names neither
+              mapped), one line of the docs that says so, and the tests that
+              prove no such process starts (PROOF_FILES). The docs name neither
               ImageMagick nor `magick` anywhere
-  D2 options  each image option of the README's configuration block (image_renderer,
-              image_rows, image_cols, image_scale, image_memory_mb, fetch_fonts)
-              shows the default lua/jupynvim/init.lua gives it, and the
-              README's :JupynvimImageMode row lists the modes the command takes
-  D3 commands every :Jupynvim command the README names is one the plugin creates
-  D4 claims   each CLAIMS row: a phrase the README must hold, and the code
+  D2 options  each image option (image_renderer, image_rows, image_cols,
+              image_scale, image_memory_mb, fetch_fonts) is in the block of every
+              option (the lua block of docs/configuration.md, or of the README,
+              that sets image_renderer) with the default lua/jupynvim/init.lua
+              gives it; the README's short block gives those it shows the same
+              default; and the :JupynvimImageMode row lists the modes the
+              command takes
+  D3 commands every :Jupynvim command the docs name is one the plugin creates
+  D4 claims   each CLAIMS row: a phrase the docs must hold, and the code
               line that makes it true (a number, a name, a file); and the
               size range of a fetched font, computed from the smallest and
               the largest pack of image_fonts.lua as its fetch notice writes
               a size
-  D5 stale    the sentences the old pipeline made true are gone from the README
-  D6 text     no em or en dash in the README
+  D5 stale    the sentences the old pipeline made true are gone from the docs
+  D6 text     no em or en dash in the docs
   D7 rpc      the backend's kitty_* methods and the Lua frontend's calls of them
               are the same set: a backend method nobody calls is dead code, a
               call nobody answers is a fault
-  D8 quotes   a string the README quotes exactly is the one the code makes,
+  D8 quotes   a string the docs quote exactly is the one the code makes,
               computed from the code: the line shown in place of an image
               without libjupynvim (for the type each quote names), the names
               of the shared-memory objects and files (and that their numbers
@@ -77,7 +83,7 @@ NAME_RE = re.compile(r"(?i)magick|chafa")
 
 IMAGE_OPTIONS = ["image_renderer", "image_rows", "image_cols", "image_scale", "image_memory_mb", "fetch_fonts"]
 
-# D4: (id, README regex, [(file, code regex)]). Every pair must match somewhere in its file.
+# D4: (id, docs regex, [(file, code regex)]). Every pair must match somewhere in its file.
 CLAIMS = [
     ("types", r"PNG, JPEG, GIF, WebP, BMP and SVG", [
         ("lua/jupynvim/notebook/image.lua", r'\["image/png"\] = 1, \["image/jpeg"\] = 2, \["image/gif"\] = 3, \["image/webp"\] = 4, \["image/bmp"\] = 5'),
@@ -168,6 +174,25 @@ def read(root, rel):
         return None
 
 
+def doc_files(root):
+    """The pages a user reads: the README, the two guides beside it, and docs/."""
+    docs = os.path.join(root, "docs")
+    pages = sorted(n for n in os.listdir(docs) if n.endswith(".md")) if os.path.isdir(docs) else []
+    return [r for r in ["README.md", "CONTRIBUTING.md", "SECURITY.md"] + ["docs/" + n for n in pages]
+            if os.path.isfile(os.path.join(root, r))]
+
+
+def docs_text(root):
+    return "\n\n".join(read(root, rel) or "" for rel in doc_files(root))
+
+
+def doc_lines(root):
+    """(file, line number, line) of every line of the docs."""
+    for rel in doc_files(root):
+        for n, line in enumerate((read(root, rel) or "").splitlines(), 1):
+            yield rel, n, line
+
+
 def ignored_dirs(root):
     """The plain folder names the root .gitignore lists (`name/` or `/name/`): untracked notes and build output."""
     names = set()
@@ -192,6 +217,7 @@ def text_files(root):
 
 def rule_names(root):
     bad = []
+    docs = doc_files(root)
     for rel in text_files(root):
         if rel in PROOF_FILES:
             continue
@@ -201,17 +227,18 @@ def rule_names(root):
         allowed = [re.compile(r) for r in ALIAS_LINES.get(rel, [])]
         for n, line in enumerate(txt.splitlines(), 1):
             if NAME_RE.search(line) and not any(a.search(line) for a in allowed):
-                if rel == "README.md":
-                    continue  # the README has its own rule below
+                if rel in docs:
+                    continue  # the docs have their own rule below
                 bad.append(f"D1 {rel}:{n}: names a tool the pipeline no longer uses: {line.strip()[:100]}")
-    readme = read(root, "README.md") or ""
-    hits = [n for n, line in enumerate(readme.splitlines(), 1) if NAME_RE.search(line)]
-    if re.search(r"(?i)imagemagick|\bmagick\b", readme):
-        bad.append("D1 README.md: names ImageMagick or magick")
+    hits = [(rel, n, line) for rel, n, line in doc_lines(root) if NAME_RE.search(line)]
+    for rel, n, line in hits:
+        if re.search(r"(?i)imagemagick|\bmagick\b", line):
+            bad.append(f"D1 {rel}:{n}: names ImageMagick or magick")
     if len(hits) != 1:
-        bad.append(f"D1 README.md: chafa is named on {len(hits)} lines, once (as the old name of text) is the rule")
-    elif not re.search(r"old name", readme.splitlines()[hits[0] - 1]):
-        bad.append(f"D1 README.md:{hits[0]}: the one mention of chafa must say it is the old name of the text renderer")
+        where = ", ".join(f"{rel}:{n}" for rel, n, _ in hits) or "none"
+        bad.append(f"D1 docs: chafa is named on {len(hits)} lines ({where}), once (as the old name of text) is the rule")
+    elif not re.search(r"old name", hits[0][2]):
+        bad.append(f"D1 {hits[0][0]}:{hits[0][1]}: the one mention of chafa must say it is the old name of the text renderer")
     for rel, pats in ALIAS_LINES.items():
         txt = read(root, rel)
         if txt is None:
@@ -228,34 +255,41 @@ def lua_default(init, name):
     return m.group(1).strip() if m else None
 
 
+def option_line(block, opt):
+    m = re.search(r"^\s*%s\s*=\s*([^,\n]+?),\s*(?:--.*)?$" % re.escape(opt), block, re.M)
+    return m.group(1).strip() if m else None
+
+
 def rule_options(root):
     bad = []
     init = read(root, "lua/jupynvim/init.lua") or ""
-    readme = read(root, "README.md") or ""
     cmds = read(root, "lua/jupynvim/backend/commands.lua") or ""
-    block = re.search(r"## Configuration\n+```lua\n(.*?)\n```", readme, re.S)
-    block = block.group(1) if block else ""
+    # the lua blocks that show defaults: the block of every option, and the README's short one
+    blocks = [(rel, b) for rel in ("docs/configuration.md", "README.md")
+              for b in re.findall(r"^```lua\n(.*?)\n```", read(root, rel) or "", re.M | re.S)]
+    full_rel, full = next(((rel, b) for rel, b in blocks if option_line(b, "image_renderer")), ("docs/configuration.md", ""))
     for opt in IMAGE_OPTIONS:
         want = lua_default(init, opt)
         if want is None:
             bad.append(f"D2 lua/jupynvim/init.lua: no default for {opt}")
             continue
-        m = re.search(r"^\s*%s\s*=\s*([^,\n]+?),\s*(?:--.*)?$" % re.escape(opt), block, re.M)
-        if not m:
-            bad.append(f"D2 README.md: the configuration block has no `{opt} = ...,` line")
-        elif m.group(1).strip() != want:
-            bad.append(f"D2 README.md: `{opt} = {m.group(1).strip()}` but init.lua defaults it to {want}")
+        if option_line(full, opt) is None:
+            bad.append(f"D2 {full_rel}: the block of every option has no `{opt} = ...,` line")
+        for rel, b in blocks:
+            shown = option_line(b, opt)
+            if shown is not None and shown != want:
+                bad.append(f"D2 {rel}: `{opt} = {shown}` but init.lua defaults it to {want}")
     modes = re.search(r"complete = function\(\) return \{ ([^}]*) \} end", cmds)
     accepted = sorted(re.findall(r'"(\w+)"', modes.group(1))) if modes else []
-    row = re.search(r"`:JupynvimImageMode \{([^}]*)\}`", readme)
+    row = re.search(r"`:JupynvimImageMode \{([^}]*)\}`", docs_text(root))
     shown = sorted(x for x in re.split(r"\\?\|", row.group(1))) if row else []
     if not accepted:
         bad.append("D2 lua/jupynvim/backend/commands.lua: the modes :JupynvimImageMode completes are not found")
     elif shown != accepted:
-        bad.append(f"D2 README.md: :JupynvimImageMode lists {shown}, the command takes {accepted}")
+        bad.append(f"D2 docs: :JupynvimImageMode lists {shown}, the command takes {accepted}")
     for mode in accepted:
-        if not re.search(r'^\s*image_renderer.*$|"%s"' % re.escape(mode), block, re.M):
-            bad.append(f"D2 README.md: the configuration block does not describe the renderer {mode}")
+        if not re.search(r'^\s*image_renderer.*$|"%s"' % re.escape(mode), full, re.M):
+            bad.append(f"D2 {full_rel}: the block of every option does not describe the renderer {mode}")
     return bad
 
 
@@ -265,32 +299,32 @@ def rule_commands(root):
     for rel in text_files(root):
         if rel.startswith("lua/"):
             made.update(re.findall(r'nvim_create_user_command\(\s*"(\w+)"', read(root, rel) or ""))
-    for name in sorted(set(re.findall(r"`:(Jupynvim\w+)", read(root, "README.md") or ""))):
+    for name in sorted(set(re.findall(r"`:(Jupynvim\w+)", docs_text(root)))):
         if name not in made:
-            bad.append(f"D3 README.md: :{name} is named but no lua file creates it")
+            bad.append(f"D3 docs: :{name} is named but no lua file creates it")
     for name in ("JupynvimImageMode", "JupynvimRenderStats", "JupynvimPauseAnimations"):
         if name not in made:
             bad.append(f"D3 lua: :{name} is not created")
-        if f":{name}" not in (read(root, "README.md") or ""):
-            bad.append(f"D3 README.md: :{name} is not documented")
+        if f":{name}" not in docs_text(root):
+            bad.append(f"D3 docs: :{name} is not documented")
     return bad
 
 
 def rule_claims(root):
     bad = []
-    readme = re.sub(r"\s+", " ", read(root, "README.md") or "")  # a phrase may run over a line break
+    readme = re.sub(r"\s+", " ", docs_text(root))  # a phrase may run over a line break
     for cid, doc_re, pairs in CLAIMS:
         if not re.search(doc_re, readme):
-            bad.append(f"D4 README.md: the claim '{cid}' (/{doc_re}/) is not stated")
+            bad.append(f"D4 docs: the claim '{cid}' (/{doc_re}/) is not stated")
             continue
         for rel, code_re in pairs:
             if code_re is None:
                 if not os.path.exists(os.path.join(root, rel)):
-                    bad.append(f"D4 {rel}: the README's '{cid}' names a file that is not there")
+                    bad.append(f"D4 {rel}: the docs' '{cid}' names a file that is not there")
                 continue
             txt = read(root, rel)
             if txt is None or not re.search(code_re, txt):
-                bad.append(f"D4 {rel}: the README says '{cid}' but the code has no /{code_re}/")
+                bad.append(f"D4 {rel}: the docs say '{cid}' but the code has no /{code_re}/")
     bad.extend(font_size_claim(root))
     return bad
 
@@ -308,39 +342,37 @@ def font_size_text(n):
 
 
 def font_size_claim(root):
-    """The README's size range of a fetched font runs from the smallest pack to the largest, each written
+    """The docs' size range of a fetched font runs from the smallest pack to the largest, each written
     as the fetch notice writes it, so a user who reads the notice finds its figure inside the range."""
     txt = read(root, FONTS_LUA)
     if txt is None:
-        return [f"D4 {FONTS_LUA}: the README states a font fetch size but the file is not there"]
+        return [f"D4 {FONTS_LUA}: the docs state a font fetch size but the file is not there"]
     bad = [f"D4 {FONTS_LUA}: the fetch notice no longer writes a size as /{h}/" for h in FONT_HUMAN
            if not re.search(h, txt)]
     sizes = [int(s) for s in re.findall(r"\bsize = (\d+)", txt)]
     if not sizes:
         return bad + [f"D4 {FONTS_LUA}: no font pack gives its size"]
     want = f"{font_size_text(min(sizes))} to {font_size_text(max(sizes))}"
-    if want not in re.sub(r"\s+", " ", read(root, "README.md") or ""):
-        bad.append(f"D4 README.md: the claim 'font fetch size' ({want}, from the smallest and the largest pack"
+    if want not in re.sub(r"\s+", " ", docs_text(root)):
+        bad.append(f"D4 docs: the claim 'font fetch size' ({want}, from the smallest and the largest pack"
                    f" of {FONTS_LUA}) is not stated")
     return bad
 
 
 def rule_stale(root):
     bad = []
-    readme = read(root, "README.md") or ""
-    for n, line in enumerate(readme.splitlines(), 1):
+    for rel, n, line in doc_lines(root):
         for pat, why in STALE:
             if re.search(pat, line):
-                bad.append(f"D5 README.md:{n}: {why}: {line.strip()[:90]}")
+                bad.append(f"D5 {rel}:{n}: {why}: {line.strip()[:90]}")
     return bad
 
 
 def rule_text(root):
     bad = []
-    readme = read(root, "README.md") or ""
-    for n, line in enumerate(readme.splitlines(), 1):
+    for rel, n, line in doc_lines(root):
         if DASH_RE.search(line):
-            bad.append(f"D6 README.md:{n}: an em or en dash")
+            bad.append(f"D6 {rel}:{n}: an em or en dash")
     return bad
 
 
@@ -407,7 +439,7 @@ def object_names(root):
 # chain over several lines. The reader below follows every one of them: it reads each operand chain of a Lua
 # file and evaluates it, a name through its assignments
 # (the nearest one before the use back to the `local` that declares it, every one when none comes before), a call
-# through the returns of the function it names. A part it cannot know is one `*`, as a `<name>` of the README.
+# through the returns of the function it names. A part it cannot know is one `*`, as a `<name>` of the docs.
 
 LONG_OPEN = re.compile(r"\[(=*)\[")
 NAME_AT = re.compile(r"[A-Za-z_]\w*")
@@ -826,7 +858,7 @@ def stdpath_paths(root):
 
 
 def lua_quote_path(q):
-    """A README quote of a path written as Lua (vim.fn.stdpath("k") .. "/a/b"), in the stdpath("k")/a/b form,
+    """A quote of a path in the docs written as Lua (vim.fn.stdpath("k") .. "/a/b"), in the stdpath("k")/a/b form,
     a name or call in it one *; None for any other quote."""
     if not re.match(r"""(?:vim\.fn\.)?stdpath\(\s*["']\w+["']\s*\)\s*\.\.""", q):
         return None
@@ -866,7 +898,7 @@ def var_code(root):
 
 def rule_quotes(root):
     bad = []
-    raw = read(root, "README.md") or ""
+    raw = docs_text(root)
     # the inline quotes of the prose: fenced blocks go first (their backticks would pair with the prose's),
     # and a quote may run over a line break
     prose = re.sub(r"(?ms)^[ \t]*```.*?^[ \t]*```[^\n]*$", " ", raw)
@@ -885,29 +917,29 @@ def rule_quotes(root):
         if want is None:
             bad.append(f"D8 {IMAGE_LUA}: the line shown without libjupynvim (MISSING and its one format call) is not found")
         elif mime not in known:
-            bad.append(f"D8 README.md: quotes `{q}` for {mime}, a type the pipeline does not know")
+            bad.append(f"D8 docs: quotes `{q}` for {mime}, a type the pipeline does not know")
         elif q != want:
-            bad.append(f"D8 README.md: quotes `{q}`, the code shows `{want}` for {mime}")
+            bad.append(f"D8 docs: quotes `{q}`, the code shows `{want}` for {mime}")
     if not seen:
-        bad.append("D8 README.md: does not quote the line shown in place of an image without libjupynvim")
+        bad.append("D8 docs: does not quote the line shown in place of an image without libjupynvim")
     # the names of the shared-memory objects and files, and the base their numbers are written in
     names = object_names(root)
     shown = [(q, at) for q, at in quotes if q.startswith("/jnv") or "tty-graphics-protocol" in q]
     if names is None:
         bad.append(f"D8 {SHM_RS}: the object and file name formats are not found")
     elif not shown:
-        bad.append("D8 README.md: does not name the shared-memory objects and files")
+        bad.append("D8 docs: does not name the shared-memory objects and files")
     else:
         for q, at in shown:
             if q not in names[:2]:
-                bad.append(f"D8 README.md: quotes `{q}`, the code makes `{names[0]}` and `{names[1]}`")
+                bad.append(f"D8 docs: quotes `{q}`, the code makes `{names[0]}` and `{names[1]}`")
             start = readme.rfind(". ", 0, at) + 1
             end = readme.find(". ", at)
             sentence = readme[start:end if end >= 0 else len(readme)]
             if names[2] and not re.search(r"\bhex\b", sentence):
-                bad.append(f"D8 README.md: `{q}` is named without saying its numbers are hex, as the code writes them")
+                bad.append(f"D8 docs: `{q}` is named without saying its numbers are hex, as the code writes them")
             if not names[2] and re.search(r"\bhex\b", sentence):
-                bad.append(f"D8 README.md: `{q}` is said to be hex, the code writes it in decimal")
+                bad.append(f"D8 docs: `{q}` is said to be hex, the code writes it in decimal")
     # the stdpath() paths, written stdpath("k")/a/b or as the Lua vim.fn.stdpath("k") .. "/a/b": each is one the
     # plugin's Lua builds, in one expression or in steps, or a folder of one (a <name> in the quote is a part the
     # code fills in, a variable or a call)
@@ -919,12 +951,12 @@ def rule_quotes(root):
         built = stdpath_paths(root) if built is None else built
         want = re.sub(r"\*+", "*", re.sub(r"<[^<>/]+>", "*", path))
         if not any(b == want or (b.startswith(want) and (want.endswith("/") or b[len(want)] == "/")) for b in built):
-            bad.append(f"D8 README.md: quotes `{q}`, a path no Lua file builds")
+            bad.append(f"D8 docs: quotes `{q}`, a path no Lua file builds")
     # the variables, quoted or in a block: each is one a file of code reads (any crate, script or Lua file)
     code = var_code(root)
     for var in sorted(set(re.findall(r"\bJUPYNVIM_\w+", raw))):
         if not re.search(r"\b%s\b" % var, code):
-            bad.append(f"D8 README.md: names {var}, and no code reads it")
+            bad.append(f"D8 docs: names {var}, and no code reads it")
     return bad
 
 
@@ -1163,7 +1195,7 @@ PATH_WAYS = {
         '`stdpath("cache")/jupynvim/old.log`',
     ),
 }
-# D8: the files of code that read a variable: README names JUPYNVIM_WEB_LOG, and each tree reads it
+# D8: the files of code that read a variable: the docs name JUPYNVIM_WEB_LOG, and each tree reads it
 VAR_WAYS = {
     "a variable read by another crate": {"core/web/src/log.rs": 'let level = std::env::var("JUPYNVIM_WEB_LOG");\n'},
     "a variable read by a script": {"tools/web.sh": 'level="${JUPYNVIM_WEB_LOG:-info}"\n'},
@@ -1211,7 +1243,7 @@ def _self_test(made):
         if not fires and got:
             failures.append(f"self-test {name}: {rule.__name__} fired on the clean tree: {got[0]}")
 
-    # the clean tree has no names, options, commands or rpc faults (claims and stale need the real README)
+    # the clean tree has no names, options, commands or rpc faults (claims and stale need the real docs)
     for rule, tag in ((rule_names, "D1"), (rule_options, "D2"), (rule_commands, "D3"), (rule_rpc, "D7"), (rule_stale, "D5"), (rule_text, "D6")):
         got = [b for b in rule(tree(CLEAN)) if b.startswith(tag)]
         if got:
@@ -1236,6 +1268,14 @@ def _self_test(made):
     expect("a stale sentence", with_(CLEAN, **{"README.md": CLEAN["README.md"] + "frame extraction\n"}), rule_stale, "D5", True)
     expect("text mode said to be for terminals without graphics", with_(CLEAN, **{"README.md": CLEAN["README.md"] + "A terminal without graphics gets half blocks.\n"}), rule_stale, "D5", True)
     expect("an em dash", with_(CLEAN, **{"README.md": CLEAN["README.md"] + "a \u2014 b\n"}), rule_text, "D6", True)
+    page = {"README.md": "Short.\n", "docs/configuration.md": CLEAN["README.md"]}
+    for rule, tag in ((rule_names, "D1"), (rule_options, "D2"), (rule_commands, "D3"), (rule_text, "D6")):
+        expect(f"the detail in a page of docs/ ({tag})", with_(CLEAN, **page), rule, tag, False)
+    expect("a page of docs/ with another default",
+           with_(CLEAN, **{**page, "docs/configuration.md": CLEAN["README.md"].replace("image_rows = nil", "image_rows = 16")}), rule_options, "D2", True)
+    expect("the README's short block with another default", with_(CLEAN, **{**page, "README.md": "```lua\n  image_rows = 16,\n```\n"}), rule_options, "D2", True)
+    expect("a page of docs/ names a command nobody creates", with_(CLEAN, **{**page, "docs/x.md": "`:JupynvimGhost`\n"}), rule_commands, "D3", True)
+    expect("a page of docs/ with an em dash", with_(CLEAN, **{**page, "docs/x.md": "a \u2014 b\n"}), rule_text, "D6", True)
     expect("a dead backend method", with_(CLEAN, **{"core/src/rpc/mod.rs": '"kitty_transmit_only" => x,\n"kitty_dead" => y,\n'}), rule_rpc, "D7", True)
     expect("a call nobody answers", with_(CLEAN, **{"core/src/rpc/mod.rs": "\n"}), rule_rpc, "D7", True)
     d = tree(with_(CLEAN))
