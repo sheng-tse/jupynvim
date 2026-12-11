@@ -9,6 +9,9 @@
 -- An override keymap.set rejects (unknown mode, empty or non-string lhs) used
 -- to throw out of M.open halfway, before cell mode attached. It must cost only
 -- its own binding.
+--
+-- #53: disable_default_keymaps = true skipped the keys of `keymaps` as well. It
+-- turns off the default keys only: an action named in `keymaps` is still bound.
 
 package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
 vim.g.mapleader = " "
@@ -21,6 +24,7 @@ end
 
 local J  = require("jupynvim")
 local NB = require("jupynvim.notebook")
+local K  = require("jupynvim.notebook.keymaps")
 J.setup({ log_level = "warn" })
 
 local notes = {}
@@ -41,23 +45,31 @@ local function fixture()
 end
 
 -- Open a notebook under `keymaps`, wait out the deferred rebinds, and return
--- the buffer-local maps as { n = { [lhs] = true }, i = { ... } }.
-local function open_with(keymaps)
+-- the buffer-local maps as { n = { [lhs] = true }, i = { ... } }. `acts` holds
+-- those of the keymaps table, { ["n: Run all cells"] = lhs, ... }, told apart
+-- from cell mode's own keys by their description.
+local descs = {}
+for _, def in pairs(K.defaults) do descs[def.desc] = true end
+local function open_with(keymaps, no_defaults)
   J.config.keymaps = keymaps
+  J.config.disable_default_keymaps = no_defaults == true
   notes = {}
   local p = fixture()
   local ok, buf = pcall(J.open, p)
   vim.wait(1500, function() return ok and NB.get(buf) ~= nil end, 50)
   vim.wait(500)
-  local maps = { n = {}, i = {} }
+  local maps, acts = { n = {}, i = {} }, {}
   if ok and vim.api.nvim_buf_is_valid(buf) then
     for _, m in ipairs({ "n", "i" }) do
-      for _, k in ipairs(vim.api.nvim_buf_get_keymap(buf, m)) do maps[m][k.lhs] = true end
+      for _, k in ipairs(vim.api.nvim_buf_get_keymap(buf, m)) do
+        maps[m][k.lhs] = true
+        if descs[k.desc] then acts[m .. ": " .. k.desc] = k.lhs end
+      end
     end
   end
   local abs = vim.fn.fnamemodify(p, ":p")
   local stuck = J._opening and J._opening[abs] == true
-  return { ok = ok, buf = buf, maps = maps, stuck = stuck, path = p }
+  return { ok = ok, buf = buf, maps = maps, acts = acts, stuck = stuck, path = p }
 end
 
 local function close(r)
@@ -135,7 +147,78 @@ for _, case in ipairs({
   close(r)
 end
 
+-- #53: with the defaults off, the keys of `keymaps` and no others.
+do
+  local r = open_with({}, true)
+  chk("defaults off: no key of the table is bound", next(r.acts) == nil, vim.inspect(r.acts))
+  chk("defaults off: the keys of command mode stay", r.maps.n["dd"])
+  close(r)
+end
+
+-- the exact config from the report
+do
+  local r = open_with({ run_all = { lhs = "<leader>zz", mode = "n" } }, true)
+  chk("defaults off: the configured key is bound, and only that one",
+      vim.deep_equal(r.acts, { ["n: Run all cells"] = " zz" }), vim.inspect(r.acts))
+  local ran
+  local real = J.run_all
+  J.run_all = function(b) ran = b end
+  vim.api.nvim_set_current_buf(r.buf)
+  vim.api.nvim_feedkeys(" zz", "mtx", false)
+  J.run_all = real
+  chk("defaults off: pressing it runs the action on the notebook", ran == r.buf, vim.inspect(ran))
+  close(r)
+end
+
+do
+  local r = open_with({
+    run_stay = "<leader>rs",
+    next_cell = "<F6>",
+    run_below = { mode = "n" },
+    move_up = false,
+  }, true)
+  chk("defaults off: strings, tables and false mean what they mean with the defaults on",
+      vim.deep_equal(r.acts, { ["n: Run cell"] = " rs", ["n: Next cell"] = "<F6>",
+        ["n: Run all cells below"] = " nB" }),
+      vim.inspect(r.acts))
+  close(r)
+end
+
+-- A plugin that maps the same key on FileType lands after us, and the key is
+-- bound again later as it is with the defaults on.
+do
+  local id = vim.api.nvim_create_autocmd("FileType", { callback = function(a)
+    vim.keymap.set("n", "]c", function() end, { buffer = a.buf, desc = "IMPOSTOR" })
+  end })
+  local r = open_with({ next_cell = "]c" }, true)
+  vim.api.nvim_del_autocmd(id)
+  chk("defaults off: a configured key wins over a later binder",
+      vim.deep_equal(r.acts, { ["n: Next cell"] = "]c" }), vim.inspect(r.acts))
+  close(r)
+end
+
+-- The default key is turned off, so a bad override cannot fall back to it.
+for _, case in ipairs({
+  { "unknown mode", "run_above", { lhs = "<leader>ra", mode = "normal" } },
+  { "empty lhs", "add_above", "" },
+  { "non-string lhs", "add_below", { lhs = 5 } },
+}) do
+  local label, name, override = case[1], case[2], case[3]
+  local r = open_with({ [name] = override, run_all = "<leader>zz" }, true)
+  label = "defaults off, " .. label
+  chk(label .. ": the notebook still opens", r.ok and not r.stuck and r.maps.n["dd"])
+  chk(label .. ": only the valid key is bound", vim.deep_equal(r.acts, { ["n: Run all cells"] = " zz" }),
+      vim.inspect(r.acts))
+  local said
+  for _, m in ipairs(notes) do if m:find("keymaps." .. name, 1, true) then said = m end end
+  chk(label .. ": the user is told, and not that the default is used",
+      said ~= nil and not said:find("default", 1, true), tostring(said))
+  chk(label .. ": the hint names no key", K.lhs_for(name, J.config) == nil)
+  close(r)
+end
+
 J.config.keymaps = {}
+J.config.disable_default_keymaps = false
 vim.notify = real_notify
 
 if fails == 0 then

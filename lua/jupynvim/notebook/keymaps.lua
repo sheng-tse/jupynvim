@@ -8,7 +8,7 @@
 --       run_stay = { lhs = "<leader>js", mode = "n" },   -- lhs and mode
 --       move_up = false,                                 -- disable a binding
 --     },
---     disable_default_keymaps = false,  -- set true to skip ALL defaults
+--     disable_default_keymaps = false,  -- true binds the actions of `keymaps` only
 --   })
 --
 -- A replaced lhs that starts with a printable key, which includes a space
@@ -105,9 +105,10 @@ local function starts_printable(lhs)
 end
 
 -- Resolve an action's lhs and mode from its default and the user's override.
--- Returns nil when the action should not be bound.
-local function resolve(def, override)
-  if override == false then return nil end
+-- Returns nil when the action should not be bound: it is turned off, or the
+-- defaults are and the user names no key for it (#53).
+local function resolve(def, override, no_defaults)
+  if override == false or (override == nil and no_defaults) then return nil end
   local lhs, mode, mode_given = def.lhs, def.mode, false
   if type(override) == "string" then
     lhs = override
@@ -130,37 +131,45 @@ end
 function M.lhs_for(name, cfg)
   cfg = cfg or {}
   local def = M.defaults[name]
-  if not def or cfg.disable_default_keymaps then return nil end
-  local lhs, mode = resolve(def, (cfg.keymaps or {})[name])
+  if not def then return nil end
+  local lhs, mode = resolve(def, (cfg.keymaps or {})[name], cfg.disable_default_keymaps)
   if lhs == nil then return nil end
-  -- an empty lhs fails to bind, and the default is bound instead
-  if type(lhs) ~= "string" or lhs == "" then lhs, mode = def.lhs, def.mode end
+  -- an empty lhs fails to bind, and the default is bound instead, if it is on
+  if type(lhs) ~= "string" or lhs == "" then
+    if cfg.disable_default_keymaps then return nil end
+    lhs, mode = def.lhs, def.mode
+  end
   local modes = type(mode) == "table" and mode or { mode }
   return vim.tbl_contains(modes, "n") and lhs or nil
 end
 
 local warned = {}
 
--- Bind every default (honouring overrides) onto `buf`.
+-- Bind every action onto `buf`: the user's key for it, else the default one
+-- unless the defaults are off.
 local function bind_all(buf, api)
   local cfg = api.config or {}
   local overrides = cfg.keymaps or {}
+  local no_defaults = cfg.disable_default_keymaps
   for name, def in pairs(M.defaults) do
-    local lhs, mode = resolve(def, overrides[name])
+    local lhs, mode = resolve(def, overrides[name], no_defaults)
     local builder = actions[name]
     if lhs ~= nil and builder and not (type(mode) == "table" and #mode == 0) then
       -- keymap.set throws on an unknown mode or an empty lhs. Uncaught, that
       -- aborted M.open halfway and left the notebook half set up. A bad
-      -- override now falls back to the default binding, and says so once the
-      -- open has redrawn, or the redraw would wipe the message.
+      -- override now falls back to the default binding, or to none when the
+      -- defaults are off, and says so once the open has redrawn, or the redraw
+      -- would wipe the message.
       local opts = { buffer = buf, silent = true, desc = def.desc }
       local ok, err = pcall(vim.keymap.set, mode, lhs, builder(buf, api), opts)
       if not ok then
-        pcall(vim.keymap.set, def.mode, def.lhs, builder(buf, api), opts)
+        if not no_defaults then
+          pcall(vim.keymap.set, def.mode, def.lhs, builder(buf, api), opts)
+        end
         if not warned[name .. tostring(err)] then
           warned[name .. tostring(err)] = true
-          local msg = ("jupynvim: keymaps.%s is invalid (%s), using the default %s")
-            :format(name, err, def.lhs)
+          local msg = ("jupynvim: keymaps.%s is invalid (%s), %s"):format(name, err,
+            no_defaults and "so it has no key" or "using the default " .. def.lhs)
           vim.schedule(function() vim.notify(msg, vim.log.levels.WARN) end)
         end
       end
@@ -169,8 +178,6 @@ local function bind_all(buf, api)
 end
 
 function M.attach(buf, api)
-  local cfg = api.config or {}
-  if cfg.disable_default_keymaps then return end
   bind_all(buf, api)
   -- Bind again once the FileType autocmds have run. We attach during
   -- BufReadCmd, and plugins that map the same keys BUFFER-LOCALLY on FileType

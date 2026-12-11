@@ -91,7 +91,7 @@
 #      + deploy_probe_spec.lua (ssh round trips spent verifying the
 #      remote backend binary; each one costs 20-50s on a loaded cluster)
 #      + keymap_override_spec.lua (override modes, issue #30; a bad override
-#      must not break the open)
+#      must not break the open; the user's keys with the defaults off, #53)
 #      + image_b64_spec.lua (whitespace in image base64, and what a render
 #      may cost once an image is transmitted)
 #      + image_model_spec.lua (the editor's model of image values: the bytes

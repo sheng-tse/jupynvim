@@ -69,7 +69,8 @@ M.config = {
   -- lua/jupynvim/notebook/keymaps.lua for the full default list. nil/missing
   -- leaves the default in place.
   keymaps = {},
-  -- Skip ALL default keybindings if you want to bind everything yourself.
+  -- Turn off every default keybinding. The actions named in `keymaps` above
+  -- are still bound, so true starts from no keys and adds only yours.
   disable_default_keymaps = false,
   -- Auto-detect a `.venv` (or `venv`, `env`, or Pixi's default env,
   -- `.pixi/envs/default`) next to the notebook or in any parent directory and

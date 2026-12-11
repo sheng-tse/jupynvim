@@ -472,6 +472,8 @@ do
       K.lhs_for("expand_output", { keymaps = { expand_output = { lhs = "<F7>" } } }) == "<F7>")
   chk("none when it is disabled", K.lhs_for("hide_output", { keymaps = { hide_output = false } }) == nil)
   chk("none when every default is off", K.lhs_for("hide_output", { disable_default_keymaps = true }) == nil)
+  chk("but the one the user bound when the defaults are off", K.lhs_for("hide_output",
+      { disable_default_keymaps = true, keymaps = { hide_output = "<leader>x" } }) == "<leader>x")
   chk("none when it is bound outside normal mode",
       K.lhs_for("hide_output", { keymaps = { hide_output = { lhs = "<C-o>", mode = "i" } } }) == nil)
   -- the hint and the message name the key that is bound
