@@ -127,11 +127,28 @@ function M.statuscol(buf)
     buf = vim.api.nvim_get_current_buf()
   end
   local lnum, virtnum = vim.v.lnum, vim.v.virtnum
-  -- The topline's own rows (see M._stc_top): a row Neovim numbers with a line above the window's topline and a
-  -- virtual number that counts on from 0 is a row of the topline.
+  local win = vim.g.statusline_winid
+  local at = M._stc_at[win]
   if virtnum >= 0 then
-    local top = M._stc_top[vim.g.statusline_winid]
+    -- The topline's own rows (see M._stc_top): a row Neovim numbers with a line above the window's topline and a
+    -- virtual number that counts on from 0 is a row of the topline.
+    local top = M._stc_top[win]
     if top and lnum < top then lnum = top end
+    if M._stc_measure[win] then
+      M._stc_measure[win] = nil     -- the measurement of the gutter's width: no row of the window
+    elseif at and (at <= 0 or vim.v.lnum == at or vim.v.lnum == at - 1) then
+      local rest = M._stc_rest[win]
+      if not rest and win == vim.api.nvim_get_current_win() and vim.wo[win].foldenable then
+        rest = math.max(vim.fn.foldclosedend(lnum), lnum)   -- the next line drawn is the one after the fold
+      end
+      M._stc_at[win] = -(rest or lnum)
+    end
+  elseif at then
+    -- A filler row: its line is worked out (see M._stc_at), v:lnum may be any line's.
+    local below = at > 0 and at or 1 - at
+    local over, framed = M._rows_over(buf, below)
+    if -virtnum <= over then return M._statuscol_for(buf, below, virtnum, -virtnum <= framed) end
+    lnum = below - 1
   end
   return M._statuscol_for(buf, lnum, virtnum)
 end
@@ -149,10 +166,55 @@ end
 -- 'statuscolumn' this module sets (the "%!" form), on Neovim 0.11 and 0.12.
 M._stc_top = {}
 
+-- Where the redraw that is drawing each window has come to, which gives a filler row its line.
+--
+-- v:lnum does not give it (plain Neovim 0.11 and 0.12). Neovim sets v:lnum for the first filler row between two lines
+-- and for the first one of the line below. A row that covers the gutter (virt_lines_leftcol) is never evaluated, so when
+-- the first row is such a one, the rows after it see the v:lnum of whatever was drawn before them. In a redraw of a few
+-- lines that can be any line of the window.
+--
+-- _stc_at[win] says which line comes next:
+--   L > 0    on_line of the border provider (render.lua) came for line L: its filler rows are drawn now, then its text.
+--   -L or 0  no on_line came since the text of line L: the filler rows are those between L and the next line.
+--   nil      outside a redraw, or a notebook with no boxed cell: v:lnum is taken as it is.
+-- No on_line comes in two cases:
+--   - Neovim draws only the gutter of a line, not its text. It does so for every line when the cursor is on another line
+--     than in the last redraw ('relativenumber'), and for every line below an edit that put lines in or took lines out.
+--     _stc_at then moves along with the text rows (M.statuscol).
+--   - The rows are under the last line of the buffer, which every redraw draws. _stc_rest[win] is that line in a redraw
+--     that does not go through every gutter, and nil in one that does.
+-- _stc_measure[win]: Neovim does not know the gutter's width yet (after a popup, a split or a resize) and evaluates the
+-- expression once, with a line of its own choice, before the first row. That call is no row.
+-- on_win sets all of them, on_end clears them.
+M._stc_at, M._stc_rest, M._stc_measure = {}, {}, {}
+
+-- The filler rows above line `lnum` (1-based) that belong to it (virt_lines_above, of any plugin), which are the last ones
+-- before its text: how many there are, and how many of them are inside the frame. The top border is one of them, so a row
+-- before it is outside; above a line without one all are inside.
+function M._rows_over(buf, lnum)
+  local ok, marks = pcall(vim.api.nvim_buf_get_extmarks, buf, -1, { lnum - 1, 0 }, { lnum - 1, -1 },
+    { details = true, type = "virt_lines" })
+  if not ok then return 0, 0 end
+  local nb = Notebook.get(buf)
+  local over, framed = 0, nil
+  for _, m in ipairs(marks) do
+    local d = m[4]
+    if d.virt_lines and d.virt_lines_above then
+      over = over + #d.virt_lines
+      if nb and d.ns_id == nb.border_ns and d.virt_lines_leftcol then
+        framed = 0
+      elseif framed then
+        framed = framed + #d.virt_lines
+      end
+    end
+  end
+  return over, framed or over
+end
+
 -- The filler rows between line `lnum` (1-based) and the next one, all of
 -- them: the virtual rows of any plugin under this line and above the next.
--- Neovim gives each of them v:lnum = lnum and v:virtnum = -(the rows left,
--- itself included), so the first one is virtnum = -rows. A leftcol row
+-- Neovim gives each of them v:virtnum = -(the rows left, itself included),
+-- so the first one is virtnum = -rows. A leftcol row
 -- counts here and is never evaluated by the statuscolumn. Inside a pcall
 -- because an error in a 'statuscolumn' expression makes Neovim drop the
 -- option.
@@ -171,8 +233,9 @@ function M._rows_after(buf, lnum)
   return ok and n or 0
 end
 
--- Pure form (testable): gutter content for (buf, lnum, virtnum).
-function M._statuscol_for(buf, lnum, virtnum)
+-- Pure form (testable): gutter content for (buf, lnum, virtnum). A filler row (virtnum < 0) is one under the line, or
+-- with `framed` one above it: true inside the frame, false outside.
+function M._statuscol_for(buf, lnum, virtnum, framed)
   local nb = Notebook.get(buf)
   if not nb then return "" end
   local ranges = M.ranges(buf)
@@ -193,25 +256,34 @@ function M._statuscol_for(buf, lnum, virtnum)
   local boxed = (cell and cell.cell_type == "code") or editing
   -- selection indicator: far-left bar (VSCode), same for every cell type;
   -- frames themselves stay calm and identical. Every row this function draws
-  -- has the bar: source and output lines, the blank row under a code cell's
-  -- last line, markdown's virtual rows (table borders, images). The rows
-  -- that cover the gutter (virt_lines_leftcol: the header and footer
+  -- has the bar: source and output lines, the messages of diagnostics shown as
+  -- rows, the blank row under a code cell's last line, markdown's virtual rows
+  -- (table borders, images). The rows that cover the gutter (virt_lines_leftcol: the header and footer
   -- borders, images, the gap before them) are never evaluated here and have
   -- none; that is also why the blank row is not one of them.
   local bar = (idx == sel) and "%#JupynvimBarSel#▌%*" or " "
   local in_src = line0 < r.stop
-  -- The blank row under the last line is the first filler row after it
-  -- (virtnum = -the rows under the line): it also gets the left border.
-  local spacer = virtnum < 0 and boxed and lnum == r.stop and virtnum == -M._rows_after(buf, lnum)
-  if (virtnum < 0 and not spacer) or not in_src or not boxed then
+  -- The filler rows inside the frame get the left border too: every one under
+  -- a line in the middle of the cell (a diagnostic's message, another plugin's
+  -- rows: the cell goes on below them), one above a line when it comes after
+  -- the top border (`framed`), and under the last line those of the
+  -- cell's lead mark (render.lua: messages, then the blank row), which are the
+  -- first ones. Neovim numbers the filler rows under a line up to -1, so the
+  -- first is virtnum = -the rows under the line.
+  local inside = framed ~= false
+  if framed == nil and virtnum < 0 and in_src and boxed and lnum == r.stop then
+    local lead = nb._lead_rows and nb._lead_rows[cell.id] or 1
+    inside = virtnum < lead - M._rows_after(buf, lnum)
+  end
+  if not inside or not in_src or not boxed then
     return bar .. string.rep(" ", M.GUTTER - 1)
   end
   local cbusy = cell and nb.cell_state and nb.cell_state[cell.id]
     and nb.cell_state[cell.id].exec_state == "busy"
   local edge = "%#" .. (cbusy and "JupynvimBusy" or "JupynvimBorder") .. "#│%* "
   if virtnum ~= 0 then
-    -- wrap continuation rows (virtnum > 0) carry no number; the blank row
-    -- under the last line (virtnum < 0, the spacer) none either
+    -- wrap continuation rows (virtnum > 0) carry no number; the filler rows
+    -- inside the frame (virtnum < 0) none either
     return bar .. "    " .. edge
   end
   -- RELATIVE numbering in EVERY cell, anchored on the cell's "current line",

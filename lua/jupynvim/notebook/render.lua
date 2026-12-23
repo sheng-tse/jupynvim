@@ -36,6 +36,7 @@ local image = require("jupynvim.notebook.image")
 local Widgets = require("jupynvim.notebook.widgets")
 local log = require("jupynvim.log")
 local MD = require("jupynvim.notebook.markdiff")
+local Diag = require("jupynvim.notebook.diag")
 
 local M = {}
 
@@ -303,10 +304,11 @@ M._build_image_virt_lines = build_image_virt_lines
 -- Where the rows of a cell's images are among the virtual lines hanging under
 -- its last source line: nb.image_spans[cell_id] = { keys = { key -> { off,
 -- rows } }, off, rows } (off counted from the first virtual line under the
--- line among this cell's own marks, the blank spacer row of a code cell,
--- which is a mark of its own and row 0, included: `lead` names that mark, not
--- the first row of the mark that holds the images; `rows` of the image, and
--- `off`/`rows` of the whole span covering every image of the cell), with the
+-- line among this cell's own marks, the rows of a code cell's lead mark
+-- included (the messages of the line's diagnostics, then the blank spacer
+-- row): `lead` names that mark, not the first row of the mark that holds the
+-- images; `rows` of the image, and `off`/`rows` of the whole span covering
+-- every image of the cell), with the
 -- number of virtual lines in all (n). Recorded where those lines are built,
 -- so a layout change moves the offsets with no second rule; output_on_screen
 -- and the kitty placement read them. `mark` is the id of the extmark (in the
@@ -500,9 +502,10 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
     virt_lines_leftcol = true,
   })
 
-  -- Under the last source line hang two extmarks, in this order: the blank
-  -- spacer row inside the frame (its own mark, set below), then one leftcol
-  -- mark for the rest (footer, gap row, images, the blank row between
+  -- Under the last source line hang two extmarks, in this order: the rows
+  -- inside the frame (its own mark, set below: the messages of that line's
+  -- diagnostics when they show as rows, then the blank spacer row), then one
+  -- leftcol mark for the rest (footer, gap row, images, the blank row between
   -- cells), where row order inside a single extmark is guaranteed.
   -- No selection bars here: bars are statuscolumn-only (live), so these
   -- rows are selection-independent and never re-render on j/k.
@@ -542,14 +545,31 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
   local last = math.max(range.stop - 1, range.start)
   if last >= total then last = total - 1 end
   if last < 0 then
+    nb._lead_rows[cell.id] = nil
     note_image_spans(nb, cell.id, img_spans, img_base + 1, #lines_below + 1)
     return
+  end
+  -- The messages of the cell's diagnostics (`virtual_lines`), each under its
+  -- line and inside the frame (notebook/diag.lua takes them from Neovim's own
+  -- marks). Under a line in the middle of the cell they are a mark of their
+  -- own, by an owner of their own, so that a message that comes or goes leaves
+  -- the slots of the cell's other marks alone; under the last line they are
+  -- the first rows of the mark below.
+  local lead = {}
+  for _, e in ipairs(geom.diag and geom.diag[cellno] or {}) do
+    local rows = Diag.framed_rows(e.rows, geom.text_w, bc.v, border_hl)
+    if e.row < last then
+      MD.put(nb, "\0d" .. cell.id, e.row, 0, { virt_lines = rows })
+    else
+      vim.list_extend(lead, rows)
+    end
   end
   -- The blank row between the last source line and the bottom border, inside
   -- the frame. Not leftcol: the statuscolumn draws its gutter, so the cell's
   -- far-left bar and left border are live there (cellmode _statuscol_for,
-  -- for the first filler row under the line) and need no render when the
-  -- selection moves. The text chunk is one cell short of the text area, so
+  -- for the first nb._lead_rows[cell.id] filler rows under the line) and need
+  -- no render when the selection moves. The text chunk is one cell short of
+  -- the text area, so
   -- the right border lands in the window's last column, and it names no
   -- highlight group: a group (Normal) would paint the row with Normal's
   -- background in a window drawn with NormalNC, a band beside the source
@@ -559,18 +579,18 @@ local function render_cell(nb, cell, range, geom, win, cellno, selected, editing
   -- Left gravity keeps it first: marks at one position are drawn left
   -- gravity first, whatever the order they were made in. Busy cells run
   -- the whole frame in the busy color, this row included.
-  local lead_mark = MD.put_strict(nb, cell.id, last, 0, {
-    virt_lines = { { { repeat_char(" ", math.max(geom.text_w - 1, 0)) }, { bc.v, border_hl } } },
-    right_gravity = false,
-  })
+  lead[#lead + 1] = { { repeat_char(" ", math.max(geom.text_w - 1, 0)) }, { bc.v, border_hl } }
+  nb._lead_rows[cell.id] = #lead
+  local lead_mark = MD.put_strict(nb, cell.id, last, 0, { virt_lines = lead, right_gravity = false })
   local mark = MD.put_strict(nb, cell.id, last, 0, {
     virt_lines = lines_below,
     virt_lines_leftcol = true,
   })
-  -- Offsets are counted from the first row under the last line, the spacer
-  -- row included (it is row 0), so output_on_screen, span_in_topfill and the
-  -- kitty placement read the same numbers wherever the rows are built.
-  note_image_spans(nb, cell.id, img_spans, img_base + 1, #lines_below + 1, mark, lead_mark)
+  -- Offsets are counted from the first row under the last line, the rows of
+  -- the lead mark included (the first is row 0), so output_on_screen,
+  -- span_in_topfill and the kitty placement read the same numbers wherever
+  -- the rows are built.
+  note_image_spans(nb, cell.id, img_spans, img_base + #lead, #lines_below + #lead, mark, lead_mark)
 
   -- RIGHT border: no mark per source line. The color of this cell's border
   -- is recorded for the decoration provider below, which draws one border
@@ -765,8 +785,9 @@ end
 -- and in a cell of one line the header above it) asks each of the others by
 -- its id, in the listing's order, which is the order of the full listing.
 -- `lead`, when given, is another of our marks whose rows the offsets already
--- count (a code cell's blank spacer row, see note_image_spans): it is no
--- other mark.
+-- count (a code cell's lead mark, see note_image_spans): it is no
+-- other mark. The rows of Neovim's diagnostics are in that mark too: the
+-- render draws them (notebook/diag.lua), and Neovim's own marks are empty.
 local function other_rows(buf, lnum, ns, mark, lead)
   if mark == nil then return 0, 0 end
   local from, to = { lnum - 1, 0 }, { lnum - 1, -1 }
@@ -859,13 +880,14 @@ end
 -- Are the image rows of `cell_id` on screen in a window of the current tab
 -- page? With `key`, the rows of that image; without it, those of every image
 -- of the cell. They are virt_lines hanging under the cell's last source line
--- (a blank spacer row, the bottom border and a gap row first, then the images
+-- (a blank spacer row, the bottom border and a gap row first, after the
+-- messages of the line's diagnostics if they show as rows, then the images
 -- a blank row apart; in a markdown cell the images directly), so they can
 -- show while that line is in view and has room below it for them, or right
 -- after it scrolled off the top (then the top filler, topfill > 0, holds the
--- end of them). An image that is not at the
--- start of the lines (a gif after a plot) can hang below the window while the
--- anchor line shows; the offsets recorded where the lines were built
+-- end of them). An image that is not at the start of the lines (a gif after a
+-- plot) can hang below the window while the anchor line shows; the offsets
+-- recorded where the lines were built
 -- (note_image_spans) tell. Without a record, or when the window's geometry
 -- cannot be told, the image counts as on screen. With `markdown`, a cell open
 -- in the boxed editor shows none: the editor draws no markdown images.
@@ -1407,7 +1429,8 @@ M._rborder_key = rb_key
 -- ranges are kept while the edits since the last scan (nvim_buf_attach: each edit's rows) left the line count and
 -- every separator line as they were: no row changed is one that was a separator (the scan's `seps`) or became
 -- one. Any other edit is a scan.
-local rb_rng = {}     -- buf -> { tick, ranges, seps (row -> true), bad (an edit that can move a range) }
+local rb_rng = {}     -- buf -> { tick, ranges, seps (row -> true), bad (an edit that can move a range),
+                      --         moved (how many edits put lines in or took lines out: on_win reads it) }
 local function rb_rng_edit(c, buf, first, last, new_last)
   if last ~= new_last or new_last - first > 200 then
     c.bad = true
@@ -1442,6 +1465,7 @@ local function rb_ranges(buf)
       on_lines = function(_, b, _, first, last, new_last)
         local k = rb_rng[b]
         if not k then return true end
+        if last ~= new_last then k.moved = (k.moved or 0) + 1 end
         if not k.bad then rb_rng_edit(k, b, first, last, new_last) end
       end,
       on_reload = function() local k = rb_rng[buf] if k then k.bad = true end end,
@@ -3536,6 +3560,8 @@ rb_complete_step = function()
 end
 M._rborder_complete_step = rb_complete_step
 rb_complete_run = vim.schedule_wrap(rb_complete_step)
+-- What each notebook window was last drawn with (on_win): its buffer, the cursor's line and rb_rng's `moved`
+local rb_seen = {}
 local rb_provider = {
   -- Each cycle of redraws is one: its calls share the cell widths table (rb_cellwidths). Returns nothing: false
   -- would skip the provider.
@@ -3547,7 +3573,7 @@ local rb_provider = {
   on_win = function(_, win, buf, top, bot)
     -- the topline's own gutter (CellMode._stc_top): for every window drawn, before any early return
     local stc = package.loaded["jupynvim.notebook.cellmode"]
-    if stc then stc._stc_top[win] = top + 1 end
+    if stc then stc._stc_top[win], stc._stc_at[win], stc._stc_measure[win] = top + 1, nil, nil end
     local nb = Notebook.get(buf)
     if not (nb and nb._rborder and next(nb._rborder)) then
       BF.idle(win)
@@ -3564,12 +3590,36 @@ local rb_provider = {
     ctx.t0 = now
     ctx.budget = M._rborder_budget_ns or (now - rb_key_at < RB_TYPING_WINDOW and RB_TYPING_BUDGET or RB_REDRAW_BUDGET)
     rb_ctx[win] = ctx
+    -- which line a filler row drawn with no on_line is under (CellMode._stc_at): the ones before any line are above the
+    -- topline in a redraw that goes through every gutter, else under the last line
+    if stc then
+      local wo, get = { win = win }, vim.api.nvim_get_option_value
+      local cur, count = vim.api.nvim_win_get_cursor(win)[1], vim.api.nvim_buf_line_count(buf)
+      local moved = rb_rng[buf] and rb_rng[buf].moved
+      local seen = rb_seen[win]
+      if not seen then
+        seen = {}
+        rb_seen[win] = seen
+      end
+      local every = seen.buf ~= buf
+      if not every and get("relativenumber", wo) then
+        every = seen.cur ~= cur or seen.moved ~= moved
+      elseif not every and get("number", wo) then
+        every = seen.moved ~= moved
+      end
+      seen.cur, seen.moved, seen.buf = cur, moved, buf
+      stc._stc_measure[win] = ctx.transient or nil
+      stc._stc_rest[win] = not every and count or nil
+      stc._stc_at[win] = -(every and ctx.topfill > 0 and top or count)
+    end
     rb_warm_note(win, buf, top, bot, ctx, nb)
     BF.begin(win, ctx)
   end,
   on_line = function(_, win, buf, row)
     local ctx = rb_ctx[win]
     if not ctx then return end
+    local stc = package.loaded["jupynvim.notebook.cellmode"]
+    if stc then stc._stc_at[win] = row + 1 end
     -- the cell whose source holds the row (ranges are in order)
     local idx = rb_cell_at(ctx.ranges, row)
     local cell = idx and ctx.nb.cells[idx]
@@ -3608,7 +3658,12 @@ local rb_provider = {
     local stc = package.loaded["jupynvim.notebook.cellmode"]
     if stc then
       local tops = stc._stc_top
-      for w in pairs(tops) do tops[w] = nil end
+      for w in pairs(tops) do
+        tops[w], stc._stc_at[w], stc._stc_rest[w], stc._stc_measure[w] = nil, nil, nil, nil
+      end
+    end
+    for w in pairs(rb_seen) do
+      if not rb_ctx[w] and not vim.api.nvim_win_is_valid(w) then rb_seen[w] = nil end
     end
     local again = rb_repaint_wins(rb_ctx)
     local queued
@@ -3749,6 +3804,28 @@ end
 -- The marks the last render kept, set (new or changed), moved and deleted, which a test reads
 function M._md_stats(nb) return nb._md and nb._md.stats end
 
+-- The rows of the notebook's diagnostics by the index of the cell they are in: { [i] = { { row, rows }, ... } }, by row.
+-- One whose line is no cell's source now (its text was cut, and the server has not answered yet) shows nowhere. nil when
+-- there are none, as in every notebook without `virtual_lines`.
+local function diagnostic_rows(nb, ranges)
+  local ok, err = pcall(Diag.take_rows, nb)
+  if not ok then
+    require("jupynvim.log").warn("the rows of the diagnostics could not be read: " .. tostring(err))
+  end
+  local list = nb._diag_rows
+  if not (list and list[1]) then return nil end
+  local out, i = {}, 1
+  for _, e in ipairs(list) do
+    while ranges[i] and e.row >= ranges[i].stop do i = i + 1 end
+    if not ranges[i] then break end
+    if e.row >= ranges[i].start then
+      out[i] = out[i] or {}
+      table.insert(out[i], e)
+    end
+  end
+  return out
+end
+
 -- The actual render: put the frame extmarks at the window's CURRENT width
 -- (only those that changed are written: markdiff.lua). Synchronous, so callers can run it before a
 -- redraw (no flash). Idempotent: it always reads live geometry.
@@ -3813,6 +3890,8 @@ local function do_render(nb, win, opts)
   geom.after = {}
   MD.begin(nb)
   nb._rborder = {}   -- the right border's color per boxed cell, set below
+  nb._lead_rows = {} -- the rows inside the frame under each boxed cell's last line, set below
+  geom.diag = diagnostic_rows(nb, ranges)
   for i, r in ipairs(ranges) do
     local cell = nb.cells[i]
     if cell then

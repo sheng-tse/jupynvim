@@ -53,8 +53,10 @@ assert(sc(5):find("%d"), "code lines are numbered: " .. sc(5))
 assert(not sc(3):find("%d"), "separator must have blank gutter")
 assert(not sc(1):find("%d"), "markdown lines must have NO numbers: " .. sc(1))
 assert(sc(1):find("▌", 1, true), "selected markdown cell must show the bar")
-assert(sc(4, -1) == string.rep(" ", 7),
-  "virt rows of UNselected cells: blank gutter: [" .. sc(4, -1) .. "]")
+-- a virtual row under a line in the middle of a code cell (a diagnostic's
+-- message) is inside its frame: the left border, no bar on an unselected cell
+assert((sc(4, -1):gsub("%%#[^#]*#", ""):gsub("%%%*", "")) == "     │ ",
+  "a virt row inside an UNselected code cell: the left border only: [" .. sc(4, -1) .. "]")
 assert(sc(1, -1):find("▌", 1, true),
   "virt rows of the SELECTED cell carry the bar (continuous bar)")
 assert(not sc(4, 2):find("%d"), "wrap rows carry no number")

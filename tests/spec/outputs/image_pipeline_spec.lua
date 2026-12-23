@@ -4364,10 +4364,11 @@ do
       tv_seen > 0 and tv_shown > 0 and tv_shown < tv_seen and #tv_bad == 0,
       ("%d views, %d shown; %s"):format(tv_seen, tv_shown, table.concat(tv_bad, "; ")))
   vim.api.nvim_buf_clear_namespace(buf, bns, 0, -1)
-  -- and lines drawn before ours (the warning of V3, which pushes the image
-  -- down): with the anchor line above the window, at every filler count
-  vim.diagnostic.set(dns, buf, { { lnum = anchor - 1, col = 0, end_lnum = anchor - 1, end_col = 1, severity = vim.diagnostic.severity.WARN,
-    message = "w1\nw2\nw3\nw4" } })
+  -- and lines drawn before ours, which push the image down (a mark of left
+  -- gravity; the messages of diagnostics are the notebook's own rows, V3 to
+  -- V5 and V8): with the anchor line above the window, at every filler count
+  vim.api.nvim_buf_set_extmark(buf, bns, anchor - 1, 0, { right_gravity = false, virt_lines = { { { "b1", "Comment" } },
+    { { "b2", "Comment" } }, { { "b3", "Comment" } }, { { "b4", "Comment" } } } })
   local function others_before_ours()
     local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { anchor - 1, 0 }, { anchor - 1, -1 }, { details = true, type = "virt_lines" })
     local ours_at, other_at, other_after = nil, nil, false
@@ -4407,7 +4408,7 @@ do
   chk("V6b with the anchor line above the window and another plugin's lines before ours, the probe says what the screen shows at every filler count",
       tb_seen > 0 and tb_shown > 0 and #tb_bad == 0,
       ("%d views, %d shown; %s; marks %s, ours ns %d"):format(tb_seen, tb_shown, table.concat(tb_bad, "; "), table.concat(listing, " "), nb.border_ns))
-  vim.diagnostic.reset(dns, buf)
+  vim.api.nvim_buf_clear_namespace(buf, bns, 0, -1)
   pcall(vim.api.nvim_buf_delete, buf, { force = true })
 end
 

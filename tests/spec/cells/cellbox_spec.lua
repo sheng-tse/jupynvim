@@ -15,8 +15,9 @@
 --
 --   S1  the blank row under a code cell's last line is the first filler row
 --       after that line: the statuscolumn gives it the bar (selected cell) and
---       the left border, the other filler rows the bar only, and every gutter
---       is 7 cells
+--       the left border, the filler rows below it the bar only, those under a
+--       line in the middle of the cell the left border too (diag_rows_spec has
+--       the messages of diagnostics there), and every gutter is 7 cells
 --   S2  a running cell's blank row is in the busy color, gutter and right edge
 --   S3  the blank row is its own left-gravity mark, before the bottom border's
 --       mark, one row as wide as the text area and not over the gutter
@@ -415,8 +416,8 @@ section("S1", function()
     g(last3, -n3) == "     \u{2502} ", vim.inspect(g(last3, -n3)))
   chk("S1 an unselected cell: the next filler row is blank", g(last3, -n3 + 1) == string.rep(" ", 7),
     vim.inspect(g(last3, -n3 + 1)))
-  chk("S1 a row that is not under the cell's last line has no left border (virtnum -1 on its first line)",
-    g(last1 - 1, -1) == "\u{258C}      ", vim.inspect(g(last1 - 1, -1)))
+  chk("S1 a row under a line in the middle of the cell is inside the frame: the bar and the left border, no number",
+    g(last1 - 1, -1) == "\u{258C}    \u{2502} ", vim.inspect(g(last1 - 1, -1)))
   chk("S1 the markdown cell's line: seven spaces", g(md, 0) == string.rep(" ", 7), vim.inspect(g(md, 0)))
   local all = {}
   for _, lv in ipairs({ { last1, -n }, { last1, -n + 1 }, { last1, -1 }, { last3, -n3 }, { last3, -1 },

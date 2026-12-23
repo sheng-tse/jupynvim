@@ -251,6 +251,8 @@
 #      under the last line, the blank row under it as the statuscolumn sees it,
 #      the right border's marks row by row, what a redraw keeps of them, and
 #      the timing of both)
+#      + diag_rows_spec.lua (diagnostics shown as rows, inside their cell's
+#      frame)
 #      + install_spec.lua (installing the binary without lazy.nvim, #33)
 #      + output_cache_spec.lua (equal-length output after fast reruns)
 #      + html_table_spec.lua (a Styler-like output shows its HTML table as text)
@@ -478,6 +480,8 @@
 #      with its borders and the selected cell's bar, the blank row before the
 #      first output, and the right border: skipped only where it would cover
 #      text, its color, and what it costs a keystroke and a scroll)
+#      diag_rows_screen.sh (real nvim via tmux: diagnostics shown as rows leave
+#      no hole in a cell's frame, through a resize, an edit and scrolling)
 #      vkitty_screen.sh (the headless Kitty graphics harness against tmux 3.5a:
 #      the VT battery, every stream's screen and cursor compared with the
 #      emulator's)
@@ -1055,6 +1059,7 @@ jnv_sec_add 4 lsp_servers_spec 95 1 bash "$ROOT/tests/spec/lsp/lsp_servers_spec.
 jnv_sec_add 4 edit_nav_spec 3 1 exit_spec spec/cells/edit_nav_spec
 jnv_sec_add 4 multi_image_spec 6 1 exit_spec spec/outputs/multi_image_spec
 jnv_sec_add 4 cellbox_spec 25 1 exit_spec spec/cells/cellbox_spec
+jnv_sec_add 4 diag_rows_spec 2 1 exit_spec spec/cells/diag_rows_spec
 jnv_sec_add 4 install_spec 28 1 exit_spec spec/install/install_spec
 jnv_sec_add 4 output_cache_spec 1 1 exit_spec spec/outputs/output_cache_spec
 jnv_sec_add 4 stale_output_e2e 4 1 exit_spec e2e/stale_output_e2e
@@ -1150,6 +1155,7 @@ jnv_sec_add 5 "image measure" 405 1 bash "$ROOT/tests/spec/outputs/image_measure
 jnv_sec_add 5 "image linux" 1 1 bash "$ROOT/tests/container/outputs/image_linux.sh"
 jnv_sec_add 5 "styler screen" 9 1 bash "$ROOT/tests/screen/outputs/styler_screen.sh"
 jnv_sec_add 5 "queued screen" 54 1 bash "$ROOT/tests/screen/cells/queued_screen.sh"
+jnv_sec_add 5 "diagnostic rows screen" 60 1 bash "$ROOT/tests/screen/cells/diag_rows_screen.sh"
 jnv_sec_add 5 "run-while-starting screen" 60 1 bash "$ROOT/tests/screen/open/run_while_starting_screen.sh"
 # the pinned LazyVim fixture: installed on the first run (the network is used
 # once, into tests/.tmp/lazyvim), then checked with a real nvim. The screen
