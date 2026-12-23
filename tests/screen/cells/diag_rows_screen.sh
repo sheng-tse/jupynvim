@@ -8,6 +8,8 @@
 #   3  typed in edit mode: a line above the message, then back to command mode
 #   4  the messages turned off and on
 #   5  a cell taller than the window: half page scrolls, the borders on every row of each view
+#   6  nvim started with the notebook as its argument under LazyVim, which loads nvim-treesitter after the notebook
+#      is open: Markdown is not painted as Python, the code cell is, and Vim's regex syntax is off
 #   7  a view that starts at a message or a blank row, inside a cell: a popup that opens and closes over it
 #
 #   bash tests/screen/cells/diag_rows_screen.sh [case numbers...]
@@ -176,6 +178,50 @@ LUA
     k F4; sleep 0.8
     holds "7 and when it closes" 'screen | head -1 | grep -qE "^.{5}│"'
   done
+}
+case_6() {
+  source "$ROOT/tests/lib/open/lazyvim.sh"
+  local site="${XDG_DATA_HOME:-}/nvim/site"
+  [ -e "$site/parser/python.so" ] || { echo "SKIP 6: no python parser to test with"; return 0; }
+  jnv_lazyvim_home || { fail_later "6: the LazyVim fixture is not there"; return 1; }
+  stop_session
+  dr_nb colors
+  cat > "$WORK/lv.sh" <<SH
+cd $WORK && exec env XDG_CONFIG_HOME=$JNV_LAZYVIM_HOME/config XDG_DATA_HOME=$JNV_LAZYVIM_HOME/data \
+  XDG_STATE_HOME=$WORK/lv_state XDG_CACHE_HOME=$WORK/lv_cache JNV_TS_SITE_DIR=$site JNV_REPO=$ROOT \
+  nvim --listen $WORK/lv.sock nb.ipynb
+SH
+  tmux new-session -d -s "$S" -x 120 -y 40 "sh $WORK/lv.sh"
+  wait_screen "import os" 30 "LazyVim on nb.ipynb" || return 1
+  local expr='luaeval("(vim.treesitter.highlighter.active[vim.fn.bufnr(\"nb.ipynb\")] and \"on\" or \"off\") .. \"/\" .. vim.bo[vim.fn.bufnr(\"nb.ipynb\")].syntax .. \"/\" .. tostring(vim.g.did_very_lazy)")'
+  local got="" i
+  for i in $(seq 40); do
+    got="$(perl -e 'alarm 5; exec @ARGV' nvim --server "$WORK/lv.sock" --remote-expr "$expr" 2>/dev/null)"
+    [ "$got" = "on//true" ] && break
+    sleep 0.25
+  done
+  holds "6 treesitter's highlighting is on and the regex syntax off ($got)" '[ "$got" = "on//true" ]'
+  sleep 0.5
+  # the distinct colors of a row's letters
+  colors() {
+    tmux capture-pane -t "$S" -e -p | python3 -c '
+import re, sys
+for line in sys.stdin:
+    if sys.argv[1] not in re.sub(r"\x1b\[[0-9;:]*m", "", line): continue
+    cur, seen = "", set()
+    for tok in re.findall(r"\x1b\[[0-9;:]*m|.", line):
+        m = re.match(r"\x1b\[([0-9;:]*)m", tok)
+        if m:
+            c = re.search(r"38[;:]\S*?(?=m|$)", m.group(1))
+            if c: cur = c.group(0)
+            elif m.group(1) in ("", "0", "39"): cur = ""
+        elif tok.isalpha(): seen.add(cur)
+    print(len(seen)); break
+' "$1"
+  }
+  holds "6 the Markdown above the code has one color ($(colors "text and the import"))" '[ "$(colors "text and the import")" = 1 ]'
+  holds "6 the Markdown below it too ($(colors "for more text"))" '[ "$(colors "for more text")" = 1 ]'
+  holds "6 the code has its colors ($(colors "import os"))" '[ "$(colors "import os")" -ge 2 ]'
 }
 
 run_cases "$@"

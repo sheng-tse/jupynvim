@@ -1571,6 +1571,84 @@ function M._finish_open(ctx, result)
   return buf
 end
 
+-- The FileType handlers a plugin made after the notebook's filetype was set,
+-- run for its buffer. `nvim notebook.ipynb` opens the notebook while Neovim
+-- starts, before a plugin manager has loaded the plugins it holds back for
+-- later (LazyVim loads nvim-treesitter on its VeryLazy event, after the first
+-- screen). A plain file does not have the problem: its BufReadPost loads them,
+-- and lazy.nvim then runs the handlers they made. A notebook has no
+-- BufReadPost, so the handler that starts treesitter's highlighting never ran
+-- for it: Vim's regex syntax stayed on, which knows no cells, and painted the
+-- Markdown as Python (an apostrophe began a string that ran on into the cells
+-- below). Opened with :edit in a running Neovim it was right.
+-- `seen` holds the ids of the handlers that have had their turn. Only a
+-- handler in a group can be run alone, by its group; one added to a group that
+-- was there before runs that group's older handlers once more, as a :edit does.
+-- They run with the notebook current, as they do when a filetype is set: many
+-- act on the current buffer and window (vim.treesitter.start() with no
+-- argument, setlocal), and by now another may be current, a file tree that
+-- opened with the start. Returns whether any ran.
+function M._late_filetype(buf, seen)
+  local groups, any = {}, false
+  for _, au in ipairs(vim.api.nvim_get_autocmds({ event = "FileType" })) do
+    if au.id and not seen[au.id] then
+      seen[au.id] = true
+      if au.group and not au.buflocal and not groups[au.group] then
+        groups[au.group] = true
+        any = true
+        pcall(vim.api.nvim_buf_call, buf, function()
+          vim.api.nvim_exec_autocmds("FileType", { group = au.group, buffer = buf, modeline = false })
+        end)
+      end
+    end
+  end
+  return any
+end
+
+-- Is Neovim still starting, plugins held back for later included? Yes before
+-- VimEnter, before lazy.nvim's VeryLazy (it sets did_very_lazy when it fires
+-- it), and for a second after VimEnter, for a manager that loads on a timer.
+-- An open that waits for the backend in the event loop ends after VimEnter and
+-- before VeryLazy, so VimEnter alone does not tell.
+function M._starting_up()
+  if vim.v.vim_did_enter == 0 then return true end
+  if vim.g.lazy_did_setup and not vim.g.did_very_lazy then return true end
+  return M._entered_at ~= nil and vim.uv.hrtime() - M._entered_at < 1e9
+end
+
+-- Watches for such handlers while Neovim starts: at VimEnter, at lazy.nvim's
+-- VeryLazy, and a while after each. What a handler set that the notebook sets
+-- its own way is set back.
+function M._watch_late_filetype(nb)
+  local buf = nb.buf
+  local seen = {}
+  for _, au in ipairs(vim.api.nvim_get_autocmds({ event = "FileType" })) do
+    if au.id then seen[au.id] = true end
+  end
+  local function check()
+    if not vim.api.nvim_buf_is_loaded(buf) or Notebook.get(buf) ~= nb then return end
+    if not M._late_filetype(buf, seen) then return end
+    if vim.bo[buf].filetype == "python" then
+      pcall(function() vim.bo[buf].indentexpr = "python#GetIndent(v:lnum)" end)
+    end
+    -- the parser it started has the whole buffer in it, and the regex syntax is on
+    pcall(M._sync_treesitter_ranges, nb)
+    -- the window options, the indent guides and what else a notebook sets each time it shows
+    pcall(vim.api.nvim_exec_autocmds, "BufWinEnter", { group = "Jupynvim_" .. buf, buffer = buf, modeline = false })
+  end
+  local group = vim.api.nvim_create_augroup("JupynvimLateFiletype_" .. buf, { clear = true })
+  local function later()
+    vim.schedule(check)
+    for _, ms in ipairs({ 100, 500 }) do vim.defer_fn(check, ms) end
+  end
+  if vim.v.vim_did_enter == 0 then
+    vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, callback = later })
+  else
+    later()
+  end
+  vim.api.nvim_create_autocmd("User", { group = group, pattern = "VeryLazy", once = true, callback = later })
+end
+
 -- What a read of the buffer takes and no model holds, given back once the text
 -- is in: the filetype with its syntax, ftplugin and indent, the treesitter scope
 -- and the language clients. :e! takes all of it, as it unloads the buffer. An
@@ -1612,6 +1690,7 @@ function M._attach_language(nb, opts)
   -- cells render plain. Re-run it here, after the parser exists, so code
   -- cells are highlighted even if no edit (which also re-syncs) ever happens.
   pcall(M._sync_treesitter_ranges, nb)
+  if opts.open and M._starting_up() then M._watch_late_filetype(nb) end
 
   if not opts.open then
     -- Clients the read took that no configuration here starts again: a remote's
@@ -5751,6 +5830,14 @@ function M.setup(opts)
     group = vim.api.nvim_create_augroup("jupynvim_entered_win", { clear = true }),
     callback = function() M._entered_win = vim.api.nvim_get_current_win() end,
   })
+  -- when Neovim entered, for an open that ends while it still starts (M._starting_up)
+  if vim.v.vim_did_enter == 0 then
+    vim.api.nvim_create_autocmd("VimEnter", {
+      group = vim.api.nvim_create_augroup("jupynvim_entered_at", { clear = true }),
+      once = true,
+      callback = function() M._entered_at = vim.uv.hrtime() end,
+    })
+  end
   -- Keep indent-guide plugins (snacks.indent etc.) off notebook buffers. This
   -- catches buffers already open when the plugin (re)loads and re-asserts on
   -- every notebook display, so it works even on a hot reload without reopening

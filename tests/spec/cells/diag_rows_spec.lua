@@ -1,5 +1,5 @@
 -- Diagnostics shown as rows (vim.diagnostic.config({ virtual_lines = true })) in a notebook: each message is a row of
--- its cell, inside the frame.
+-- its cell, inside the frame, and FileType handlers of plugins that load after the notebook opened have their turn.
 --
 --   D1  a message under a line in the middle of a cell: Neovim's own mark is left empty, the row the cell draws ends in
 --       the right border in the last column of the text area, and the gutter beside it has the left border
@@ -26,6 +26,12 @@
 --       it have it, in a cell of one line too
 --   D17 the same after a popup, a split or a resize (Neovim measures the gutter first, with a line of its own choice), when
 --       one redraw takes a line out of a cell and puts one in another, without 'relativenumber', and below a closed fold
+--   L1  a FileType handler made after the notebook opened runs once for its buffer, with the notebook current whatever
+--       buffer is, and one that had its turn does not
+--   L2  the regex syntax goes off and the parser is scoped to the code cells when such a handler starts treesitter
+--   L3  an open in a running Neovim watches for no handler; one while it starts does, until lazy.nvim's VeryLazy (a
+--       Neovim of its own: this spec runs before VimEnter)
+--   L4  the window options a late handler sets are the notebook's again
 --
 --   nvim --headless -u NONE -c "luafile tests/spec/cells/diag_rows_spec.lua" -c "cquit 3"
 local here = debug.getinfo(1, "S").source:sub(2)
@@ -641,6 +647,104 @@ section("D16", function()
   local spacer = rows[at.one[1] + 1]
   chk("D16 the blank row of the cell of one line has it", spacer and spacer[1] == LEFT, vim.inspect(spacer))
   vim.o.lines = lines
+end)
+
+section("L1", function()
+  local buf = open()
+  vim.bo[buf].filetype = "python"
+  local seen, ran = {}, {}
+  local g1 = api.nvim_create_augroup("spec_early", { clear = true })
+  api.nvim_create_autocmd("FileType", { group = g1, callback = function() ran[#ran + 1] = "early" end })
+  for _, au in ipairs(api.nvim_get_autocmds({ event = "FileType" })) do if au.id then seen[au.id] = true end end
+  chk("L1 with no new handler nothing runs", J._late_filetype(buf, seen) == false and #ran == 0, vim.inspect(ran))
+  local g2 = api.nvim_create_augroup("spec_late", { clear = true })
+  api.nvim_create_autocmd("FileType", { group = g2, callback = function(ev) ran[#ran + 1] = "late " .. ev.match .. " " .. tostring(ev.buf == buf) end })
+  api.nvim_create_autocmd("FileType", { group = g2, pattern = "julia", callback = function() ran[#ran + 1] = "other language" end })
+  chk("L1 a handler made later runs for the notebook, with its filetype", J._late_filetype(buf, seen) == true and vim.deep_equal(ran, { "late python true" }), vim.inspect(ran))
+  chk("L1 once", J._late_filetype(buf, seen) == false and #ran == 1, vim.inspect(ran))
+  -- a file tree with the focus: the handler acts on the current buffer and window
+  local nbwin = api.nvim_get_current_win()
+  vim.cmd("topleft 20vnew")
+  local tree = api.nvim_get_current_buf()
+  local cur, g3 = nil, api.nvim_create_augroup("spec_late_current", { clear = true })
+  api.nvim_create_autocmd("FileType", { group = g3, callback = function()
+    cur = { api.nvim_get_current_buf(), api.nvim_get_current_win() }
+    vim.bo.shiftwidth = 3
+  end })
+  J._late_filetype(buf, seen)
+  chk("L1 with another window current, the handler has the notebook and its window current", vim.deep_equal(cur, { buf, nbwin }), vim.inspect({ cur, buf, nbwin }))
+  chk("L1 what it sets lands on the notebook, not on the other buffer", vim.bo[buf].shiftwidth == 3 and vim.bo[tree].shiftwidth ~= 3, vim.bo[tree].shiftwidth)
+  chk("L1 the focus stays where it was", api.nvim_get_current_buf() == tree)
+  vim.cmd("close")
+  for _, g in ipairs({ g1, g2, g3 }) do api.nvim_del_augroup_by_id(g) end
+end)
+
+section("L2", function()
+  if not pcall(vim.treesitter.language.add, "python") then
+    io.write("  SKIP L2: no python parser here\n")
+    return
+  end
+  local buf, nb, win, r = open({
+    { id = "c1", cell_type = "markdown", source = "it's text" },
+    { id = "c2", cell_type = "code", source = "x = 1", outputs = {} },
+  })
+  vim.cmd("syntax on")
+  vim.bo[buf].filetype = "python"
+  vim.bo[buf].syntax = "python"
+  vim.b[buf].jupynvim_filetype = "python"   -- as an open sets it
+  J._attach_autocmds(buf)
+  J._watch_late_filetype(nb)
+  local g = api.nvim_create_augroup("spec_ts", { clear = true })
+  api.nvim_create_autocmd("FileType", { group = g, callback = function()
+    vim.treesitter.start()
+    vim.cmd("setlocal foldmethod=expr nowrap signcolumn=yes foldenable")
+  end })
+  api.nvim_exec_autocmds("User", { pattern = "VeryLazy", modeline = false })
+  vim.wait(1000, function() return vim.treesitter.highlighter.active[buf] ~= nil end, 10)
+  chk("L2 treesitter's highlighting runs", vim.treesitter.highlighter.active[buf] ~= nil)
+  chk("L2 the regex syntax is off", vim.bo[buf].syntax == "", vim.bo[buf].syntax)
+  local regions = vim.treesitter.get_parser(buf, "python"):included_regions()
+  local rows = {}
+  for _, reg in pairs(regions) do for _, x in ipairs(reg) do rows[#rows + 1] = x[1] end end
+  chk("L2 the parser reads the code cell only", vim.deep_equal(rows, { r[2].start }), vim.inspect(rows))
+  chk("L2 the notebook's own indent stays", vim.bo[buf].indentexpr == "python#GetIndent(v:lnum)", vim.bo[buf].indentexpr)
+  vim.wait(500, function() return vim.wo[win].wrap end, 10)
+  local o = vim.wo[win]
+  chk("L4 the window options it set are the notebook's again", o.wrap and o.foldmethod == "manual" and o.signcolumn == "no" and not o.foldenable,
+    vim.inspect({ o.wrap, o.foldmethod, o.signcolumn, o.foldenable }))
+  api.nvim_del_augroup_by_id(g)
+end)
+
+section("L3", function()
+  local out = TMPD .. "/l3"
+  local child = TMPD .. "/l3.lua"
+  local f = assert(io.open(child, "w"))
+  f:write(([[
+    vim.opt.runtimepath:prepend(%q)
+    local J = require("jupynvim"); J.setup({})
+    local got = { before = J._starting_up() }
+    vim.api.nvim_create_autocmd("VimEnter", { callback = function() vim.schedule(function()
+      got.entered = vim.v.vim_did_enter
+      got.just_after = J._starting_up()
+      J._entered_at = vim.uv.hrtime() - 5e9
+      got.long_after = J._starting_up()
+      vim.g.lazy_did_setup = true
+      got.lazy_before = J._starting_up()
+      vim.g.did_very_lazy = true
+      got.lazy_after = J._starting_up()
+      vim.fn.writefile({ vim.json.encode(got) }, %q)
+      vim.cmd("qa!")
+    end) end })
+  ]]):format(vim.fn.fnamemodify(here, ":p:h:h:h:h"), out))
+  f:close()
+  vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "--cmd", "luafile " .. child }, { timeout = 20000 }):wait()
+  local ok, got = pcall(function() return vim.json.decode(vim.fn.readfile(out)[1]) end)
+  got = ok and got or {}
+  chk("L3 before VimEnter: starting", got.before == true, vim.inspect(got))
+  chk("L3 just after it: starting", got.entered == 1 and got.just_after == true, vim.inspect(got))
+  chk("L3 long after it: not", got.long_after == false, vim.inspect(got))
+  chk("L3 with lazy.nvim before VeryLazy: starting", got.lazy_before == true, vim.inspect(got))
+  chk("L3 with lazy.nvim after it: not", got.lazy_after == false, vim.inspect(got))
 end)
 
 io.write("\n")

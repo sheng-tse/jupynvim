@@ -252,7 +252,8 @@
 #      the right border's marks row by row, what a redraw keeps of them, and
 #      the timing of both)
 #      + diag_rows_spec.lua (diagnostics shown as rows, inside their cell's
-#      frame)
+#      frame, and the FileType handlers of plugins that load after the
+#      notebook opened)
 #      + install_spec.lua (installing the binary without lazy.nvim, #33)
 #      + output_cache_spec.lua (equal-length output after fast reruns)
 #      + html_table_spec.lua (a Styler-like output shows its HTML table as text)
@@ -481,7 +482,8 @@
 #      first output, and the right border: skipped only where it would cover
 #      text, its color, and what it costs a keystroke and a scroll)
 #      diag_rows_screen.sh (real nvim via tmux: diagnostics shown as rows leave
-#      no hole in a cell's frame, through a resize, an edit and scrolling)
+#      no hole in a cell's frame, through a resize, an edit and scrolling, and
+#      Markdown is not painted as Python when LazyVim starts on a notebook)
 #      vkitty_screen.sh (the headless Kitty graphics harness against tmux 3.5a:
 #      the VT battery, every stream's screen and cursor compared with the
 #      emulator's)
