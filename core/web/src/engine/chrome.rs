@@ -1298,15 +1298,23 @@ impl Proc {
 /// Google's updater. With a character no menu has, a forwarded key runs
 /// no command of Chrome's own, whatever its modifiers. The page reads a
 /// press by `key`, `code` and the modifiers, never by these characters.
+///
+/// Nor does a key on macOS carry `nativeVirtualKeyCode`: with it Chrome
+/// makes that system key event, and one that neither the page nor a menu
+/// takes ends as the system's alert sound, a beep for every key the page
+/// has no use for. Without it Chrome keeps the event to the page, which
+/// reads the same press.
 fn key_params(down: bool, k: &KeyDesc, mods: u8, mac: bool) -> Value {
     let mut p = json!({
         "type": if !down { "keyUp" } else if k.text.is_empty() { "rawKeyDown" } else { "keyDown" },
         "key": k.key,
         "code": k.code,
         "windowsVirtualKeyCode": k.vk,
-        "nativeVirtualKeyCode": k.vk,
         "modifiers": cdp_mods(mods),
     });
+    if !mac {
+        p["nativeVirtualKeyCode"] = json!(k.vk);
+    }
     if down {
         let text = if !k.text.is_empty() {
             k.text.as_str()
@@ -3762,13 +3770,17 @@ mod tests {
                 "{k:?} on macOS: {mac}"
             );
             assert_eq!((&mac["key"], &mac["code"], &mac["modifiers"]), (&json!(k.key), &json!(k.code), &json!(cdp_mods(*mods))), "what the page reads: {mac}");
+            // with a native code an unhandled key is a beep of the system
+            assert!(mac.get("nativeVirtualKeyCode").is_none(), "{k:?} on macOS has no native code: {mac}");
             let other = key_params(true, k, *mods, false);
             assert_eq!(other["type"], "rawKeyDown", "{k:?}: {other}");
             assert!(other.get("text").is_none() && other.get("unmodifiedText").is_none(), "{k:?} elsewhere: {other}");
+            assert_eq!(other["nativeVirtualKeyCode"], json!(k.vk), "{k:?} elsewhere: {other}");
             for mac in [true, false] {
                 let up = key_params(false, k, *mods, mac);
                 assert_eq!(up["type"], "keyUp", "{k:?}: {up}");
                 assert!(up.get("text").is_none() && up.get("unmodifiedText").is_none(), "{k:?} released: {up}");
+                assert_eq!(up.get("nativeVirtualKeyCode").is_none(), mac, "{k:?} released: {up}");
             }
         }
         // A press that types keeps its text on every system.
@@ -3776,6 +3788,7 @@ mod tests {
             for mac in [true, false] {
                 let p = key_params(true, &k, 0, mac);
                 assert_eq!((&p["type"], &p["text"], &p["unmodifiedText"]), (&json!("keyDown"), &json!(text), &json!(text)), "{p}");
+                assert_eq!(p.get("nativeVirtualKeyCode").is_none(), mac, "{p}");
             }
         }
     }

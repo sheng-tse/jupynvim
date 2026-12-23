@@ -139,6 +139,13 @@ static void copy_text(char *out, size_t n, NSString *s) {
 - (BOOL)isKeyWindow {
   return YES;
 }
+/* A key the page has no use for comes back from the web view up the responder chain and ends here, where AppKit plays
+   the system's alert sound. Nobody pressed a key in this window: the terminal's user would hear a beep for each. */
+- (void)noResponderFor:(SEL)selector {
+}
+/* So does an Escape: a panel takes it as a wish to close, and one with no close button answers with the same sound. */
+- (void)cancelOperation:(id)sender {
+}
 @end
 
 /* The first responder of a view's window while its page lacks the focus:
