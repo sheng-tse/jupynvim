@@ -65,6 +65,7 @@ require("jupynvim").setup({
   keymaps = {
     -- run_all = "<leader>ra",
     -- run_stay = { lhs = "<C-s>", mode = { "n", "i" } },
+    -- run_stay = { desc = "Run and stay" },
     -- move_up = false,
   },
 
@@ -175,6 +176,8 @@ Guides for single topics: [keys](../README.md#keymaps), [images](images.md), [co
 ## How a changed key behaves
 
 `run_advance` and `run_stay` work while you type as well. If you move one of them to a key that starts with a normal character, such as a space used as `<leader>`, it works only in normal mode. Otherwise Neovim would pause each time you type that character. Set `mode` yourself to decide otherwise.
+
+`desc` on its own changes only the description shown by plugins such as which-key, without moving the key.
 
 If a key or a mode in `keymaps` isn't valid, jupynvim warns you and uses the default. With `disable_default_keymaps = true` that action gets no key.
 
