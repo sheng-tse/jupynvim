@@ -64,8 +64,9 @@ dr_diags() { k ":lua __diags($1)" Enter; k ":echo" Enter; sleep 0.4; }
 # the screen); every row in it has the border at both corner columns, and no other row has one there. The texts of
 # WANT (split at |) are each inside a box, COUNT times in all when given.
 closed() {
+  local height; height="$(tmux display-message -p -t "$S" '#{pane_height}')"
   screen > "$WORK/closed.txt"
-  if python3 - "$WORK/closed.txt" "$2" "${3:-}" "$(tmux display-message -p -t "$S" '#{pane_height}')" > "$WORK/closed.out" 2>&1 <<'PY'
+  if python3 - "$WORK/closed.txt" "$2" "${3:-}" "$height" > "$WORK/closed.out" 2>&1 <<'PY'
 import sys, unicodedata
 def cells(line):                       # display column -> character
     out, c = {}, 0
